@@ -56,7 +56,7 @@ func newPersistFixture(t *testing.T, records int) persistFixture {
 			// original tests were written against. Projection is opt-in in
 			// production; tests that prove the default-off behaviour construct
 			// their own Config.
-			CanonicalInterval: 60 * 1e9, LiveProjection: true,
+			CanonicalInterval: 60 * 1e9, LiveProjection: true, AutoListen: true,
 		},
 		hub:  &growthHub{state: state, rt: rt, copy: c},
 		item: item, rt: rt, copy: c, file: item.File,

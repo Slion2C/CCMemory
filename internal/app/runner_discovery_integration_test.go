@@ -14,7 +14,7 @@ import (
 
 func TestHubRequestsDiscoveryWhileListeningContinuesWithoutRescans(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
-	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
+	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(), AutoListen: true, HubConfig: HubConfig{AdminPassword: hubPassword}})
 	defer func() { stop(); hub.wait(t) }()
 	addr, cookie := hub.info.Addr, loginAdmin(t, hub.info.Addr)
 	if status, _ := hubJSON(t, addr, "POST", "/api/hub/scan", "", `{}`); status != 401 {
@@ -50,7 +50,7 @@ func TestHubRequestsDiscoveryWhileListeningContinuesWithoutRescans(t *testing.T)
 	}
 	runnerData := t.TempDir()
 	runnerCtx, runnerStop := context.WithCancel(context.Background())
-	runnerCfg := Config{Kind: Runner, DataDir: runnerData, RefreshInterval: 50 * time.Millisecond, AgentConfig: AgentConfig{ClaudeHome: nativeHome, ClaudeBin: filepath.Join(t.TempDir(), "missing"), CodexBin: filepath.Join(t.TempDir(), "missing")}, RunnerConfig: RunnerConfig{HubURL: "http://" + addr, PairToken: pairing.Token, DeviceName: "discovery-runner"}}
+	runnerCfg := Config{Kind: Runner, DataDir: runnerData, RefreshInterval: 50 * time.Millisecond, AutoListen: true, AgentConfig: AgentConfig{ClaudeHome: nativeHome, ClaudeBin: filepath.Join(t.TempDir(), "missing"), CodexBin: filepath.Join(t.TempDir(), "missing")}, RunnerConfig: RunnerConfig{HubURL: "http://" + addr, PairToken: pairing.Token, DeviceName: "discovery-runner"}}
 	rp := start(t, runnerCtx, runnerCfg)
 	defer func() { runnerStop(); rp.wait(t) }()
 	wait := func(name string, check func() bool) {

@@ -228,6 +228,18 @@ type CheckpointRequest struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// SyncRequest is an explicit on-demand sync request (manual refresh or
+// one-shot import). Like CheckpointRequest, it expires so a dead Runner cannot
+// pin the UI in "syncing" forever.
+type SyncRequest struct {
+	ID          string    `json:"id"`
+	DeviceID    string    `json:"deviceId,omitempty"`
+	CandidateID string    `json:"candidateId,omitempty"`
+	Stage       string    `json:"stage,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
 type State struct {
 	Branch            *CheckpointBranch     `json:"branch,omitempty"`
 	ProjectID         string                `json:"projectId,omitempty"`
@@ -270,6 +282,7 @@ type State struct {
 	Open              bool                   `json:"open"`
 	CurrentRun        string                 `json:"currentRun,omitempty"`
 	CheckpointRequest *CheckpointRequest     `json:"checkpointRequest,omitempty"`
+	SyncRequest       *SyncRequest           `json:"syncRequest,omitempty"`
 	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder       string                 `json:"inputHolder,omitempty"`
@@ -323,6 +336,7 @@ type SessionView struct {
 
 type Inventory struct {
 	Candidates []Listening `json:"candidates"`
+	AutoListen bool        `json:"autoListen,omitempty"`
 }
 
 // Caller is constructed by the authenticated transport, never decoded from a
@@ -368,6 +382,7 @@ type Request struct {
 	Evidence            *Evidence                 `json:"evidence,omitempty"`
 	Checkpoint          *Checkpoint               `json:"checkpoint,omitempty"`
 	CheckpointRequestID string                    `json:"checkpointRequestId,omitempty"`
+	SyncRequestID       string                    `json:"syncRequestId,omitempty"`
 	ForkID              string                    `json:"forkId,omitempty"`
 	ForkCopyID          string                    `json:"forkCopyId,omitempty"`
 	HistoryGap          bool                      `json:"historyGap,omitempty"`
