@@ -4,6 +4,7 @@ import {
   Maximize2,
   Minimize2,
   Play,
+  RefreshCw,
   Save,
   Settings,
   Square,
@@ -101,9 +102,11 @@ type Props = {
   pending: boolean;
   fullscreen: boolean;
   checkpointRequest?: State["checkpointRequest"];
+  syncRequest?: State["syncRequest"];
   /** False only when the session has neither copies nor any history, i.e. the
    * Hub has nothing to snapshot yet. */
   canSaveCheckpoint: boolean;
+  canSync: boolean;
   deviceName: (id?: string) => string;
   act: Act;
   onToggleFullscreen: () => void;
@@ -128,7 +131,9 @@ export default function HubRunStatusBar({
   pending,
   fullscreen,
   checkpointRequest,
+  syncRequest,
   canSaveCheckpoint,
+  canSync,
   deviceName,
   act,
   onToggleFullscreen,
@@ -137,6 +142,7 @@ export default function HubRunStatusBar({
   operations,
 }: Props) {
   const checkpointFailed = checkpointRequest?.stage === "FAILED";
+  const syncFailed = syncRequest?.stage === "FAILED";
   return (
     <>
       <div
@@ -180,6 +186,30 @@ export default function HubRunStatusBar({
                 {operations.startLabel}
               </button>
             </>
+          )}
+          {admin && (
+            <button
+              type="button"
+              data-testid="hub-sync-session"
+              disabled={busy || (!!syncRequest && !syncFailed) || !canSync}
+              title={
+                syncFailed
+                  ? syncRequest?.detail || "上次同步失败，可重试"
+                  : "按需从 Runner 同步最新会话历史"
+              }
+              onClick={() => void act("sync")}
+            >
+              <RefreshCw
+                size={14}
+                className={syncRequest && !syncFailed ? "refreshing" : undefined}
+                aria-hidden
+              />
+              {syncFailed
+                ? "重试同步"
+                : syncRequest
+                  ? "同步中…"
+                  : "同步更新"}
+            </button>
           )}
           {admin && (
             <button

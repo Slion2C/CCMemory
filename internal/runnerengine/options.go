@@ -99,6 +99,9 @@ type Options struct {
 	// conversation view renders canonical history, so projection is off unless an
 	// operator specifically needs /live/projection or projection search.
 	LiveProjection bool
+	// AutoListen enables continuous observed-lease observation and observed-lease
+	// LiveSync ticks. Default is false (on-demand sync only).
+	AutoListen bool
 	// PrefixDigests optionally supplies the verified-prefix cache shared by the
 	// protocol runner and the live worker. Nil makes NewProtocolRunner create one.
 	// Tests that drive either side directly may inject their own instance.

@@ -13,6 +13,7 @@ import (
 
 func TestHubDiscoverySelectionAndPersistentIdentity(t *testing.T) {
 	f := newProtocolFixture(t)
+	f.svc.AutoListen = true
 	f.clock.Store(time.Now().Unix())
 	ctx := context.Background()
 	admin := lineage.Caller{Principal: "admin", Admin: true}

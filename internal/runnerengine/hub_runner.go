@@ -141,11 +141,29 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 			return err
 		}
 		selected := map[string]string{}
-		for _, c := range inventory.Candidates {
-			if c.Selected && c.LineageID != "" {
-				selected[c.ID] = c.LineageID
-				if c.CopyID != "" {
-					selected[c.CopyID] = c.LineageID
+		if cfg.AutoListen {
+			for _, c := range inventory.Candidates {
+				if c.Selected && c.LineageID != "" {
+					selected[c.ID] = c.LineageID
+					if c.CopyID != "" {
+						selected[c.CopyID] = c.LineageID
+					}
+				}
+			}
+		} else {
+			// Even with AutoListen disabled, an actively running managed session
+			// on this runtime must stay in Selection so Step renews its managed
+			// lease and uploads live history while running. Once stopped, its
+			// lease drops to "observed" and ReleaseUnselected releases it as soon
+			// as any final checkpoint finishes.
+			for _, st := range snap.States {
+				if st.Lease != nil && st.Lease.Mode == "managed" && st.Lease.Runtime == rt {
+					selected[st.Lease.CopyID] = st.ID
+					for _, cp := range snap.Copies {
+						if cp.ID == st.Lease.CopyID && cp.HomeID != "" {
+							selected[runner.PhysicalCopyID(cp.DeviceID, cp.HomeID, cp.FileInstanceID, cp.NativeKey)] = st.ID
+						}
+					}
 				}
 			}
 		}
@@ -189,6 +207,100 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 		}
 		if err = p.ReleaseUnselected(ctx, snap); err != nil {
 			return err
+		}
+		copiesByID := map[string]lineage.Copy{}
+		for _, cp := range snap.Copies {
+			copiesByID[cp.ID] = cp
+		}
+		resolveLocal := func(st lineage.State, candidateID string) (sessions.Session, lineage.Copy, bool) {
+			if bound := st.DeviceCopies[rt.DeviceID]; bound != "" {
+				if cp, ok := copiesByID[bound]; ok {
+					id := cp.ID
+					if cp.HomeID != "" {
+						id = runner.PhysicalCopyID(cp.DeviceID, cp.HomeID, cp.FileInstanceID, cp.NativeKey)
+					}
+					if item, ok := byID[id]; ok {
+						return item, cp, true
+					}
+				}
+			}
+			for _, cp := range snap.Copies {
+				if cp.LineageID != st.ID || cp.DeviceID != rt.DeviceID {
+					continue
+				}
+				id := cp.ID
+				if cp.HomeID != "" {
+					id = runner.PhysicalCopyID(cp.DeviceID, cp.HomeID, cp.FileInstanceID, cp.NativeKey)
+				}
+				if item, ok := byID[id]; ok {
+					return item, cp, true
+				}
+			}
+			if candidateID != "" {
+				if item, ok := byID[candidateID]; ok {
+					return item, lineage.Copy{ID: candidateID, DeviceID: rt.DeviceID, NativeKey: item.Key, LineageID: st.ID}, true
+				}
+			}
+			for _, c := range inventory.Candidates {
+				if c.LineageID == st.ID && c.DeviceID == rt.DeviceID {
+					if item, ok := byID[c.ID]; ok {
+						return item, lineage.Copy{ID: c.ID, DeviceID: rt.DeviceID, NativeKey: item.Key, LineageID: st.ID}, true
+					}
+				}
+			}
+			return sessions.Session{}, lineage.Copy{}, false
+		}
+		for _, st := range snap.States {
+			if req := st.SyncRequest; req != nil && req.Stage != "FAILED" && (req.DeviceID == "" || req.DeviceID == rt.DeviceID) {
+				item, cp, found := resolveLocal(st, req.CandidateID)
+				if !found {
+					if err := p.SyncProgress(ctx, st.ID, req.ID, "FAILED", "本地未找到对应的原生会话文件"); err != nil {
+						return err
+					}
+				} else {
+					localCopies := map[string]lineage.Copy{cp.ID: cp}
+					for id, existing := range copiesByID {
+						if existing.LineageID == st.ID {
+							localCopies[id] = existing
+						}
+					}
+					cur := st
+					if err := p.SyncCopy(ctx, item, &cur, localCopies, false); err != nil {
+						if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
+							return err
+						}
+						if pErr := p.SyncProgress(ctx, st.ID, req.ID, "FAILED", err.Error()); pErr != nil {
+							return pErr
+						}
+					} else {
+						if err := p.SyncComplete(ctx, st.ID, req.ID); err != nil {
+							return err
+						}
+						cur.SyncRequest = nil
+						if !cfg.AutoListen && cur.Lease != nil && cur.Lease.Mode == "observed" && cur.Lease.Runtime == rt && cur.CheckpointRequest == nil {
+							if err := p.ReleaseObserver(ctx, cur); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+			if req := st.CheckpointRequest; req != nil && req.Stage != "FAILED" && st.Lease == nil && (req.DeviceID == "" || req.DeviceID == rt.DeviceID) {
+				if item, cp, found := resolveLocal(st, ""); found {
+					localCopies := map[string]lineage.Copy{cp.ID: cp}
+					for id, existing := range copiesByID {
+						if existing.LineageID == st.ID {
+							localCopies[id] = existing
+						}
+					}
+					cur := st
+					if err := p.SyncCopy(ctx, item, &cur, localCopies, true); err != nil {
+						if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
+							return err
+						}
+					}
+				}
+			}
 		}
 		for _, st := range snap.States {
 			for _, run := range st.Runs {
@@ -285,7 +397,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		if !matches {
 			continue
 		}
-		if err = p.ObserveItem(ctx, candidate.item, state, map[string]lineage.Copy{candidate.copy.ID: candidate.copy}); err != nil {
+		if err = p.SyncCopy(ctx, candidate.item, &state, map[string]lineage.Copy{candidate.copy.ID: candidate.copy}, true); err != nil {
 			return err
 		}
 		fresh, err := t.ProtocolSnapshot(ctx, token)
@@ -337,28 +449,8 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	observed := state.Lease != nil && state.Lease.Mode == "observed" &&
 		state.Lease.Runtime == run.Runtime && state.Lease.CopyID == state.DeviceCopies[run.Runtime.DeviceID]
-	for _, previous := range state.Runs {
-		if previous.ID == run.ID {
-			continue
-		}
-		switch previous.State {
-		case "pending", "starting", "initializing", "running", "stopping":
-			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
-		case "stop_unknown":
-			// Confirmed cross-device recovery prepares this device's isolated
-			// native home/workspace, without changing the unknown source process.
-			// Hub checks policy before issuing the intent and again at reserve.
-			if run.RecoveryConfirmed && previous.Runtime.DeviceID != run.Runtime.DeviceID {
-				continue
-			}
-			// A local resume or an observed copy is current even when an older
-			// runtime left an unknown run. The old process is not this runtime;
-			// the local copy is the binding authority.
-			if observed || (resumeLocal != nil && previous.Runtime != run.Runtime) {
-				continue
-			}
-			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
-		}
+	if err := checkStopBeforeWorkspaceBind(state, run, observed, resumeLocal != nil); err != nil {
+		return err
 	}
 	codeCheckpoint := selectedCheckpoint
 	if run.CodeCheckpointID != "" {
@@ -721,4 +813,32 @@ func prepareNativeHome(cfg Options, agent, home string) error {
 
 func WorkspaceRef(lineageID, cpID string) string {
 	return "refs/agentrepo/checkpoints/" + ManagedDirectoryKey(lineageID) + "/" + ManagedDirectoryKey(cpID)
+}
+
+func checkStopBeforeWorkspaceBind(state lineage.State, run lineage.Run, observed, hasLocalResume bool) error {
+	for _, previous := range state.Runs {
+		if previous.ID == run.ID {
+			continue
+		}
+		switch previous.State {
+		case "pending", "starting", "initializing", "running", "stopping":
+			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
+		case "stop_unknown":
+			// Confirmed recovery on a different device or after a Runner
+			// restart (new runtime) prepares this runtime's workspace without
+			// blocking on an old, fenced runtime's unknown run. Hub checks
+			// policy before issuing the intent and again at reserve.
+			if run.RecoveryConfirmed && previous.Runtime != run.Runtime {
+				continue
+			}
+			// A local resume or an observed copy is current even when an older
+			// runtime left an unknown run. The old process is not this runtime;
+			// the local copy is the binding authority.
+			if observed || (hasLocalResume && previous.Runtime != run.Runtime) {
+				continue
+			}
+			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
+		}
+	}
+	return nil
 }

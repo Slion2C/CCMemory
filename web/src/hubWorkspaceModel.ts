@@ -96,6 +96,14 @@ export type State = {
     deviceId?: string;
     createdAt: string;
   };
+  syncRequest?: {
+    stage?: string;
+    detail?: string;
+    id: string;
+    deviceId?: string;
+    candidateId?: string;
+    createdAt: string;
+  };
 };
 
 export type View = {
@@ -137,7 +145,11 @@ export function candidateKey(c: Candidate): string {
 }
 // Not listening yet does not mean never imported: a stopped candidate still
 // owns a Hub lineage and can be resumed without creating a duplicate session.
-export function candidateStatus(c: Candidate): "listening" | "stopped" | "new" {
+export function candidateStatus(
+  c: Candidate,
+  autoListen = false,
+): "listening" | "stopped" | "new" {
+  if (!autoListen) return c.lineageId ? "listening" : "new";
   if (c.selected) return "listening";
   return c.lineageId ? "stopped" : "new";
 }
@@ -146,6 +158,13 @@ export const candidateStatusNames = {
   stopped: "已停止监听",
   new: "未导入",
 } as const;
+export function candidateStatusLabel(
+  status: "listening" | "stopped" | "new",
+  autoListen = false,
+): string {
+  if (!autoListen && status !== "new") return "已导入";
+  return candidateStatusNames[status];
+}
 export function candidateDir(cwd: string): string {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
 }

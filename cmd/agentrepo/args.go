@@ -98,6 +98,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.BoolVar(&cfg.RecoveryVerificationEnabled, "recovery-verification-enabled", false, "允许 Hub 为恢复包签发验证挑战（默认关闭；管理员仍可注册信任密钥与配置）")
 		fs.BoolVar(&cfg.Tailnet, "tailnet", false, "内置 Tailscale 节点，在 tailnet 内直接提供 HTTPS 入口（与 --tls-cert、--trust-same-host-proxy 互斥）")
 		fs.StringVar(&cfg.TailnetHostname, "tailnet-hostname", "", "内置节点在 tailnet 中的名称；默认使用可执行文件名")
+		fs.BoolVar(&cfg.AutoListen, "auto-listen", false, "启用旧版会话自动持续监听（已暂缓，默认关闭，改为按需同步）")
 	}
 	if kind == app.Runner {
 		fs.BoolVar(&cfg.Tailnet, "tailnet", false, "内置 Tailscale 节点，经它连接 Hub；无需安装系统 Tailscale 客户端")
@@ -113,6 +114,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
 		fs.BoolVar(&cfg.LiveProjection, "live-projection", false, "启用历史投影通道（默认关闭；Hub 对话页已直接展示规范历史，仅在需要 live/projection 或投影搜索时开启）")
 		fs.StringVar(&cfg.SessionPolicy, "session-policy", "sync", "新会话的传输策略：sync 正常同步；connect-only 只允许手机遥控，禁止上传历史、投影、增量与检查点")
+		fs.BoolVar(&cfg.AutoListen, "auto-listen", false, "启用旧版会话自动持续监听与观察态实时同步（已暂缓，默认关闭，改为按需同步）")
 	}
 	if kind == app.CodeReclaim {
 		fs.BoolVar(&cfg.ReclaimRetire, "retire", false, "Explicit retirement only; no archive, move or delete")

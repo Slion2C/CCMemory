@@ -66,7 +66,8 @@ export default function HubWorkspace({
 }) {
   const [views, setViews] = useState<View[]>([]),
     [devices, setDevices] = useState<DeviceInfo[]>([]),
-    [candidates, setCandidates] = useState<Candidate[]>([]);
+    [candidates, setCandidates] = useState<Candidate[]>([]),
+    [autoListen, setAutoListen] = useState(false);
   const [catalog, setCatalog] = useState<Catalog>({
       projects: {},
       workspaces: {},
@@ -163,12 +164,15 @@ export default function HubWorkspace({
         if (admin) {
           const [ds, inv, projects] = await Promise.all([
             api<{ devices: DeviceInfo[] }>("/hub/devices"),
-            api<{ candidates: Candidate[] }>("/hub/candidates"),
+            api<{ candidates: Candidate[]; autoListen?: boolean }>(
+              "/hub/candidates",
+            ),
             api<Catalog>("/hub/projects"),
           ]);
           if (!current()) return;
           setDevices(ds.devices);
           setCandidates(inv.candidates);
+          setAutoListen(Boolean(inv.autoListen));
           setCatalog({
             projects: projects.projects ?? {},
             workspaces: projects.workspaces ?? {},
@@ -669,12 +673,35 @@ export default function HubWorkspace({
       await api("/hub/listening", "POST", {
         deviceId: c.deviceId,
         id: c.id,
-        selected: !c.selected,
+        selected: autoListen ? !c.selected : true,
       });
       await guardedReload();
     } catch (e) {
       // Keep the failure with the row that caused it; other candidates stay
       // usable while the operator reads the reason.
+      setRowErrors((current) => ({ ...current, [key]: failure(e) }));
+    } finally {
+      setToggleKey("");
+    }
+  };
+  const syncCandidate = async (c: Candidate) => {
+    if (!c.lineageId) return;
+    const key = candidateKey(c);
+    setCandidateMenu("");
+    setToggleKey(key);
+    setRowErrors((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    try {
+      await sendHubSessionCommand(c.lineageId, {
+        action: "sync",
+        deviceId: c.deviceId,
+        requestId: `sync-${crypto.randomUUID()}`,
+      });
+      await guardedReload();
+    } catch (e) {
       setRowErrors((current) => ({ ...current, [key]: failure(e) }));
     } finally {
       setToggleKey("");
@@ -756,17 +783,17 @@ export default function HubWorkspace({
   const candidateCounts = useMemo(() => {
     let listening = 0;
     for (const c of scopedCandidates)
-      if (candidateStatus(c) === "listening") listening++;
+      if (candidateStatus(c, autoListen) === "listening") listening++;
     return {
       all: scopedCandidates.length,
       listening,
       unimported: scopedCandidates.length - listening,
     };
-  }, [scopedCandidates]);
+  }, [scopedCandidates, autoListen]);
   const filteredCandidates = useMemo(() => {
     const needle = candidateQuery.trim().toLowerCase();
     return scopedCandidates.filter((c) => {
-      const status = candidateStatus(c);
+      const status = candidateStatus(c, autoListen);
       if (candidateFilter === "listening" && status !== "listening")
         return false;
       if (candidateFilter === "unimported" && status === "listening")
@@ -776,7 +803,7 @@ export default function HubWorkspace({
         .toLowerCase()
         .includes(needle);
     });
-  }, [scopedCandidates, candidateFilter, candidateQuery, deviceName]);
+  }, [scopedCandidates, candidateFilter, candidateQuery, deviceName, autoListen]);
   // Resolve names before search so a fork-only result keeps its project name.
   // Hub-created sessions share one `Hub 新建会话` group instead of one group per
   // private `local:hub:<id>` project, and a crowded list folds inactive history.
@@ -954,6 +981,7 @@ export default function HubWorkspace({
             <HubCandidatesView
               candidates={candidates}
               devices={devices}
+              autoListen={autoListen}
               candidateFilter={candidateFilter}
               setCandidateFilter={setCandidateFilter}
               candidateQuery={candidateQuery}
@@ -968,6 +996,7 @@ export default function HubWorkspace({
               setCandidateMenu={setCandidateMenu}
               rowErrors={rowErrors}
               toggle={(candidate) => void toggle(candidate)}
+              syncCandidate={(candidate) => void syncCandidate(candidate)}
               openCandidate={openCandidate}
               deviceName={deviceName}
             />
