@@ -42,6 +42,20 @@ func (p *Process) SessionID() string {
 	return ""
 }
 
+// KnownSessionIDs reports whether the launch captured a pre-start native
+// session snapshot and returns the session IDs that already existed.
+func (p *Process) KnownSessionIDs() (bool, []string) {
+	if p.manager == nil {
+		return false, nil
+	}
+	for _, launch := range p.manager.States() {
+		if launch.ID == p.id {
+			return launch.DiscoveryReady, append([]string(nil), launch.KnownSessionIDs...)
+		}
+	}
+	return false, nil
+}
+
 func (p *Process) Pause(ctx context.Context) error {
 	if p.paused {
 		return nil

@@ -107,11 +107,21 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			}
 			// A managed launch of a new session gets a caller-chosen identity when
 			// the Agent accepts one, so a shared native store (OpenCode) can still
-			// bind the new copy without guessing which session it created.
+			// bind the new copy without guessing which session it created. For
+			// shared-home Agents without pre-assigned IDs (Antigravity), capture
+			// the pre-launch native session IDs so DiscoverNew can isolate the
+			// newly created session.
 			if item.ID == "" {
 				if generator, ok := agentTranscript(cfg, item.Agent).(sessions.NewSessionIDGenerator); ok {
 					if id, ok := generator.NewSessionID(); ok {
 						item.ID = id
+					}
+				} else if item.Home != "" {
+					manager.SnapshotNative = func() ([]sessions.Session, error) {
+						cat := sessionfs.New([]sessions.Root{{Agent: item.Agent, Home: item.Home}}, cfg.agentCatalog().Transcripts()...)
+						cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+						items, _ := cat.Refresh()
+						return items, nil
 					}
 				}
 			}
