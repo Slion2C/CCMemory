@@ -30,7 +30,7 @@ Target module boundaries (capability modules + read models) are recorded in `doc
 - **Agent handoff adapter** (`handoffadapter`): the shared summary and target-creation pipelines plus the per-Agent native seam. Only `app` may import it; it may import `handoffengine` and `agents/*`, but never storage, transport or a sibling engine. See ADR-0006.
 - **Agent catalogue** (`agentcatalog`): the single source of Agent identity, display name, default home/env, binaries, transcript/state adapters, probe facts and handoff factories. Only `app` and `cmd/agentrepo` may import it; engines receive narrow ports instead. Adding an Agent means one descriptor file. It also owns the executable descriptor (`command.CLI`), writer-lock preflight and recovery-package rules, and `TestAgentNamesStayInCatalogue` enforces this boundary.
 - **Capability modules** (`kernel`, `access`, `catalog`, `execution`, `workspace`): kernel holds shared value types and imports nothing; access owns repository/project/session authorization; catalog owns directory/history/attribute use cases; execution owns the legacy handoff state machine and its read projection; workspace owns project/workspace values and pure rules. `sessions` keeps compatibility aliases and repository identity rules.
-- **Agents** (`internal/agents/{claude,codex,opencode}`): native formats, layout, state export, cwd rewriting (`opencode` stores no files). `internal/agentcatalog` supplies the explicit adapter instances and is the only Agent registry; there is no global mutable registry.
+- **Agents** (`internal/agents/{claude,codex,opencode,agy,pi}`): native formats, layout, state export, cwd rewriting (`opencode` stores no files; `agy` uses an opaque package). `internal/agentcatalog` supplies the explicit adapter instances and is the only Agent registry; there is no global mutable registry.
 - **Storage** (`storage/{sqlite,sessionfs,contentfs,gitmeta}`): must not import transport or agents.
 - Repository identity and alias rules live in `sessions`; `storage/gitmeta` performs read-only Git probes. `app` injects the probe into local and Runner scans.
 - **Transport** (`transport/httpapi`, `transport/hubclient`): gets capabilities from `app`, never opens stores.
@@ -45,6 +45,13 @@ Target module boundaries (capability modules + read models) are recorded in `doc
 ### Frontend
 
 `web/src`: React 19 + TypeScript + xterm.js + Lucide. `api.ts` is the HTTP client, `protocol.ts` mirrors `internal/protocol/terminal`, `LiveTerminal.tsx` owns the WebSocket PTY view (read-only until input is enabled). Follow `DESIGN.md` for UI.
+
+## Bug-fix verification
+
+- After fixing a bug, run the frontend Playwright end-to-end tests (`make e2e`, or `cd web && npx playwright test`) before reporting completion. If `web/src` was modified, rebuild `web/dist` (`make web-build`) first when running against the embedded Go binary.
+- For Agent-related bugs (native transcript or state, launch/terminal, native-session discovery, checkpoints, live projection/delta, handoff), use the `test-agent-integration` skill (`.claude/skills/test-agent-integration/SKILL.md`) after fixing each bug point, before moving to the next one. At minimum run catalogue conformance plus the adapter/state tests; run the real Hub + Runner harness (`driver.sh start`, `status`, `stop`) whenever the fix touches launch, terminal input, discovery binding, checkpoint upload/restore or live reporting. Unit tests alone do not prove an Agent fix.
+- Continue investigating, fixing, and re-running E2E tests until no bugs remain; only pause to report to the user when all relevant E2E checks pass or when a technical decision requires user input.
+- When reporting a bug fix, summarize the root cause(s) of the issues encountered during investigation and fixing, along with the corresponding solution(s).
 
 ## Commit messages
 

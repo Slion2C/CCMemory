@@ -1,10 +1,10 @@
 # 跨 Agent 会话交接
 
-状态：已实现（#74–#81），Claude ↔ Codex 双向；Claude → Codex 已做真实验收，Codex → Claude 尚未。决策与被否决方案见 [ADR-0006](../adr/0006-cross-agent-handoff.md)；本文描述现行流程、数据与接口。
+状态：已实现（#74–#81），Claude ↔ Codex 双向；Claude → Codex 已做真实验收，Codex → Claude 尚未。OpenCode、Antigravity 与 Pi 已通过同一适配接口接入，端到端验收仍以 Claude ↔ Codex 为准。决策与被否决方案见 [ADR-0006](../adr/0006-cross-agent-handoff.md)；本文描述现行流程、数据与接口。
 
 ## 范围
 
-仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（当前支持 Claude ↔ Codex 两个方向）。目标设备可以与源设备相同。local 模式与更多 Agent 组合不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
+仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（适配器已覆盖 Claude、Codex、OpenCode、Antigravity 与 Pi；真实验收仍以 Claude ↔ Codex 为准）。目标设备可以与源设备相同。local 模式不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
 
 跨 Agent 交接不迁移原生状态，也不走同 Agent 接力的检查点恢复路径，只复用其停止证明。它产生一条新的 Lineage，并通过 `Parent.Kind = handoff` 记录来源。
 
@@ -24,6 +24,7 @@
 - 源设备与目标设备都需要各自 Agent 的可执行文件；版本由 source/target 适配器锁定：
   - Claude：`2.1.296`（含）至 `2.2.0`（不含）。源摘要使用隔离 home + `--resume --print`；目标创建使用 `claude -p --output-format json`，注入消息经 stdin 传入（不放进 argv），解析 `session_id` 并用原生 transcript 校验注入消息。
   - Codex：`0.163.0`（含）至 `0.167.0`（不含）。源摘要使用 `thread/resume` + `turn/start`；目标创建使用 app-server `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`。
+  - Pi：`1.0.0`（含）至 `2.0.0`（不含）。源摘要使用隔离 home + `--session --print` 与只读工具白名单；目标创建使用 `pi --print --session-id`，注入消息经 stdin 传入，并用原生 JSONL 校验首条用户消息。详见 [ADR-0009](../adr/0009-pi-agent.md)。
   超出范围时预检失败为 `preflight_failed`，创建阶段失败为 `target_unavailable`。
 
 超时与输出上限：

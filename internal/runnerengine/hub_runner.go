@@ -98,10 +98,13 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 		cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
 		items, _ := cat.Refresh()
 		preassigned := ""
+		discoveryReady := false
+		var knownIDs []string
 		if process, ok := r.CaptureProcess.(*Process); ok {
 			preassigned = process.SessionID()
+			discoveryReady, knownIDs = process.KnownSessionIDs()
 		}
-		item, found, err := discoverNewSession(items, preassigned)
+		item, found, err := discoverNewSessionWithSnapshot(items, preassigned, discoveryReady, knownIDs)
 		if err != nil || !found {
 			return sessions.Session{}, found, err
 		}
@@ -601,6 +604,10 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 // native home holds other sessions (a shared store such as OpenCode). Without
 // one, the launch must have produced exactly one new session in its home.
 func discoverNewSession(items []sessions.Session, preassigned string) (sessions.Session, bool, error) {
+	return discoverNewSessionWithSnapshot(items, preassigned, false, nil)
+}
+
+func discoverNewSessionWithSnapshot(items []sessions.Session, preassigned string, discoveryReady bool, knownIDs []string) (sessions.Session, bool, error) {
 	if preassigned != "" {
 		for _, item := range items {
 			if item.ID == preassigned {
@@ -610,13 +617,29 @@ func discoverNewSession(items []sessions.Session, preassigned string) (sessions.
 		// The Agent has not created the session yet; a later step retries.
 		return sessions.Session{}, false, nil
 	}
-	if len(items) > 1 {
+	candidates := items
+	if discoveryReady {
+		known := make(map[string]struct{}, len(knownIDs))
+		for _, id := range knownIDs {
+			if id != "" {
+				known[id] = struct{}{}
+			}
+		}
+		filtered := make([]sessions.Session, 0, len(items))
+		for _, item := range items {
+			if _, ok := known[item.ID]; !ok {
+				filtered = append(filtered, item)
+			}
+		}
+		candidates = filtered
+	}
+	if len(candidates) > 1 {
 		return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
 	}
-	if len(items) == 0 {
+	if len(candidates) == 0 {
 		return sessions.Session{}, false, nil
 	}
-	return items[0], true, nil
+	return candidates[0], true, nil
 }
 
 // checkWorkspaceRepo validates one explicitly chosen workspace directory
