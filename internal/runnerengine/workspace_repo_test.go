@@ -117,3 +117,18 @@ func TestDiscoverNewSession(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverNewSessionWithSnapshot(t *testing.T) {
+	other := sessions.Session{Key: "agy-a", Agent: "agy", ID: "11111111-1111-4111-8111-111111111111"}
+	created := sessions.Session{Key: "agy-b", Agent: "agy", ID: "22222222-2222-4222-8222-222222222222"}
+
+	item, found, err := discoverNewSessionWithSnapshot([]sessions.Session{other, created}, "", true, []string{other.ID})
+	if err != nil || !found || item.ID != created.ID {
+		t.Fatalf("got item=%+v found=%v err=%v, want %s", item, found, err, created.ID)
+	}
+
+	_, found, err = discoverNewSessionWithSnapshot([]sessions.Session{other}, "", true, []string{other.ID})
+	if err != nil || found {
+		t.Fatalf("expected not found before new session appears, got found=%v err=%v", found, err)
+	}
+}

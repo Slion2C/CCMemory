@@ -13,9 +13,11 @@ func TestCatalogAgentsEnforceSessionIDs(t *testing.T) {
 	)
 	for _, ag := range DefaultAgents() {
 		name := ag.Name()
-		isOpenCode := name == "opencode"
-		wantUUID := !isOpenCode
-		wantSes := isOpenCode
+		// OpenCode and Pi accept safe non-UUID identifiers; Pi's own IDs are
+		// normally UUIDs but --session-id also accepts letters, '.', '_' and '-'.
+		acceptsCustom := name == "opencode" || name == "pi"
+		wantUUID := name != "opencode"
+		wantSes := acceptsCustom
 
 		if got := sessions.ValidSessionIDFor(ag.Transcript(), validUUID); got != wantUUID {
 			t.Fatalf("%s transcript adapter ValidSessionID(%q) = %v, want %v", name, validUUID, got, wantUUID)
