@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -165,5 +166,75 @@ func TestStateExportRenderAndRestoreAcrossCWD(t *testing.T) {
 
 	if err := engine.ApplyRestore(context.Background(), plan); err == nil {
 		t.Fatalf("expected conflict error when target DB differs")
+	}
+}
+
+func TestPrepareDerivedMatchesRenderPackageWithoutSummary(t *testing.T) {
+	home := t.TempDir()
+	derivedDir := t.TempDir()
+	casDir := t.TempDir()
+	id := "66666666-6666-4666-8666-666666666666"
+	srcCWD := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(srcCWD, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createTestConversationDB(t, home, id, srcCWD)
+	writeTestNativeTranscript(t, home, id, []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T11:00:00Z","content":"<USER_REQUEST>\nHello agy\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T11:00:05Z","content":"Hi there"}`,
+	})
+
+	tr := Transcript{}
+	if _, err := tr.Materialize(context.Background(), home, derivedDir); err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+	derivedFile := filepath.Join(derivedDir, id+".jsonl")
+	st, err := os.Stat(derivedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _, err := tr.Inspect(derivedFile, st.Size())
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	state := State{Runner: stubRunner{version: "1.5.9", models: "gemini\tGemini\n"}}
+	res, err := state.ExportPackage(context.Background(), sessions.Session{
+		ID:    id,
+		Key:   sessions.Key(Agent, id),
+		Agent: Agent,
+		Home:  home,
+		CWD:   info.CWD,
+		Title: info.Title,
+	}, func(_ context.Context, src, _ string) (string, error) {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(data)
+		digest := hex.EncodeToString(sum[:])
+		return digest, os.WriteFile(filepath.Join(casDir, digest), data, 0o600)
+	})
+	if err != nil {
+		t.Fatalf("ExportPackage: %v", err)
+	}
+	pkgBytes, err := os.ReadFile(filepath.Join(casDir, res.Manifest.Files[0].SHA256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := tr.RenderPackage(pkgBytes)
+	if err != nil {
+		t.Fatalf("RenderPackage: %v", err)
+	}
+	var got bytes.Buffer
+	for _, line := range rendered {
+		got.Write(line)
+		got.WriteByte('\n')
+	}
+	want, err := os.ReadFile(derivedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("rendered package diverges from derived file:\nrendered:\n%s\nderived:\n%s", got.Bytes(), want)
 	}
 }

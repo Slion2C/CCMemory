@@ -102,7 +102,10 @@ func TurnEnded(raw []byte) bool {
 	if json.Unmarshal(env.Record, &rec) != nil {
 		return false
 	}
-	return rec.Type == "PLANNER_RESPONSE" && rec.Status == "DONE" && len(rec.ToolCalls) == 0
+	if rec.Type == "ERROR_MESSAGE" {
+		return true
+	}
+	return rec.Type == "PLANNER_RESPONSE" && (rec.Status == "DONE" || rec.Status == "ERROR") && len(rec.ToolCalls) == 0
 }
 
 // DeriveTurnState inspects the tail of a derived transcript to infer turn state.
@@ -360,7 +363,6 @@ func (t Transcript) Materialize(ctx context.Context, home, dir string) ([]sessio
 			}
 		}
 
-		cwd, title := resolveSessionMeta(home, id, entry, hasSummary)
 		var rawRecords [][]byte
 		if hasTranscript {
 			rawRecords, err = readCompactJSONLLines(trPath)
@@ -371,6 +373,7 @@ func (t Transcript) Materialize(ctx context.Context, home, dir string) ([]sessio
 				continue
 			}
 		}
+		cwd, title := resolveSessionMeta(home, id, entry, hasSummary, rawRecords)
 
 		lines, err := buildDerivedLines(id, cwd, title, rawRecords)
 		if err != nil {
@@ -467,7 +470,6 @@ func (t Transcript) MaterializeSession(ctx context.Context, home, dir, id string
 		return nil, nil
 	}
 
-	cwd, title := resolveSessionMeta(home, id, entry, hasSummary)
 	var rawRecords [][]byte
 	if hasTranscript {
 		rawRecords, err = readCompactJSONLLines(trPath)
@@ -475,6 +477,7 @@ func (t Transcript) MaterializeSession(ctx context.Context, home, dir, id string
 			return nil, err
 		}
 	}
+	cwd, title := resolveSessionMeta(home, id, entry, hasSummary, rawRecords)
 	lines, err := buildDerivedLines(id, cwd, title, rawRecords)
 	if err != nil {
 		return nil, err
@@ -502,17 +505,30 @@ func (Transcript) RenderPackage(payload []byte) ([][]byte, error) {
 	return buildDerivedLines(meta.ID, meta.SourceCWD, meta.Title, rawRecords)
 }
 
-func resolveSessionMeta(home, id string, entry summaryEntry, hasSummary bool) (cwd, title string) {
+func resolveSessionMeta(home, id string, entry summaryEntry, hasSummary bool, rawRecords [][]byte) (cwd, title string) {
+	if wsURI, _, err := readConversationMetadata(nativeConversationDBPath(home, id)); err == nil && wsURI != "" {
+		cwd = fileURIToPath(wsURI)
+	}
 	if hasSummary {
-		cwd = entry.CWD
+		if cwd == "" {
+			cwd = entry.CWD
+		}
 		title = entry.Title
 		if title == "" && entry.Preview != "" {
 			title = transcript.ShortTitle(cleanUserRequestText(entry.Preview), 90)
 		}
 	}
-	if cwd == "" {
-		if wsURI, _, err := readConversationMetadata(nativeConversationDBPath(home, id)); err == nil && wsURI != "" {
-			cwd = fileURIToPath(wsURI)
+	if title == "" {
+		for _, raw := range rawRecords {
+			var nr nativeRecord
+			if json.Unmarshal(raw, &nr) != nil || nr.Type != "USER_INPUT" {
+				continue
+			}
+			text := cleanUserRequestText(nr.Content)
+			if transcript.GenuinePrompt(text) {
+				title = transcript.ShortTitle(text, 90)
+				break
+			}
 		}
 	}
 	return cwd, title
