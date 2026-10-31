@@ -39,13 +39,21 @@ func runWithIO(specPath string, in io.Reader, out io.Writer) error {
 // runWorker owns the launch lifecycle shared by both entry points: read the
 // spec, claim the session lock, report opening, run the Agent, then release the
 // lock and the console handles.
-func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) error {
+func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) (err error) {
 	spec, err := readSpec(specPath)
 	if err != nil {
 		return err
 	}
 	log := newLaunchLog(specPath, spec)
 	defer log.Close()
+	// The final error must also reach the log file: a hidden worker has no
+	// console, so its stderr is the null device. This runs before Close because
+	// defers unwind last-in-first-out.
+	defer func() {
+		if err != nil {
+			log.printf("Worker 退出：错误：%v", err)
+		}
+	}()
 	// The worker pid is recorded for hidden launches: with no console window the
 	// log is the only place an operator or a test can find the process again.
 	log.printf("Worker 启动：pid=%d id=%s agent=%s cwd=%s home=%s", os.Getpid(), spec.ID, spec.Agent, spec.CWD, spec.Home)
