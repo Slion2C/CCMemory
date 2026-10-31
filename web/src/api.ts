@@ -36,6 +36,13 @@ export type Launch = {
 
 export type RefreshResult = { warnings: string[] };
 
+export type Status = {
+  roots: { agent: Agent; home: string }[];
+  launches: Launch[];
+  time: string;
+  terminalScope: string;
+};
+
 export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const r = await fetch("/api" + path, {
     method,

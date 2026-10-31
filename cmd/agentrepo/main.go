@@ -15,6 +15,7 @@ import (
 
 	"agentrepo/internal/server"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/terminal"
 	"agentrepo/web"
 )
 
@@ -32,6 +33,19 @@ type config struct {
 }
 
 func main() {
+	// Internal worker entry: `agentrepo __terminal <launch-spec>`. The service
+	// starts this in its own native console; it is not a user-facing command.
+	if len(os.Args) >= 2 && os.Args[1] == "__terminal" {
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "内部终端 Worker 参数错误")
+			os.Exit(1)
+		}
+		if err := terminal.Run(os.Args[2]); err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(parseFlags()); err != nil {
 		log.Fatal(err)
 	}
@@ -93,6 +107,16 @@ func run(cfg config) error {
 		return err
 	}
 
+	// The launch registry lives beside the metadata under --data-dir. Each
+	// launch owns one worker in its own console and never stops with the
+	// service.
+	terminals, err := terminal.New(cfg.dataDir)
+	if err != nil {
+		return err
+	}
+	terminals.Executables["codex"] = cfg.codexBin
+	terminals.Executables["claude"] = cfg.claudeBin
+
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.port))
 	if err != nil {
 		return fmt.Errorf("无法监听回环端口：%w", err)
@@ -104,6 +128,7 @@ func run(cfg config) error {
 
 	app := &server.Server{
 		Catalog:      catalog,
+		Terminal:     terminals,
 		Assets:       assets,
 		AllowedHosts: server.Hosts(port),
 	}
@@ -139,7 +164,7 @@ func run(cfg config) error {
 		_ = httpServer.Shutdown(shutdown)
 	}()
 
-	log.Printf("AgentRepo: http://127.0.0.1:%s（Ctrl+C 停止服务）", port)
+	log.Printf("AgentRepo: http://127.0.0.1:%s（Ctrl+C 停止服务；已打开的原生终端独立运行）", port)
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		return err
 	}

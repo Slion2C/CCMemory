@@ -1,4 +1,5 @@
 import type { Session } from "./api";
+import LaunchStatus from "./LaunchStatus";
 
 const agentNames: Record<string, string> = {
   codex: "Codex",
@@ -96,6 +97,7 @@ export default function SessionList({ sessions }: { sessions: Session[] }) {
                     <dd data-testid="session-size">{formatSize(session.size)}</dd>
                   </div>
                 </dl>
+                <LaunchStatus session={session} />
               </article>
             ))}
           </div>
