@@ -1,27 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Play, ShieldCheck, SquareTerminal } from "lucide-react";
 import { ApiError, api, type Launch, type Session, type Status } from "./api";
-import LiveTerminal from "./LiveTerminal";
-
-const statusLabels: Record<string, string> = {
-  opening: "正在打开原生终端…",
-  running: "原生终端运行中",
-  exited: "原生终端已退出",
-  failed: "原生终端启动失败",
-  unknown: "原生终端状态未知：最后一次记录为打开/运行，但已找不到该窗口",
-};
-
-const POLL_MS = 1500;
-
-// pickLaunch prefers a live launch for this session, then the newest record.
-// The status list is ordered oldest first, so the last match is newest.
-function pickLaunch(launches: Launch[], key: string): Launch | undefined {
-  const matches = launches.filter((launch) => launch.key === key);
-  const active = matches.filter(
-    (launch) => launch.status === "opening" || launch.status === "running",
-  );
-  return (active.length > 0 ? active : matches).at(-1);
-}
+import { fetchLaunch, isActiveLaunch, launchStatusLabels, pickLaunch, useLaunchPoll } from "./launches";
+import TerminalOverlay from "./TerminalOverlay";
 
 // LaunchStatus resumes one session in its native terminal and shows the
 // launch state the worker writes back. It also discovers an already-running
@@ -41,21 +22,16 @@ export default function LaunchStatus({ session }: { session: Session }) {
   // still produce one request, not two racing opens.
   const busyRef = useRef(false);
   const launchID = launch?.id ?? "";
-  const active = launch?.status === "opening" || launch?.status === "running";
+  const active = launch ? isActiveLaunch(launch) : false;
   const unknown = launch?.status === "unknown";
   const canOpen = !busy && !active && !unknown;
 
   // Adopt the authoritative record from /api/status by ID. Used after a 409 and
   // after acknowledging, so the card always reflects the server's view.
   const adopt = useCallback(async (id: string): Promise<Launch | undefined> => {
-    try {
-      const result = await api<Status>("/status");
-      const found = result.launches.find((item) => item.id === id);
-      if (found) setLaunch(found);
-      return found;
-    } catch {
-      return undefined;
-    }
+    const found = await fetchLaunch(id);
+    if (found) setLaunch(found);
+    return found;
   }, []);
 
   // Discover a launch created before this page loaded. A reload must not hide
@@ -76,25 +52,7 @@ export default function LaunchStatus({ session }: { session: Session }) {
     };
   }, [session.key]);
 
-  useEffect(() => {
-    if (!active || !launchID) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const result = await api<Status>("/status");
-        if (cancelled) return;
-        const current = result.launches.find((item) => item.id === launchID);
-        if (current) setLaunch(current);
-      } catch {
-        // Keep the last known status; the next tick may recover.
-      }
-    };
-    const timer = window.setInterval(() => void poll(), POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [active, launchID]);
+  useLaunchPoll(launchID, active, setLaunch);
 
   const open = async () => {
     if (busyRef.current) return;
@@ -146,7 +104,7 @@ export default function LaunchStatus({ session }: { session: Session }) {
 
   const closeTerminal = useCallback(() => setTerminalOpen(false), []);
 
-  const label = launch ? (statusLabels[launch.status] ?? launch.status) : "";
+  const label = launch ? launchStatusLabels[launch.status] : "";
   const openLabel = busy
     ? "正在打开…"
     : active
@@ -235,32 +193,12 @@ export default function LaunchStatus({ session }: { session: Session }) {
         仅管理由 AgentRepo 打开的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内。
       </p>
       {terminalOpen && launch && (
-        <div
-          className="terminal-overlay"
-          role="dialog"
-          aria-label="实时终端"
-          data-testid="terminal-dialog"
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-        >
-          <div className="terminal-panel">
-            <header className="terminal-head">
-              <div>
-                <h2>实时终端</h2>
-                <p>{session.title}</p>
-              </div>
-              <button
-                type="button"
-                onClick={closeTerminal}
-                data-testid="close-terminal"
-                aria-label="关闭实时终端"
-              >
-                关闭终端
-              </button>
-            </header>
-            <LiveTerminal launchId={launch.id} />
-          </div>
-        </div>
+        <TerminalOverlay
+          launchId={launch.id}
+          title="实时终端"
+          subtitle={session.title}
+          onClose={closeTerminal}
+        />
       )}
     </div>
   );

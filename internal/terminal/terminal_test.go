@@ -200,9 +200,6 @@ func TestLaunchWritesSpecAndReportsOpening(t *testing.T) {
 	if len(spec.Args) != 2 || spec.Args[0] != "resume" {
 		t.Fatalf("spec args = %v", spec.Args)
 	}
-	if len(spec.Token) != 64 {
-		t.Fatalf("token = %q, want 64 hex chars for the future loopback channel", spec.Token)
-	}
 
 	states := m.States()
 	if len(states) != 1 || states[0].ID != launch.ID || states[0].Status != StatusOpening {

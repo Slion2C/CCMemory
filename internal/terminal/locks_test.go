@@ -241,7 +241,7 @@ func TestWorkerHoldsSessionLockForItsLifetime(t *testing.T) {
 	}
 	defer inWriter.Close()
 	done := make(chan error, 1)
-	go func() { done <- RunWithIO(firstPath, inReader, &lockedBuffer{}) }()
+	go func() { done <- runWithIO(firstPath, inReader, &lockedBuffer{}) }()
 
 	waitForStatus(t, firstPath, StatusRunning)
 	if !keyLockHeld(t, dir, lockTestKey) {
@@ -266,7 +266,7 @@ func TestWorkerHoldsSessionLockForItsLifetime(t *testing.T) {
 		CWD: cwd, Home: t.TempDir(), Executable: selfExecutable(t),
 		Args: []string{"-test.run=^TestFakeAgentProcess$"},
 	})
-	err = RunWithIO(secondPath, strings.NewReader(""), &lockedBuffer{})
+	err = runWithIO(secondPath, strings.NewReader(""), &lockedBuffer{})
 	if err == nil || !strings.Contains(err.Error(), "已有") {
 		t.Fatalf("second worker error = %v", err)
 	}
@@ -573,8 +573,8 @@ func TestDataDirLockAllowsOnlyOneService(t *testing.T) {
 }
 
 // TestStatesCapsAndOrdersLaunchHistory keeps /api/status bounded: the newest
-// maxListedLaunches records, oldest first, so the UI's "last match is newest"
-// rule keeps working.
+// maxListedLaunches terminal records, oldest first, so the UI's "last match is
+// newest" rule keeps working. Live records are covered separately.
 func TestStatesCapsAndOrdersLaunchHistory(t *testing.T) {
 	dir := t.TempDir()
 	manager := mustNewManager(t, dir)
@@ -582,11 +582,17 @@ func TestStatesCapsAndOrdersLaunchHistory(t *testing.T) {
 	home := t.TempDir()
 	base := time.Now().Add(-time.Hour).UTC()
 	for i := 0; i < maxListedLaunches+5; i++ {
+		id := fmt.Sprintf("%032x", i+1)
+		key := fmt.Sprintf("%032x", 1000+i)
 		writeLaunchSpec(t, dir, Spec{
-			ID: fmt.Sprintf("%032x", i+1), Key: fmt.Sprintf("%032x", 1000+i),
+			ID: id, Key: key,
 			Agent: "codex", SessionID: testSessionID, CWD: cwd,
 			Home: home, Executable: selfExecutable(t),
 			Created: base.Add(time.Duration(i) * time.Second),
+		})
+		writeLaunchState(t, launchSpecPath(dir, id), State{
+			ID: id, Key: key, Agent: "codex", CWD: cwd,
+			Status: StatusExited, Created: base.Add(time.Duration(i) * time.Second),
 		})
 	}
 	states := manager.States()
@@ -601,5 +607,223 @@ func TestStatesCapsAndOrdersLaunchHistory(t *testing.T) {
 	last := fmt.Sprintf("%032x", maxListedLaunches+5)
 	if states[len(states)-1].ID != last {
 		t.Fatalf("newest launch = %q, want %q", states[len(states)-1].ID, last)
+	}
+}
+
+// TestStatesNeverDropsALiveLaunchBeyondTheHistoryCap is the /api/status
+// regression for a long-lived terminal: more than maxListedLaunches exited
+// records must not push its launch out of the list, otherwise the UI loses the
+// terminal entry and a 409 launchId cannot be resolved.
+func TestStatesNeverDropsALiveLaunchBeyondTheHistoryCap(t *testing.T) {
+	dir := t.TempDir()
+	manager := mustNewManager(t, dir)
+	cwd := t.TempDir()
+	home := t.TempDir()
+	base := time.Now().Add(-24 * time.Hour).UTC()
+	for i := 0; i < maxListedLaunches+20; i++ {
+		id := fmt.Sprintf("%032x", i+1)
+		key := fmt.Sprintf("%032x", 10000+i)
+		writeLaunchSpec(t, dir, Spec{
+			ID: id, Key: key,
+			Agent: "codex", SessionID: testSessionID, CWD: cwd,
+			Home: home, Executable: selfExecutable(t),
+			Created: base.Add(time.Duration(i) * time.Second),
+		})
+		writeLaunchState(t, launchSpecPath(dir, id), State{
+			ID: id, Key: key, Agent: "codex", CWD: cwd,
+			Status: StatusExited, Created: base.Add(time.Duration(i) * time.Second),
+		})
+	}
+
+	liveKey := strings.Repeat("ab", 16)
+	liveID := strings.Repeat("cd", 16)
+	// The live launch started before every terminal record: a long-lived
+	// terminal is exactly the case an age-based cap would silently drop.
+	liveCreated := base.Add(-time.Hour)
+	writeLaunchSpec(t, dir, Spec{
+		ID: liveID, Key: liveKey, Agent: "codex", SessionID: testSessionID,
+		CWD: cwd, Home: home, Executable: selfExecutable(t),
+		Created: liveCreated,
+	})
+	writeLaunchState(t, launchSpecPath(dir, liveID), State{
+		ID: liveID, Key: liveKey, Agent: "codex", CWD: cwd,
+		Status: StatusRunning, Created: liveCreated,
+	})
+	release := holdKeyLock(t, dir, liveKey)
+	defer release()
+
+	states := manager.States()
+	var found Launch
+	for _, state := range states {
+		if state.ID == liveID {
+			found = state
+			break
+		}
+	}
+	if found.ID == "" {
+		t.Fatalf("live launch %s was dropped from %d states", liveID, len(states))
+	}
+	if found.Status != StatusRunning {
+		t.Fatalf("live launch status = %q", found.Status)
+	}
+	terminals := 0
+	for _, state := range states {
+		if state.Status == StatusExited || state.Status == StatusFailed {
+			terminals++
+		}
+	}
+	if terminals > maxListedLaunches {
+		t.Fatalf("terminal history = %d, want capped at %d", terminals, maxListedLaunches)
+	}
+}
+
+// TestLaunchRefusesSecondExecutorAcrossDifferentKeys is the A1 regression:
+// a live new-session launch is keyed on (agent, cwd), a resumed session on
+// (agent, native ID). Before this check, "继续会话" started a second Agent on
+// the same native session as soon as the new session's transcript landed.
+func TestLaunchRefusesSecondExecutorAcrossDifferentKeys(t *testing.T) {
+	dir := t.TempDir()
+	manager := mustNewManager(t, dir)
+	cwd := t.TempDir()
+	home := t.TempDir()
+	manager.Executables["codex"] = selfExecutable(t)
+	manager.Executables["claude"] = selfExecutable(t)
+	manager.Open = func(string, string) error { return nil }
+
+	created, err := manager.Launch("", "codex", "", cwd, home)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	if created.Status != StatusOpening {
+		t.Fatalf("new launch = %+v", created)
+	}
+
+	_, err = manager.Launch(lockTestKey, "codex", testSessionID, cwd, home)
+	id, status, ok := ConflictDetails(err)
+	if !ok || id != created.ID || status != StatusOpening {
+		t.Fatalf("continue during new launch = %v (id=%q status=%q ok=%v)", err, id, status, ok)
+	}
+	if message, _ := UserMessage(err); !strings.Contains(message, "该目录") {
+		t.Fatalf("conflict message does not explain the directory: %q", message)
+	}
+
+	// A pending new-session launch also blocks a second new session in the same
+	// directory, while a different directory and a different Agent are free.
+	if _, err := manager.Launch("", "codex", "", cwd, home); err == nil {
+		t.Fatal("a second new session in the same directory was accepted")
+	}
+	otherCWD := t.TempDir()
+	if _, err := manager.Launch("", "codex", "", otherCWD, home); err != nil {
+		t.Fatalf("different directory was blocked: %v", err)
+	}
+	if _, err := manager.Launch(strings.Repeat("ab", 16), "claude", testSessionID, otherCWD, home); err != nil {
+		t.Fatalf("different agent was blocked: %v", err)
+	}
+
+	// Two resumed sessions may share a working directory: only an unbound
+	// new-session launch conflicts with a resumed one.
+	sharedCWD := t.TempDir()
+	if _, err := manager.Launch(strings.Repeat("ad", 16), "codex", testSessionID, sharedCWD, home); err != nil {
+		t.Fatalf("first resumed session: %v", err)
+	}
+	if _, err := manager.Launch(strings.Repeat("ac", 16), "codex", "11111111-1111-4111-8111-111111111111", sharedCWD, home); err != nil {
+		t.Fatalf("a second resumed session was blocked: %v", err)
+	}
+
+	// Once the new-session terminal exits, continuing the native session works.
+	writeLaunchState(t, launchSpecPath(dir, created.ID), State{
+		ID: created.ID, Key: created.Key, Agent: "codex", CWD: cwd,
+		Status: StatusExited, Created: created.Created,
+	})
+	resumed, err := manager.Launch(lockTestKey, "codex", testSessionID, cwd, home)
+	if err != nil {
+		t.Fatalf("continue after the new-session terminal exited: %v", err)
+	}
+	if resumed.ID == created.ID {
+		t.Fatal("resumed launch reused the new-session launch ID")
+	}
+
+	// And the reverse direction: a live resumed launch blocks a new session in
+	// the same directory.
+	if _, err := manager.Launch("", "codex", "", cwd, home); err == nil {
+		t.Fatal("new session was accepted while a resumed terminal is live")
+	}
+}
+
+// TestStatesTreatsUnrecognizedStatusAsUnknown is the A3 regression: an empty or
+// unknown worker-written status used to become a permanent "opening" record
+// that could never be acknowledged or reopened.
+func TestStatesTreatsUnrecognizedStatusAsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	manager := mustNewManager(t, dir)
+	cwd := t.TempDir()
+	home := t.TempDir()
+	created := time.Now().Add(-time.Hour).UTC()
+	for i, status := range []string{"", "weird"} {
+		key := fmt.Sprintf("%032x", 700+i)
+		id := fmt.Sprintf("%032x", 800+i)
+		writeLaunchSpec(t, dir, Spec{
+			ID: id, Key: key, Agent: "codex", SessionID: testSessionID,
+			CWD: cwd, Home: home, Executable: selfExecutable(t), Created: created,
+		})
+		writeLaunchState(t, launchSpecPath(dir, id), State{
+			ID: id, Key: key, Agent: "codex", CWD: cwd,
+			Status: status, Created: created,
+		})
+		launch := findLaunch(t, manager.States(), id)
+		if launch.Status != StatusUnknown {
+			t.Fatalf("status %q reported as %q, want unknown", status, launch.Status)
+		}
+		if err := manager.Acknowledge(id); err != nil {
+			t.Fatalf("acknowledge status %q: %v", status, err)
+		}
+		if got := findLaunch(t, manager.States(), id).Status; got != StatusExited {
+			t.Fatalf("acknowledged status %q = %q, want exited", status, got)
+		}
+	}
+}
+
+// TestAcknowledgeRefusesRecordedExitWhileWorkerHoldsLock is the other A3
+// regression: the state file said exited, but the worker still owned the session
+// lock. Checking only the derived status released a live reservation.
+func TestAcknowledgeRefusesRecordedExitWhileWorkerHoldsLock(t *testing.T) {
+	dir := t.TempDir()
+	manager := mustNewManager(t, dir)
+	cwd := t.TempDir()
+	home := t.TempDir()
+	key := strings.Repeat("31", 16)
+	id := strings.Repeat("32", 16)
+	writeLaunchSpec(t, dir, Spec{
+		ID: id, Key: key, Agent: "codex", SessionID: testSessionID,
+		CWD: cwd, Home: home, Executable: selfExecutable(t), Created: time.Now().UTC(),
+	})
+	writeLaunchState(t, launchSpecPath(dir, id), State{
+		ID: id, Key: key, Agent: "codex", CWD: cwd,
+		Status: StatusExited, Created: time.Now().UTC(),
+	})
+	release := holdKeyLock(t, dir, key)
+	defer release()
+
+	err := manager.Acknowledge(id)
+	if err == nil {
+		t.Fatal("acknowledged a launch whose worker still holds the session lock")
+	}
+	if message, ok := UserMessage(err); !ok || !strings.Contains(message, "仍在运行") {
+		t.Fatalf("acknowledge error = %v", err)
+	}
+	if launchID, _, ok := ConflictDetails(err); !ok || launchID != id {
+		t.Fatalf("acknowledge error lacks launch details: id=%q ok=%v", launchID, ok)
+	}
+	if !keyLockHeld(t, dir, key) {
+		t.Fatal("refused acknowledge released the worker's session lock")
+	}
+	if state, _ := readLaunchState(t, launchSpecPath(dir, id)); state.Status != StatusExited {
+		t.Fatalf("refused acknowledge changed the state: %+v", state)
+	}
+
+	// Once the worker is gone the same record can be acknowledged.
+	release()
+	if err := manager.Acknowledge(id); err != nil {
+		t.Fatalf("acknowledge after the worker exited: %v", err)
 	}
 }

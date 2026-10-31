@@ -116,7 +116,7 @@ func TestWorkerTerminalChannelReplayReadOnlyAndReconnect(t *testing.T) {
 	inReader, inWriter := io.Pipe()
 	out := &lockedBuffer{}
 	done := make(chan error, 1)
-	go func() { done <- RunWithIO(specPath, inReader, out) }()
+	go func() { done <- runWithIO(specPath, inReader, out) }()
 	waitForStatus(t, specPath, StatusRunning)
 	waitForOutput(t, out, "FAKE-READY")
 
@@ -282,7 +282,7 @@ func TestWorkerReplayIsBoundedToRecentBytes(t *testing.T) {
 	inReader, inWriter := io.Pipe()
 	out := &lockedBuffer{}
 	done := make(chan error, 1)
-	go func() { done <- RunWithIO(specPath, inReader, out) }()
+	go func() { done <- runWithIO(specPath, inReader, out) }()
 	waitForStatus(t, specPath, StatusRunning)
 	waitForOutput(t, out, "FLOOD-END")
 
@@ -345,7 +345,7 @@ func TestWorkerDisconnectsSlowClientWithoutBlockingAgent(t *testing.T) {
 	inReader, inWriter := io.Pipe()
 	out := &lockedBuffer{}
 	done := make(chan error, 1)
-	go func() { done <- RunWithIO(specPath, inReader, out) }()
+	go func() { done <- runWithIO(specPath, inReader, out) }()
 	waitForStatus(t, specPath, StatusRunning)
 	waitForOutput(t, out, "FAKE-READY")
 

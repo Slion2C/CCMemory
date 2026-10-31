@@ -1,26 +1,14 @@
 import { useEffect, useState } from "react";
-import { FolderGit2, Play, X } from "lucide-react";
-import { api, type Agent, type Launch, type Status } from "./api";
-
-const statusLabels: Record<string, string> = {
-  opening: "正在打开原生终端…",
-  running: "原生终端运行中",
-  exited: "原生终端已退出",
-  failed: "原生终端启动失败",
-  unknown: "原生终端状态未知，请确认原窗口",
-};
-
-const POLL_MS = 1500;
+import { FolderGit2, Play, SquareTerminal, X } from "lucide-react";
+import { api, type Agent, type Launch } from "./api";
+import { isActiveLaunch, launchStatusLabels, useLaunchPoll } from "./launches";
 
 type Props = {
   /** Existing native project directories, offered as input suggestions. */
   projects: string[];
   onClose: () => void;
-  /**
-   * Builds the terminal-view link once that view exists (#9). Without it the
-   * dialog only reports the launch status and says where to look.
-   */
-  terminalHref?: (id: string) => string;
+  /** Open the live browser terminal for a launch this dialog just created. */
+  onViewTerminal?: (launch: Launch) => void;
 };
 
 /**
@@ -35,7 +23,7 @@ type Props = {
 export default function NewSessionDialog({
   projects,
   onClose,
-  terminalHref,
+  onViewTerminal,
 }: Props) {
   const [agent, setAgent] = useState<Agent>("codex");
   const [cwd, setCwd] = useState("");
@@ -52,30 +40,12 @@ export default function NewSessionDialog({
   }, [onClose]);
 
   const launchID = launch?.id ?? "";
-  const active = launch?.status === "opening" || launch?.status === "running";
+  const active = launch ? isActiveLaunch(launch) : false;
 
   // The worker owns the status file; poll /api/status until it stops changing
   // between opening, running and exited. This is the same source the session
   // cards use, not a second launch path.
-  useEffect(() => {
-    if (!active || !launchID) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const result = await api<Status>("/status");
-        if (cancelled) return;
-        const current = result.launches.find((item) => item.id === launchID);
-        if (current) setLaunch(current);
-      } catch {
-        // Keep the last known status; the next tick may recover.
-      }
-    };
-    const timer = window.setInterval(() => void poll(), POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [active, launchID]);
+  useLaunchPoll(launchID, active, setLaunch);
 
   const submit = async () => {
     const path = cwd.trim();
@@ -100,8 +70,7 @@ export default function NewSessionDialog({
     setError("");
   };
 
-  const href = launch && terminalHref ? terminalHref(launch.id) : "";
-  const label = launch ? (statusLabels[launch.status] ?? launch.status) : "";
+  const label = launch ? launchStatusLabels[launch.status] : "";
 
   return (
     <>
@@ -147,15 +116,17 @@ export default function NewSessionDialog({
               <code>{launch.cwd}</code>
               <span className="agent-badge">{launch.agent}</span>
             </p>
-            {href ? (
+            {onViewTerminal && (
               <p>
-                <a className="terminal-link" href={href}>
-                  在网页查看终端
-                </a>
-              </p>
-            ) : (
-              <p className="new-session-note" data-testid="terminal-view-pending">
-                网页终端视图尚未启用；当前请在弹出的原生终端窗口查看和操作。
+                <button
+                  type="button"
+                  className="terminal-link"
+                  data-testid="new-session-terminal"
+                  onClick={() => onViewTerminal(launch)}
+                >
+                  <SquareTerminal size={14} aria-hidden />
+                  查看实时终端
+                </button>
               </p>
             )}
             <p className="new-session-note" data-testid="catalog-pending">

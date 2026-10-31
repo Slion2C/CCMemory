@@ -1,0 +1,288 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// Shared Playwright bootstrap for the M1.0 specs.
+//
+// Every spec used to repeat the same five steps: build the binary, make a
+// temporary workspace, spawn the service, parse the loopback URL from its log,
+// and tear everything down. They also hand-rolled the same JSONL transcript
+// writers. These helpers own that plumbing so the specs only describe behavior;
+// test names and assertions stay in the specs.
+//
+// Both native homes and the data directory are isolated per spec: no real
+// Codex/Claude installation, login or model call is involved.
+
+export const base = path.resolve("..");
+export const binary = path.join(
+  base,
+  "work",
+  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
+);
+
+export const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export type Workspace = {
+  root: string;
+  codexHome: string;
+  claudeHome: string;
+  data: string;
+};
+
+/** Build the service binary once per spec file (Playwright beforeAll). */
+export function buildServerBinary(): void {
+  mkdirSync(path.join(base, "work"), { recursive: true });
+  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
+    cwd: base,
+    stdio: "inherit",
+  });
+}
+
+/**
+ * Create one isolated workspace. `directories` are translated into real
+ * directories before any spec writes into them (working directories, nested
+ * transcript folders, and so on).
+ */
+export function createWorkspace(
+  prefix: string,
+  directories: string[] = [],
+): Workspace {
+  const root = mkdtempSync(path.join(os.tmpdir(), prefix));
+  const workspace: Workspace = {
+    root,
+    codexHome: path.join(root, "codex"),
+    claudeHome: path.join(root, "claude"),
+    data: path.join(root, "data"),
+  };
+  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.data, ...directories]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  return workspace;
+}
+
+export type ServerHandle = {
+  process: ChildProcess;
+  url: string;
+  /** All stdout/stderr text seen so far (startup diagnostics). */
+  logs: () => string;
+};
+
+export type ServerOptions = {
+  workspace: Workspace;
+  /** Extra CLI flags, e.g. --codex-bin. */
+  args?: string[];
+  /** Extra environment variables (merged over process.env). */
+  env?: NodeJS.ProcessEnv;
+};
+
+/**
+ * Start the real service on an ephemeral loopback port and wait for its
+ * `http://127.0.0.1:<port>` log line. `--port 0` is required so parallel
+ * worktrees never share a port and the Host allow-list matches the real one.
+ */
+export async function startServer(
+  options: ServerOptions,
+): Promise<ServerHandle> {
+  const { workspace, args = [], env } = options;
+  const child = spawn(
+    binary,
+    [
+      "--port",
+      "0",
+      "--data-dir",
+      workspace.data,
+      "--codex-home",
+      workspace.codexHome,
+      "--claude-home",
+      workspace.claudeHome,
+      ...args,
+    ],
+    {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: env ? { ...process.env, ...env } : undefined,
+    },
+  );
+  let logs = "";
+  child.stderr!.on("data", (chunk) => (logs += chunk.toString()));
+  child.stdout!.on("data", (chunk) => (logs += chunk.toString()));
+  for (let i = 0; i < 300; i++) {
+    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
+    if (match) return { process: child, url: match[0], logs: () => logs };
+    if (child.exitCode !== null) {
+      throw new Error("AgentRepo exited before listening:\n" + logs);
+    }
+    await delay(100);
+  }
+  throw new Error("AgentRepo did not start:\n" + logs);
+}
+
+/** Stop the service (the worker, if any, is owned by its own process). */
+export async function stopServer(server: ServerHandle | undefined): Promise<void> {
+  if (!server || server.process.exitCode !== null) return;
+  server.process.kill();
+  await new Promise<void>((resolve) => server.process.once("exit", () => resolve()));
+}
+
+/** Remove a temporary workspace, retrying while a worker still releases files. */
+export function removeWorkspace(
+  workspace: Workspace | undefined,
+  attempts = 10,
+): void {
+  if (!workspace) return;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      rmSync(workspace.root, { recursive: true, force: true });
+      return;
+    } catch {
+      if (attempt === attempts - 1) return;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
+/** Write a set of records as newline-delimited JSON. */
+export function writeJSONL(
+  file: string,
+  records: Array<Record<string, unknown>>,
+): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+}
+
+/** Codex (and generic) transcript writer used by the specs. */
+export function writeCodexTranscript(
+  file: string,
+  records: Array<Record<string, unknown>>,
+): void {
+  writeJSONL(file, records);
+}
+
+export function hashFile(file: string): string {
+  return createHash("sha256").update(readFileSync(file)).digest("hex");
+}
+
+export type WorkerHandle = {
+  process: ChildProcess;
+  readLog: () => string;
+};
+
+/**
+ * Start one headless worker with the documented test seam: piped stdio instead
+ * of a desktop console, so a spec can type on the "native" side. Production
+ * never sets AGENTREPO_WORKER_STDIO.
+ */
+export function spawnWorker(launchSpec: string, nativeLog: string): WorkerHandle {
+  const output = createWriteStream(nativeLog);
+  const child = spawn(binary, ["__terminal", launchSpec], {
+    windowsHide: true,
+    env: { ...process.env, AGENTREPO_WORKER_STDIO: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdout!.pipe(output);
+  child.stderr!.pipe(output);
+  return {
+    process: child,
+    readLog: () => {
+      try {
+        return readFileSync(nativeLog, "utf8");
+      } catch {
+        return "";
+      }
+    },
+  };
+}
+
+/** Write one launch spec JSON record. */
+export function writeLaunchSpec(
+  file: string,
+  spec: Record<string, unknown>,
+): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(spec));
+}
+
+/**
+ * Wait until the worker reported `running`, published its loopback endpoint and
+ * the fake Agent printed `marker`. Returns once the browser can attach.
+ */
+export async function waitForWorkerReady(
+  launchSpec: string,
+  readLog: () => string,
+  marker = "FAKE-READY",
+): Promise<void> {
+  const endpoint = launchSpec.replace(/\.json$/, ".endpoint");
+  const state = launchSpec.replace(/\.json$/, ".state");
+  for (let i = 0; i < 300; i++) {
+    if (existsSync(endpoint) && existsSync(state)) {
+      try {
+        const parsed = JSON.parse(readFileSync(state, "utf8")) as { status?: string };
+        if (parsed.status === "running" && readLog().includes(marker)) return;
+      } catch {
+        // The worker may still be replacing the state file; retry.
+      }
+    }
+    await delay(100);
+  }
+  throw new Error("worker terminal did not become ready:\n" + readLog());
+}
+
+/** Stop one headless worker, asking it to quit first. */
+export async function stopWorker(worker: WorkerHandle | undefined): Promise<void> {
+  if (!worker || worker.process.exitCode !== null) return;
+  try {
+    worker.process.stdin?.write("quit\r");
+  } catch {
+    // The stdin pipe may already be gone after an interrupt test.
+  }
+  await delay(300);
+  if (worker.process.exitCode === null) {
+    if (process.platform === "win32" && worker.process.pid) {
+      execFileSyncTaskkill(worker.process.pid);
+    }
+    worker.process.kill();
+  }
+}
+
+function execFileSyncTaskkill(pid: number): void {
+  try {
+    execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      windowsHide: true,
+    });
+  } catch {
+    // The process may already have exited.
+  }
+}
+
+/** Wait until no managed launch is opening/running (new-session/locks specs). */
+export async function waitForLaunchesToFinish(
+  url: string,
+  attempts = 300,
+): Promise<void> {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const response = await fetch(url + "/api/status");
+      const body = (await response.json()) as {
+        launches?: Array<{ status?: string }>;
+      };
+      const active = (body.launches ?? []).some(
+        (launch) => launch.status === "opening" || launch.status === "running",
+      );
+      if (!active) return;
+    } catch {
+      return;
+    }
+    await delay(100);
+  }
+}

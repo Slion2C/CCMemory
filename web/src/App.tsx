@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EyeOff, FolderGit2, Plus, RefreshCw } from "lucide-react";
-import { api, type Session } from "./api";
+import { EyeOff, FolderGit2, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import { agentName, api, type Launch, type Session } from "./api";
 import HistoryPanel from "./HistoryPanel";
+import { isActiveLaunch, launchStatusLabels, useStatusLaunches } from "./launches";
 import MetadataBanner from "./MetadataBanner";
 import NewSessionDialog from "./NewSessionDialog";
 import SearchBox from "./SearchBox";
 import SessionList from "./SessionList";
+import TerminalOverlay from "./TerminalOverlay";
 import Warnings from "./Warnings";
 
 const REFRESH_INTERVAL_MS = 5000;
@@ -30,6 +32,10 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
   const [newOpen, setNewOpen] = useState(false);
+  // terminalLaunch is the page-level terminal overlay. It serves launches that
+  // have no catalog row yet (a new session) and re-opens one from the launch
+  // list after the new-session dialog has closed.
+  const [terminalLaunch, setTerminalLaunch] = useState<Launch>();
   // appliedQuery is the query the server last matched; the periodic refresh and
   // the manual refresh both keep it so a search survives a rescan.
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -105,6 +111,15 @@ export default function App() {
         (a, b) => a.localeCompare(b),
       ),
     [sessions],
+  );
+
+  // Launch entries that do not need a catalog row: a new session has no native
+  // ID (and therefore no card) until the Agent writes its first transcript, so
+  // /api/status is the only place its live terminal stays reachable.
+  const launches = useStatusLaunches();
+  const recentLaunches = useMemo(
+    () => launches.filter(isActiveLaunch).slice(-5).reverse(),
+    [launches],
   );
 
   // A search can drop the selected project from the sidebar. Fall back to all
@@ -215,6 +230,47 @@ export default function App() {
           )}
         </nav>
 
+        <section
+          className="recent-launches"
+          aria-label="最近的终端启动"
+          data-testid="recent-launches"
+        >
+          {recentLaunches.length > 0 && (
+            <>
+              <p className="section-label">最近的终端启动</p>
+              {recentLaunches.map((launch) => (
+                <div
+                  className="launch-item"
+                  data-testid="launch-item"
+                  key={launch.id}
+                >
+                  <span className={`agent-badge ${launch.agent}`}>
+                    {agentName(launch.agent)}
+                  </span>
+                  <span className="launch-item-cwd" title={launch.cwd}>
+                    {launch.cwd}
+                  </span>
+                  <span
+                    className={`launch-status ${launch.status}`}
+                    data-testid="launch-item-status"
+                  >
+                    {launchStatusLabels[launch.status]}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="launch-terminal"
+                    aria-label={`查看终端：${launch.cwd}`}
+                    onClick={() => setTerminalLaunch(launch)}
+                  >
+                    <SquareTerminal size={13} aria-hidden />
+                    查看终端
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
+        </section>
+
         <footer className="sidebar-foot">
           只读扫描原生记录，不修改任何会话文件。
           <br />
@@ -296,17 +352,32 @@ export default function App() {
             {" "}
             · 仅管理由 AgentRepo 打开的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内
           </span>
+          <span data-testid="loopback-note">
+            {" "}
+            · 服务只监听本机回环地址（127.0.0.1），无认证、单用户；请勿通过反向代理或其他方式暴露到网络。
+          </span>
         </footer>
       </main>
 
       {selected && <HistoryPanel session={selected} onClose={closeHistory} />}
 
-      {/* terminalHref arrives with the browser terminal view (#9); until then
-          the dialog reports the launch status only. */}
       {newOpen && (
         <NewSessionDialog
           projects={projectPaths}
           onClose={() => setNewOpen(false)}
+          onViewTerminal={(launch) => {
+            setNewOpen(false);
+            setTerminalLaunch(launch);
+          }}
+        />
+      )}
+
+      {terminalLaunch && (
+        <TerminalOverlay
+          launchId={terminalLaunch.id}
+          title="实时终端"
+          subtitle={terminalLaunch.cwd}
+          onClose={() => setTerminalLaunch(undefined)}
         />
       )}
     </div>

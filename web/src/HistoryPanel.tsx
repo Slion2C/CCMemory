@@ -1,11 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { ApiError, api, type History, type Message, type Session } from "./api";
-
-const agentNames: Record<string, string> = {
-  codex: "Codex",
-  claude: "Claude Code",
-};
+import { ApiError, agentName, api, type History, type Message, type Session } from "./api";
 
 const roleNames: Record<Message["role"], string> = {
   user: "你",
@@ -160,7 +155,7 @@ export default function HistoryPanel({ session, onClose }: Props) {
         <header className="history-head">
           <div className="history-identity">
             <span className={`agent-badge ${session.agent}`}>
-              {agentNames[session.agent] ?? session.agent}
+              {agentName(session.agent)}
             </span>
             <h2>{session.title}</h2>
             <p>

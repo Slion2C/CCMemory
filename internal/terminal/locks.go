@@ -7,9 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
+
+	"agentrepo/internal/atomicfile"
 )
 
 // Ticket #12 owns two locks:
@@ -186,6 +191,10 @@ func releaseSessionLock(lock *flock.Flock) {
 // ticket #12 liveness rule. The rule is deliberately not time-based for a
 // recorded opening/running status: as soon as the session lock is free the
 // worker is gone, so the launch is unknown until the user confirms it.
+//
+// A state file whose status this build does not recognize (including an empty
+// string) is unknown too. Defaulting it to opening used to make such a record
+// permanently unacknowledgeable and unopenable.
 func (m *Manager) observedLaunch(spec Spec, state State, stateExists bool) Launch {
 	launch := launchFromSpec(spec, state)
 	live := workerLockHeld(m.Dir, spec.Key)
@@ -200,6 +209,8 @@ func (m *Manager) observedLaunch(spec Spec, state State, stateExists bool) Launc
 		} else {
 			launch.Status = StatusUnknown
 		}
+	case !isRecognizedStatus(state.Status):
+		launch.Status = StatusUnknown
 	case state.Status == StatusOpening || state.Status == StatusRunning:
 		// The last recorded state claims life, but the worker lock is the
 		// authority. Free lock => the worker disappeared without exit evidence.
@@ -210,23 +221,89 @@ func (m *Manager) observedLaunch(spec Spec, state State, stateExists bool) Launc
 	return launch
 }
 
-// launchForID resolves one registered launch with the same liveness overlay.
-// The second return value is false when no spec exists for id.
-func (m *Manager) launchForID(id string) (Launch, bool) {
-	specPath := filepath.Join(launchesDir(m.Dir), id+".json")
-	data, err := os.ReadFile(specPath)
+// isRecognizedStatus reports whether a worker-written status is one of the five
+// protocol states this build understands.
+func isRecognizedStatus(status string) bool {
+	switch status {
+	case StatusOpening, StatusRunning, StatusExited, StatusFailed, StatusUnknown:
+		return true
+	}
+	return false
+}
+
+// isLiveStatus reports whether a launch still counts against the session: it
+// may hold the session lock, or may hold it without proof (unknown). Only these
+// records block a new open and survive the history cap.
+func isLiveStatus(status string) bool {
+	return status == StatusOpening || status == StatusRunning || status == StatusUnknown
+}
+
+// launchRecord is one registry entry: the spec, the worker-written state when
+// present, and the effective launch derived from both.
+type launchRecord struct {
+	spec   Spec
+	state  State
+	launch Launch
+}
+
+// launchRecords reads the whole launch registry once, oldest first. States, the
+// duplicate-open guard and the cross-directory guard all share this walk, so the
+// effective-status derivation cannot drift between them.
+func (m *Manager) launchRecords() []launchRecord {
+	entries, err := os.ReadDir(launchesDir(m.Dir))
 	if err != nil {
-		return Launch{}, false
+		return nil
+	}
+	out := make([]launchRecord, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !hasJSONSuffix(entry.Name()) {
+			continue
+		}
+		record, ok := m.readLaunchRecord(filepath.Join(launchesDir(m.Dir), entry.Name()))
+		if !ok {
+			continue
+		}
+		out = append(out, record)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].launch.Created.Equal(out[j].launch.Created) {
+			return out[i].launch.ID < out[j].launch.ID
+		}
+		return out[i].launch.Created.Before(out[j].launch.Created)
+	})
+	return out
+}
+
+// readLaunchRecord reads one spec and overlays its state file. The second
+// return value is false when the record cannot be read or parsed.
+func (m *Manager) readLaunchRecord(path string) (launchRecord, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return launchRecord{}, false
 	}
 	var spec Spec
 	if err := json.Unmarshal(data, &spec); err != nil {
-		return Launch{}, false
+		return launchRecord{}, false
 	}
 	if spec.ID == "" {
-		spec.ID = id
+		spec.ID = trimJSONSuffix(filepath.Base(path))
 	}
-	state, stateExists := readState(statePathFor(specPath))
-	return m.observedLaunch(spec, state, stateExists), true
+	state, stateExists := readState(statePathFor(path))
+	return launchRecord{
+		spec:   spec,
+		state:  state,
+		launch: m.observedLaunch(spec, state, stateExists),
+	}, true
+}
+
+// launchForID resolves one registered launch with the same liveness overlay.
+// The second return value is false when no spec exists for id.
+func (m *Manager) launchForID(id string) (Launch, bool) {
+	record, ok := m.readLaunchRecord(filepath.Join(launchesDir(m.Dir), id+".json"))
+	if !ok {
+		return Launch{}, false
+	}
+	return record.launch, true
 }
 
 func readState(path string) (State, bool) {
@@ -241,43 +318,90 @@ func readState(path string) (State, bool) {
 	return state, true
 }
 
+// capLaunchHistory keeps every live launch and bounds only terminal history.
+// The registry keeps every launch on disk; the status response stays small
+// without ever hiding a running or unknown terminal.
+func capLaunchHistory(out []Launch) []Launch {
+	if len(out) <= maxListedLaunches {
+		return out
+	}
+	kept := make([]Launch, 0, len(out))
+	terminal := 0
+	for i := len(out) - 1; i >= 0; i-- {
+		if isLiveStatus(out[i].Status) {
+			kept = append(kept, out[i])
+			continue
+		}
+		if terminal < maxListedLaunches {
+			terminal++
+			kept = append(kept, out[i])
+		}
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	return kept
+}
+
 // blockingLaunch scans every launch record for key and returns the one that
 // must block a new open. Records whose worker reported a terminal state are
 // history and never block. Caller holds m.mu.
 func (m *Manager) blockingLaunch(key string) (Launch, bool) {
-	entries, err := os.ReadDir(launchesDir(m.Dir))
-	if err != nil {
-		return Launch{}, false
-	}
 	var newest Launch
 	found := false
-	for _, entry := range entries {
-		if entry.IsDir() || !hasJSONSuffix(entry.Name()) {
+	for _, record := range m.launchRecords() {
+		if record.spec.Key != key || !isLiveStatus(record.launch.Status) {
 			continue
 		}
-		path := filepath.Join(launchesDir(m.Dir), entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var spec Spec
-		if err := json.Unmarshal(data, &spec); err != nil || spec.Key != key {
-			continue
-		}
-		if spec.ID == "" {
-			spec.ID = trimJSONSuffix(entry.Name())
-		}
-		state, stateExists := readState(statePathFor(path))
-		launch := m.observedLaunch(spec, state, stateExists)
-		if launch.Status != StatusOpening && launch.Status != StatusRunning && launch.Status != StatusUnknown {
-			continue
-		}
-		if !found || launch.Created.After(newest.Created) {
-			newest = launch
+		if !found || record.launch.Created.After(newest.Created) {
+			newest = record.launch
 			found = true
 		}
 	}
 	return newest, found
+}
+
+// blockingCWDLaunch applies the #12 / product rule that one native session has
+// at most one effective executor even when the requesters compute different
+// launch keys: a catalog session is keyed on (agent, native ID) while a new
+// session is keyed on (agent, cwd). Once a new session's transcript lands, its
+// launch record still carries an empty SessionID, so "继续会话" would otherwise
+// start a second Agent on the same native session.
+//
+// A continued session is refused while a live new-session launch exists for the
+// same agent and cwd; a new session is refused while any live launch exists for
+// that agent and cwd. Caller holds m.mu.
+func (m *Manager) blockingCWDLaunch(spec Spec) (Launch, bool) {
+	var newest Launch
+	found := false
+	for _, record := range m.launchRecords() {
+		other := record.spec
+		if other.Key == spec.Key || other.Agent != spec.Agent || !sameCWD(other.CWD, spec.CWD) {
+			continue
+		}
+		if !isLiveStatus(record.launch.Status) {
+			continue
+		}
+		// Two different resumed sessions may legitimately share a directory;
+		// only an unbound new-session launch conflicts with a resumed one.
+		if spec.SessionID != "" && other.SessionID != "" {
+			continue
+		}
+		if !found || record.launch.Created.After(newest.Created) {
+			newest = record.launch
+			found = true
+		}
+	}
+	return newest, found
+}
+
+// sameCWD compares two already-normalized native working directories. Windows
+// paths are case-insensitive; the displayed spelling is never changed.
+func sameCWD(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func hasJSONSuffix(name string) bool {
@@ -289,7 +413,8 @@ func trimJSONSuffix(name string) string {
 }
 
 // claimSession is the ticket #12 atomic reservation. Caller holds m.mu.
-func (m *Manager) claimSession(key, id string, created time.Time) error {
+func (m *Manager) claimSession(spec Spec) error {
+	key, id, created := spec.Key, spec.ID, spec.Created
 	reservePath, err := reservationPath(m.Dir, key)
 	if err != nil {
 		return err
@@ -299,6 +424,16 @@ func (m *Manager) claimSession(key, id string, created time.Time) error {
 	// before reservations existed and records seeded by hand.
 	if blocking, ok := m.blockingLaunch(key); ok {
 		return conflictFor(blocking, "此会话已在 AgentRepo 中打开，未重复启动")
+	}
+	// A different key can still address the same native session: a new-session
+	// launch is keyed on (agent, cwd) and a resumed one on (agent, native ID).
+	// #12 and the product rule allow only one effective executor per session,
+	// so a live launch in the same native directory blocks both directions.
+	if blocking, ok := m.blockingCWDLaunch(spec); ok {
+		if spec.SessionID == "" {
+			return conflictFor(blocking, "该目录已有由 AgentRepo 打开的终端；请先关闭或退出那个终端，再新建会话")
+		}
+		return conflictFor(blocking, "该目录中已有由 AgentRepo 新建的会话终端正在运行；请先关闭或退出那个终端，再继续此会话")
 	}
 	// A live worker with no readable record still owns the key.
 	if workerLockHeld(m.Dir, key) {
@@ -379,6 +514,16 @@ func (m *Manager) Acknowledge(id string) error {
 	}
 	state, stateExists := readState(statePathFor(specPath))
 	launch := m.observedLaunch(spec, state, stateExists)
+	// The state file is not the authority on whether the worker is alive: a
+	// worker can still hold the session lock after writing exited/failed. Probe
+	// the lock itself so acknowledging can never release a live reservation.
+	if workerLockHeld(m.Dir, spec.Key) {
+		return &LaunchError{
+			Message:  "原终端仍在运行，不能解除；请先退出原生 Agent 窗口",
+			LaunchID: id,
+			Status:   launch.Status,
+		}
+	}
 	if launch.Status == StatusOpening || launch.Status == StatusRunning {
 		return &LaunchError{
 			Message:  "原终端仍在运行，不能解除；请先退出原生 Agent 窗口",
@@ -404,7 +549,7 @@ func (m *Manager) Acknowledge(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeAtomic(statePathFor(specPath), clearedData); err != nil {
+	if err := atomicfile.Write(statePathFor(specPath), clearedData); err != nil {
 		return fmt.Errorf("无法更新终端状态：%w", err)
 	}
 	if reservePath, err := reservationPath(m.Dir, spec.Key); err == nil {

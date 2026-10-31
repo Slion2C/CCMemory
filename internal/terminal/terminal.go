@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,13 +66,9 @@ type Spec struct {
 	Home       string   `json:"home"`
 	Executable string   `json:"executable"`
 	Args       []string `json:"args"`
-	// Token is the future loopback terminal-channel credential (ticket #9).
-	// It is generated now so the spec format does not change when the bridge
-	// lands; it is never returned by the HTTP API.
-	Token string `json:"token"`
 	// Writable is the protocol-level browser-input switch. It is false unless a
-	// future ticket explicitly enables it (#10); both the service proxy and the
-	// worker drop browser input while it stays false.
+	// browser explicitly enables it; both the service proxy and the worker drop
+	// browser input while it stays false.
 	Writable bool      `json:"writable"`
 	Created  time.Time `json:"created"`
 }
@@ -225,13 +220,12 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		spec.Key = newSessionKey(agent, spec.CWD)
 	}
 	spec.ID = randomHex(16)
-	spec.Token = randomHex(32)
 	spec.Created = time.Now().UTC()
-	if spec.ID == "" || spec.Token == "" {
+	if spec.ID == "" {
 		return Launch{}, errors.New("无法生成终端启动凭据")
 	}
 
-	if err := m.claimSession(spec.Key, spec.ID, spec.Created); err != nil {
+	if err := m.claimSession(spec); err != nil {
 		return Launch{}, err
 	}
 	// From here on, every failure must release the reservation; otherwise the
@@ -264,47 +258,34 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 
 // States lists launches and overlays the worker-written status plus the
 // unknown-state judgement: a recorded opening/running launch whose worker lock
-// is free is unknown until the user acknowledges it. The result is the newest
-// maxListedLaunches records, oldest first, so the UI's "last match is newest"
-// rule keeps working while the response stays bounded.
+// is free is unknown until the user acknowledges it. The result is ordered
+// oldest first so the UI's "last match is newest" rule keeps working. History
+// is bounded by maxListedLaunches, but live records (opening/running/unknown)
+// are never dropped: losing one would hide its terminal and make a 409
+// launchId unresolvable.
 func (m *Manager) States() []Launch {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entries, err := os.ReadDir(launchesDir(m.Dir))
-	if err != nil {
-		return []Launch{}
+	records := m.launchRecords()
+	out := make([]Launch, 0, len(records))
+	for _, record := range records {
+		out = append(out, record.launch)
 	}
-	out := make([]Launch, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !hasJSONSuffix(entry.Name()) {
-			continue
-		}
-		path := filepath.Join(launchesDir(m.Dir), entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var spec Spec
-		if err := json.Unmarshal(data, &spec); err != nil {
-			continue
-		}
-		if spec.ID == "" {
-			spec.ID = trimJSONSuffix(entry.Name())
-		}
-		state, stateExists := readState(statePathFor(path))
-		out = append(out, m.observedLaunch(spec, state, stateExists))
+	return capLaunchHistory(out)
+}
+
+// normalizeRecordedStatus maps a worker-written status to one of the five
+// protocol states. Any unrecognized or empty value is unknown, never opening:
+// a status this build cannot interpret must stay acknowledgeable instead of
+// blocking the session forever.
+func normalizeRecordedStatus(status string) string {
+	switch status {
+	case StatusOpening, StatusRunning, StatusExited, StatusFailed, StatusUnknown:
+		return status
+	default:
+		return StatusUnknown
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Created.Equal(out[j].Created) {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].Created.Before(out[j].Created)
-	})
-	if len(out) > maxListedLaunches {
-		out = out[len(out)-maxListedLaunches:]
-	}
-	return out
 }
 
 func launchFromSpec(spec Spec, state State) Launch {
@@ -317,7 +298,7 @@ func launchFromSpec(spec Spec, state State) Launch {
 		Created: spec.Created,
 	}
 	if state.Status != "" {
-		launch.Status = state.Status
+		launch.Status = normalizeRecordedStatus(state.Status)
 	}
 	launch.Error = state.Error
 	if !state.Created.IsZero() {
@@ -335,16 +316,12 @@ func Build(agent, id, cwd, home, executable string) (Spec, error) {
 	if !ok {
 		return spec, launchf("不支持的 Agent：%s", agent)
 	}
-	if cwd == "" || !filepath.IsAbs(cwd) {
-		return spec, launchf("会话的工作目录必须是绝对路径：%s", cwd)
+	cwd, err := PrepareCWD(cwd)
+	if err != nil {
+		return spec, launchf("%s", err)
 	}
-	cwd = filepath.Clean(cwd)
 	spec.CWD = cwd
-	st, err := os.Stat(cwd)
-	if err != nil || !st.IsDir() {
-		return spec, launchf("会话的工作目录不存在：%s（请先恢复该目录后再继续会话）", cwd)
-	}
-	if id != "" && !validSessionID(id) {
+	if id != "" && !agents.ValidSessionID(id) {
 		return spec, launchf("原生会话 ID 不是有效的 UUID，无法恢复：%s", id)
 	}
 	resolved, err := Resolve(agent, executable)
@@ -480,17 +457,15 @@ func Command(spec Spec) (*exec.Cmd, error) {
 	if _, ok := agents.For(spec.Agent); !ok {
 		return nil, launchf("不支持的 Agent：%s", spec.Agent)
 	}
-	if spec.CWD == "" || !filepath.IsAbs(spec.CWD) {
-		return nil, launchf("会话的工作目录必须是绝对路径：%s", spec.CWD)
+	cwd, err := PrepareCWD(spec.CWD)
+	if err != nil {
+		return nil, launchf("%s", err)
 	}
-	st, err := os.Stat(spec.CWD)
-	if err != nil || !st.IsDir() {
-		return nil, launchf("会话的工作目录不存在：%s（请先恢复该目录后再继续会话）", spec.CWD)
-	}
+	spec.CWD = cwd
 	if spec.Executable == "" {
 		return nil, launchf("终端启动登记缺少可执行文件")
 	}
-	st, err = os.Stat(spec.Executable)
+	st, err := os.Stat(spec.Executable)
 	if err != nil || st.IsDir() {
 		return nil, launchf("Agent 可执行文件不存在：%s（请重新安装或用 --%s-bin 指定）", spec.Executable, spec.Agent)
 	}
@@ -538,27 +513,7 @@ func environment(agent, home string, base []string) []string {
 	return append(out, name+"="+home)
 }
 
-// validSessionID enforces the native-UUID identity required by the spec. It
-// also keeps path separators and leading dashes out of Agent arguments.
-func validSessionID(id string) bool {
-	if len(id) != 36 {
-		return false
-	}
-	for i, r := range id {
-		switch i {
-		case 8, 13, 18, 23:
-			if r != '-' {
-				return false
-			}
-		default:
-			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
+// randomHex returns n random bytes as lowercase hex, or "" on entropy failure.
 func randomHex(size int) string {
 	b := make([]byte, size)
 	if _, err := rand.Read(b); err != nil {

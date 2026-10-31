@@ -29,7 +29,7 @@ var workerJob windows.Handle
 var protectWorker = joinKillOnCloseJob
 
 func joinKillOnCloseJob() error {
-	// Run/RunWithIO drive one worker per process in production. In-process tests
+	// Run/runWithIO drive one worker per process in production. In-process tests
 	// may run several; the first job already covers every later descendant, so
 	// reuse it instead of leaking one handle per run.
 	if workerJob != 0 {
