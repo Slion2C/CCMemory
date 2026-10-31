@@ -107,6 +107,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	items := s.Catalog.List()
+	metadataError := ""
 	if s.Metadata != nil {
 		// Problem first: it reloads a repaired file, so ApplyAll below sees
 		// the repaired annotations in the same request.
@@ -116,14 +117,41 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		// file must never hide the catalog. The UI shows metadataError as a
 		// warning banner and keeps management actions disabled.
 		if problem != nil {
-			response(w, map[string]any{"sessions": items, "metadataError": problem.Error()})
-			return
+			metadataError = problem.Error()
 		}
 	}
+	items = searchSessions(items, r.URL.Query().Get("q"))
 	if items == nil {
 		items = []sessions.Session{}
 	}
-	response(w, map[string]any{"sessions": items})
+	payload := map[string]any{"sessions": items}
+	if metadataError != "" {
+		payload["metadataError"] = metadataError
+	}
+	response(w, payload)
+}
+
+// searchSessions keeps the rows matching a search query. The query is trimmed
+// and matched case-insensitively as a substring of the displayed title, the
+// native working path and the native session ID; CJK text matches unchanged.
+//
+// Hidden sessions are included on purpose: the API never hides rows and the
+// web UI decides which view may show a match, so a query that only matches
+// hidden sessions stays an explicit UI decision instead of a silent miss.
+func searchSessions(items []sessions.Session, raw string) []sessions.Session {
+	query := strings.ToLower(strings.TrimSpace(raw))
+	if query == "" {
+		return items
+	}
+	matches := make([]sessions.Session, 0, len(items))
+	for _, item := range items {
+		if strings.Contains(strings.ToLower(item.Title), query) ||
+			strings.Contains(strings.ToLower(item.CWD), query) ||
+			strings.Contains(strings.ToLower(item.ID), query) {
+			matches = append(matches, item)
+		}
+	}
+	return matches
 }
 
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
