@@ -51,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
+	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)
 	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
@@ -195,6 +196,28 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response(w, launch)
+}
+
+// terminal upgrades one launch's browser channel and proxies it to the worker's
+// loopback WebSocket. The browser never learns the worker address or token. The
+// worker-owned launch registry can only be resolved locally; an unknown or
+// already-exited launch answers with a readable JSON 409 before any upgrade.
+func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
+	if s.Terminal == nil {
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
+		return
+	}
+	upstream, writable, err := s.Terminal.Connect(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if message, ok := terminal.UserMessage(err); ok {
+			fail(w, http.StatusConflict, message)
+			return
+		}
+		fail(w, http.StatusInternalServerError, "无法连接实时终端")
+		return
+	}
+	defer upstream.CloseNow()
+	terminal.Proxy(w, r, upstream, writable)
 }
 
 // newSession starts a brand-new Agent session in an existing directory. It

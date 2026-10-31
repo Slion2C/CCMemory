@@ -6,9 +6,11 @@
 // process. Native transcripts stay read-only: the worker never reads or writes
 // them, it only inherits the native home through CODEX_HOME / CLAUDE_CONFIG_DIR.
 //
-// Ticket #9 (browser terminal) extends the worker in worker.go; tickets #11
-// (new session), #12 (locks/unknown state) and #13 (process tree) extend the
-// Manager and the spec/state registry without changing this seam.
+// Ticket #9 (browser terminal) adds bridge.go: the worker keeps a 1 MiB replay
+// window and a loopback WebSocket channel that the service proxies to browsers,
+// read-only by default. Tickets #11 (new session), #12 (locks/unknown state)
+// and #13 (process tree) extend the Manager and the spec/state registry without
+// changing this seam.
 package terminal
 
 import (
@@ -66,8 +68,12 @@ type Spec struct {
 	// Token is the future loopback terminal-channel credential (ticket #9).
 	// It is generated now so the spec format does not change when the bridge
 	// lands; it is never returned by the HTTP API.
-	Token   string    `json:"token"`
-	Created time.Time `json:"created"`
+	Token string `json:"token"`
+	// Writable is the protocol-level browser-input switch. It is false unless a
+	// future ticket explicitly enables it (#10); both the service proxy and the
+	// worker drop browser input while it stays false.
+	Writable bool      `json:"writable"`
+	Created  time.Time `json:"created"`
 }
 
 // State is the status record written by the worker at
