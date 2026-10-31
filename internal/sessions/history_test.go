@@ -265,6 +265,90 @@ func TestHistoryWarnsOnCorruptAndUnsupportedWithoutDroppingRecords(t *testing.T)
 	}
 }
 
+// TestHistoryReportsClassifiedWarningDetails proves history uses the same
+// taxonomy and machine-readable kinds as scanning, including the distinction
+// between corrupt and truncated records.
+func TestHistoryReportsClassifiedWarningDetails(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	meta, err := jsonMarshal(codexMeta(codexID, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := jsonMarshal(codexMessage("user", "仍然可读"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writeRaw(t, home, "sessions/2026/10/28/kinds.jsonl", strings.Join([]string{
+		meta,
+		first,
+		"not json at all",
+		`{"type":"response_item","payload":`,
+		`{"type":"mystery-record","payload":{}}`,
+	}, "\n")+"\n")
+
+	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	if err != nil {
+		t.Fatalf("classified records must not fail the page: %v", err)
+	}
+	if !historyContains(history, "仍然可读") {
+		t.Fatalf("readable record was dropped: %+v", history.Messages)
+	}
+	if history.WarningDetails == nil {
+		t.Fatal("warningDetails must encode as an array")
+	}
+	kinds := map[string]string{}
+	for _, detail := range history.WarningDetails {
+		kinds[detail.Kind] = detail.Message
+	}
+	for _, want := range []string{"corrupt", "truncated", "unsupported"} {
+		if _, ok := kinds[want]; !ok {
+			t.Errorf("missing warning kind %q in %+v", want, history.WarningDetails)
+		}
+	}
+	joined := joinedWarnings(history)
+	for _, want := range []string{"损坏", "截断", "暂不支持"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// TestHistoryWarningAggregationIsBounded mirrors the scan guarantee: a page
+// with many broken records yields one summary per kind, with counts.
+func TestHistoryWarningAggregationIsBounded(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	meta, err := jsonMarshal(codexMeta(codexID, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	lines = append(lines, meta)
+	for i := 0; i < 30; i++ {
+		lines = append(lines, "not json at all")
+	}
+	for i := 0; i < 30; i++ {
+		lines = append(lines, `{"type":"future-`+string(rune('a'+i%26))+`","payload":{}}`)
+	}
+	path := writeRaw(t, home, "sessions/2026/10/28/noisy.jsonl", strings.Join(lines, "\n")+"\n")
+
+	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	if err != nil {
+		t.Fatalf("noisy page must not fail: %v", err)
+	}
+	if len(history.Warnings) > 3 {
+		t.Fatalf("warnings must be aggregated per kind, got %d: %v", len(history.Warnings), history.Warnings)
+	}
+	joined := joinedWarnings(history)
+	if !strings.Contains(joined, "共 30 条") {
+		t.Fatalf("aggregated warnings must carry the count:\n%s", joined)
+	}
+	if !strings.Contains(joined, "等") {
+		t.Fatalf("distinct unsupported subjects must be summarised:\n%s", joined)
+	}
+}
+
 func TestHistoryTreatsTruncatedFinalLineAsInProgress(t *testing.T) {
 	home := t.TempDir()
 	work := t.TempDir()
@@ -313,6 +397,7 @@ func TestHistoryOversizedRecordStillMakesProgress(t *testing.T) {
 	var cursor int64
 	pages := 0
 	sawOversizeWarning := false
+	sawOversizeKind := false
 	for {
 		history, err := ReadHistory(session, cursor)
 		if err != nil {
@@ -322,6 +407,11 @@ func TestHistoryOversizedRecordStillMakesProgress(t *testing.T) {
 		seen = append(seen, messageTexts(history)...)
 		if strings.Contains(joinedWarnings(history), "2 MiB") {
 			sawOversizeWarning = true
+		}
+		for _, detail := range history.WarningDetails {
+			if detail.Kind == "oversized" {
+				sawOversizeKind = true
+			}
 		}
 		if !history.HasMore {
 			break
@@ -339,6 +429,9 @@ func TestHistoryOversizedRecordStillMakesProgress(t *testing.T) {
 	}
 	if !sawOversizeWarning {
 		t.Fatalf("oversized record must warn, warnings: %v", seen)
+	}
+	if !sawOversizeKind {
+		t.Fatalf("oversized warning must carry its machine-readable kind, warnings: %v", seen)
 	}
 	joined := strings.Join(seen, "\n")
 	if !strings.Contains(joined, "超大记录之前") || !strings.Contains(joined, "超大记录之后") {

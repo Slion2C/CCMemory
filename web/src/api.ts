@@ -15,11 +15,14 @@ export type Session = {
 
 export type Message = { role: "user" | "assistant" | "tool"; text: string; time?: string };
 
+export type WarningDetail = { kind: string; message: string };
+
 export type History = {
   messages: Message[];
   before: number;
   hasMore: boolean;
   warnings: string[];
+  warningDetails?: WarningDetail[];
 };
 
 export type LaunchStatus = "opening" | "running" | "exited" | "failed" | "unknown";
@@ -34,7 +37,10 @@ export type Launch = {
   created: string;
 };
 
-export type RefreshResult = { warnings: string[] };
+export type RefreshResult = {
+  warnings: string[];
+  warningDetails?: WarningDetail[];
+};
 
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. */

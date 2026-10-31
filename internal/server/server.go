@@ -126,7 +126,12 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	if warnings == nil {
 		warnings = []string{}
 	}
-	response(w, map[string]any{"warnings": warnings})
+	// warningDetails carries the same information as a stable machine-readable
+	// kind, so clients do not have to parse Chinese messages.
+	response(w, map[string]any{
+		"warnings":       warnings,
+		"warningDetails": s.Catalog.WarningDetails(),
+	})
 }
 
 // history serves one page of a session, newest first. before is the byte

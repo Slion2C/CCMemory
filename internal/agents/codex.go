@@ -33,7 +33,9 @@ func (codexAdapter) ResumeArgs(id string) []string {
 
 // codexRecordTypes lists the record types this release knows about. Recognised
 // records that carry no list/history information are skipped silently; only
-// genuinely unknown types raise an Unsupported warning.
+// genuinely unknown types raise an Unsupported warning. The extra entries were
+// taken from the rollout enum of current Codex builds and observed sessions, so
+// new bookkeeping records do not look like broken files.
 var codexRecordTypes = map[string]bool{
 	"session_meta":                       true,
 	"response_item":                      true,
@@ -44,6 +46,17 @@ var codexRecordTypes = map[string]bool{
 	"world_state":                        true,
 	"inter_agent_communication_metadata": true,
 	"retained_context":                   true,
+	"security_risk_score":                true,
+	"realtime_item":                      true,
+	"replacement_history":                true,
+	"replacement_history_metadata":       true,
+	"guardian_history":                   true,
+	"guardian_metadata":                  true,
+	"mcp_resource_origins":               true,
+	"resume_metadata":                    true,
+	"trigger_turn":                       true,
+	"user_instructions":                  true,
+	"assistant_context":                  true,
 }
 
 type codexRecord struct {
@@ -88,6 +101,12 @@ func (codexAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 	}
 	var info Info
 	rec := newRecording()
+	if len(lines) == 0 && size > inspectWindow {
+		// The very first record is larger than the inspection window, so even
+		// the identity is unreachable. Report the real cause instead of only a
+		// generic missing-ID error; the file itself stays untouched.
+		rec.oversized("256 KiB")
+	}
 	for i, line := range lines {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
@@ -98,7 +117,7 @@ func (codexAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 			if i >= complete && i == len(lines)-1 {
 				continue
 			}
-			rec.corrupt(i + 1)
+			rec.problem(err, i+1)
 			continue
 		}
 		if !codexRecordTypes[r.Type] {
@@ -142,7 +161,7 @@ func (codexAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 		}
 	}
 	if info.ID == "" {
-		return info, rec.warnings(), fmt.Errorf("缺少原生会话 ID，未纳入目录")
+		return info, rec.warnings(), ErrMissingSessionID
 	}
 	return info, rec.warnings(), nil
 }
@@ -174,10 +193,13 @@ func codexUserText(payload json.RawMessage) (string, bool) {
 func (codexAdapter) Decode(line []byte) ([]Message, []Warning) {
 	var r codexRecord
 	if err := json.Unmarshal(line, &r); err != nil {
-		return nil, []Warning{{Kind: Corrupt, Detail: "记录已损坏，无法解析"}}
+		if jsonProblemKind(err) == Truncated {
+			return nil, []Warning{NewTruncatedWarning()}
+		}
+		return nil, []Warning{NewCorruptWarning()}
 	}
 	if !codexRecordTypes[r.Type] {
-		return nil, []Warning{{Kind: Unsupported, Detail: fmt.Sprintf("记录类型 %q 暂不支持，已跳过", r.Type)}}
+		return nil, []Warning{NewUnsupportedWarning(fmt.Sprintf("记录类型 %q", r.Type))}
 	}
 	if r.Type != "response_item" {
 		return nil, nil
@@ -193,7 +215,7 @@ func (codexAdapter) Decode(line []byte) ([]Message, []Warning) {
 		Output    json.RawMessage `json:"output"`
 	}
 	if err := json.Unmarshal(r.Payload, &item); err != nil {
-		return nil, []Warning{{Kind: Corrupt, Detail: "消息记录已损坏，无法解析"}}
+		return nil, []Warning{NewCorruptWarning()}
 	}
 
 	var messages []Message
@@ -223,10 +245,7 @@ func (codexAdapter) Decode(line []byte) ([]Message, []Warning) {
 	case "reasoning":
 		// Internal reasoning is deliberately not part of the readable view.
 	default:
-		warnings = append(warnings, Warning{
-			Kind:   Unsupported,
-			Detail: fmt.Sprintf("response_item 类型 %q 暂不支持，已跳过", item.Type),
-		})
+		warnings = append(warnings, NewUnsupportedWarning(fmt.Sprintf("response_item 类型 %q", item.Type)))
 	}
 	stampTime(messages, r.Timestamp)
 	return messages, warnings

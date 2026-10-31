@@ -53,6 +53,9 @@ type Catalog struct {
 	Roots []Root
 	items map[string]Session
 	cache map[string]cachedSession
+	// warningDetails is the machine-readable companion of the last Refresh
+	// warnings, so the API can expose stable kinds without parsing messages.
+	warningDetails []agents.WarningDetail
 }
 
 // cachedSession keeps the last inspection of one transcript so a rescan of an
@@ -60,6 +63,7 @@ type Catalog struct {
 type cachedSession struct {
 	session  Session
 	warnings []string
+	details  []agents.WarningDetail
 }
 
 // New creates an empty catalog. Call Refresh before listing.
@@ -87,55 +91,82 @@ func (c *Catalog) Refresh() ([]Session, []string) {
 	next := map[string]Session{}
 	nextCache := map[string]cachedSession{}
 	warnings := []string{}
+	details := []agents.WarningDetail{}
 
 	for _, root := range c.Roots {
 		adapter, ok := agents.For(root.Agent)
 		if !ok {
-			warnings = append(warnings, fmt.Sprintf("不支持的 Agent %q，已跳过目录 %s", root.Agent, root.Home))
+			problem := agents.NewUnsupportedAgentWarning(root.Agent)
+			message := fmt.Sprintf("%s（目录 %s）", problem.Detail, root.Home)
+			warnings = append(warnings, message)
+			details = append(details, agents.WarningDetail{Kind: string(problem.Kind), Message: message})
 			continue
 		}
-		warnings = append(warnings, c.scanRoot(root, adapter, next, nextCache)...)
+		rootWarnings, rootDetails := c.scanRoot(root, adapter, next, nextCache)
+		warnings = append(warnings, rootWarnings...)
+		details = append(details, rootDetails...)
 	}
 
 	c.items = next
 	c.cache = nextCache
+	c.warningDetails = details
 	return c.listLocked(), warnings
+}
+
+// WarningDetails returns the machine-readable kinds of the warnings produced by
+// the most recent Refresh. It is intentionally separate from the string list so
+// the existing warnings contract stays unchanged.
+func (c *Catalog) WarningDetails() []agents.WarningDetail {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]agents.WarningDetail, len(c.warningDetails))
+	copy(out, c.warningDetails)
+	return out
 }
 
 // scanRoot walks one native home generically. Traversal, including the
 // no-symlink guarantee, is identical for every Agent; the adapter decides
-// which paths are transcripts and how to read them.
-func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Session, nextCache map[string]cachedSession) []string {
-	var warnings []string
+// which paths are transcripts and how to read them. Warnings are returned as
+// strings for the existing API and as machine-readable details for callers that
+// need the stable kind.
+func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Session, nextCache map[string]cachedSession) ([]string, []agents.WarningDetail) {
+	warnings := []string{}
+	details := []agents.WarningDetail{}
+	addDetail := func(message string, kind agents.WarningKind) {
+		warnings = append(warnings, message)
+		if kind != "" {
+			details = append(details, agents.WarningDetail{Kind: string(kind), Message: message})
+		}
+	}
 
 	// Check the configured home itself before resolving children: a linked
 	// native home would otherwise be silently traversed.
 	if st, err := os.Lstat(root.Home); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return []string{adapter.Name() + ": 原生目录必须是普通目录，不能是符号链接"}
+			return []string{adapter.Name() + ": 原生目录必须是普通目录，不能是符号链接"}, details
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	} else {
-		return []string{fmt.Sprintf("无法读取 %s: %v", root.Home, err)}
+		return []string{fmt.Sprintf("无法读取 %s: %v", root.Home, err)}, details
 	}
 
 	rootPath := adapter.RootDir(root.Home)
 	if st, err := os.Lstat(rootPath); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return []string{adapter.Name() + ": 会话根目录必须是普通目录，不能是符号链接"}
+			return []string{adapter.Name() + ": 会话根目录必须是普通目录，不能是符号链接"}, details
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	} else {
-		return []string{fmt.Sprintf("无法读取 %s: %v", rootPath, err)}
+		return []string{fmt.Sprintf("无法读取 %s: %v", rootPath, err)}, details
 	}
 
 	titles := adapter.Titles(root.Home)
 	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if !errors.Is(walkErr, os.ErrNotExist) {
-				warnings = append(warnings, fmt.Sprintf("无法读取 %s: %v", path, walkErr))
+				addDetail(fmt.Sprintf("无法读取 %s: %v", path, walkErr), "")
 			}
 			return nil
 		}
@@ -156,23 +187,45 @@ func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Se
 		}
 		st, err := d.Info()
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s: %v", d.Name(), err))
+			addDetail(fmt.Sprintf("%s: %v", d.Name(), err), "")
 			return nil
 		}
 
 		cached, ok := c.cache[path]
 		if !ok || cached.session.Size != st.Size() || !cached.session.Updated.Equal(st.ModTime().UTC()) {
 			info, problems, err := adapter.Inspect(path, st.Size())
+			problemMessages := make([]string, 0, len(problems))
+			problemDetails := make([]agents.WarningDetail, 0, len(problems))
+			for _, problem := range problems {
+				message := fmt.Sprintf("%s: %s: %s", adapter.Name(), path, problem.Detail)
+				problemMessages = append(problemMessages, message)
+				problemDetails = append(problemDetails, agents.WarningDetail{Kind: string(problem.Kind), Message: message})
+			}
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("%s: %s: %v", adapter.Name(), d.Name(), err))
+				// Unreadable records never hide the rest of the directory: the
+				// file is skipped with a warning and the scan continues.
+				warnings = append(warnings, problemMessages...)
+				details = append(details, problemDetails...)
+				message := fmt.Sprintf("%s: %s: %v", adapter.Name(), d.Name(), err)
+				kind := agents.WarningKind("")
+				if errors.Is(err, agents.ErrMissingSessionID) {
+					kind = agents.InvalidID
+				}
+				addDetail(message, kind)
 				return nil
 			}
 			if info.Excluded {
+				// Sub-agent transcripts are internal and never warned about.
 				return nil
 			}
-			rendered := make([]string, 0, len(problems))
-			for _, problem := range problems {
-				rendered = append(rendered, fmt.Sprintf("%s: %s: %s", adapter.Name(), path, problem.Detail))
+			if !agents.ValidSessionID(info.ID) {
+				// The session key and resume command require a UUID; a native
+				// file with any other identity stays untouched but unlisted.
+				warnings = append(warnings, problemMessages...)
+				details = append(details, problemDetails...)
+				problem := agents.NewInvalidIDWarning(info.ID)
+				addDetail(fmt.Sprintf("%s: %s: %s", adapter.Name(), path, problem.Detail), problem.Kind)
+				return nil
 			}
 			cached = cachedSession{
 				session: Session{
@@ -186,12 +239,14 @@ func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Se
 					Updated: st.ModTime().UTC(),
 					Size:    st.Size(),
 				},
-				warnings: rendered,
+				warnings: problemMessages,
+				details:  problemDetails,
 			}
 		}
 
 		session := cached.session
 		warnings = append(warnings, cached.warnings...)
+		details = append(details, cached.details...)
 		if title := titles[session.ID]; title != "" {
 			session.Title = title
 		}
@@ -214,9 +269,9 @@ func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Se
 		return nil
 	})
 	if err != nil {
-		warnings = append(warnings, err.Error())
+		addDetail(err.Error(), "")
 	}
-	return warnings
+	return warnings, details
 }
 
 func (c *Catalog) listLocked() []Session {

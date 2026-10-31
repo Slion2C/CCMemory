@@ -541,3 +541,157 @@ func TestRefreshKeepsResultsAndPicksUpChanges(t *testing.T) {
 		t.Fatal("distinct native sessions collided on the stable key")
 	}
 }
+
+// TestScanMixedNativeDataKeepsValidSessions is the catalog-level half of the
+// robustness guarantee: a directory containing every kind of bad native data
+// still lists the readable sessions, excludes a non-UUID identity, and reports
+// classified warnings instead of failing.
+func TestScanMixedNativeDataKeepsValidSessions(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	work := t.TempDir()
+	invalidID := "not-a-uuid"
+
+	// A clean Codex session and a clean Claude session must remain visible.
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/good.jsonl", codexID, work,
+		codexMeta(codexID, work), codexMessage("user", "有效 Codex 会话"))
+	writeClaudeSession(t, claudeHome, "projects/D--work-app/"+claudeID+".jsonl", claudeID, work,
+		claudeUser(claudeID, work, "有效 Claude 会话"))
+
+	// A transcript with a valid identity but broken records is still listable;
+	// the problems belong to its history, not to the catalog.
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/corrupt.jsonl", otherID, work,
+		codexMeta(otherID, work),
+		codexMessage("user", "损坏之外的记录"),
+		map[string]any{"type": "future-record", "payload": map[string]any{}})
+	path := filepath.Join(codexHome, "sessions", "2026", "10", "28", "corrupt.jsonl")
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("not json at all\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+
+	// A terminated but truncated JSON record is classified separately.
+	truncatedID := "77777777-7777-4777-8777-777777777777"
+	truncatedPath := filepath.Join(codexHome, "sessions", "2026", "10", "28", "truncated.jsonl")
+	meta, err := json.Marshal(codexMeta(truncatedID, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := string(meta) + "\n" + `{"type":"response_item","payload":` + "\n"
+	if err := os.WriteFile(truncatedPath, []byte(truncated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A transcript with a syntactically valid but unsupported record type.
+	unknownID := "88888888-8888-4888-8888-888888888888"
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/unknown.jsonl", unknownID, work,
+		codexMeta(unknownID, work),
+		map[string]any{"type": "future-record", "payload": map[string]any{}},
+		codexMessage("user", "未知记录之外的记录"))
+
+	// An oversized record (> history window) must not break the scan.
+	oversizedID := "99999999-9999-4999-8999-999999999999"
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/oversized.jsonl", oversizedID, work,
+		codexMeta(oversizedID, work),
+		codexMessage("user", "超大记录 "+strings.Repeat("x", 3<<20)))
+
+	// A native identity that is not a UUID cannot be resumed or addressed.
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/invalid-id.jsonl", invalidID, work,
+		codexMeta(invalidID, work),
+		codexMessage("user", "非 UUID 会话"))
+
+	// A file without any identity is not a session at all.
+	if err := os.WriteFile(filepath.Join(codexHome, "sessions", "2026", "10", "28", "noid.jsonl"),
+		[]byte("{\"type\":\"response_item\",\"payload\":{}}\nnot json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	catalog := New([]Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	items, warnings := catalog.Refresh()
+
+	// Every readable session is listed, sorted by native mtime. The non-UUID
+	// identity and the identity-less file are not.
+	ids := map[string]bool{}
+	for _, item := range items {
+		ids[item.ID] = true
+	}
+	for _, want := range []string{codexID, otherID, truncatedID, unknownID, oversizedID, claudeID} {
+		if !ids[want] {
+			t.Errorf("readable session %s disappeared from the list: %+v", want, items)
+		}
+	}
+	if ids[invalidID] {
+		t.Fatalf("non-UUID identity must not be listed: %+v", items)
+	}
+	if len(items) != 6 {
+		t.Fatalf("want 6 readable sessions, got %d: %+v", len(items), items)
+	}
+
+	joined := strings.Join(warnings, "\n")
+	for _, want := range []string{"不是 UUID", "损坏", "截断", "暂不支持"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q:\n%s", want, joined)
+		}
+	}
+
+	// The machine-readable kinds travel alongside the human messages.
+	kinds := map[string]bool{}
+	for _, detail := range catalog.WarningDetails() {
+		kinds[detail.Kind] = true
+	}
+	for _, want := range []string{"invalid_id", "corrupt", "truncated", "unsupported"} {
+		if !kinds[want] {
+			t.Errorf("missing warning kind %q in %+v", want, catalog.WarningDetails())
+		}
+	}
+}
+
+// TestScanWarningAggregationIsBounded proves a single noisy file cannot flood
+// the refresh response with one line per record.
+func TestScanWarningAggregationIsBounded(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	var b strings.Builder
+	meta, err := json.Marshal(codexMeta(codexID, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Write(meta)
+	b.WriteByte('\n')
+	for i := 0; i < 50; i++ {
+		b.WriteString(`{"type":"future-` + string(rune('a'+i%26)) + `","payload":{}}` + "\n")
+	}
+	for i := 0; i < 50; i++ {
+		b.WriteString("not json at all\n")
+	}
+	path := filepath.Join(home, "sessions", "2026", "10", "28", "noisy.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	catalog := New([]Root{{Agent: "codex", Home: home}})
+	items, warnings := catalog.Refresh()
+	if len(items) != 1 || items[0].ID != codexID {
+		t.Fatalf("noisy file must still produce its session: %+v", items)
+	}
+	if len(warnings) > 3 {
+		t.Fatalf("warnings must be aggregated per kind, got %d: %v", len(warnings), warnings)
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, "共 50 条") {
+		t.Fatalf("aggregated warnings must carry the count:\n%s", joined)
+	}
+	if !strings.Contains(joined, "等") || !strings.Contains(joined, "种") {
+		t.Fatalf("distinct unsupported types must be summarised:\n%s", joined)
+	}
+}

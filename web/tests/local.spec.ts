@@ -16,6 +16,7 @@ const nativeID = "12345678-1234-4234-8234-123456789abc";
 let server: ChildProcess | undefined;
 let root = "";
 let cwd = "";
+let sessionDir = "";
 let transcript = "";
 let shortTranscript = "";
 let fullTranscript = "";
@@ -37,7 +38,7 @@ test.beforeAll(async () => {
   const claude = path.join(root, "claude");
   const data = path.join(root, "data");
   cwd = path.join(root, "工作区", "sample-project");
-  const sessionDir = path.join(codex, "sessions", "2026", "10", "31");
+  sessionDir = path.join(codex, "sessions", "2026", "10", "31");
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
   mkdirSync(claude, { recursive: true });
@@ -292,4 +293,37 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
 
   // Management operations never touch the native transcript.
   expect(hash(transcript)).toBe(beforeHash);
+});
+
+test("损坏记录显示可忽略的扫描提示且不隐藏会话列表", async ({ page }) => {
+  const brokenID = "87654321-4321-4321-8321-cba987654321";
+  const broken = path.join(sessionDir, "broken-e2e.jsonl");
+  writeFileSync(
+    broken,
+    JSON.stringify({
+      type: "session_meta",
+      payload: { id: brokenID, cwd },
+    }) +
+      "\nnot json at all\n",
+  );
+
+  await page.goto(url);
+  await page.getByRole("button", { name: "刷新会话" }).click();
+
+  const banner = page.getByTestId("scan-warnings");
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("扫描提示");
+  await expect(banner).toContainText("损坏");
+  // The warning is additive: the readable session list stays on screen.
+  await expect(page.getByTestId("session-card").first()).toBeVisible();
+
+  // Dismissing collapses the current warning set without touching the list.
+  await banner.getByRole("button", { name: "忽略扫描提示" }).click();
+  await expect(banner).toHaveCount(0);
+  await expect(page.getByTestId("session-card").first()).toBeVisible();
+
+  // Clean up the synthetic bad file; the native tree is left as it was.
+  rmSync(broken, { force: true });
+  await page.getByRole("button", { name: "刷新会话" }).click();
+  await expect(page.getByTestId("scan-warnings")).toHaveCount(0);
 });

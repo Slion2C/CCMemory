@@ -30,7 +30,7 @@ func decodeContent(content json.RawMessage, defaultRole string) ([]Message, []Wa
 	}
 	var blocks []contentBlock
 	if err := json.Unmarshal(content, &blocks); err != nil {
-		return nil, []Warning{{Kind: Unsupported, Detail: "消息内容既不是字符串也不是文本块数组，已跳过"}}
+		return nil, []Warning{NewUnsupportedWarning("消息内容结构")}
 	}
 	var messages []Message
 	var warnings []Warning
@@ -60,10 +60,7 @@ func decodeContent(content json.RawMessage, defaultRole string) ([]Message, []Wa
 		case "image", "input_image":
 			messages = append(messages, Message{Role: defaultRole, Text: "[图片附件：请在原生 Agent 中查看]"})
 		default:
-			warnings = append(warnings, Warning{
-				Kind:   Unsupported,
-				Detail: fmt.Sprintf("消息内容块类型 %q 暂不支持，已跳过", block.Type),
-			})
+			warnings = append(warnings, NewUnsupportedWarning(fmt.Sprintf("消息内容块类型 %q", block.Type)))
 		}
 	}
 	return messages, warnings
