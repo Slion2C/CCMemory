@@ -41,8 +41,8 @@ func (claudeAdapter) Titles(string) map[string]string { return nil }
 
 // claudeRecordTypes lists the record types this release knows about. Records
 // that carry no list/history information (queue bookkeeping, attachments,
-// title bookkeeping, ...) are recognised and skipped silently; only genuinely
-// unknown types raise an Unsupported warning.
+// title bookkeeping, agent metadata, ...) are recognised and skipped silently;
+// only genuinely unknown types raise an Unsupported warning.
 var claudeRecordTypes = map[string]bool{
 	"user":                  true,
 	"assistant":             true,
@@ -50,22 +50,35 @@ var claudeRecordTypes = map[string]bool{
 	"summary":               true,
 	"custom-title":          true,
 	"ai-title":              true,
+	"agent-name":            true,
+	"agent-color":           true,
+	"agent-setting":         true,
 	"queue-operation":       true,
 	"attachment":            true,
 	"api-request":           true,
 	"api-request-blob":      true,
 	"api-request-shape":     true,
 	"atis-latch":            true,
+	"isolation-latch":       true,
 	"last-prompt":           true,
 	"mode":                  true,
+	"memory-mode":           true,
+	"isSidechain":           true,
 	"file-history-snapshot": true,
 	"file-history-delta":    true,
+	"attribution-snapshot":  true,
+	"history-suppression":   true,
+	"pr-link":               true,
 	"tools-used":            true,
 	"cost-state":            true,
+	"worktree-state":        true,
 	"started":               true,
 	"result":                true,
 	"launched":              true,
 	"compact_boundary":      true,
+	"content-replacement":   true,
+	"fork-context-ref":      true,
+	"observer-ref":          true,
 }
 
 type claudeRecord struct {
@@ -86,6 +99,12 @@ func (claudeAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 	}
 	var info Info
 	rec := newRecording()
+	if len(lines) == 0 && size > inspectWindow {
+		// The first record is larger than the inspection window, so the
+		// identity cannot be found. Warn about the oversized record rather
+		// than pretending the file simply has no ID.
+		rec.oversized("256 KiB")
+	}
 	var customTitle, aiTitle, heuristic string
 	sawConversation, sawMain := false, false
 
@@ -99,7 +118,7 @@ func (claudeAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 			if i >= complete && i == len(lines)-1 {
 				continue
 			}
-			rec.corrupt(i + 1)
+			rec.problem(err, i+1)
 			continue
 		}
 		if !claudeRecordTypes[r.Type] {
@@ -144,7 +163,7 @@ func (claudeAdapter) Inspect(path string, size int64) (Info, []Warning, error) {
 	}
 	info.Title = firstNonEmpty(customTitle, aiTitle, heuristic)
 	if info.ID == "" {
-		return info, rec.warnings(), fmt.Errorf("缺少原生会话 ID，未纳入目录")
+		return info, rec.warnings(), ErrMissingSessionID
 	}
 	return info, rec.warnings(), nil
 }
@@ -182,10 +201,13 @@ func claudeUserText(raw json.RawMessage) (string, bool, error) {
 func (claudeAdapter) Decode(line []byte) ([]Message, []Warning) {
 	var r claudeRecord
 	if err := json.Unmarshal(line, &r); err != nil {
-		return nil, []Warning{{Kind: Corrupt, Detail: "记录已损坏，无法解析"}}
+		if jsonProblemKind(err) == Truncated {
+			return nil, []Warning{NewTruncatedWarning()}
+		}
+		return nil, []Warning{NewCorruptWarning()}
 	}
 	if !claudeRecordTypes[r.Type] {
-		return nil, []Warning{{Kind: Unsupported, Detail: fmt.Sprintf("记录类型 %q 暂不支持，已跳过", r.Type)}}
+		return nil, []Warning{NewUnsupportedWarning(fmt.Sprintf("记录类型 %q", r.Type))}
 	}
 	if r.Type != "user" && r.Type != "assistant" {
 		return nil, nil
@@ -200,7 +222,7 @@ func (claudeAdapter) Decode(line []byte) ([]Message, []Warning) {
 		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(r.Message, &message); err != nil {
-		return nil, []Warning{{Kind: Unsupported, Detail: "消息记录缺少可读内容，已跳过"}}
+		return nil, []Warning{NewUnsupportedWarning("消息记录结构")}
 	}
 	role := message.Role
 	if role != "user" && role != "assistant" {

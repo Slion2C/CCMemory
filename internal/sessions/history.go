@@ -31,6 +31,10 @@ type History struct {
 	Before   int64            `json:"before"`
 	HasMore  bool             `json:"hasMore"`
 	Warnings []string         `json:"warnings"`
+	// WarningDetails is the machine-readable companion of Warnings, using the
+	// same taxonomy as the catalog scan. It is additive so existing clients
+	// that only read warnings keep working.
+	WarningDetails []agents.WarningDetail `json:"warningDetails"`
 }
 
 // ReadHistory returns one page of the transcript, newest page first.
@@ -44,7 +48,11 @@ type History struct {
 // error, and a single record larger than the window is skipped with a warning
 // while the cursor still moves strictly backwards.
 func ReadHistory(session Session, before int64) (History, error) {
-	history := History{Messages: []agents.Message{}, Warnings: []string{}}
+	history := History{
+		Messages:       []agents.Message{},
+		Warnings:       []string{},
+		WarningDetails: []agents.WarningDetail{},
+	}
 	adapter, ok := agents.For(session.Agent)
 	if !ok {
 		return history, fmt.Errorf("不支持的 Agent %q", session.Agent)
@@ -145,8 +153,7 @@ func ReadHistory(session Session, before int64) (History, error) {
 		if err != nil {
 			return history, err
 		}
-		history.Warnings = append(history.Warnings,
-			"单条记录超过 2 MiB，已跳过；请在原生 Agent 中查看完整内容")
+		history.appendWarnings(agents.NewOversizedWarning("2 MiB"))
 		history.Before = recordStart
 		history.HasMore = recordStart > 0
 		return history, nil
@@ -160,15 +167,22 @@ func ReadHistory(session Session, before int64) (History, error) {
 	return history, nil
 }
 
+// appendWarnings records a single already-classified warning.
+func (h *History) appendWarnings(warnings ...agents.Warning) {
+	for _, warning := range warnings {
+		h.Warnings = append(h.Warnings, warning.Detail)
+		h.WarningDetails = append(h.WarningDetails,
+			agents.WarningDetail{Kind: string(warning.Kind), Message: warning.Detail})
+	}
+}
+
 // decodeHistoryLines decodes the newline-terminated records in data. A final
 // line without a newline belongs to a writer that has not finished the record,
 // so it is left out instead of being reported as corrupt. Non-fatal record
-// problems are aggregated per kind so one broken file does not produce one
-// warning per line.
+// problems go through the same aggregator the catalog uses, so one broken file
+// yields one summary per kind instead of one warning per line.
 func decodeHistoryLines(adapter agents.Adapter, data []byte, history *History) {
-	firstAt := map[string]int{}
-	counts := map[string]int{}
-	order := []string{}
+	agg := agents.NewAggregator()
 	ordinal := 0
 
 	for len(data) > 0 {
@@ -185,21 +199,13 @@ func decodeHistoryLines(adapter agents.Adapter, data []byte, history *History) {
 		messages, warnings := adapter.Decode(line)
 		history.Messages = append(history.Messages, messages...)
 		for _, warning := range warnings {
-			if counts[warning.Detail] == 0 {
-				order = append(order, warning.Detail)
-				firstAt[warning.Detail] = ordinal
-			}
-			counts[warning.Detail]++
+			agg.Add(warning, ordinal)
 		}
 	}
 
-	for _, detail := range order {
-		text := fmt.Sprintf("本页第 %d 条记录：%s", firstAt[detail], detail)
-		if counts[detail] > 1 {
-			text += fmt.Sprintf("（共 %d 条）", counts[detail])
-		}
-		history.Warnings = append(history.Warnings, text)
-	}
+	history.appendWarnings(agg.Summaries(func(record int) string {
+		return fmt.Sprintf("本页第 %d 条记录", record)
+	})...)
 }
 
 // lineStartBefore returns the byte offset of the start of the record that

@@ -5,6 +5,7 @@ import HistoryPanel from "./HistoryPanel";
 import MetadataBanner from "./MetadataBanner";
 import SearchBox from "./SearchBox";
 import SessionList from "./SessionList";
+import Warnings from "./Warnings";
 
 const REFRESH_INTERVAL_MS = 5000;
 
@@ -19,6 +20,7 @@ function sessionsPath(query: string): string {
 export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [dismissedWarnings, setDismissedWarnings] = useState("");
   const [error, setError] = useState("");
   const [metadataError, setMetadataError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -242,13 +244,11 @@ export default function App() {
           </div>
         )}
 
-        {warnings.length > 0 && (
-          <details className="warnings">
-            <summary>扫描提示（{warnings.length}）</summary>
-            {warnings.map((warning, index) => (
-              <p key={index}>{warning}</p>
-            ))}
-          </details>
+        {warnings.length > 0 && warnings.join("\n") !== dismissedWarnings && (
+          <Warnings
+            warnings={warnings}
+            onDismiss={() => setDismissedWarnings(warnings.join("\n"))}
+          />
         )}
 
         {loading ? (
