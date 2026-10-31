@@ -42,14 +42,14 @@
   `started`、`result`、`launched`、`compact_boundary`，以及 `agent-name`、
   `agent-color`、`agent-setting`、`pr-link`、`worktree-state`、
   `content-replacement`、`fork-context-ref`、`observer-ref` 等元数据记录；
-  `isSidechain` 回合（子代理记录）也会被排除。
+  `isSidechain` 标记与其回合同样会被识别并排除。
 
 ## 有意不支持的内容
 
 - 子代理记录（Codex `source.subagent`、Claude 的 `subagents/` 与 `isSidechain`）
   不进入目录，这是产品边界，不是告警。
 - 非 JSONL 文件、Claude 深层子目录（如 `memory/`）不扫描。
-- 超过扫描窗口（256 KiB）前缀且没有 `session_meta` 的文件无法确定身份，会以
-  `invalid_id` 告警并不纳入目录。
-- 超大记录（> 2 MiB）只在历史视图中跳过；扫描本身不读取整份文件。
+- 首条记录超过扫描窗口（256 KiB）时无法读取会话身份，会同时给出 `oversized`
+  与 `invalid_id` 告警，文件保持原样且不纳入目录。
+- 超大记录（> 2 MiB）在历史视图中跳过；扫描本身不读取整份文件。
 - 不展开 Codex 分页历史（`history_base`）和工具记录的结构化细节。

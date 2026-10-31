@@ -63,6 +63,7 @@ var claudeRecordTypes = map[string]bool{
 	"last-prompt":           true,
 	"mode":                  true,
 	"memory-mode":           true,
+	"isSidechain":           true,
 	"file-history-snapshot": true,
 	"file-history-delta":    true,
 	"attribution-snapshot":  true,
