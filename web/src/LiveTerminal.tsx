@@ -4,14 +4,16 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { chunkTerminalInput, CTRL_C } from "./input";
-
-/** The replay caveat from the protocol: raw bytes, never a screen snapshot. */
-export const REPLAY_NOTICE =
-  "重连后补显最近 1 MiB 输出；这只是最近输出的重放，不是完整屏幕快照。";
-
-/** Ticket #10: web and native sizes are independent and only moved on demand. */
-export const SIZE_NOTICE =
-  "网页尺寸不会自动跟随原生窗口拖拽，原生窗口拖拽也不会改变网页尺寸。调整浏览器窗口后，点击“调整尺寸”才会作用于共享 PTY。";
+import {
+  FRAME_MODE,
+  FRAME_SIZE,
+  modeRequest,
+  parseControlFrame,
+  REPLAY_NOTICE,
+  SIZE_NOTICE,
+  sizeRequest,
+  type ControlFrame,
+} from "./protocol";
 
 type Connection = "connecting" | "connected" | "closed" | "failed";
 
@@ -20,16 +22,6 @@ const connectionLabels: Record<Connection, string> = {
   connected: "已连接",
   closed: "连接已断开，可重新连接",
   failed: "连接失败：终端可能尚未就绪或已退出",
-};
-
-type ControlMessage = {
-  type?: string;
-  writable?: boolean;
-  writer?: boolean;
-  reason?: string;
-  cols?: number;
-  rows?: number;
-  bytes?: number;
 };
 
 type Size = { cols: number; rows: number };
@@ -112,46 +104,46 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
     ws.onopen = () => {
       setConnection("connected");
       try {
+        // Local layout only: the shared PTY is not touched on connect. The
+        // worker's first "size" frame reports the PTY's current size and the
+        // view mirrors it below; resizing is exclusively the user's action.
         fitAddon.fit();
       } catch {
         // Keep the existing size; the user can still press "调整尺寸".
       }
-      // Align the shared PTY once per connection so the web view starts
-      // consistent. Later size changes are explicit (the resize button).
-      ws.send(
-        JSON.stringify({ type: "size", cols: term.cols, rows: term.rows }),
-      );
     };
     ws.onmessage = (event) => {
       if (typeof event.data !== "string") {
         term.write(new Uint8Array(event.data as ArrayBuffer));
         return;
       }
-      try {
-        const message = JSON.parse(event.data) as ControlMessage;
-        if (message.type === "mode") {
-          const nextInteractive =
-            message.writable === true && message.writer === true;
+      const message: ControlFrame | null = parseControlFrame(event.data);
+      if (!message) return;
+      switch (message.type) {
+        case FRAME_MODE: {
+          const nextInteractive = message.writable && message.writer;
           // Focus the terminal when this window just gained the input lease, so
           // the user can type right after enabling without an extra click.
           if (nextInteractive && !allowedRef.current) term.focus();
-          setWritable(message.writable === true);
-          setWriter(message.writer === true);
+          setWritable(message.writable);
+          setWriter(message.writer);
           setReason(typeof message.reason === "string" ? message.reason : "");
           setModePending(false);
-        } else if (message.type === "replay") {
-          setReplayBytes(message.bytes ?? 0);
-        } else if (message.type === "size" && message.cols && message.rows) {
+          break;
+        }
+        case FRAME_SIZE: {
+          if (!message.cols || !message.rows) return;
           const next = { cols: message.cols, rows: message.rows };
           setSize(next);
-          // The worker applied this size to the shared PTY; mirror it so the
-          // view cannot claim a size the PTY does not have.
+          // The worker reports the size actually applied to the shared PTY;
+          // mirror it so the view cannot claim a size the PTY does not have.
           if (term.cols !== next.cols || term.rows !== next.rows) {
             term.resize(next.cols, next.rows);
           }
+          break;
         }
-      } catch {
-        // Unknown control frames are ignored; the binary stream is unaffected.
+        default:
+          setReplayBytes(message.bytes);
       }
     };
     ws.onclose = () =>
@@ -195,7 +187,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
     return () => observer.disconnect();
   }, []);
 
-  const sendControl = useCallback((message: Record<string, unknown>) => {
+  const sendControl = useCallback((message: unknown) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     ws.send(JSON.stringify(message));
@@ -204,7 +196,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
 
   const toggleInput = useCallback(() => {
     if (modePending) return;
-    if (!sendControl({ type: "mode", writable: !writable })) return;
+    if (!sendControl(modeRequest(!writable))) return;
     setModePending(true);
     // The authoritative mode frame clears this; the timer only avoids a stuck
     // button if the worker connection dies mid-request.
@@ -229,7 +221,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
     }
     const term = termRef.current;
     if (!term) return;
-    ws.send(JSON.stringify({ type: "size", cols: term.cols, rows: term.rows }));
+    ws.send(JSON.stringify(sizeRequest(term.cols, term.rows)));
     term.focus();
   }, []);
 

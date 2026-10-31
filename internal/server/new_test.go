@@ -107,9 +107,6 @@ func TestNewSessionUsesTheSharedLaunchPath(t *testing.T) {
 	if !samePath(spec.Executable, want.Executable) || spec.CWD != want.CWD || spec.Home != want.Home {
 		t.Fatalf("spec %+v does not come from Build: %+v", spec, want)
 	}
-	if len(spec.Token) != 64 {
-		t.Fatalf("token = %q, want the shared launch credential", spec.Token)
-	}
 
 	// The launch is registered under the same manager and visible to /api/status.
 	w := serve(t, s, "GET", "/api/status", "127.0.0.1:7433", "", "", "", "")
@@ -176,6 +173,67 @@ func TestNewSessionUsesTheSharedLaunchPath(t *testing.T) {
 	}
 	if claude.Agent != "claude" {
 		t.Fatalf("claude launch = %+v", claude)
+	}
+}
+
+// TestContinueIsRefusedWhileNewSessionInSameDirectoryIsLive is the API-level A1
+// regression: a new-session launch keyed on (agent, cwd) and a resumed session
+// keyed on (agent, native ID) name different records but the same native
+// session. Once the new session's transcript lands, "继续会话" must still be
+// refused with the live launch ID instead of starting a second Agent.
+func TestContinueIsRefusedWhileNewSessionInSameDirectoryIsLive(t *testing.T) {
+	codexHome := t.TempDir()
+	cwd := t.TempDir()
+	writeCodexTranscript(t, codexHome, cwd)
+	s, manager := newTestServer(t, codexHome, t.TempDir())
+	manager.Open = func(string, string) error { return nil }
+
+	created := launchFromBody(t, s, newSessionBody(t, "codex", cwd))
+	key := sessions.Key("codex", testID)
+	blocked := serve(t, s, "POST", "/api/sessions/"+key+"/open",
+		"127.0.0.1:7433", "", "same-origin", "application/json", "{}")
+	if blocked.Code != http.StatusConflict {
+		t.Fatalf("continue during new session = %d %s", blocked.Code, blocked.Body.String())
+	}
+	var failure map[string]any
+	if err := json.Unmarshal(blocked.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	if failure["launchId"] != created.ID {
+		t.Fatalf("409 launchId = %v, want %q", failure["launchId"], created.ID)
+	}
+	if failure["status"] != terminal.StatusOpening {
+		t.Fatalf("409 status = %v", failure["status"])
+	}
+	if message, _ := failure["error"].(string); !strings.Contains(message, "该目录") {
+		t.Fatalf("409 error does not explain the directory: %q", message)
+	}
+	if states := manager.States(); len(states) != 1 {
+		t.Fatalf("blocked continue created a second record: %+v", states)
+	}
+
+	// The new-session terminal exits; the native session can now be continued.
+	stateData, err := json.Marshal(terminal.State{
+		ID: created.ID, Key: created.Key, Agent: created.Agent, CWD: created.CWD,
+		Status: terminal.StatusExited, Created: created.Created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manager.Dir, "launches", created.ID+".state"), stateData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened := serve(t, s, "POST", "/api/sessions/"+key+"/open",
+		"127.0.0.1:7433", "", "same-origin", "application/json", "{}")
+	if opened.Code != http.StatusOK {
+		t.Fatalf("continue after the new terminal exited = %d %s", opened.Code, opened.Body.String())
+	}
+	var resumed terminal.Launch
+	if err := json.Unmarshal(opened.Body.Bytes(), &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.ID == created.ID {
+		t.Fatal("continue reused the new-session launch ID")
 	}
 }
 

@@ -139,7 +139,7 @@ func TestWorkerOwnsOnePTYAndReportsLifecycle(t *testing.T) {
 	inReader, inWriter := io.Pipe()
 	out := &lockedBuffer{}
 	done := make(chan error, 1)
-	go func() { done <- RunWithIO(specPath, inReader, out) }()
+	go func() { done <- runWithIO(specPath, inReader, out) }()
 
 	waitForStatus(t, specPath, StatusRunning)
 	if _, err := inWriter.Write([]byte("hello\r")); err != nil {
@@ -192,7 +192,7 @@ func TestWorkerMissingWorkingDirectoryFailsReadably(t *testing.T) {
 		Home:       t.TempDir(),
 		Executable: selfExecutable(t),
 	})
-	err := RunWithIO(specPath, strings.NewReader(""), io.Discard)
+	err := runWithIO(specPath, strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatal("worker accepted a missing working directory")
 	}
@@ -215,7 +215,7 @@ func TestWorkerMissingExecutableFailsReadably(t *testing.T) {
 		Home:       t.TempDir(),
 		Executable: filepath.Join(t.TempDir(), "missing", "codex.exe"),
 	})
-	err := RunWithIO(specPath, strings.NewReader(""), io.Discard)
+	err := runWithIO(specPath, strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatal("worker accepted a missing executable")
 	}
@@ -259,7 +259,7 @@ func TestJobObjectFailureRefusesLaunchAndIsDiagnosable(t *testing.T) {
 	inReader, inWriter := io.Pipe()
 	defer inWriter.Close()
 	out := &lockedBuffer{}
-	err := RunWithIO(specPath, inReader, out)
+	err := runWithIO(specPath, inReader, out)
 	if err == nil {
 		t.Fatal("worker started the Agent without process-tree supervision")
 	}
@@ -293,7 +293,7 @@ func TestJobObjectFailureRefusesLaunchAndIsDiagnosable(t *testing.T) {
 
 // TestWorkerHelper is not a unit test: the Windows crash test starts this test
 // binary as a real worker process so the Job Object can be exercised across
-// process boundaries. Run (not RunWithIO) keeps the production entry point in
+// process boundaries. Run (not runWithIO) keeps the production entry point in
 // the test.
 func TestWorkerHelper(t *testing.T) {
 	specPath := os.Getenv("AGENTREPO_TEST_SPEC")

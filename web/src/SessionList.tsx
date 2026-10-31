@@ -1,12 +1,7 @@
 import { Star } from "lucide-react";
-import type { Session } from "./api";
+import { agentName, type Session } from "./api";
 import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
-
-const agentNames: Record<string, string> = {
-  codex: "Codex",
-  claude: "Claude Code",
-};
 
 function formatTime(value: string): string {
   const date = new Date(value);
@@ -149,7 +144,7 @@ export default function SessionList({
                 >
                   <div className="card-top">
                     <span className={`agent-badge ${session.agent}`}>
-                      {agentNames[session.agent] ?? session.agent}
+                      {agentName(session.agent)}
                     </span>
                     <span className="card-meta">
                       {session.favorite && (

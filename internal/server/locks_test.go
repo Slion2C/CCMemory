@@ -282,6 +282,67 @@ func TestAcknowledgeRefusesLiveWorker(t *testing.T) {
 	}
 }
 
+// TestAcknowledgeRefusesRecordedExitWhileWorkerRuns is the A3 API regression:
+// the state file said exited, but the worker still held the session lock. The
+// derived status alone used to be enough to clear the record and release its
+// reservation, which could hand one native session to a second Agent.
+func TestAcknowledgeRefusesRecordedExitWhileWorkerRuns(t *testing.T) {
+	codexHome := t.TempDir()
+	cwd := t.TempDir()
+	writeCodexTranscript(t, codexHome, cwd)
+	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog.Refresh()
+	dataDir := t.TempDir()
+	s, manager := testTerminalServer(t, catalog, dataDir)
+	manager.Open = func(string, string) error { return nil }
+	key := sessions.Key("codex", testID)
+	launch, err := manager.Launch(key, "codex", testID, cwd, codexHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A worker can write a terminal state and still hold its session lock while
+	// it finishes console teardown.
+	writeTerminalState(t, dataDir, launch.ID, key, terminal.StatusExited)
+
+	lock := flock.New(filepath.Join(dataDir, "launches", key+".lock"))
+	locked, err := lock.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("hold live session lock: %v %v", locked, err)
+	}
+	defer func() {
+		_ = lock.Unlock()
+		_ = lock.Close()
+	}()
+
+	response := serve(t, s, "POST", "/api/launches/"+launch.ID+"/acknowledge",
+		"127.0.0.1:7433", "", "same-origin", "application/json", `{"confirmed":true}`)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("acknowledge exited record with a live worker = %d %s",
+			response.Code, response.Body.String())
+	}
+	if message := errorMessage(t, response.Body.Bytes()); !strings.Contains(message, "仍在运行") {
+		t.Fatalf("live acknowledge error = %q", message)
+	}
+	if !heldLockStillAlive(t, dataDir, key) {
+		t.Fatal("acknowledge released the live worker's lock")
+	}
+	state, err := os.ReadFile(launchStatePath(dataDir, launch.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded terminal.State
+	if err := json.Unmarshal(state, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded.Status != terminal.StatusExited {
+		t.Fatalf("refused acknowledge changed the record: %+v", recorded)
+	}
+	// The reserved key stays claimed, so a second open cannot start a worker.
+	if _, err := manager.Launch(key, "codex", testID, cwd, codexHome); err == nil {
+		t.Fatal("the blocked session was reopened after a refused acknowledge")
+	}
+}
+
 // heldLockStillAlive verifies the test-held lock: a fresh probe must fail while
 // the original lock object still owns it.
 func heldLockStillAlive(t *testing.T, dataDir, key string) bool {

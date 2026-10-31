@@ -1,39 +1,37 @@
 import { test, expect } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  binary,
+  buildServerBinary,
+  createWorkspace,
+  delay,
+  removeWorkspace,
+  startServer,
+  stopServer,
+  writeCodexTranscript,
+  type ServerHandle,
+  type Workspace,
+} from "./helpers";
 
 // Ticket #12: repeated opens must not start a second worker, and a launch whose
 // worker disappeared is reported as unknown until the user confirms the
 // original terminal is gone. The fake Agent is a Node script; no real Codex or
 // Claude install, login or model call is involved.
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
 const nativeID = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
 const staleID = "cccccccccccccccccccccccccccccccc";
 
-let server: ChildProcess | undefined;
-let root = "";
+let server: ServerHandle | undefined;
+let workspace: Workspace;
 let data = "";
 let codex = "";
 let cwd = "";
 let url = "";
 let key = "";
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = delay;
 
 type LaunchRecord = {
   id: string;
@@ -88,79 +86,39 @@ async function waitUntilIdle(): Promise<void> {
 }
 
 test.beforeAll(async () => {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
-
-  root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-locks-"));
-  codex = path.join(root, "codex");
-  const claude = path.join(root, "claude");
-  data = path.join(root, "data");
-  cwd = path.join(root, "锁测试工作区");
+  buildServerBinary();
+  workspace = createWorkspace("agentrepo-locks-");
+  codex = workspace.codexHome;
+  data = workspace.data;
+  cwd = path.join(workspace.root, "锁测试工作区");
   const sessionDir = path.join(codex, "sessions", "2026", "10", "31");
-  for (const dir of [sessionDir, claude, data, cwd]) {
-    mkdirSync(dir, { recursive: true });
-  }
-  writeFileSync(
-    path.join(sessionDir, "rollout-locks.jsonl"),
-    [
-      JSON.stringify({ type: "session_meta", payload: { id: nativeID, cwd } }),
-      JSON.stringify({
-        type: "response_item",
-        timestamp: "2026-10-31T10:00:00Z",
-        payload: {
-          type: "message",
-          role: "user",
-          content: [{ type: "input_text", text: "互斥测试会话" }],
-        },
-      }),
-    ].join("\n") + "\n",
-  );
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  writeCodexTranscript(path.join(sessionDir, "rollout-locks.jsonl"), [
+    { type: "session_meta", payload: { id: nativeID, cwd } },
+    {
+      type: "response_item",
+      timestamp: "2026-10-31T10:00:00Z",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "互斥测试会话" }],
+      },
+    },
+  ]);
 
   // Stay alive long enough for the UI/status poll to observe running, then exit
   // on its own so no worker is left behind.
-  const fake = path.join(root, "slow-agent.cjs");
+  const fake = path.join(workspace.root, "slow-agent.cjs");
   writeFileSync(fake, 'console.log("LOCK_AGENT_READY");\nsetTimeout(() => process.exit(0), 8000);\n');
 
   key = createHash("sha256").update("codex:" + nativeID).digest("hex").slice(0, 32);
 
-  server = spawn(
-    binary,
-    [
-      "--port",
-      "0",
-      "--data-dir",
-      data,
-      // Test-only: keep the fake Agent off the desktop.
-      "--hidden-terminal",
-      "--codex-home",
-      codex,
-      "--claude-home",
-      claude,
-      "--codex-bin",
-      fake,
-      "--claude-bin",
-      fake,
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let logs = "";
-  server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-  server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-  for (let i = 0; i < 300; i++) {
-    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-    if (match) {
-      url = match[0];
-      return;
-    }
-    if (server.exitCode !== null) {
-      throw new Error("AgentRepo exited before listening:\n" + logs);
-    }
-    await sleep(100);
-  }
-  throw new Error("AgentRepo did not start:\n" + logs);
+  server = await startServer({
+    workspace,
+    args: ["--codex-bin", fake, "--claude-bin", fake],
+  });
+  url = server.url;
 });
 
 test.afterAll(async () => {
@@ -169,20 +127,8 @@ test.afterAll(async () => {
   } catch {
     // The server may already be gone; nothing to wait for.
   }
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise((resolve) => server!.once("exit", resolve));
-  }
-  if (root) {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      try {
-        rmSync(root, { recursive: true, force: true });
-        return;
-      } catch {
-        await sleep(200);
-      }
-    }
-  }
+  await stopServer(server);
+  removeWorkspace(workspace);
 });
 
 test("双击继续会话只产生一个启动记录，随后运行中展示查看终端", async ({ page }) => {
@@ -325,12 +271,10 @@ test("数据目录锁拒绝第二个服务，重启后保留启动登记", async
       "0",
       "--data-dir",
       data,
-      // Test-only: keep the fake Agent off the desktop.
-      "--hidden-terminal",
       "--codex-home",
       codex,
       "--claude-home",
-      path.join(root, "claude"),
+      workspace.claudeHome,
     ],
     { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
   );

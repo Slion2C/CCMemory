@@ -4,6 +4,17 @@ import {
   CTRL_C,
   INPUT_CHUNK_BYTES,
 } from "../src/input";
+import {
+  FRAME_MODE,
+  FRAME_REPLAY,
+  FRAME_SIZE,
+  INPUT_CHUNK_BYTES as PROTOCOL_CHUNK_BYTES,
+  MAX_CLIENT_FRAME_BYTES,
+  parseControlFrame,
+  REPLAY_NOTICE,
+  SIZE_NOTICE,
+  sizeRequest,
+} from "../src/protocol";
 
 // Ticket #10: large pastes must not trip the worker's 64 KiB WebSocket read
 // limit. These are the client-side guarantees the e2e exercises end to end.
@@ -41,3 +52,33 @@ test("括号粘贴标记与控制字节原样通过分片", () => {
   expect(joined.equals(Buffer.from(bracketed, "utf8"))).toBe(true);
 });
 
+
+test("协议常量与帧类型只有一个 TS 来源，重放声明可被断言", () => {
+  // web/src/protocol.ts mirrors internal/terminal/protocol.go; the input module
+  // re-exports the chunk size instead of keeping a second literal.
+  expect(PROTOCOL_CHUNK_BYTES).toBe(16 * 1024);
+  expect(INPUT_CHUNK_BYTES).toBe(PROTOCOL_CHUNK_BYTES);
+  expect(MAX_CLIENT_FRAME_BYTES).toBe(4 * PROTOCOL_CHUNK_BYTES);
+  expect(REPLAY_NOTICE).toContain("1 MiB");
+  expect(REPLAY_NOTICE).toContain("不是完整屏幕快照");
+  expect(SIZE_NOTICE).toContain("不会自动跟随原生窗口");
+  expect(SIZE_NOTICE).toContain("原生窗口拖拽");
+
+  expect(parseControlFrame(JSON.stringify({ type: FRAME_MODE, writable: true, writer: true }))).toEqual({
+    type: FRAME_MODE,
+    writable: true,
+    writer: true,
+  });
+  expect(parseControlFrame(JSON.stringify({ type: FRAME_SIZE, cols: 100, rows: 30 }))).toMatchObject({
+    type: FRAME_SIZE,
+    cols: 100,
+    rows: 30,
+  });
+  expect(parseControlFrame(JSON.stringify({ type: FRAME_REPLAY, bytes: 12 }))).toMatchObject({
+    type: FRAME_REPLAY,
+    bytes: 12,
+  });
+  expect(parseControlFrame(JSON.stringify({ type: "future" }))).toBeNull();
+  expect(parseControlFrame("not json")).toBeNull();
+  expect(sizeRequest(80, 24)).toEqual({ type: FRAME_SIZE, cols: 80, rows: 24 });
+});

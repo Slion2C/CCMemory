@@ -1,29 +1,25 @@
 import { test, expect, type Page } from "@playwright/test";
-import {
-  execFileSync,
-  spawn,
-  spawnSync,
-  type ChildProcess,
-} from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  buildServerBinary,
+  createWorkspace,
+  removeWorkspace,
+  spawnWorker,
+  startServer,
+  stopServer,
+  stopWorker,
+  waitForWorkerReady,
+  writeCodexTranscript,
+  writeLaunchSpec,
+  type ServerHandle,
+  type WorkerHandle,
+  type Workspace,
+} from "./helpers";
 
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
 const nativeID = "12345678-1234-4234-8234-123456789abc";
 const launchID = "cccccccccccccccccccccccccccccccc";
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -112,22 +108,15 @@ func main() {
 }
 `;
 
-let server: ChildProcess | undefined;
-let worker: ChildProcess | undefined;
-let root = "";
+let server: ServerHandle | undefined;
+let worker: WorkerHandle | undefined;
+let workspace: Workspace | undefined;
 let url = "";
 let launchSpec = "";
-let nativeLog = "";
 let helperDir = "";
 let helperBinary = "";
 
-const readNativeLog = () => {
-  try {
-    return readFileSync(nativeLog, "utf8");
-  } catch {
-    return "";
-  }
-};
+const readNativeLog = () => worker?.readLog() ?? "";
 
 async function openTerminal(page: Page) {
   await page.goto(url);
@@ -138,18 +127,14 @@ async function openTerminal(page: Page) {
 }
 
 test.beforeAll(() => {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
+  buildServerBinary();
 
   helperDir = mkdtempSync(path.join(os.tmpdir(), "agentrepo-size-helper-"));
   const source = path.join(helperDir, "main.go");
   writeFileSync(source, SIZE_HELPER);
   helperBinary = path.join(helperDir, "size-helper.exe");
   execFileSync("go", ["build", "-o", helperBinary, source], {
-    cwd: base,
+    cwd: path.resolve(".."),
     stdio: "inherit",
   });
 });
@@ -159,17 +144,11 @@ test.afterAll(() => {
 });
 
 test.beforeEach(async () => {
-  root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-input-"));
-  const codex = path.join(root, "codex");
-  const claude = path.join(root, "claude");
-  const data = path.join(root, "data");
-  const cwd = path.join(root, "输入工作区");
+  workspace = createWorkspace("agentrepo-input-");
+  const cwd = path.join(workspace.root, "输入工作区");
   mkdirSync(cwd, { recursive: true });
-  mkdirSync(claude, { recursive: true });
-  const sessionDir = path.join(codex, "sessions", "2026", "10", "31");
-  mkdirSync(sessionDir, { recursive: true });
-
-  const records = [
+  const sessionDir = path.join(workspace.codexHome, "sessions", "2026", "10", "31");
+  writeCodexTranscript(path.join(sessionDir, "rollout-input.jsonl"), [
     { type: "session_meta", payload: { id: nativeID, cwd } },
     {
       type: "response_item",
@@ -180,17 +159,13 @@ test.beforeEach(async () => {
         content: [{ type: "input_text", text: "网页输入测试会话" }],
       },
     },
-  ];
+  ]);
   writeFileSync(
-    path.join(sessionDir, "rollout-input.jsonl"),
-    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-  );
-  writeFileSync(
-    path.join(codex, "session_index.jsonl"),
+    path.join(workspace.codexHome, "session_index.jsonl"),
     JSON.stringify({ id: nativeID, thread_name: "网页输入测试会话" }) + "\n",
   );
 
-  const fakeAgent = path.join(root, "fake-agent.cjs");
+  const fakeAgent = path.join(workspace.root, "fake-agent.cjs");
   writeFileSync(fakeAgent, FAKE_AGENT);
 
   // Same key derivation as the catalog, so LaunchStatus discovers this launch
@@ -199,115 +174,35 @@ test.beforeEach(async () => {
     .update("codex:" + nativeID)
     .digest("hex")
     .slice(0, 32);
-  launchSpec = path.join(data, "launches", launchID + ".json");
-  mkdirSync(path.dirname(launchSpec), { recursive: true });
-  writeFileSync(
-    launchSpec,
-    JSON.stringify({
-      id: launchID,
-      key,
-      agent: "codex",
-      sessionId: nativeID,
-      cwd,
-      home: codex,
-      executable: process.execPath,
-      args: [fakeAgent, helperBinary],
-      writable: false,
-      created: new Date().toISOString(),
-    }),
-  );
-
-  nativeLog = path.join(root, "native.log");
-  const output = createWriteStream(nativeLog);
-  worker = spawn(binary, ["__terminal", launchSpec], {
-    windowsHide: true,
-    env: { ...process.env, AGENTREPO_WORKER_STDIO: "1" },
-    stdio: ["pipe", "pipe", "pipe"],
+  launchSpec = path.join(workspace.data, "launches", launchID + ".json");
+  writeLaunchSpec(launchSpec, {
+    id: launchID,
+    key,
+    agent: "codex",
+    sessionId: nativeID,
+    cwd,
+    home: workspace.codexHome,
+    executable: process.execPath,
+    args: [fakeAgent, helperBinary],
+    writable: false,
+    created: new Date().toISOString(),
   });
-  worker.stdout!.pipe(output);
-  worker.stderr!.pipe(output);
 
-  server = spawn(
-    binary,
-    [
-      "--port",
-      "0",
-      "--data-dir",
-      data,
-      // Test-only: keep any terminal this harness ever opens off the desktop.
-      "--hidden-terminal",
-      "--codex-home",
-      codex,
-      "--claude-home",
-      claude,
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let logs = "";
-  server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-  server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-  for (let i = 0; i < 300; i++) {
-    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-    if (match) {
-      url = match[0];
-      break;
-    }
-    if (server.exitCode !== null) {
-      throw new Error("AgentRepo exited before listening:\n" + logs);
-    }
-    await delay(100);
-  }
-  if (!url) throw new Error("AgentRepo did not start:\n" + logs);
-
-  const endpoint = launchSpec.replace(/\.json$/, ".endpoint");
-  const state = launchSpec.replace(/\.json$/, ".state");
-  for (let i = 0; i < 300; i++) {
-    if (existsSync(endpoint) && existsSync(state)) {
-      try {
-        const parsed = JSON.parse(readFileSync(state, "utf8")) as {
-          status?: string;
-        };
-        if (
-          parsed.status === "running" &&
-          readNativeLog().includes("FAKE-READY")
-        ) {
-          return;
-        }
-      } catch {
-        // The worker may still be replacing the state file; retry.
-      }
-    }
-    await delay(100);
-  }
-  throw new Error("worker terminal did not become ready:\n" + readNativeLog());
+  worker = spawnWorker(launchSpec, path.join(workspace.root, "native.log"));
+  server = await startServer({ workspace });
+  url = server.url;
+  await waitForWorkerReady(launchSpec, readNativeLog);
 });
 
 test.afterEach(async () => {
-  if (worker && worker.exitCode === null) {
-    try {
-      worker.stdin?.write("quit\r");
-    } catch {
-      // The stdin pipe may already be gone after an interrupt test.
-    }
-    await delay(300);
-    if (worker.exitCode === null) {
-      if (process.platform === "win32" && worker.pid) {
-        spawnSync("taskkill", ["/pid", String(worker.pid), "/T", "/F"], {
-          windowsHide: true,
-        });
-      }
-      worker.kill();
-    }
-  }
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise<void>((resolve) => server!.once("exit", () => resolve()));
-  }
-  if (root) rmSync(root, { recursive: true, force: true });
+  await stopWorker(worker);
+  await stopServer(server);
+  removeWorkspace(workspace);
   worker = undefined;
   server = undefined;
+  workspace = undefined;
   url = "";
-  root = "";
+  launchSpec = "";
 });
 
 test("默认只读；显式开启后键盘与粘贴进入 PTY，切回只读立即停止", async ({
@@ -459,4 +354,45 @@ test("两个可写窗口串行输入，并显示“另一个窗口正在输入�
   await second.keyboard.type("from-second\r");
   await expect(second.locator(".xterm-rows")).toContainText("ECHO:from-second");
   await second.close();
+});
+
+test("网页连接只读取 PTY 尺寸，不静默调整；只有“调整尺寸”才改变它", async ({
+  page,
+}) => {
+  // Record the shared PTY size from the native side before any browser
+  // attaches. A connect-time size frame used to resize the native console
+  // silently, which the user never asked for.
+  const sizeLines = () =>
+    [...readNativeLog().matchAll(/SIZE:(\d+) (\d+)/g)].map(
+      (match) => `${match[1]} ${match[2]}`,
+    );
+  worker!.process.stdin!.write("size\r");
+  await expect.poll(() => sizeLines().length).toBeGreaterThan(0);
+  const before = sizeLines().at(-1)!;
+
+  await openTerminal(page);
+  const sizeLabel = page.getByTestId("terminal-size");
+  await expect(sizeLabel).toBeVisible();
+  const [beforeCols, beforeRows] = before.split(" ");
+
+  // The view mirrors the PTY's current size instead of pushing the browser's
+  // fitted size into it.
+  await expect(sizeLabel).toHaveAttribute("data-cols", beforeCols);
+  await expect(sizeLabel).toHaveAttribute("data-rows", beforeRows);
+
+  const connectedChecks = sizeLines().length;
+  worker!.process.stdin!.write("size\r");
+  await expect.poll(() => sizeLines().length).toBeGreaterThan(connectedChecks);
+  expect(sizeLines().at(-1)).toBe(before);
+
+  // Only the explicit action applies the fitted browser size to the PTY.
+  await page.getByTestId("resize-terminal").click();
+  await expect
+    .poll(async () => Number(await sizeLabel.getAttribute("data-cols")))
+    .not.toBe(Number(beforeCols));
+  const applied = `${await sizeLabel.getAttribute("data-cols")} ${await sizeLabel.getAttribute("data-rows")}`;
+  const afterClick = sizeLines().length;
+  worker!.process.stdin!.write("size\r");
+  await expect.poll(() => sizeLines().length).toBeGreaterThan(afterClick);
+  expect(sizeLines().at(-1)).toBe(applied);
 });

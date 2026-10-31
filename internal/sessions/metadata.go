@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
-	"time"
+
+	"agentrepo/internal/atomicfile"
 )
 
 // Annotation is the user-managed state of one session. It is stored beside the
@@ -156,53 +156,9 @@ func (m *Metadata) Set(key string, a Annotation) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	if err := writeFileAtomic(m.path, raw); err != nil {
+	if err := atomicfile.Write(m.path, raw); err != nil {
 		return fmt.Errorf("无法保存管理属性：%w", err)
 	}
 	m.data = next
 	return nil
-}
-
-// writeFileAtomic writes data to a temporary file in the destination directory,
-// flushes it to disk, then renames it over the destination. The rename retries
-// briefly on Windows, where a reader (indexer, antivirus, editor) can hold the
-// destination open for a few milliseconds and make it fail with a sharing
-// violation.
-func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "metadata-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-
-	if err = f.Chmod(0o600); err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-
-	attempts := 1
-	if runtime.GOOS == "windows" {
-		attempts = 20
-	}
-	for i := 0; i < attempts; i++ {
-		err = os.Rename(tmp, path)
-		if err == nil {
-			return nil
-		}
-		if i+1 < attempts {
-			time.Sleep(time.Duration(10*(i+1)) * time.Millisecond)
-		}
-	}
-	return err
 }

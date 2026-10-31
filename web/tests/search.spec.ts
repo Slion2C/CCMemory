@@ -1,38 +1,36 @@
 import { test, expect } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
+import {
+  buildServerBinary,
+  createWorkspace,
+  removeWorkspace,
+  startServer,
+  stopServer,
+  writeCodexTranscript,
+  writeJSONL,
+  type ServerHandle,
+  type Workspace,
+} from "./helpers";
 
 // Search and project grouping against synthetic native records. Three sessions
 // live in three working directories whose basename is the same ("app"), so a
 // grouping bug that keys on the basename would merge them.
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
-
 const ids = {
   alpha: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   beta: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
   hidden: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 };
 
-let server: ChildProcess | undefined;
-let root = "";
-let codexHome = "";
-let claudeHome = "";
+let server: ServerHandle | undefined;
+let workspace: Workspace;
 let alphaCWD = "";
 let betaCWD = "";
 let hiddenCWD = "";
 let url = "";
 
-function writeCodexTranscript(id: string, cwd: string, prompt: string) {
-  const dir = path.join(codexHome, "sessions", "2026", "10", "31");
-  mkdirSync(dir, { recursive: true });
-  const records = [
+function codexRecords(id: string, cwd: string, prompt: string) {
+  return [
     { type: "session_meta", payload: { id, cwd } },
     {
       type: "response_item",
@@ -52,15 +50,11 @@ function writeCodexTranscript(id: string, cwd: string, prompt: string) {
         content: [{ type: "output_text", text: "已处理。" }],
       },
     },
-  ];
-  writeFileSync(
-    path.join(dir, `rollout-${id.slice(0, 8)}.jsonl`),
-    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-  );
+  ] as Array<Record<string, unknown>>;
 }
 
 function writeClaudeTranscript(id: string, cwd: string, prompt: string) {
-  const dir = path.join(claudeHome, "projects", "search-fixture");
+  const dir = path.join(workspace.claudeHome, "projects", "search-fixture");
   mkdirSync(dir, { recursive: true });
   const records = [
     {
@@ -80,69 +74,35 @@ function writeClaudeTranscript(id: string, cwd: string, prompt: string) {
       message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
     },
   ];
-  writeFileSync(
-    path.join(dir, id + ".jsonl"),
-    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-  );
+  writeJSONL(path.join(dir, id + ".jsonl"), records);
 }
 
 test.describe.configure({ mode: "serial" });
 
 test.beforeAll(async () => {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
-
-  root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-search-"));
-  codexHome = path.join(root, "codex");
-  claudeHome = path.join(root, "claude");
-  const data = path.join(root, "data");
+  buildServerBinary();
+  workspace = createWorkspace("agentrepo-search-");
   // Two different parents, identical basename: grouping must keep them apart.
-  alphaCWD = path.join(root, "workspaces", "alpha", "app");
-  betaCWD = path.join(root, "workspaces", "beta", "app");
-  hiddenCWD = path.join(root, "workspaces", "gamma", "app");
-  for (const dir of [alphaCWD, betaCWD, hiddenCWD, claudeHome]) {
+  alphaCWD = path.join(workspace.root, "workspaces", "alpha", "app");
+  betaCWD = path.join(workspace.root, "workspaces", "beta", "app");
+  hiddenCWD = path.join(workspace.root, "workspaces", "gamma", "app");
+  for (const dir of [alphaCWD, betaCWD, hiddenCWD]) {
     mkdirSync(dir, { recursive: true });
   }
 
-  writeCodexTranscript(ids.alpha, alphaCWD, "修复登录按钮");
+  const sessionDir = path.join(workspace.codexHome, "sessions", "2026", "10", "31");
+  writeCodexTranscript(
+    path.join(sessionDir, `rollout-${ids.alpha.slice(0, 8)}.jsonl`),
+    codexRecords(ids.alpha, alphaCWD, "修复登录按钮"),
+  );
   writeClaudeTranscript(ids.beta, betaCWD, "Fix Login Button");
-  writeCodexTranscript(ids.hidden, hiddenCWD, "隐藏的发布脚本");
-
-  server = spawn(
-    binary,
-    [
-      "--port",
-      "0",
-      "--data-dir",
-      data,
-      // Test-only: keep any terminal this harness ever opens off the desktop.
-      "--hidden-terminal",
-      "--codex-home",
-      codexHome,
-      "--claude-home",
-      claudeHome,
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+  writeCodexTranscript(
+    path.join(sessionDir, `rollout-${ids.hidden.slice(0, 8)}.jsonl`),
+    codexRecords(ids.hidden, hiddenCWD, "隐藏的发布脚本"),
   );
 
-  let logs = "";
-  server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-  server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-  for (let i = 0; i < 300; i++) {
-    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-    if (match) {
-      url = match[0];
-      break;
-    }
-    if (server.exitCode !== null) {
-      throw new Error("AgentRepo exited before listening:\n" + logs);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  if (!url) throw new Error("AgentRepo did not start:\n" + logs);
+  server = await startServer({ workspace });
+  url = server.url;
 
   // Hide one session through the public API so the search-scope rule can be
   // asserted against a real hidden session instead of a mocked flag.
@@ -162,11 +122,8 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise((resolve) => server!.once("exit", resolve));
-  }
-  if (root) rmSync(root, { recursive: true, force: true });
+  await stopServer(server);
+  removeWorkspace(workspace);
 });
 
 test("搜索按标题、工作路径与原生 ID 命中，忽略大小写与首尾空白", async ({

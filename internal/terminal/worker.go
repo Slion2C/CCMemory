@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aymanbagabas/go-pty"
 	"golang.org/x/term"
+
+	"agentrepo/internal/atomicfile"
 )
 
 // Run is the internal worker entry point: one launch spec becomes exactly one
@@ -21,6 +22,23 @@ import (
 // never touches native transcripts; it only inherits the native home via the
 // Agent's environment variable.
 func Run(specPath string) error {
+	return runWorker(specPath, workerIO)
+}
+
+// runWithIO is the same worker with explicit console streams. It is unexported
+// because it exists only for in-package tests: production always attaches the
+// native console above. Ticket #9 attaches the browser bridge inside runAgent
+// without changing the entry point.
+func runWithIO(specPath string, in io.Reader, out io.Writer) error {
+	return runWorker(specPath, func() (io.Reader, io.Writer, func(), error) {
+		return in, out, func() {}, nil
+	})
+}
+
+// runWorker owns the launch lifecycle shared by both entry points: read the
+// spec, claim the session lock, report opening, run the Agent, then release the
+// lock and the console handles.
+func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) error {
 	spec, err := readSpec(specPath)
 	if err != nil {
 		return err
@@ -41,7 +59,7 @@ func Run(specPath string) error {
 	defer releaseSessionLock(lock)
 	report.set(StatusOpening, "")
 
-	in, out, cleanup, err := workerIO()
+	in, out, cleanup, err := streams()
 	if err != nil {
 		report.set(StatusFailed, fmt.Sprintf("无法连接原生终端窗口：%v", err))
 		return err
@@ -67,28 +85,6 @@ func workerIO() (io.Reader, io.Writer, func(), error) {
 		return os.Stdin, os.Stdout, func() {}, nil
 	}
 	return openConsole()
-}
-
-// RunWithIO runs one spec against explicit console streams. Run wires the real
-// native console; tests and future embedding use this seam. Ticket #9 attaches
-// the browser bridge inside runAgent without changing the entry point.
-func RunWithIO(specPath string, in io.Reader, out io.Writer) error {
-	spec, err := readSpec(specPath)
-	if err != nil {
-		return err
-	}
-	log := newLaunchLog(specPath, spec)
-	defer log.Close()
-	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
-	report := newReporter(spec, specPath, log)
-	lock, err := holdSessionLock(spec, specPath)
-	if err != nil {
-		report.set(StatusFailed, err.Error())
-		return err
-	}
-	defer releaseSessionLock(lock)
-	report.set(StatusOpening, "")
-	return runSpec(spec, specPath, report, in, out, log)
 }
 
 func readSpec(path string) (Spec, error) {
@@ -144,40 +140,7 @@ func (r *reporter) set(status, message string) {
 	if err != nil {
 		return
 	}
-	_ = writeAtomic(r.path, data)
-}
-
-// writeAtomic replaces a small status file, retrying the rename on Windows
-// sharing violations caused by a concurrent reader.
-func writeAtomic(path string, data []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".state-*")
-	if err != nil {
-		return err
-	}
-	name := file.Name()
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	var renameErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		if renameErr = os.Rename(name, path); renameErr == nil {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	_ = os.Remove(name)
-	return renameErr
+	_ = atomicfile.Write(r.path, data)
 }
 
 // runSpec owns the status transitions around one Agent run. Errors before the

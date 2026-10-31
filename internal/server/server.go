@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -286,31 +285,17 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cwd := strings.TrimSpace(body.CWD)
-	if cwd == "" {
-		fail(w, http.StatusBadRequest, "请填写已存在的工作目录")
-		return
-	}
-	if !filepath.IsAbs(cwd) {
-		fail(w, http.StatusBadRequest, fmt.Sprintf("工作目录必须是绝对路径：%s（例如 D:\\work）", cwd))
-		return
-	}
-	abs, err := filepath.Abs(cwd)
+	abs, err := terminal.PrepareCWD(cwd)
 	if err != nil {
-		fail(w, http.StatusBadRequest, fmt.Sprintf("无法解析工作目录：%v", err))
-		return
-	}
-	abs = filepath.Clean(abs)
-	info, err := os.Stat(abs)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			fail(w, http.StatusConflict, fmt.Sprintf("工作目录不存在：%s（请先创建目录再新建会话）", abs))
-			return
+		status := http.StatusConflict
+		var cwdErr *terminal.CWDError
+		if errors.As(err, &cwdErr) {
+			switch cwdErr.Problem {
+			case terminal.CWDEmpty, terminal.CWDNotAbsolute, terminal.CWDUnresolvable:
+				status = http.StatusBadRequest
+			}
 		}
-		fail(w, http.StatusConflict, fmt.Sprintf("无法访问工作目录：%s（%v）", abs, err))
-		return
-	}
-	if !info.IsDir() {
-		fail(w, http.StatusConflict, fmt.Sprintf("工作目录不是目录：%s", abs))
+		fail(w, status, err.Error())
 		return
 	}
 	// The new session inherits the same native home as a resumed one. An

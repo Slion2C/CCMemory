@@ -19,9 +19,10 @@ import (
 	"agentrepo/web"
 )
 
-// config mirrors the shared flag contract. Fields used by later tickets
-// (Claude home, Agent executables) are parsed now so the command line does not
-// change between tickets.
+// config mirrors the shared flag contract: the HTTP port, data directory, both
+// native homes, both Agent executable overrides and an optional external web
+// directory. Nothing here is stored for a later ticket; every field is used by
+// run below.
 type config struct {
 	port       int
 	dataDir    string

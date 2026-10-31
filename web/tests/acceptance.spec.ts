@@ -1,14 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
-import {
-  execFileSync,
-  spawn,
-  spawnSync,
-  type ChildProcess,
-} from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  createWriteStream,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -17,6 +10,22 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  buildServerBinary,
+  createWorkspace,
+  hashFile,
+  removeWorkspace,
+  spawnWorker,
+  startServer,
+  stopServer,
+  stopWorker,
+  waitForWorkerReady,
+  writeCodexTranscript,
+  writeLaunchSpec,
+  type ServerHandle,
+  type WorkerHandle,
+  type Workspace,
+} from "./helpers";
 
 // Ticket #15: the M1.0 acceptance package. This spec drives the real Go
 // service (HTTP + WebSocket proxy + worker) against synthetic native homes.
@@ -28,12 +37,6 @@ import path from "node:path";
 // The real-Agent checklist in that document is deliberately separate: a PTY
 // echo fake cannot prove native login/approval/sandbox, native resume fidelity
 // or real JSONL growth.
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
 
 const mainID = "11111111-1111-4111-8111-111111111111";
 const staleID = "22222222-2222-4222-8222-222222222222";
@@ -42,7 +45,6 @@ const unsupportedID = "44444444-4444-4444-8444-444444444444";
 const mainLaunchID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const staleLaunchID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // A fake Agent that behaves like a long-running CLI: it echoes lines, reports
 // the shared PTY size on demand and turns Ctrl+C into a visible interruption.
@@ -126,8 +128,9 @@ func main() {
 }
 `;
 
-let server: ChildProcess | undefined;
-let worker: ChildProcess | undefined;
+let server: ServerHandle | undefined;
+let worker: WorkerHandle | undefined;
+let workspace: Workspace;
 let root = "";
 let data = "";
 let codexHome = "";
@@ -142,19 +145,11 @@ let claudeHash = "";
 let url = "";
 let launchSpec = "";
 let staleSpec = "";
-let nativeLog = "";
 let helperDir = "";
 
-const hash = (file: string) =>
-  createHash("sha256").update(readFileSync(file)).digest("hex");
+const hash = hashFile;
 
-const readNativeLog = () => {
-  try {
-    return readFileSync(nativeLog, "utf8");
-  } catch {
-    return "";
-  }
-};
+const readNativeLog = () => worker?.readLog() ?? "";
 
 const mainKey = createHash("sha256")
   .update("codex:" + mainID)
@@ -202,14 +197,6 @@ async function openTerminal(page: Page) {
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
 }
 
-function writeCodexTranscript(file: string, records: Array<Record<string, unknown>>) {
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(
-    file,
-    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-  );
-}
-
 function claudeRecord(
   type: string,
   extra: Record<string, unknown> = {},
@@ -228,25 +215,22 @@ test.describe.configure({ mode: "serial" });
 
 test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调用模型）", () => {
   test.beforeAll(async () => {
-    mkdirSync(path.join(base, "work"), { recursive: true });
-    execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-      cwd: base,
-      stdio: "inherit",
-    });
+    buildServerBinary();
 
     helperDir = mkdtempSync(path.join(os.tmpdir(), "agentrepo-acceptance-size-"));
     const helperSource = path.join(helperDir, "main.go");
     writeFileSync(helperSource, SIZE_HELPER);
     const helperBinary = path.join(helperDir, "size-helper.exe");
     execFileSync("go", ["build", "-o", helperBinary, helperSource], {
-      cwd: base,
+      cwd: path.resolve(".."),
       stdio: "inherit",
     });
 
-    root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-acceptance-"));
-    codexHome = path.join(root, "codex");
-    claudeHome = path.join(root, "claude");
-    data = path.join(root, "data");
+    workspace = createWorkspace("agentrepo-acceptance-");
+    root = workspace.root;
+    codexHome = workspace.codexHome;
+    claudeHome = workspace.claudeHome;
+    data = workspace.data;
     // All three working directories share the basename "app": grouping must key
     // on the complete path, never on the basename.
     mainCWD = path.join(root, "workspaces", "alpha", "app");
@@ -373,45 +357,23 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     const fakeAgent = path.join(root, "fake-agent.cjs");
     writeFileSync(fakeAgent, FAKE_AGENT);
     launchSpec = path.join(data, "launches", mainLaunchID + ".json");
-    mkdirSync(path.dirname(launchSpec), { recursive: true });
-    writeFileSync(
-      launchSpec,
-      JSON.stringify({
-        id: mainLaunchID,
-        key: mainKey,
-        agent: "codex",
-        sessionId: mainID,
-        cwd: mainCWD,
-        home: codexHome,
-        executable: process.execPath,
-        args: [fakeAgent, helperBinary],
-        writable: false,
-        created: new Date().toISOString(),
-      }),
-    );
-    nativeLog = path.join(root, "native.log");
-    const output = createWriteStream(nativeLog);
-    worker = spawn(binary, ["__terminal", launchSpec], {
-      windowsHide: true,
-      env: { ...process.env, AGENTREPO_WORKER_STDIO: "1" },
-      stdio: ["pipe", "pipe", "pipe"],
+    writeLaunchSpec(launchSpec, {
+      id: mainLaunchID,
+      key: mainKey,
+      agent: "codex",
+      sessionId: mainID,
+      cwd: mainCWD,
+      home: codexHome,
+      executable: process.execPath,
+      args: [fakeAgent, helperBinary],
+      writable: false,
+      created: new Date().toISOString(),
     });
-    worker.stdout!.pipe(output);
-    worker.stderr!.pipe(output);
+    worker = spawnWorker(launchSpec, path.join(root, "native.log"));
 
-    server = spawn(
-      binary,
-      [
-        "--port",
-        "0",
-        "--data-dir",
-        data,
-        // Test-only: keep the fake Agent off the desktop.
-        "--hidden-terminal",
-        "--codex-home",
-        codexHome,
-        "--claude-home",
-        claudeHome,
+    server = await startServer({
+      workspace,
+      args: [
         // The duplicate-open scenario reaches Build/Resolve before the
         // mutually-exclusive registry check, so point both Agents at the fake
         // program instead of depending on a real install.
@@ -420,76 +382,15 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
         "--claude-bin",
         fakeAgent,
       ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    let logs = "";
-    server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-    server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-    for (let i = 0; i < 300; i++) {
-      const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-      if (match) {
-        url = match[0];
-        break;
-      }
-      if (server.exitCode !== null) {
-        throw new Error("AgentRepo exited before listening:\n" + logs);
-      }
-      await delay(100);
-    }
-    if (!url) throw new Error("AgentRepo did not start:\n" + logs);
-
-    const endpoint = launchSpec.replace(/\.json$/, ".endpoint");
-    const state = launchSpec.replace(/\.json$/, ".state");
-    for (let i = 0; i < 300; i++) {
-      if (existsSync(endpoint) && existsSync(state)) {
-        try {
-          const parsed = JSON.parse(readFileSync(state, "utf8")) as {
-            status?: string;
-          };
-          if (parsed.status === "running" && readNativeLog().includes("FAKE-READY")) {
-            return;
-          }
-        } catch {
-          // The worker may still be replacing the state file; retry.
-        }
-      }
-      await delay(100);
-    }
-    throw new Error("worker terminal did not become ready:\n" + readNativeLog());
+    });
+    url = server.url;
+    await waitForWorkerReady(launchSpec, readNativeLog);
   });
 
   test.afterAll(async () => {
-    if (worker && worker.exitCode === null) {
-      try {
-        worker.stdin?.write("quit\r");
-      } catch {
-        // The stdin pipe may already be gone after an interrupt test.
-      }
-      await delay(400);
-      if (worker.exitCode === null) {
-        if (process.platform === "win32" && worker.pid) {
-          spawnSync("taskkill", ["/pid", String(worker.pid), "/T", "/F"], {
-            windowsHide: true,
-          });
-        }
-        worker.kill();
-      }
-    }
-    if (server && server.exitCode === null) {
-      server.kill();
-      await new Promise<void>((resolve) => server!.once("exit", () => resolve()));
-    }
-    if (root) {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        try {
-          rmSync(root, { recursive: true, force: true });
-          break;
-        } catch {
-          await delay(200);
-        }
-      }
-    }
+    await stopWorker(worker);
+    await stopServer(server);
+    removeWorkspace(workspace);
     if (helperDir) rmSync(helperDir, { recursive: true, force: true });
   });
 
@@ -659,7 +560,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     // Typing on the "native" side reaches the one shared PTY, and the browser
     // observes the exact same output the native worker received.
-    worker!.stdin!.write("native-shared-marker\r");
+    worker!.process.stdin!.write("native-shared-marker\r");
     await expect(terminal).toContainText("ECHO:native-shared-marker");
     await expect.poll(readNativeLog).toContain("ECHO:native-shared-marker");
 
@@ -674,7 +575,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // Closing the browser view does not stop the native worker.
     await page.getByTestId("close-terminal").click();
     await expect(page.getByTestId("terminal-dialog")).toHaveCount(0);
-    worker!.stdin!.write("after-close-marker\r");
+    worker!.process.stdin!.write("after-close-marker\r");
     await expect.poll(readNativeLog).toContain("ECHO:after-close-marker");
     const records = await launchesForKey(mainKey);
     expect(records.find((launch) => launch.id === mainLaunchID)?.status).toBe(
@@ -784,7 +685,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     // Output produced while no browser is attached stays in the worker's replay
     // window.
-    worker!.stdin!.write("while-closed-marker\r");
+    worker!.process.stdin!.write("while-closed-marker\r");
     await expect.poll(readNativeLog).toContain("ECHO:while-closed-marker");
 
     const reopened = await context.newPage();

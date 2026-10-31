@@ -1,5 +1,16 @@
 export type Agent = "codex" | "claude";
 
+/** User-facing Agent names; the single copy used by every view. */
+export const agentNames: Record<Agent, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+};
+
+/** Resolve an Agent string that may come from launch records or the API. */
+export function agentName(agent: string): string {
+  return agentNames[agent as Agent] ?? agent;
+}
+
 export type Session = {
   key: string;
   id: string;

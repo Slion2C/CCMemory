@@ -1,15 +1,14 @@
 /**
  * Browser-to-worker input chunking for the ticket #10 terminal protocol.
  *
- * The worker/service cap a single browser WebSocket message at 64 KiB
- * (maxClientFrame in internal/terminal/bridge.go). xterm's onData delivers a
+ * The worker/service cap a single browser WebSocket message at
+ * MAX_CLIENT_FRAME_BYTES (see web/src/protocol.ts). xterm's onData delivers a
  * whole keystroke or a whole paste as one string, so the client splits it into
  * INPUT_CHUNK_BYTES frames instead of disconnecting a large paste.
- *
- * Keep INPUT_CHUNK_BYTES in sync with the documented chunk size in
- * docs/local-terminal-protocol.md.
  */
-export const INPUT_CHUNK_BYTES = 16 * 1024;
+import { INPUT_CHUNK_BYTES } from "./protocol";
+
+export { INPUT_CHUNK_BYTES } from "./protocol";
 
 /** Ctrl+C as a terminal sends it: one raw 0x03 byte. */
 export const CTRL_C: Uint8Array<ArrayBuffer> = new Uint8Array([0x03]);

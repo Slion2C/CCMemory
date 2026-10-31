@@ -1,128 +1,70 @@
 import { test, expect } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  buildServerBinary,
+  createWorkspace,
+  removeWorkspace,
+  startServer,
+  stopServer,
+  waitForLaunchesToFinish,
+  type ServerHandle,
+  type Workspace,
+} from "./helpers";
 
 // This spec covers ticket #11: a brand-new session must go through the same
-// worker/PTY launch path as "继续会话", reach the running state, and report
-// readable errors for a bad working directory.
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
-
-let server: ChildProcess | undefined;
-let root = "";
+// worker/PTY launch path as "继续会话", reach the running state, report readable
+// errors for a bad working directory, and be viewable and operable in the web
+// terminal before any catalog row exists.
+let server: ServerHandle | undefined;
+let workspace: Workspace;
 let cwd = "";
+let terminalCWD = "";
+let listCWD = "";
 let url = "";
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 // The fake Agent is a tiny Node script, so no real Codex/Claude install, login
-// or model call is involved. It stays alive long enough for the UI's status
-// poll to observe "running", then exits on its own.
-const fakeAgent = `console.log("FAKE_AGENT_READY " + process.cwd());
-setTimeout(() => process.exit(0), 12000);
+// or model call is involved. It prints a ready marker and echoes lines, so the
+// browser terminal can be proven to reach the same PTY the worker owns. It
+// exits on its own after 20s so the spec leaves no worker behind.
+const fakeAgent = `
+const out = (line) => process.stdout.write(line + "\\r\\n");
+out("FAKE_AGENT_READY " + process.cwd());
+require("node:readline").createInterface({ input: process.stdin })
+  .on("line", (s) => {
+    if (s.trim() === "quit") process.exit(0);
+    out("ECHO:" + s.trim());
+  });
+setTimeout(() => process.exit(0), 20000);
 `;
 
-async function waitForLaunchesToFinish(): Promise<void> {
-  for (let i = 0; i < 300; i++) {
-    try {
-      const response = await fetch(url + "/api/status");
-      const body = (await response.json()) as {
-        launches?: Array<{ status?: string }>;
-      };
-      const active = (body.launches ?? []).some(
-        (launch) => launch.status === "opening" || launch.status === "running",
-      );
-      if (!active) return;
-    } catch {
-      // The server may already be gone; nothing to wait for.
-      return;
-    }
-    await sleep(100);
-  }
-}
-
 test.beforeAll(async () => {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
-
-  root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-new-"));
-  const codex = path.join(root, "codex");
-  const claude = path.join(root, "claude");
-  const data = path.join(root, "data");
-  cwd = path.join(root, "临时工作区");
-  for (const dir of [codex, claude, data, cwd]) {
+  buildServerBinary();
+  workspace = createWorkspace("agentrepo-new-");
+  cwd = path.join(workspace.root, "临时工作区");
+  terminalCWD = path.join(workspace.root, "终端工作区");
+  listCWD = path.join(workspace.root, "列表工作区");
+  for (const dir of [cwd, terminalCWD, listCWD]) {
     mkdirSync(dir, { recursive: true });
   }
-  const fake = path.join(root, "fake-agent.cjs");
+  const fake = path.join(workspace.root, "fake-agent.cjs");
   writeFileSync(fake, fakeAgent);
 
   // --codex-bin / --claude-bin are the ticket-#8 resolution seam: the worker
   // executes this script through Node instead of a real Agent CLI.
-  server = spawn(
-    binary,
-    [
-      "--port",
-      "0",
-      "--data-dir",
-      data,
-      // Test-only: keep the fake Agent off the desktop.
-      "--hidden-terminal",
-      "--codex-home",
-      codex,
-      "--claude-home",
-      claude,
-      "--codex-bin",
-      fake,
-      "--claude-bin",
-      fake,
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  let logs = "";
-  server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-  server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-  for (let i = 0; i < 300; i++) {
-    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-    if (match) {
-      url = match[0];
-      return;
-    }
-    if (server.exitCode !== null) {
-      throw new Error("AgentRepo exited before listening:\n" + logs);
-    }
-    await sleep(100);
-  }
-  throw new Error("AgentRepo did not start:\n" + logs);
+  server = await startServer({
+    workspace,
+    args: ["--codex-bin", fake, "--claude-bin", fake],
+  });
+  url = server.url;
 });
 
 test.afterAll(async () => {
   // The worker owns its native process and does not stop with the service, so
   // wait for the fake Agent to exit before removing its working directory.
-  await waitForLaunchesToFinish();
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise((resolve) => server!.once("exit", resolve));
-  }
-  if (root) {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      try {
-        rmSync(root, { recursive: true, force: true });
-        return;
-      } catch {
-        await sleep(200);
-      }
-    }
-  }
+  if (server) await waitForLaunchesToFinish(server.url);
+  await stopServer(server);
+  removeWorkspace(workspace);
 });
 
 test("新建会话在临时目录启动假 Agent 并进入运行中", async ({ page, request }) => {
@@ -176,7 +118,7 @@ test("无效目录返回可读错误且不启动终端", async ({ page, request 
   await page.goto(url);
   await page.getByTestId("new-session-open").click();
 
-  const missing = path.join(root, "不存在的目录");
+  const missing = path.join(workspace.root, "不存在的目录");
   await page.getByTestId("new-session-cwd").fill(missing);
   await page.getByTestId("new-session-submit").click();
 
@@ -202,4 +144,73 @@ test("无效目录返回可读错误且不启动终端", async ({ page, request 
   expect(afterBody.launches.some((item) => item.cwd === "relative-work")).toBe(
     false,
   );
+});
+
+test("新建会话的网页终端立即可达，并能操作同一个 PTY", async ({ page }) => {
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  await page.getByTestId("new-session-cwd").fill(terminalCWD);
+  await page.getByTestId("new-session-submit").click();
+  await expect(page.getByTestId("new-session-status")).toHaveText("原生终端运行中", {
+    timeout: 20000,
+  });
+
+  // The dialog offers the live browser terminal as soon as the launch exists;
+  // it is the same worker/PTY path as "继续会话", not a second launch.
+  const viewTerminal = page.getByTestId("new-session-terminal");
+  await expect(viewTerminal).toBeVisible();
+  await viewTerminal.click();
+
+  const dialog = page.getByTestId("terminal-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(page.getByTestId("terminal-status")).toContainText("已连接");
+  await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
+    timeout: 20000,
+  });
+
+  // Operating the new session from the web proves the browser shares the
+  // worker's PTY: the fake Agent echoes whatever the browser sends.
+  await page.getByTestId("input-toggle").click();
+  await expect(page.getByTestId("input-toggle")).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await page.locator(".terminal-host").click();
+  await page.keyboard.type("web-new-session\r");
+  await expect(page.locator(".xterm-rows")).toContainText(
+    "ECHO:web-new-session",
+    { timeout: 15000 },
+  );
+
+  await page.getByTestId("close-terminal").click();
+  await expect(page.getByTestId("terminal-dialog")).toHaveCount(0);
+});
+
+test("关闭新建会话对话框后可从最近终端列表重新打开终端", async ({ page }) => {
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  await page.getByTestId("new-session-cwd").fill(listCWD);
+  await page.getByTestId("new-session-submit").click();
+  await expect(page.getByTestId("new-session-status")).toHaveText("原生终端运行中", {
+    timeout: 20000,
+  });
+
+  await page
+    .getByTestId("new-session-dialog")
+    .getByRole("button", { name: "关闭", exact: true })
+    .click();
+  await expect(page.getByTestId("new-session-dialog")).toHaveCount(0);
+
+  // The new session has no catalog row yet, so /api/status is what keeps its
+  // live terminal reachable after the dialog is gone.
+  const item = page.getByTestId("launch-item").filter({ hasText: listCWD });
+  await expect(item).toBeVisible({ timeout: 10000 });
+  await expect(item.getByTestId("launch-item-status")).toContainText("运行中");
+  await item.getByTestId("launch-terminal").click();
+
+  await expect(page.getByTestId("terminal-dialog")).toBeVisible();
+  await expect(page.getByTestId("terminal-status")).toContainText("已连接");
+  await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
+    timeout: 20000,
+  });
 });

@@ -1,30 +1,30 @@
 import { test, expect } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  buildServerBinary,
+  createWorkspace,
+  delay,
+  hashFile,
+  removeWorkspace,
+  spawnWorker,
+  startServer,
+  stopServer,
+  stopWorker,
+  waitForWorkerReady,
+  writeLaunchSpec,
+  type ServerHandle,
+  type WorkerHandle,
+  type Workspace,
+} from "./helpers";
 
-const base = path.resolve("..");
-const binary = path.join(
-  base,
-  "work",
-  process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
-);
 const nativeID = "12345678-1234-4234-8234-123456789abc";
 const launchID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-let server: ChildProcess | undefined;
-let worker: ChildProcess | undefined;
-let root = "";
+let server: ServerHandle | undefined;
+let worker: WorkerHandle | undefined;
+let workspace: Workspace;
 let cwd = "";
 let sessionDir = "";
 let transcript = "";
@@ -35,33 +35,18 @@ let url = "";
 let launchSpec = "";
 let nativeLog = "";
 
-const hash = (file: string) =>
-  createHash("sha256").update(readFileSync(file)).digest("hex");
+const hash = hashFile;
 
-const readNativeLog = () => {
-  try {
-    return readFileSync(nativeLog, "utf8");
-  } catch {
-    return "";
-  }
-};
+const readNativeLog = () => worker?.readLog() ?? "";
 
 test.beforeAll(async () => {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
+  buildServerBinary();
 
-  root = mkdtempSync(path.join(os.tmpdir(), "agentrepo-e2e-"));
-  const codex = path.join(root, "codex");
-  const claude = path.join(root, "claude");
-  const data = path.join(root, "data");
-  cwd = path.join(root, "工作区", "sample-project");
-  sessionDir = path.join(codex, "sessions", "2026", "10", "31");
+  workspace = createWorkspace("agentrepo-e2e-");
+  cwd = path.join(workspace.root, "工作区", "sample-project");
+  sessionDir = path.join(workspace.codexHome, "sessions", "2026", "10", "31");
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
-  mkdirSync(claude, { recursive: true });
 
   transcript = path.join(sessionDir, "rollout-e2e.jsonl");
   const records: Array<Record<string, unknown>> = [
@@ -116,7 +101,7 @@ test.beforeAll(async () => {
     records.map((record) => JSON.stringify(record)).join("\n") + "\n";
   writeFileSync(transcript, fullTranscript);
   writeFileSync(
-    path.join(codex, "session_index.jsonl"),
+    path.join(workspace.codexHome, "session_index.jsonl"),
     JSON.stringify({ id: nativeID, thread_name: "原生标题（端到端）" }) + "\n",
   );
   beforeHash = hash(transcript);
@@ -125,7 +110,7 @@ test.beforeAll(async () => {
   // loopback channel. The worker runs with piped stdio (the headless seam) so
   // the test can also type on the "native" side and prove both views share one
   // process. No model is called: the fake agent is a tiny echo script.
-  const echo = path.join(root, "echo.cjs");
+  const echo = path.join(workspace.root, "echo.cjs");
   writeFileSync(
     echo,
     "process.stdout.write('FAKE-READY\\r\\n');" +
@@ -136,99 +121,38 @@ test.beforeAll(async () => {
     .update("codex:" + nativeID)
     .digest("hex")
     .slice(0, 32);
-  launchSpec = path.join(data, "launches", launchID + ".json");
-  mkdirSync(path.dirname(launchSpec), { recursive: true });
-  writeFileSync(
-    launchSpec,
-    JSON.stringify({
-      id: launchID,
-      key,
-      agent: "codex",
-      sessionId: nativeID,
-      cwd,
-      home: codex,
-      executable: process.execPath,
-      args: [echo],
-      writable: false,
-      created: new Date().toISOString(),
-    }),
-  );
-  nativeLog = path.join(root, "native.log");
-  const output = createWriteStream(nativeLog);
-  worker = spawn(binary, ["__terminal", launchSpec], {
-    windowsHide: true,
-    env: { ...process.env, AGENTREPO_WORKER_STDIO: "1" },
-    stdio: ["pipe", "pipe", "pipe"],
+  launchSpec = path.join(workspace.data, "launches", launchID + ".json");
+  writeLaunchSpec(launchSpec, {
+    id: launchID,
+    key,
+    agent: "codex",
+    sessionId: nativeID,
+    cwd,
+    home: workspace.codexHome,
+    executable: process.execPath,
+    args: [echo],
+    writable: false,
+    created: new Date().toISOString(),
   });
-  worker.stdout!.pipe(output);
-  worker.stderr!.pipe(output);
+  nativeLog = path.join(workspace.root, "native.log");
+  worker = spawnWorker(launchSpec, nativeLog);
 
-  server = spawn(
-    binary,
-    [
-      "--port",
-      "0",
-      "--data-dir",
-      data,
-      // Test-only: keep the fake Agent off the desktop.
-      "--hidden-terminal",
-      "--codex-home",
-      codex,
-      "--claude-home",
-      claude,
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  let logs = "";
-  server.stderr!.on("data", (chunk) => (logs += chunk.toString()));
-  server.stdout!.on("data", (chunk) => (logs += chunk.toString()));
-  for (let i = 0; i < 300; i++) {
-    const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-    if (match) {
-      url = match[0];
-      break;
-    }
-    if (server.exitCode !== null) {
-      throw new Error("AgentRepo exited before listening:\n" + logs);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  if (!url) throw new Error("AgentRepo did not start:\n" + logs);
+  server = await startServer({ workspace });
+  url = server.url;
 
   // The launch is only discoverable by the UI once the worker reports running
   // and has published its loopback endpoint.
-  const endpoint = launchSpec.replace(/\.json$/, ".endpoint");
-  const state = launchSpec.replace(/\.json$/, ".state");
-  for (let i = 0; i < 300; i++) {
-    if (existsSync(endpoint) && existsSync(state)) {
-      try {
-        const value = JSON.parse(readFileSync(state, "utf8")) as {
-          status?: string;
-        };
-        if (value.status === "running" && readNativeLog().includes("FAKE-READY")) {
-          return;
-        }
-      } catch {
-        // The worker may still be replacing the state file; retry.
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("worker terminal did not become ready:\n" + readNativeLog());
+  await waitForWorkerReady(launchSpec, readNativeLog);
 });
 
 test.afterAll(async () => {
-  if (worker && worker.exitCode === null) {
-    worker.stdin?.write("quit\r");
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    if (worker.exitCode === null) worker.kill();
+  await stopWorker(worker);
+  await stopServer(server);
+  if (workspace) {
+    // Give the worker-owned files a moment before removing the directory.
+    await delay(200);
+    removeWorkspace(workspace);
   }
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise((resolve) => server!.once("exit", resolve));
-  }
-  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ page, request }) => {
@@ -240,6 +164,12 @@ test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ 
   await expect(page.getByTestId("session-cwd")).toHaveText(cwd);
   await expect(page.getByTestId("session-id")).toHaveText(nativeID);
   await expect(page.getByTestId("session-size")).toContainText("B");
+
+  // The loopback-only / no-auth / single-user boundary is stated in the UI,
+  // not only in the README: this service must never be exposed to a network.
+  await expect(page.getByTestId("loopback-note")).toContainText("127.0.0.1");
+  await expect(page.getByTestId("loopback-note")).toContainText("无认证");
+  await expect(page.getByTestId("loopback-note")).toContainText("反向代理");
 
   const response = await request.get(url + "/api/sessions");
   expect(response.status()).toBe(200);
@@ -325,6 +255,10 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
 
   // Inline rename.
   await page.getByTestId("rename-button").click();
+  // The client limit and hint match the server's 200-rune rule instead of
+  // allowing a 400-character draft the API would reject.
+  await expect(page.getByTestId("rename-input")).toHaveAttribute("maxlength", "200");
+  await expect(page.getByTestId("rename-hint")).toContainText("200 字");
   await page.getByTestId("rename-input").fill("我的端到端会话");
   await page.getByTestId("rename-input").press("Enter");
   await expect(page.getByTestId("session-title")).toHaveText(
@@ -439,14 +373,14 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   expect(readNativeLog()).not.toContain("ECHO:browser-proof");
 
   // Native input reaches the one shared PTY and both views see the same bytes.
-  worker!.stdin!.write("native-proof\r");
+  worker!.process.stdin!.write("native-proof\r");
   await expect(terminal).toContainText("ECHO:native-proof");
   await expect.poll(readNativeLog).toContain("ECHO:native-proof");
 
   // Closing the browser page/view must not stop the native Agent.
   await page.getByTestId("close-terminal").click();
   await expect(panel).toHaveCount(0);
-  worker!.stdin!.write("after-close\r");
+  worker!.process.stdin!.write("after-close\r");
   await expect.poll(readNativeLog).toContain("ECHO:after-close");
   const statusResponse = await page.request.get(url + "/api/status");
   const statusBody = (await statusResponse.json()) as {

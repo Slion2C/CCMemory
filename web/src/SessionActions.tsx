@@ -52,16 +52,20 @@ export default function SessionActions({ session, onSaved, onError }: Props) {
       <div className="session-actions editing" data-testid="rename-editor">
         <input
           aria-label="显示名称"
+          aria-describedby="rename-length-hint"
           data-testid="rename-input"
           value={draft}
           autoFocus
-          maxLength={400}
+          maxLength={200}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter") void submitTitle();
             if (event.key === "Escape") cancelEdit();
           }}
         />
+        <span className="field-hint" id="rename-length-hint" data-testid="rename-hint">
+          最多 200 字（服务端按字符数校验）
+        </span>
         <button
           type="button"
           className="icon"
