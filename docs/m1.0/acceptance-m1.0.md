@@ -303,4 +303,4 @@ Claude 的步骤与 4.1–4.4 相同，替换为：
 - [本地会话管理使用说明](local-session-management.md)：继续/新建、状态、互斥与未知状态
 - [网页实时终端协议](local-terminal-protocol.md)：通道、帧格式、只读、输入、尺寸、重放与背压
 - [原生记录告警分类](native-warnings.md)：损坏、截断、不支持、超大与无效 ID
-- [产品需求](requirements.md)、[里程碑](milestones.md)：M1.0 范围与边界
+- [产品需求](../requirements.md)、[里程碑](../milestones.md)：M1.0 范围与边界

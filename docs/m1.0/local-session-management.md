@@ -1,7 +1,7 @@
 # 本地会话管理使用说明（M1.0）
 
 本文说明如何在 AgentRepo 中继续已有会话、指定目录新建会话，以及新建后会话何时出现在目录中。
-产品边界见[产品需求](requirements.md)与[里程碑](milestones.md)。
+产品边界见[产品需求](../requirements.md)与[里程碑](../milestones.md)。
 
 ## 启动
 

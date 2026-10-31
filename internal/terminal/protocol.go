@@ -5,7 +5,7 @@ import "encoding/json"
 // The worker/service terminal wire protocol lives here as the single Go source
 // of frame discriminators, payload shapes, bounds and the replay caveat.
 //
-// docs/local-terminal-protocol.md documents it; web/src/protocol.ts mirrors the
+// docs/m1.0/local-terminal-protocol.md documents it; web/src/protocol.ts mirrors the
 // same names and values for the browser. Keep both sides in sync when a frame
 // or constant changes.
 const (
