@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FolderGit2, RefreshCw } from "lucide-react";
 import { api, type Session } from "./api";
+import HistoryPanel from "./HistoryPanel";
 import SessionList from "./SessionList";
 
 const REFRESH_INTERVAL_MS = 5000;
@@ -12,6 +13,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [project, setProject] = useState("all");
+  const [selectedKey, setSelectedKey] = useState("");
 
   const load = useCallback(async (scan: boolean) => {
     try {
@@ -53,6 +55,11 @@ export default function App() {
           ),
     [sessions, project],
   );
+
+  // The history panel follows the live catalog entry so a refresh that lists a
+  // newer size keeps the same session open; a removed session closes it.
+  const selected = sessions.find((session) => session.key === selectedKey);
+  const closeHistory = useCallback(() => setSelectedKey(""), []);
 
   const refresh = async () => {
     setBusy(true);
@@ -142,13 +149,19 @@ export default function App() {
         {loading ? (
           <p className="loading">正在读取本机会话…</p>
         ) : (
-          <SessionList sessions={visible} />
+          <SessionList
+            sessions={visible}
+            selectedKey={selectedKey}
+            onSelect={(session) => setSelectedKey(session.key)}
+          />
         )}
 
         <footer className="main-foot">
           每 5 秒刷新 · 会话内容来自 Codex 与 Claude Code 原生 JSONL
         </footer>
       </main>
+
+      {selected && <HistoryPanel session={selected} onClose={closeHistory} />}
     </div>
   );
 }
