@@ -1157,6 +1157,16 @@ code {
   line-height: 1.6;
 }
 
+/* Reserve the replay notice's height up front. Without this slot the notice
+ * changes the terminal panel's layout after the initial size handshake, the
+ * browser-side fit shrinks by a row, and the worker's full-screen ConPTY
+ * repaint scrolls the replayed output out of the viewport. */
+.terminal-replay-slot {
+  height: 26px;
+  overflow: hidden;
+  background: #1a2622;
+}
+
 .terminal-scroll {
   flex: 1;
   min-height: 0;

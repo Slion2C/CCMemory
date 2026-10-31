@@ -2,7 +2,7 @@
 
 以仓库为中心，统一管理多设备上的代码工作区、Agent 和会话，让开发工作能够跨设备、跨 Agent 持续推进。
 
-**当前状态：需求与设计草案，尚未实现。** 当前分支 `docs/design` 用于整理产品需求、架构与里程碑，没有应用代码、可运行服务或安装流程。
+**当前状态：M1.0 本地会话管理已实现并可运行。** 当前分支包含本地目录浏览、历史分页、共享原生终端、互斥与未知状态处理；跨设备、Runner 与会话交接仍为设计草案。设计与验收文档见下方导航。
 
 ## 产品模型
 
@@ -21,6 +21,53 @@
 
 同一会话可以被多个客户端查看，但同一时间只有一个有效执行者。更换 Agent 时延续平台会话，分别建立各 Agent 的原生会话。
 
+## 快速开始（M1.0 本地会话管理）
+
+构建单二进制并启动本地服务（只监听 `127.0.0.1`）：
+
+```powershell
+go build -o bin\agentrepo.exe .\cmd\agentrepo
+
+.\bin\agentrepo.exe --port 7433 `
+  --data-dir "$env:USERPROFILE\.agentrepo" `
+  --codex-home "$env:USERPROFILE\.codex" `
+  --claude-home "$env:USERPROFILE\.claude"
+```
+
+如果 PATH 中的 `codex` / `claude` 是 npm 的 `.cmd` / `.ps1` 包装器，需要显式指定可直接执行的入口：
+
+```powershell
+.\bin\agentrepo.exe --port 7433 `
+  --data-dir "$env:USERPROFILE\.agentrepo" `
+  --codex-home "$env:USERPROFILE\.codex" --claude-home "$env:USERPROFILE\.claude" `
+  --codex-bin "D:\InstallPath\nodejs\node_modules\@openai\codex\bin\codex.js" `
+  --claude-bin "D:\InstallPath\nodejs\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+```
+
+服务启动后会在终端打印回环地址（例如 `http://127.0.0.1:7433`），用浏览器打开即可。`--port 0` 会随机选端口；`--data-dir` 保存管理属性与终端启动登记，默认 `~/.agentrepo`。
+
+Web 资源已随 `web/dist` 提交；只有修改 `web/src` 时才需要重新构建：
+
+```powershell
+cd web
+npm install --prefer-offline --no-audit --no-fund
+npm run build
+cd ..
+```
+
+测试与验收：
+
+```powershell
+go test ./...
+go vet ./...
+go build ./...
+cd web
+npx playwright test
+npx playwright test tests/acceptance.spec.ts
+```
+
+端到端测试使用合成原生目录与 PTY 回显假 Agent，不调用模型；它不能替代真实 Codex / Claude 验收，见[端到端验收包](docs/acceptance-m1.0.md)。
+
 ## 文档导航
 
 | 文档 | 阅读目的 |
@@ -31,7 +78,10 @@
 | [Agent 接入研究](docs/research/agent-integration.md) | 官方接口、认证边界、原生恢复与跨平台限制 |
 | [开源实现参考](docs/research/open-source-reference.md) | 固定源码提交的实现核对，以及对 Go 架构的具体借鉴 |
 | [里程碑](docs/milestones.md) | M1—M4 的交付范围、依赖和退出条件 |
+| [本地会话管理使用说明](docs/local-session-management.md) | 继续/新建会话、启动状态、互斥与 `unknown` 确认 |
 | [网页实时终端协议](docs/local-terminal-protocol.md) | 浏览器只读查看原生终端的通道、帧格式、重放与背压 |
+| [原生记录告警分类](docs/native-warnings.md) | 损坏、截断、不支持、超大与无效 ID 的告警与只读行为 |
+| [M1.0 端到端验收包](docs/acceptance-m1.0.md) | 自动化验收场景，以及真实 Codex / Claude 的保存、退出、恢复、继续清单 |
 | [工作区一致性方案](docs/workspace-consistency.md) | Git 托管、会话分支、检查点及恢复协议 |
 
 ## 交付顺序
@@ -44,7 +94,7 @@
 | M4a | 基于仓库的协作任务分派与结果反馈 |
 | M4b | 项目文档知识与跨会话共享记忆 |
 
-各阶段均未开始实现。阶段完成以[里程碑中的退出条件](docs/milestones.md)为准。
+M1.0 的本地会话管理已实现（见上方快速开始）；M2–M4 仍为设计草案。阶段完成以[里程碑中的退出条件](docs/milestones.md)为准。
 
 ## 推荐技术基线
 

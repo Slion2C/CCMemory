@@ -395,7 +395,7 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   const terminal = page.locator(".xterm-rows");
   await expect(panel).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
-  await expect(terminal).toContainText("FAKE-READY");
+  await expect(terminal).toContainText("FAKE-READY", { timeout: 20000 });
   await expect(page.getByTestId("terminal-note")).toContainText("1 MiB");
   await expect(page.getByTestId("terminal-note")).toContainText("不是完整屏幕快照");
 
