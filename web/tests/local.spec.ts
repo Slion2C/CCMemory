@@ -1,7 +1,15 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,8 +20,10 @@ const binary = path.join(
   process.platform === "win32" ? "agentrepo-e2e.exe" : "agentrepo-e2e",
 );
 const nativeID = "12345678-1234-4234-8234-123456789abc";
+const launchID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 let server: ChildProcess | undefined;
+let worker: ChildProcess | undefined;
 let root = "";
 let cwd = "";
 let transcript = "";
@@ -21,9 +31,19 @@ let shortTranscript = "";
 let fullTranscript = "";
 let beforeHash = "";
 let url = "";
+let launchSpec = "";
+let nativeLog = "";
 
 const hash = (file: string) =>
   createHash("sha256").update(readFileSync(file)).digest("hex");
+
+const readNativeLog = () => {
+  try {
+    return readFileSync(nativeLog, "utf8");
+  } catch {
+    return "";
+  }
+};
 
 test.beforeAll(async () => {
   mkdirSync(path.join(base, "work"), { recursive: true });
@@ -100,6 +120,48 @@ test.beforeAll(async () => {
   );
   beforeHash = hash(transcript);
 
+  // Ticket #9: a real worker owns the single PTY while the service proxies its
+  // loopback channel. The worker runs with piped stdio (the headless seam) so
+  // the test can also type on the "native" side and prove both views share one
+  // process. No model is called: the fake agent is a tiny echo script.
+  const echo = path.join(root, "echo.cjs");
+  writeFileSync(
+    echo,
+    "process.stdout.write('FAKE-READY\\r\\n');" +
+      "require('node:readline').createInterface({input:process.stdin})" +
+      ".on('line',(s)=>{if(s.trim()==='quit')process.exit(0);console.log('ECHO:'+s.trim());});",
+  );
+  const key = createHash("sha256")
+    .update("codex:" + nativeID)
+    .digest("hex")
+    .slice(0, 32);
+  launchSpec = path.join(data, "launches", launchID + ".json");
+  mkdirSync(path.dirname(launchSpec), { recursive: true });
+  writeFileSync(
+    launchSpec,
+    JSON.stringify({
+      id: launchID,
+      key,
+      agent: "codex",
+      sessionId: nativeID,
+      cwd,
+      home: codex,
+      executable: process.execPath,
+      args: [echo],
+      writable: false,
+      created: new Date().toISOString(),
+    }),
+  );
+  nativeLog = path.join(root, "native.log");
+  const output = createWriteStream(nativeLog);
+  worker = spawn(binary, ["__terminal", launchSpec], {
+    windowsHide: true,
+    env: { ...process.env, AGENTREPO_WORKER_STDIO: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  worker.stdout!.pipe(output);
+  worker.stderr!.pipe(output);
+
   server = spawn(
     binary,
     [
@@ -122,17 +184,43 @@ test.beforeAll(async () => {
     const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
     if (match) {
       url = match[0];
-      return;
+      break;
     }
     if (server.exitCode !== null) {
       throw new Error("AgentRepo exited before listening:\n" + logs);
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error("AgentRepo did not start:\n" + logs);
+  if (!url) throw new Error("AgentRepo did not start:\n" + logs);
+
+  // The launch is only discoverable by the UI once the worker reports running
+  // and has published its loopback endpoint.
+  const endpoint = launchSpec.replace(/\.json$/, ".endpoint");
+  const state = launchSpec.replace(/\.json$/, ".state");
+  for (let i = 0; i < 300; i++) {
+    if (existsSync(endpoint) && existsSync(state)) {
+      try {
+        const value = JSON.parse(readFileSync(state, "utf8")) as {
+          status?: string;
+        };
+        if (value.status === "running" && readNativeLog().includes("FAKE-READY")) {
+          return;
+        }
+      } catch {
+        // The worker may still be replacing the state file; retry.
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("worker terminal did not become ready:\n" + readNativeLog());
 });
 
 test.afterAll(async () => {
+  if (worker && worker.exitCode === null) {
+    worker.stdin?.write("quit\r");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (worker.exitCode === null) worker.kill();
+  }
   if (server && server.exitCode === null) {
     server.kill();
     await new Promise((resolve) => server!.once("exit", resolve));
@@ -291,5 +379,87 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
   expect(body.sessions[0].hidden).toBe(false);
 
   // Management operations never touch the native transcript.
+  expect(hash(transcript)).toBe(beforeHash);
+});
+
+test("网页只读查看原生终端：输入无效、断线不终止、重连补显", async ({ page }) => {
+  await page.goto(url);
+
+  // The running worker is discovered from /api/status, so a reload does not
+  // start a second terminal.
+  await expect(page.getByTestId("open-terminal")).toBeVisible();
+  await page.getByTestId("open-terminal").click();
+
+  const panel = page.getByTestId("terminal-dialog");
+  const terminal = page.locator(".xterm-rows");
+  await expect(panel).toBeVisible();
+  await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
+  await expect(terminal).toContainText("FAKE-READY");
+  await expect(page.getByTestId("terminal-note")).toContainText("1 MiB");
+  await expect(page.getByTestId("terminal-note")).toContainText("不是完整屏幕快照");
+
+  // Ticket #9 exposes no input controls; #10 adds the explicit enable switch.
+  await expect(page.getByRole("button", { name: "启用网页输入" })).toHaveCount(0);
+
+  // UI-level negative: typing in a read-only terminal never reaches the PTY.
+  await page.locator(".terminal-host").click();
+  await page.keyboard.type("browser-proof");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(800);
+  await expect(terminal).not.toContainText("ECHO:browser-proof");
+  expect(readNativeLog()).not.toContain("ECHO:browser-proof");
+
+  // Protocol-level negative: a raw WebSocket also cannot write while read-only.
+  await page.evaluate(async (launch) => {
+    await new Promise<void>((resolve) => {
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(
+        `${scheme}://${location.host}/api/launches/${launch}/terminal`,
+      );
+      ws.onopen = () => {
+        ws.send(new TextEncoder().encode("browser-proof\r"));
+        ws.send(JSON.stringify({ type: "input", data: btoa("browser-proof\r") }));
+        window.setTimeout(() => {
+          ws.close();
+          resolve();
+        }, 400);
+      };
+      ws.onerror = () => resolve();
+    });
+  }, launchID);
+  await page.waitForTimeout(800);
+  await expect(terminal).not.toContainText("ECHO:browser-proof");
+  expect(readNativeLog()).not.toContain("ECHO:browser-proof");
+
+  // Native input reaches the one shared PTY and both views see the same bytes.
+  worker!.stdin!.write("native-proof\r");
+  await expect(terminal).toContainText("ECHO:native-proof");
+  await expect.poll(readNativeLog).toContain("ECHO:native-proof");
+
+  // Closing the browser page/view must not stop the native Agent.
+  await page.getByTestId("close-terminal").click();
+  await expect(panel).toHaveCount(0);
+  worker!.stdin!.write("after-close\r");
+  await expect.poll(readNativeLog).toContain("ECHO:after-close");
+  const statusResponse = await page.request.get(url + "/api/status");
+  const statusBody = (await statusResponse.json()) as {
+    launches: Array<{ id: string; status: string }>;
+  };
+  expect(statusBody.launches.find((item) => item.id === launchID)?.status).toBe(
+    "running",
+  );
+
+  // Reopening replays output produced while no browser was attached.
+  await page.reload();
+  await expect(page.getByTestId("open-terminal")).toBeVisible();
+  await page.getByTestId("open-terminal").click();
+  await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
+  await expect(page.locator(".xterm-rows")).toContainText("ECHO:native-proof");
+  await expect(page.locator(".xterm-rows")).toContainText("ECHO:after-close");
+  await expect(page.getByTestId("terminal-replay")).toContainText(
+    "不是完整屏幕快照",
+  );
+
+  // The native transcript stayed byte-identical throughout.
   expect(hash(transcript)).toBe(beforeHash);
 });

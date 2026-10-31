@@ -31,6 +31,7 @@
 | [Agent 接入研究](docs/research/agent-integration.md) | 官方接口、认证边界、原生恢复与跨平台限制 |
 | [开源实现参考](docs/research/open-source-reference.md) | 固定源码提交的实现核对，以及对 Go 架构的具体借鉴 |
 | [里程碑](docs/milestones.md) | M1—M4 的交付范围、依赖和退出条件 |
+| [网页实时终端协议](docs/local-terminal-protocol.md) | 浏览器只读查看原生终端的通道、帧格式、重放与背压 |
 | [工作区一致性方案](docs/workspace-consistency.md) | Git 托管、会话分支、检查点及恢复协议 |
 
 ## 交付顺序

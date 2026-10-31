@@ -27,18 +27,29 @@ func Run(specPath string) error {
 	report := newReporter(spec, specPath)
 	report.set(StatusOpening, "")
 
-	in, out, cleanup, err := openConsole()
+	in, out, cleanup, err := workerIO()
 	if err != nil {
 		report.set(StatusFailed, fmt.Sprintf("无法连接原生终端窗口：%v", err))
 		return err
 	}
 	defer cleanup()
-	return runSpec(spec, report, in, out)
+	return runSpec(spec, specPath, report, in, out)
+}
+
+// workerIO wires the worker to its native console. AGENTREPO_WORKER_STDIO=1 is
+// the headless seam used by Playwright: the test process starts the worker with
+// piped standard streams instead of a desktop console, exactly like the
+// non-Windows fallback. Production never sets it.
+func workerIO() (io.Reader, io.Writer, func(), error) {
+	if os.Getenv("AGENTREPO_WORKER_STDIO") == "1" {
+		return os.Stdin, os.Stdout, func() {}, nil
+	}
+	return openConsole()
 }
 
 // RunWithIO runs one spec against explicit console streams. Run wires the real
 // native console; tests and future embedding use this seam. Ticket #9 attaches
-// the browser bridge inside runSpec/runAgent without changing the entry point.
+// the browser bridge inside runAgent without changing the entry point.
 func RunWithIO(specPath string, in io.Reader, out io.Writer) error {
 	spec, err := readSpec(specPath)
 	if err != nil {
@@ -46,7 +57,7 @@ func RunWithIO(specPath string, in io.Reader, out io.Writer) error {
 	}
 	report := newReporter(spec, specPath)
 	report.set(StatusOpening, "")
-	return runSpec(spec, report, in, out)
+	return runSpec(spec, specPath, report, in, out)
 }
 
 func readSpec(path string) (Spec, error) {
@@ -132,8 +143,8 @@ func writeAtomic(path string, data []byte) error {
 // runSpec owns the status transitions around one Agent run. Errors before the
 // Agent starts are launch failures; errors after it starts mean the native
 // process exited and are reported as exited with a diagnostic.
-func runSpec(spec Spec, report *reporter, in io.Reader, out io.Writer) error {
-	started, err := runAgent(spec, in, out, func() { report.set(StatusRunning, "") })
+func runSpec(spec Spec, specPath string, report *reporter, in io.Reader, out io.Writer) error {
+	started, err := runAgent(spec, specPath, in, out, func() { report.set(StatusRunning, "") })
 	if err != nil {
 		if started {
 			report.set(StatusExited, err.Error())
@@ -146,10 +157,11 @@ func runSpec(spec Spec, report *reporter, in io.Reader, out io.Writer) error {
 	return nil
 }
 
-// runAgent is the single PTY / single process seam. Ticket #9 adds its bridge
-// here: fan out PTY output to the browser as well as the native console, and
-// accept input from it. Ticket #13 wraps the start with Job Object supervision.
-func runAgent(spec Spec, in io.Reader, out io.Writer, onRunning func()) (started bool, err error) {
+// runAgent is the single PTY / single process seam. The browser bridge fans the
+// same PTY output out to the service while the native console keeps working;
+// neither side owns the process lifecycle. Ticket #13 wraps the start with Job
+// Object supervision.
+func runAgent(spec Spec, specPath string, in io.Reader, out io.Writer, onRunning func()) (started bool, err error) {
 	cmd, err := Command(spec)
 	if err != nil {
 		return false, err
@@ -167,6 +179,16 @@ func runAgent(spec Spec, in io.Reader, out io.Writer, onRunning func()) (started
 		return false, fmt.Errorf("无法设置终端尺寸：%w", err)
 	}
 
+	// The worker owns the loopback channel. The endpoint file only exists while
+	// this worker is alive, so the service can tell "not ready" from "running".
+	bridge := newBridge(terminalPTY, cols, rows, spec.Writable)
+	channel, err := listenWorkerChannel(bridge, specPath)
+	if err != nil {
+		return false, err
+	}
+	defer channel.Close()
+	defer bridge.Close()
+
 	agent := terminalPTY.Command(cmd.Path, cmd.Args[1:]...)
 	agent.Dir = cmd.Dir
 	agent.Env = append(append([]string{}, cmd.Env...), "TERM=xterm-256color")
@@ -175,16 +197,14 @@ func runAgent(spec Spec, in io.Reader, out io.Writer, onRunning func()) (started
 	}
 	onRunning()
 
-	// Console input and (in #9) browser input both write through one lock.
-	var inputMu sync.Mutex
+	// Console input and (when explicitly enabled) browser input both write
+	// through the bridge's one input lock.
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, readErr := in.Read(buf)
 			if n > 0 {
-				inputMu.Lock()
-				_, _ = terminalPTY.Write(buf[:n])
-				inputMu.Unlock()
+				_, _ = bridge.WriteInput(buf[:n])
 			}
 			if readErr != nil {
 				return
@@ -199,6 +219,9 @@ func runAgent(spec Spec, in io.Reader, out io.Writer, onRunning func()) (started
 		for {
 			n, readErr := terminalPTY.Read(buf)
 			if n > 0 {
+				// Browser fan-out first: a slow browser must never delay the
+				// native console (and it is dropped, not blocked, by the bridge).
+				_, _ = bridge.Write(buf[:n])
 				_, _ = out.Write(buf[:n])
 			}
 			if readErr != nil {

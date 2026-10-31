@@ -222,13 +222,36 @@ func TestFakeAgentProcess(t *testing.T) {
 	if mode == "exit" {
 		os.Exit(0)
 	}
+	if mode == "flood-small" {
+		// Slightly more than the 1 MiB replay window, with a marker at the very
+		// beginning that must fall out of the rolling buffer.
+		fmt.Print("REPLAY-START")
+		writeFakeFlood(26)
+		fmt.Println("FLOOD-END")
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "quit" {
+		switch line {
+		case "quit":
 			fmt.Println("FAKE-BYEBYE")
 			return
+		case "flood":
+			// Far beyond any per-client queue or socket buffer, so a client
+			// that never reads is dropped by backpressure.
+			writeFakeFlood(140)
+			fmt.Println("FLOOD-END")
+		default:
+			fmt.Println("ECHO:" + line)
 		}
-		fmt.Println("ECHO:" + line)
+	}
+}
+
+// writeFakeFlood emits blocks of roughly 60 KiB; 26 blocks exceed the replay
+// window and 140 blocks exceed every buffer in the read-only test path.
+func writeFakeFlood(blocks int) {
+	block := strings.Repeat("x", 60000) + "\n"
+	for i := 0; i < blocks; i++ {
+		fmt.Print(block)
 	}
 }
