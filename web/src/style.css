@@ -1064,6 +1064,42 @@ code {
   background: #24322d;
 }
 
+.terminal-tools button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.terminal-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.terminal-mode {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-bottom: 1px solid #22302b;
+  background: #16201d;
+  color: #cfdcd5;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.terminal-mode [data-testid="input-state"] {
+  color: #d2e9a7;
+  font-weight: 600;
+}
+
+.terminal-mode [data-testid="terminal-mode-reason"] {
+  color: #e0b58a;
+}
+
 .terminal-note {
   margin: 0;
   padding: 8px 18px;

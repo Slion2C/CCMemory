@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/term"
 )
 
 func writeLaunchSpec(t *testing.T, dir string, spec Spec) string {
@@ -338,6 +341,22 @@ func TestFakeAgentProcess(t *testing.T) {
 		writeFakeFlood(26)
 		fmt.Println("FLOOD-END")
 	}
+	// Ctrl+C arrives through the PTY as the console's interrupt event. A real
+	// Agent traps it (or dies); the fake reports it and keeps running so the
+	// test can prove both delivery and continued liveness.
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	go func() {
+		for range interrupts {
+			fmt.Println("FAKE-SIGINT")
+			if mode == "ctrl-c" {
+				// Let the worker relay the marker, then exit so the test can
+				// observe the worker reporting a clean Agent exit.
+				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
+			}
+		}
+	}()
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -350,9 +369,24 @@ func TestFakeAgentProcess(t *testing.T) {
 			// that never reads is dropped by backpressure.
 			writeFakeFlood(140)
 			fmt.Println("FLOOD-END")
+		case "size":
+			// The stty-size equivalent for a Windows ConPTY: query the console
+			// attached to the fake Agent's standard streams.
+			cols, rows, err := term.GetSize(int(os.Stdout.Fd()))
+			if err != nil {
+				fmt.Printf("SIZE-ERROR:%v\n", err)
+				continue
+			}
+			fmt.Printf("SIZE:%d %d\n", cols, rows)
 		default:
 			fmt.Println("ECHO:" + line)
 		}
+	}
+	if mode == "ctrl-c" {
+		// A Windows console read is aborted by the Ctrl+C event, so the scanner
+		// can end before the queued interrupt is observed. Keep the process
+		// alive briefly so the signal path (the point of the test) can print.
+		<-time.After(5 * time.Second)
 	}
 }
 
