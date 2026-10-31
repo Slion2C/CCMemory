@@ -156,6 +156,97 @@ func TestListSessionsContract(t *testing.T) {
 	}
 }
 
+const claudeTestID = "33333333-3333-4333-8333-333333333333"
+
+func writeClaudeTranscript(t *testing.T, home, cwd string) string {
+	t.Helper()
+	path := filepath.Join(home, "projects", "D--work-app", claudeTestID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []any{
+		map[string]any{
+			"type":        "user",
+			"sessionId":   claudeTestID,
+			"cwd":         cwd,
+			"isSidechain": false,
+			"timestamp":   "2026-10-28T09:00:01Z",
+			"message": map[string]any{
+				"role":    "user",
+				"content": []any{map[string]string{"type": "text", "text": "Claude 会话标题"}},
+			},
+		},
+		map[string]any{
+			"type":      "summary",
+			"sessionId": claudeTestID,
+			"summary":   "旧版本摘要",
+		},
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		data, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestListSessionsIncludesBothAgents(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	codexCWD := t.TempDir()
+	claudeCWD := t.TempDir()
+	writeCodexTranscript(t, codexHome, codexCWD)
+	writeClaudeTranscript(t, claudeHome, claudeCWD)
+
+	catalog := sessions.New([]sessions.Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	if _, warnings := catalog.Refresh(); len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
+	s := &Server{Catalog: catalog, Assets: assets, AllowedHosts: Hosts("7433")}
+
+	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Sessions []sessions.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Sessions) != 2 {
+		t.Fatalf("both agents must share one list, got %+v", payload.Sessions)
+	}
+	byAgent := map[string]sessions.Session{}
+	for _, session := range payload.Sessions {
+		byAgent[session.Agent] = session
+	}
+	claude, ok := byAgent["claude"]
+	if !ok {
+		t.Fatalf("claude session missing from the shared list: %+v", payload.Sessions)
+	}
+	if claude.ID != claudeTestID || claude.Title != "Claude 会话标题" || claude.CWD != claudeCWD {
+		t.Fatalf("unexpected claude session: %+v", claude)
+	}
+	if claude.Key != sessions.Key("claude", claudeTestID) {
+		t.Fatalf("claude key = %q, want stable hash", claude.Key)
+	}
+	if _, ok := byAgent["codex"]; !ok {
+		t.Fatalf("codex session missing from the shared list: %+v", payload.Sessions)
+	}
+}
+
 func TestLocalAccessBoundary(t *testing.T) {
 	codexHome := t.TempDir()
 	writeCodexTranscript(t, codexHome, t.TempDir())

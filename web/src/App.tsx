@@ -111,7 +111,7 @@ export default function App() {
         <header className="topbar">
           <div>
             <h1>本地会话</h1>
-            <p>按项目浏览本机 Codex 会话，路径与原生 ID 保持原样显示。</p>
+            <p>按项目浏览本机 Codex 与 Claude Code 会话，路径与原生 ID 保持原样显示。</p>
           </div>
           <button
             className="primary"
@@ -146,7 +146,7 @@ export default function App() {
         )}
 
         <footer className="main-foot">
-          每 5 秒刷新 · 会话内容来自 Codex 原生 JSONL
+          每 5 秒刷新 · 会话内容来自 Codex 与 Claude Code 原生 JSONL
         </footer>
       </main>
     </div>

@@ -2,33 +2,24 @@
 //
 // The catalog only ever opens native files for reading. It never writes,
 // renames or touches the modification time of a transcript, and it never
-// follows symbolic links while scanning.
+// follows symbolic links while scanning. Agent-specific formats live in
+// internal/agents; this package only composes the shared session shape.
 package sessions
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
+
+	"agentrepo/internal/agents"
 )
-
-// maxLine bounds a single JSONL record. A record larger than this is skipped.
-const maxLine = 16 << 20
-
-// inspectWindow bounds how much of a transcript is read while building the
-// catalog entry. Session metadata and the first genuine user prompt live at the
-// beginning of a native transcript.
-const inspectWindow = 256 << 10
 
 // Session is one native Agent conversation, described by the shared web API
 // contract.
@@ -61,7 +52,14 @@ type Catalog struct {
 	mu    sync.RWMutex
 	Roots []Root
 	items map[string]Session
-	cache map[string]Session
+	cache map[string]cachedSession
+}
+
+// cachedSession keeps the last inspection of one transcript so a rescan of an
+// unchanged file costs one stat, and its warnings stay stable between scans.
+type cachedSession struct {
+	session  Session
+	warnings []string
 }
 
 // New creates an empty catalog. Call Refresh before listing.
@@ -69,7 +67,7 @@ func New(roots []Root) *Catalog {
 	return &Catalog{
 		Roots: roots,
 		items: map[string]Session{},
-		cache: map[string]Session{},
+		cache: map[string]cachedSession{},
 	}
 }
 
@@ -80,23 +78,23 @@ func Key(agent, id string) string {
 }
 
 // Refresh rescans every configured root and replaces the in-memory index.
-// It returns the new session list and non-fatal warnings for unreadable or
-// unsupported records. The scan is strictly read-only.
+// It returns the new session list and non-fatal warnings for unreadable,
+// corrupt or unsupported records. The scan is strictly read-only.
 func (c *Catalog) Refresh() ([]Session, []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	next := map[string]Session{}
-	nextCache := map[string]Session{}
+	nextCache := map[string]cachedSession{}
 	warnings := []string{}
 
 	for _, root := range c.Roots {
-		if root.Agent != "codex" {
-			// Later tickets add more Agent adapters; unknown roots are ignored
-			// rather than misread as Codex transcripts.
+		adapter, ok := agents.For(root.Agent)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("不支持的 Agent %q，已跳过目录 %s", root.Agent, root.Home))
 			continue
 		}
-		warnings = append(warnings, c.scanCodex(root, next, nextCache)...)
+		warnings = append(warnings, c.scanRoot(root, adapter, next, nextCache)...)
 	}
 
 	c.items = next
@@ -104,13 +102,17 @@ func (c *Catalog) Refresh() ([]Session, []string) {
 	return c.listLocked(), warnings
 }
 
-func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []string {
+// scanRoot walks one native home generically. Traversal, including the
+// no-symlink guarantee, is identical for every Agent; the adapter decides
+// which paths are transcripts and how to read them.
+func (c *Catalog) scanRoot(root Root, adapter agents.Adapter, next map[string]Session, nextCache map[string]cachedSession) []string {
 	var warnings []string
+
 	// Check the configured home itself before resolving children: a linked
-	// CODEX_HOME would otherwise be silently traversed.
+	// native home would otherwise be silently traversed.
 	if st, err := os.Lstat(root.Home); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return []string{root.Agent + ": 原生目录必须是普通目录，不能是符号链接"}
+			return []string{adapter.Name() + ": 原生目录必须是普通目录，不能是符号链接"}
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -118,10 +120,10 @@ func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []str
 		return []string{fmt.Sprintf("无法读取 %s: %v", root.Home, err)}
 	}
 
-	rootPath := filepath.Join(root.Home, "sessions")
+	rootPath := adapter.RootDir(root.Home)
 	if st, err := os.Lstat(rootPath); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return []string{root.Agent + ": 会话根目录必须是普通目录，不能是符号链接"}
+			return []string{adapter.Name() + ": 会话根目录必须是普通目录，不能是符号链接"}
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -129,7 +131,7 @@ func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []str
 		return []string{fmt.Sprintf("无法读取 %s: %v", rootPath, err)}
 	}
 
-	titles := readCodexTitles(filepath.Join(root.Home, "session_index.jsonl"))
+	titles := adapter.Titles(root.Home)
 	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if !errors.Is(walkErr, os.ErrNotExist) {
@@ -145,7 +147,11 @@ func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []str
 		if d.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+		rel, err := filepath.Rel(rootPath, path)
+		if err != nil || rel == "." {
+			return nil
+		}
+		if !adapter.Match(filepath.ToSlash(rel)) {
 			return nil
 		}
 		st, err := d.Info()
@@ -153,23 +159,57 @@ func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []str
 			warnings = append(warnings, fmt.Sprintf("%s: %v", d.Name(), err))
 			return nil
 		}
-		s, ok := c.cache[path]
-		if !ok || s.Size != st.Size() || !s.Updated.Equal(st.ModTime()) {
-			s, err = inspectCodex(path, root, st)
+
+		cached, ok := c.cache[path]
+		if !ok || cached.session.Size != st.Size() || !cached.session.Updated.Equal(st.ModTime().UTC()) {
+			info, problems, err := adapter.Inspect(path, st.Size())
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("%s: %v", d.Name(), err))
+				warnings = append(warnings, fmt.Sprintf("%s: %s: %v", adapter.Name(), d.Name(), err))
 				return nil
 			}
+			if info.Excluded {
+				return nil
+			}
+			rendered := make([]string, 0, len(problems))
+			for _, problem := range problems {
+				rendered = append(rendered, fmt.Sprintf("%s: %s: %s", adapter.Name(), path, problem.Detail))
+			}
+			cached = cachedSession{
+				session: Session{
+					Key:     Key(adapter.Name(), info.ID),
+					ID:      info.ID,
+					Agent:   adapter.Name(),
+					Title:   info.Title,
+					CWD:     info.CWD,
+					File:    path,
+					Home:    root.Home,
+					Updated: st.ModTime().UTC(),
+					Size:    st.Size(),
+				},
+				warnings: rendered,
+			}
 		}
-		if s.ID == "" {
-			return nil
+
+		session := cached.session
+		warnings = append(warnings, cached.warnings...)
+		if title := titles[session.ID]; title != "" {
+			session.Title = title
 		}
-		if title := titles[s.ID]; title != "" {
-			s.Title = title
+		// Shared presentation defaults; no Agent-specific knowledge here.
+		if session.Title == "" {
+			session.Title = "未命名会话"
 		}
-		nextCache[path] = s
-		if old, exists := next[s.Key]; !exists || old.Updated.Before(s.Updated) {
-			next[s.Key] = s
+		if session.CWD == "" {
+			session.Project = "未知工作目录"
+		} else {
+			// Group by the complete native working directory. Full paths stay
+			// distinguishable instead of colliding on a shared basename.
+			session.Project = session.CWD
+		}
+		cached.session = session
+		nextCache[path] = cached
+		if old, exists := next[session.Key]; !exists || old.Updated.Before(session.Updated) {
+			next[session.Key] = session
 		}
 		return nil
 	})
@@ -177,168 +217,6 @@ func (c *Catalog) scanCodex(root Root, next, nextCache map[string]Session) []str
 		warnings = append(warnings, err.Error())
 	}
 	return warnings
-}
-
-// readCodexTitles reads the optional user-visible names from session_index.jsonl.
-func readCodexTitles(path string) map[string]string {
-	out := map[string]string{}
-	st, err := os.Lstat(path)
-	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-		return out
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-
-	scan := bufio.NewScanner(io.LimitReader(f, maxLine))
-	scan.Buffer(make([]byte, 4096), maxLine)
-	for scan.Scan() {
-		var title struct {
-			ID   string `json:"id"`
-			Name string `json:"thread_name"`
-		}
-		if json.Unmarshal(scan.Bytes(), &title) == nil && title.ID != "" && title.Name != "" {
-			out[title.ID] = title.Name
-		}
-	}
-	return out
-}
-
-// inspectCodex derives one catalog entry from a native Codex JSONL transcript.
-// It reads at most inspectWindow bytes and never writes to the file.
-func inspectCodex(path string, root Root, st fs.FileInfo) (Session, error) {
-	s := Session{
-		Agent:   root.Agent,
-		File:    path,
-		Home:    root.Home,
-		Updated: st.ModTime().UTC(),
-		Size:    st.Size(),
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return s, err
-	}
-	defer f.Close()
-
-	scan := bufio.NewScanner(io.LimitReader(f, inspectWindow))
-	scan.Buffer(make([]byte, 4096), maxLine)
-	for scan.Scan() {
-		var r codexRecord
-		if json.Unmarshal(scan.Bytes(), &r) != nil {
-			// A truncated trailing record is normal while an Agent is writing;
-			// unsupported records are skipped by later tickets' adapters.
-			continue
-		}
-		if r.Type == "session_meta" {
-			var meta struct {
-				ID, CWD string
-				Source  json.RawMessage `json:"source"`
-			}
-			if json.Unmarshal(r.Payload, &meta) != nil {
-				continue
-			}
-			if strings.Contains(strings.ToLower(string(meta.Source)), "subagent") {
-				// Sub-agent transcripts are internal and excluded from the catalog.
-				return Session{}, nil
-			}
-			if meta.ID != "" {
-				s.ID = meta.ID
-			}
-			if meta.CWD != "" {
-				s.CWD = meta.CWD
-			}
-		}
-		if s.Title == "" {
-			if text, ok := codexUserText(r); ok && genuinePrompt(text) {
-				s.Title = shortText(text, 90)
-			}
-		}
-	}
-	if s.ID == "" {
-		return s, fmt.Errorf("缺少原生会话 ID，未纳入目录")
-	}
-	s.Key = Key(s.Agent, s.ID)
-	if s.CWD == "" {
-		s.Project = "未知工作目录"
-	} else {
-		// Group by the complete native working directory. Full paths stay
-		// distinguishable instead of colliding on a shared basename.
-		s.Project = s.CWD
-	}
-	if s.Title == "" {
-		s.Title = "未命名会话"
-	}
-	return s, nil
-}
-
-type codexRecord struct {
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload"`
-}
-
-// codexUserText extracts the text of a genuine user message from a Codex
-// response_item record.
-func codexUserText(r codexRecord) (string, bool) {
-	if r.Type != "response_item" {
-		return "", false
-	}
-	var item struct {
-		Type    string          `json:"type"`
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(r.Payload, &item) != nil || item.Type != "message" || item.Role != "user" {
-		return "", false
-	}
-	var plain string
-	if json.Unmarshal(item.Content, &plain) == nil {
-		return plain, plain != ""
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(item.Content, &blocks) != nil {
-		return "", false
-	}
-	var parts []string
-	for _, block := range blocks {
-		if (block.Type == "input_text" || block.Type == "text") && block.Text != "" {
-			parts = append(parts, block.Text)
-		}
-	}
-	if len(parts) == 0 {
-		return "", false
-	}
-	return strings.Join(parts, "\n"), true
-}
-
-// genuinePrompt filters out the synthetic context Codex records as user turns.
-func genuinePrompt(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	for _, prefix := range []string{
-		"<environment_context>", "<permissions", "<user_instructions>", "<system",
-		"# AGENTS.md", "This session is being continued", "You are ",
-		"<local-command", "<command-name>", "<task-notification>",
-	} {
-		if strings.HasPrefix(s, prefix) {
-			return false
-		}
-	}
-	return true
-}
-
-func shortText(s string, n int) string {
-	runes := []rune(strings.Join(strings.Fields(s), " "))
-	if len(runes) > n {
-		return string(runes[:n]) + "…"
-	}
-	return string(runes)
 }
 
 func (c *Catalog) listLocked() []Session {
