@@ -22,7 +22,7 @@ WEB_DIR := web
 PORT    ?= 7433
 
 .DEFAULT_GOAL := help
-.PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run dev-web clean clean-web
+.PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run dev-web clean clean-web tests-entry tests-entry-check
 
 help: ## 显示可用目标
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -52,6 +52,12 @@ test: ## 运行 Go 单元测试
 
 test-race: ## 运行带竞态检测的 Go 测试
 	$(GO) test -race ./...
+
+tests-entry: ## 为缺少 tests_test.go 的包生成骨架文件
+	./scripts/ensure-tests-entry.sh
+
+tests-entry-check: ## 检查每个含测试的包是否都有 tests_test.go
+	./scripts/ensure-tests-entry.sh --check
 
 e2e: ## 运行全部 Playwright 端到端测试（会自行编译测试用二进制）
 	cd $(WEB_DIR) && $(NPX) playwright test
