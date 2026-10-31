@@ -292,6 +292,10 @@ export default function App() {
           每 5 秒刷新 · 搜索覆盖标题、工作路径与原生 ID，范围为当前视图 ·
           项目按本机原生工作路径聚合，不代表跨设备仓库身份 · 内容来自 Codex 与
           Claude Code 原生 JSONL
+          <span data-testid="terminal-scope-note">
+            {" "}
+            · 仅管理由 AgentRepo 打开的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内
+          </span>
         </footer>
       </main>
 

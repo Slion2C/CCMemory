@@ -52,6 +52,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)
+	mux.HandleFunc("POST /api/launches/{id}/acknowledge", s.acknowledge)
 	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
@@ -189,13 +190,48 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	launch, err := s.Terminal.Launch(session.Key, session.Agent, session.ID, session.CWD, session.Home)
 	if err != nil {
 		if message, ok := terminal.UserMessage(err); ok {
-			fail(w, http.StatusConflict, message)
+			failLaunch(w, http.StatusConflict, message, err)
 			return
 		}
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
 	response(w, launch)
+}
+
+// acknowledge clears an unknown launch after the user confirms the original
+// terminal window is gone. The confirmation is explicit: a false or missing
+// `confirmed` is a 400, never a silent success. Acknowledging never kills a
+// process; a launch whose worker still holds the session lock is refused.
+func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
+	if s.Terminal == nil {
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
+		return
+	}
+	var body struct {
+		Confirmed *bool `json:"confirmed"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.Confirmed == nil || !*body.Confirmed {
+		fail(w, http.StatusBadRequest, "请先确认原终端已关闭（请求体需要 confirmed: true）")
+		return
+	}
+	if err := s.Terminal.Acknowledge(r.PathValue("id")); err != nil {
+		message, ok := terminal.UserMessage(err)
+		if !ok {
+			fail(w, http.StatusInternalServerError, fmt.Sprintf("无法解除终端状态：%v", err))
+			return
+		}
+		if terminal.IsNotFound(err) {
+			fail(w, http.StatusNotFound, message)
+			return
+		}
+		failLaunch(w, http.StatusConflict, message, err)
+		return
+	}
+	response(w, map[string]string{"status": "acknowledged"})
 }
 
 // terminal upgrades one launch's browser channel and proxies it to the worker's
@@ -295,7 +331,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	launch, err := s.Terminal.Launch("", agent, "", abs, home)
 	if err != nil {
 		if message, ok := terminal.UserMessage(err); ok {
-			fail(w, http.StatusConflict, message)
+			failLaunch(w, http.StatusConflict, message, err)
 			return
 		}
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
@@ -430,4 +466,21 @@ func fail(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+// failLaunch adds the blocking launch to the shared error shape. The UI reads
+// launchId to offer "查看实时终端" instead of restarting the session.
+func failLaunch(w http.ResponseWriter, status int, message string, err error) {
+	payload := map[string]any{"error": message}
+	if launchID, launchStatus, ok := terminal.ConflictDetails(err); ok {
+		if launchID != "" {
+			payload["launchId"] = launchID
+		}
+		if launchStatus != "" {
+			payload["status"] = launchStatus
+		}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
 }

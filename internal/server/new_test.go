@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,7 +126,32 @@ func TestNewSessionUsesTheSharedLaunchPath(t *testing.T) {
 		t.Fatalf("status launches = %+v", status.Launches)
 	}
 
-	// Stable per (agent, cwd), including a trailing separator spelling.
+	// Stable per (agent, cwd), including a trailing separator spelling. Ticket
+	// #12 blocks a second open while the first worker is still opening, so the
+	// first launch is marked exited before checking that the same key produces a
+	// fresh launch ID.
+	blocked := serve(t, s, "POST", "/api/new", "127.0.0.1:7433", "", "", "application/json",
+		newSessionBody(t, "codex", cwd+string(os.PathSeparator)))
+	if blocked.Code != http.StatusConflict {
+		t.Fatalf("duplicate new session = %d %s", blocked.Code, blocked.Body.String())
+	}
+	var failure map[string]any
+	if err := json.Unmarshal(blocked.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	if failure["launchId"] != launch.ID || failure["status"] != terminal.StatusOpening {
+		t.Fatalf("duplicate new session body = %v", failure)
+	}
+	stateData, err := json.Marshal(terminal.State{
+		ID: launch.ID, Key: launch.Key, Agent: launch.Agent, CWD: launch.CWD,
+		Status: terminal.StatusExited, Created: launch.Created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manager.Dir, "launches", launch.ID+".state"), stateData, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	again := launchFromBody(t, s, newSessionBody(t, "codex", cwd+string(os.PathSeparator)))
 	if again.Key != launch.Key {
 		t.Fatalf("same dir key changed: %q != %q", again.Key, launch.Key)

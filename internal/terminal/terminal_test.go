@@ -155,6 +155,7 @@ func TestLaunchWritesSpecAndReportsOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = m.Close() })
 	cwd := t.TempDir()
 	home := t.TempDir()
 	m.Executables["codex"] = selfExecutable(t)
@@ -215,6 +216,7 @@ func TestLaunchFailuresAreUserFacingAndCleanUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = m.Close() })
 	cwd := t.TempDir()
 	home := t.TempDir()
 
@@ -253,6 +255,7 @@ func TestStatesReadsWorkerWrittenState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = m.Close() })
 	cwd := t.TempDir()
 	m.Executables["claude"] = selfExecutable(t)
 	m.Open = func(string, string) error { return nil }

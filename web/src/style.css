@@ -515,6 +515,25 @@ code {
   background: #dde8dd;
 }
 
+.continue:disabled {
+  cursor: not-allowed;
+  color: var(--muted);
+  border-color: var(--line);
+  background: transparent;
+}
+
+.acknowledge {
+  border-color: #c7a86a;
+  color: #7a5b12;
+  background: #faf3e1;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.acknowledge:hover {
+  background: #f3e7c9;
+}
+
 .launch-status {
   margin: 0;
   color: var(--muted);
@@ -529,6 +548,25 @@ code {
 
 .launch-status.failed {
   color: #7d2f23;
+}
+
+.launch-status.unknown {
+  color: #7a5b12;
+  font-weight: 600;
+}
+
+.launch-hint {
+  margin: 0;
+  color: #7a5b12;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.launch-scope {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .new-session-backdrop {

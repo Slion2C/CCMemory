@@ -29,6 +29,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
+
 	"agentrepo/internal/agents"
 )
 
@@ -90,8 +92,15 @@ type State struct {
 }
 
 // LaunchError marks a launch failure with a message that is safe and useful to
-// show the user; the server renders these as HTTP 409.
-type LaunchError struct{ Message string }
+// show the user; the server renders these as HTTP 409. A blocking launch also
+// fills LaunchID/Status so the UI can offer the live terminal instead of a bare
+// error. NotFound marks a record that does not exist (HTTP 404).
+type LaunchError struct {
+	Message  string
+	LaunchID string
+	Status   string
+	NotFound bool
+}
 
 func (e *LaunchError) Error() string { return e.Message }
 
@@ -104,8 +113,29 @@ func UserMessage(err error) (string, bool) {
 	return "", false
 }
 
+// ConflictDetails reports the launch that blocked a request, if any. The server
+// copies these fields into the 409 body so the UI can link to that terminal.
+func ConflictDetails(err error) (launchID, status string, ok bool) {
+	var target *LaunchError
+	if errors.As(err, &target) && (target.LaunchID != "" || target.Status != "") {
+		return target.LaunchID, target.Status, true
+	}
+	return "", "", false
+}
+
+// IsNotFound reports whether err names a missing launch record.
+func IsNotFound(err error) bool {
+	var target *LaunchError
+	return errors.As(err, &target) && target.NotFound
+}
+
 func launchf(format string, args ...any) error {
 	return &LaunchError{Message: fmt.Sprintf(format, args...)}
+}
+
+// conflictFor describes an existing launch that blocks a new open.
+func conflictFor(launch Launch, message string) error {
+	return &LaunchError{Message: message, LaunchID: launch.ID, Status: launch.Status}
 }
 
 // Manager owns the launch registry under one data directory.
@@ -117,16 +147,36 @@ type Manager struct {
 	// Open starts the worker in a native console window. Injectable so tests
 	// (and platform variants) never open a real window.
 	Open func(self, specPath string) error
+	// dataLock is the ticket #12 data-directory lock. It is held for the whole
+	// service lifetime so a second service cannot share one data directory.
+	dataLock *flock.Flock
 }
 
-// New prepares <dir>/launches and locates this binary, which is also the
-// worker executable.
+// New prepares <dir>/launches, claims the data-directory lock and locates this
+// binary, which is also the worker executable. One data directory admits one
+// service: a second New fails with a readable message until the first Manager
+// is closed or its process exits.
 func New(dir string) (*Manager, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("无法创建数据目录：%w", err)
+	}
+	dataLock := flock.New(filepath.Join(dir, "server.lock"))
+	held, err := dataLock.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("无法锁定数据目录 %s：%w", dir, err)
+	}
+	if !held {
+		return nil, fmt.Errorf("数据目录 %s 已被另一个 AgentRepo 服务占用；同一数据目录同时只能运行一个服务，请先退出那个实例或改用不同的 --data-dir", dir)
+	}
 	self, err := os.Executable()
 	if err != nil {
+		_ = dataLock.Unlock()
+		_ = dataLock.Close()
 		return nil, fmt.Errorf("无法定位 AgentRepo 可执行文件：%w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "launches"), 0o700); err != nil {
+	if err := os.MkdirAll(launchesDir(dir), 0o700); err != nil {
+		_ = dataLock.Unlock()
+		_ = dataLock.Close()
 		return nil, fmt.Errorf("无法创建终端启动目录：%w", err)
 	}
 	return &Manager{
@@ -134,12 +184,30 @@ func New(dir string) (*Manager, error) {
 		Self:        self,
 		Executables: map[string]string{},
 		Open:        openTerminal,
+		dataLock:    dataLock,
 	}, nil
 }
 
-// Launch validates the session, writes its spec and opens the native worker.
-// It returns the launch immediately in the opening state; progress is read
-// from States / the worker-written state file.
+// Close releases the data-directory lock. The service usually relies on process
+// exit; tests and restarts call it explicitly.
+func (m *Manager) Close() error {
+	if m == nil || m.dataLock == nil {
+		return nil
+	}
+	unlockErr := m.dataLock.Unlock()
+	_ = m.dataLock.Close()
+	m.dataLock = nil
+	return unlockErr
+}
+
+// Launch validates the session, atomically reserves its key, writes the spec
+// and opens the native worker. It returns the launch immediately in the opening
+// state; progress is read from States / the worker-written state file.
+//
+// Concurrent calls for one key are serialised by m.mu here and by the O_EXCL
+// reservation across processes; the data-directory lock already excludes a
+// second service. Only the first caller starts a worker; the others get a
+// LaunchError carrying the existing launch ID.
 func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -163,7 +231,19 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		return Launch{}, errors.New("无法生成终端启动凭据")
 	}
 
-	path := filepath.Join(m.Dir, "launches", spec.ID+".json")
+	if err := m.claimSession(spec.Key, spec.ID, spec.Created); err != nil {
+		return Launch{}, err
+	}
+	// From here on, every failure must release the reservation; otherwise the
+	// session would stay blocked by a launch that never existed.
+	claimed := true
+	defer func() {
+		if claimed {
+			m.releaseReservation(spec.Key, spec.ID)
+		}
+	}()
+
+	path := filepath.Join(launchesDir(m.Dir), spec.ID+".json")
 	data, err := json.Marshal(spec)
 	if err != nil {
 		return Launch{}, err
@@ -178,25 +258,29 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		_ = os.Remove(path)
 		return Launch{}, fmt.Errorf("无法打开原生终端窗口：%w", err)
 	}
+	claimed = false
 	return launchFromSpec(spec, State{}), nil
 }
 
-// States lists launches and overlays the worker-written status. It is the data
-// source for GET /api/status; ticket #12 adds the unknown-state judgement.
+// States lists launches and overlays the worker-written status plus the
+// unknown-state judgement: a recorded opening/running launch whose worker lock
+// is free is unknown until the user acknowledges it. The result is the newest
+// maxListedLaunches records, oldest first, so the UI's "last match is newest"
+// rule keeps working while the response stays bounded.
 func (m *Manager) States() []Launch {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entries, err := os.ReadDir(filepath.Join(m.Dir, "launches"))
+	entries, err := os.ReadDir(launchesDir(m.Dir))
 	if err != nil {
 		return []Launch{}
 	}
 	out := make([]Launch, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+		if entry.IsDir() || !hasJSONSuffix(entry.Name()) {
 			continue
 		}
-		path := filepath.Join(m.Dir, "launches", entry.Name())
+		path := filepath.Join(launchesDir(m.Dir), entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -206,13 +290,10 @@ func (m *Manager) States() []Launch {
 			continue
 		}
 		if spec.ID == "" {
-			spec.ID = strings.TrimSuffix(entry.Name(), ".json")
+			spec.ID = trimJSONSuffix(entry.Name())
 		}
-		var state State
-		if stateData, err := os.ReadFile(statePathFor(path)); err == nil {
-			_ = json.Unmarshal(stateData, &state)
-		}
-		out = append(out, launchFromSpec(spec, state))
+		state, stateExists := readState(statePathFor(path))
+		out = append(out, m.observedLaunch(spec, state, stateExists))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Created.Equal(out[j].Created) {
@@ -220,6 +301,9 @@ func (m *Manager) States() []Launch {
 		}
 		return out[i].Created.Before(out[j].Created)
 	})
+	if len(out) > maxListedLaunches {
+		out = out[len(out)-maxListedLaunches:]
+	}
 	return out
 }
 
