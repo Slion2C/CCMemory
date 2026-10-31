@@ -158,14 +158,20 @@ func TestTerminalProxyProxiesWorkerAndEnforcesReadOnly(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 
-	// A mode request is answered authoritatively instead of being forwarded.
-	if err := browser.Write(ctx, websocket.MessageText, []byte(`{"type":"mode","writable":true}`)); err != nil {
+	// A mode request is a request, not a service-local decision: the service
+	// forwards it so the worker can enable input (#10), and the worker's mode
+	// frame is what actually opens the gate.
+	modeRequest := `{"type":"mode","writable":true}`
+	if err := browser.Write(ctx, websocket.MessageText, []byte(modeRequest)); err != nil {
 		t.Fatal(err)
 	}
-	kind, data = readWSFrame(t, browser)
-	if kind != websocket.MessageText || !strings.Contains(string(data), `"type":"mode"`) ||
-		!strings.Contains(string(data), `"writable":false`) {
-		t.Fatalf("mode reply = %s", data)
+	select {
+	case frame := <-received:
+		if frame != modeRequest {
+			t.Fatalf("worker received %q, want the mode request", frame)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("mode request was not forwarded to the worker")
 	}
 
 	// Size is a designed control frame (#10 enforces it); the service forwards
