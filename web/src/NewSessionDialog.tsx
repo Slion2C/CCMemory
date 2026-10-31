@@ -91,7 +91,7 @@ export default function NewSessionDialog({
             <h2 id="new-session-title">新建会话</h2>
             <p>
               选择一个 Agent 和一个已存在的工作目录。新建与继续会话使用同一条
-              原生终端路径，网页终端可查看同一个进程。
+              终端路径，终端在右侧网页面板中运行，不会弹出原生窗口。
             </p>
           </div>
           <button className="icon" onClick={onClose} aria-label="关闭新建会话">
@@ -125,7 +125,7 @@ export default function NewSessionDialog({
                   onClick={() => onViewTerminal(launch)}
                 >
                   <SquareTerminal size={14} aria-hidden />
-                  查看实时终端
+                  在面板中查看终端
                 </button>
               </p>
             )}
@@ -134,7 +134,7 @@ export default function NewSessionDialog({
               保存第一条原生记录后，关闭本窗口并点击“刷新”即可看到。
             </p>
             <p className="new-session-note" data-testid="login-hint">
-              如果 Agent 尚未登录，请在弹出的原生终端窗口内完成登录或审批；AgentRepo
+              如果 Agent 尚未登录，请在右侧网页终端中完成登录或审批；AgentRepo
               不会代为登录，也不会检测登录状态。
             </p>
             <div className="new-session-actions">
@@ -189,7 +189,7 @@ export default function NewSessionDialog({
               路径，因此这里只提供已发现项目的路径建议，也可以直接粘贴完整路径。
             </p>
             <p className="new-session-note" data-testid="login-hint">
-              如果 Agent 尚未登录，请在弹出的原生终端窗口内完成登录或审批；AgentRepo
+              如果 Agent 尚未登录，请在右侧网页终端中完成登录或审批；AgentRepo
               不会代为登录，也不会检测登录状态。
             </p>
             {error && (
@@ -212,7 +212,7 @@ export default function NewSessionDialog({
                 data-testid="new-session-submit"
               >
                 <Play size={15} aria-hidden />
-                {busy ? "正在启动…" : "启动原生终端"}
+                {busy ? "正在启动…" : "启动终端"}
               </button>
             </div>
           </form>

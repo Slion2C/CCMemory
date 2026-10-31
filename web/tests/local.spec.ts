@@ -197,7 +197,11 @@ test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ 
 test("点击会话打开历史面板，并向前分页且不重复", async ({ page }) => {
   await page.goto(url);
 
+  // Clicking a card opens the right-hand panel on its default 终端 tab; the
+  // history view is the 历史 tab, not a second drawer.
   await page.getByTestId("session-card").click();
+  await expect(page.getByTestId("session-panel")).toBeVisible();
+  await page.getByTestId("panel-tab-history").click();
   const panel = page.getByTestId("history-panel");
   await expect(panel).toBeVisible();
   await expect(panel.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
@@ -231,6 +235,7 @@ test("点击会话打开历史面板，并向前分页且不重复", async ({ pa
 test("历史游标失效时重置到最新一页并给出提示", async ({ page }) => {
   await page.goto(url);
   await page.getByTestId("session-card").click();
+  await page.getByTestId("panel-tab-history").click();
   await expect(page.getByTestId("load-older")).toBeVisible();
   await expect(page.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
 
@@ -265,15 +270,17 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
     "我的端到端会话",
   );
 
-  // Cross-feature: the same UI build opens the history of the renamed session.
+  // Cross-feature: the same UI build opens the renamed session in the panel's
+  // 历史 tab.
   await page.getByTestId("session-card").click();
+  await page.getByTestId("panel-tab-history").click();
   const history = page.getByTestId("history-panel");
   await expect(history).toBeVisible();
   await expect(
-    history.getByRole("heading", { name: "我的端到端会话" }),
+    page.getByTestId("session-panel").getByRole("heading", { name: "我的端到端会话" }),
   ).toBeVisible();
-  await history.getByRole("button", { name: "关闭对话历史" }).click();
-  await expect(history).toHaveCount(0);
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByTestId("session-panel")).toHaveCount(0);
 
   // Favorite shows its current state and pins the card.
   const favorite = page.getByTestId("favorite-toggle");
@@ -327,7 +334,7 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   await expect(page.getByTestId("open-terminal")).toBeVisible();
   await page.getByTestId("open-terminal").click();
 
-  const panel = page.getByTestId("terminal-dialog");
+  const panel = page.getByTestId("session-panel");
   const terminal = page.locator(".xterm-rows");
   await expect(panel).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
@@ -377,8 +384,8 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   await expect(terminal).toContainText("ECHO:native-proof");
   await expect.poll(readNativeLog).toContain("ECHO:native-proof");
 
-  // Closing the browser page/view must not stop the native Agent.
-  await page.getByTestId("close-terminal").click();
+  // Closing the panel must not stop the native Agent.
+  await page.getByTestId("panel-close").click();
   await expect(panel).toHaveCount(0);
   worker!.process.stdin!.write("after-close\r");
   await expect.poll(readNativeLog).toContain("ECHO:after-close");

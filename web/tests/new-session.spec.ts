@@ -74,18 +74,18 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({ p
   const dialog = page.getByTestId("new-session-dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("heading", { name: "新建会话" })).toBeVisible();
-  // The login hint is stated before launching, not only after a failure.
-  await expect(page.getByTestId("login-hint")).toContainText("原生终端窗口");
+  // The web terminal is the default surface; no native window is promised.
+  await expect(page.getByTestId("login-hint")).toContainText("网页终端");
 
   await page.getByTestId("new-session-agent").selectOption("codex");
   await page.getByTestId("new-session-cwd").fill(cwd);
   await page.getByTestId("new-session-submit").click();
 
   const status = page.getByTestId("new-session-status");
-  await expect(status).toHaveText(/正在打开原生终端|原生终端运行中/, {
+  await expect(status).toHaveText(/正在启动终端|终端运行中/, {
     timeout: 15000,
   });
-  await expect(status).toHaveText("原生终端运行中", { timeout: 20000 });
+  await expect(status).toHaveText("终端运行中", { timeout: 20000 });
 
   // The UI states where the session will appear and that login stays native.
   await expect(page.getByTestId("catalog-pending")).toContainText(
@@ -151,18 +151,19 @@ test("新建会话的网页终端立即可达，并能操作同一个 PTY", asyn
   await page.getByTestId("new-session-open").click();
   await page.getByTestId("new-session-cwd").fill(terminalCWD);
   await page.getByTestId("new-session-submit").click();
-  await expect(page.getByTestId("new-session-status")).toHaveText("原生终端运行中", {
+  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
     timeout: 20000,
   });
 
   // The dialog offers the live browser terminal as soon as the launch exists;
-  // it is the same worker/PTY path as "继续会话", not a second launch.
+  // it opens in the right-hand panel, not in a modal overlay.
   const viewTerminal = page.getByTestId("new-session-terminal");
   await expect(viewTerminal).toBeVisible();
   await viewTerminal.click();
 
-  const dialog = page.getByTestId("terminal-dialog");
-  await expect(dialog).toBeVisible();
+  const panel = page.getByTestId("session-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByTestId("panel-terminal")).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
   await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
     timeout: 20000,
@@ -182,8 +183,8 @@ test("新建会话的网页终端立即可达，并能操作同一个 PTY", asyn
     { timeout: 15000 },
   );
 
-  await page.getByTestId("close-terminal").click();
-  await expect(page.getByTestId("terminal-dialog")).toHaveCount(0);
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByTestId("session-panel")).toHaveCount(0);
 });
 
 test("关闭新建会话对话框后可从最近终端列表重新打开终端", async ({ page }) => {
@@ -191,7 +192,7 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   await page.getByTestId("new-session-open").click();
   await page.getByTestId("new-session-cwd").fill(listCWD);
   await page.getByTestId("new-session-submit").click();
-  await expect(page.getByTestId("new-session-status")).toHaveText("原生终端运行中", {
+  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
     timeout: 20000,
   });
 
@@ -208,7 +209,7 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   await expect(item.getByTestId("launch-item-status")).toContainText("运行中");
   await item.getByTestId("launch-terminal").click();
 
-  await expect(page.getByTestId("terminal-dialog")).toBeVisible();
+  await expect(page.getByTestId("session-panel")).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
   await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
     timeout: 20000,

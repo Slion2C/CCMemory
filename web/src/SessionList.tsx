@@ -1,5 +1,5 @@
 import { Star } from "lucide-react";
-import { agentName, type Session } from "./api";
+import { agentName, type Launch, type Session } from "./api";
 import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
 
@@ -49,6 +49,10 @@ type Props = {
   hiddenMatches?: number;
   selectedKey?: string;
   onSelect?: (session: Session) => void;
+  /** Polled /api/status view, shared with the right-hand panel. */
+  launches: Launch[];
+  /** Open the panel on this session's terminal tab. */
+  onViewTerminal?: (session: Session) => void;
   hiddenView: boolean;
   onShowHidden?: () => void;
   onSaved: (session: Session) => void;
@@ -61,6 +65,8 @@ export default function SessionList({
   hiddenMatches = 0,
   selectedKey,
   onSelect,
+  launches,
+  onViewTerminal,
   hiddenView,
   onShowHidden,
   onSaved,
@@ -129,7 +135,7 @@ export default function SessionList({
                   role="button"
                   tabIndex={0}
                   aria-pressed={selected}
-                  aria-label={`查看“${session.title}”的对话历史`}
+                  aria-label={`打开“${session.title}”的会话面板`}
                   onClick={() => onSelect?.(session)}
                   onKeyDown={(event) => {
                     // Only the card itself opens the history; keys typed in
@@ -178,7 +184,15 @@ export default function SessionList({
                     </div>
                   </dl>
                   <div onClick={(event) => event.stopPropagation()}>
-                    <LaunchStatus session={session} />
+                    <LaunchStatus
+                      session={session}
+                      launches={launches}
+                      onViewTerminal={
+                        onViewTerminal
+                          ? () => onViewTerminal(session)
+                          : undefined
+                      }
+                    />
                   </div>
                   <div onClick={(event) => event.stopPropagation()}>
                     <SessionActions
@@ -187,7 +201,7 @@ export default function SessionList({
                       onError={onError}
                     />
                   </div>
-                  <p className="card-hint">点击查看对话历史</p>
+                  <p className="card-hint">点击打开右侧会话面板（终端 / 历史）</p>
                 </article>
               );
             })}

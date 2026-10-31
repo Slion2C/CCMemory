@@ -20,9 +20,9 @@ import (
 )
 
 // config mirrors the shared flag contract: the HTTP port, data directory, both
-// native homes, both Agent executable overrides and an optional external web
-// directory. Nothing here is stored for a later ticket; every field is used by
-// run below.
+// native homes, both Agent executable overrides, an optional external web
+// directory and the terminal surface choice. Nothing here is stored for a later
+// ticket; every field is used by run below.
 type config struct {
 	port       int
 	dataDir    string
@@ -31,8 +31,11 @@ type config struct {
 	codexBin   string
 	claudeBin  string
 	webDir     string
-	// hiddenTerminal is the test-only automation seam: workers run without a
-	// visible native console. Manual launches leave it false.
+	// nativeTerminal opts into the visible native console. Launches are hidden
+	// by default because the web terminal is the primary surface.
+	nativeTerminal bool
+	// hiddenTerminal records a deprecated flag that is accepted for
+	// compatibility only; hidden mode is already the default.
 	hiddenTerminal bool
 }
 
@@ -75,8 +78,13 @@ func parseFlags() config {
 	flag.StringVar(&cfg.codexBin, "codex-bin", "", "Codex 可执行文件或入口脚本")
 	flag.StringVar(&cfg.claudeBin, "claude-bin", "", "Claude 可执行文件或入口脚本")
 	flag.StringVar(&cfg.webDir, "web-dir", "", "使用外部静态资源目录（开发调试）")
-	flag.BoolVar(&cfg.hiddenTerminal, "hidden-terminal", false, "仅用于自动化测试：不显示原生终端窗口")
+	flag.BoolVar(&cfg.nativeTerminal, "native-terminal", false, "为每次启动打开可见的原生控制台窗口；默认不打开，只使用网页终端")
+	// hiddenTerminal is kept so existing scripts and automation keep working.
+	// Hidden is now the default, so the flag is accepted but has no effect.
+	var hiddenTerminal bool
+	flag.BoolVar(&hiddenTerminal, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
 	flag.Parse()
+	cfg.hiddenTerminal = hiddenTerminal
 	return cfg
 }
 
@@ -125,19 +133,22 @@ func run(cfg config) error {
 	}
 
 	// The launch registry lives beside the metadata under --data-dir. Each
-	// launch owns one worker in its own console and never stops with the
-	// service.
+	// launch owns one worker and never stops with the service.
 	terminals, err := terminal.New(cfg.dataDir)
 	if err != nil {
 		return err
 	}
 	terminals.Executables["codex"] = cfg.codexBin
 	terminals.Executables["claude"] = cfg.claudeBin
-	if cfg.hiddenTerminal {
-		// Test-only: keep every worker off the desktop. A normal manual launch
-		// still opens the native console so the user can see and operate it.
-		terminals.Open = terminal.OpenHidden
-		log.Print("测试模式：原生终端窗口已隐藏（--hidden-terminal）")
+	// Default surface is the embedded browser terminal: workers run with
+	// CREATE_NO_WINDOW and write <data-dir>/logs/<id>.log. --native-terminal is
+	// the explicit opt-in for the old visible-console behaviour.
+	if cfg.nativeTerminal {
+		terminals.Open = terminal.OpenNative
+		log.Print("已启用可见原生终端窗口（--native-terminal）：网页终端仍共享同一 PTY 与同一 Agent 进程")
+	}
+	if cfg.hiddenTerminal && !cfg.nativeTerminal {
+		log.Print("提示：--hidden-terminal 已弃用；隐藏终端现为默认行为，无需再传该参数")
 	}
 
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.port))
@@ -188,7 +199,7 @@ func run(cfg config) error {
 		_ = httpServer.Shutdown(shutdown)
 	}()
 
-	log.Printf("AgentRepo: http://127.0.0.1:%s（Ctrl+C 停止服务；已打开的原生终端独立运行）", port)
+	log.Printf("AgentRepo: http://127.0.0.1:%s（Ctrl+C 停止服务；已打开的终端独立运行）", port)
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		return err
 	}

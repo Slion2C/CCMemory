@@ -102,9 +102,9 @@ export async function startServer(
       "0",
       "--data-dir",
       workspace.data,
-      // Test-only automation seam (ticket #15): workers run without a visible
-      // native console. Manual launches never pass this flag.
-      "--hidden-terminal",
+      // Hidden workers are the service default (no native console window), so
+      // the specs exercise the same launch shape users get. --native-terminal
+      // is the opt-in for the visible console and is covered by Go tests.
       "--codex-home",
       workspace.codexHome,
       "--claude-home",
@@ -182,9 +182,9 @@ export type WorkerHandle = {
 };
 
 /**
- * Start one headless worker with the documented test seam: piped stdio instead
- * of a desktop console, so a spec can type on the "native" side. Production
- * never sets AGENTREPO_WORKER_STDIO.
+ * Start one worker with piped stdio so a spec can type on the "native" side.
+ * Production hidden workers get the null device; AGENTREPO_WORKER_STDIO=1 is
+ * the worker's own headless seam and also mirrors its log to this pipe.
  */
 export function spawnWorker(launchSpec: string, nativeLog: string): WorkerHandle {
   const output = createWriteStream(nativeLog);

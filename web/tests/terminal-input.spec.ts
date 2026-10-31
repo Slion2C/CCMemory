@@ -122,7 +122,7 @@ async function openTerminal(page: Page) {
   await page.goto(url);
   await expect(page.getByTestId("open-terminal")).toBeVisible();
   await page.getByTestId("open-terminal").click();
-  await expect(page.getByTestId("terminal-dialog")).toBeVisible();
+  await expect(page.getByTestId("session-panel")).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
 }
 
@@ -348,7 +348,7 @@ test("两个可写窗口串行输入，并显示“另一个窗口正在输入�
 
   // Closing the writer's browser connection hands the lease to the remaining
   // window, which can then type.
-  await page.getByTestId("close-terminal").click();
+  await page.getByTestId("panel-close").click();
   await expect(second.getByTestId("input-state")).toContainText("你可以输入");
   await second.locator(".terminal-host").click();
   await second.keyboard.type("from-second\r");

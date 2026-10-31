@@ -15,25 +15,21 @@ import (
 // once to <id>.log.1 and a fresh <id>.log starts.
 const launchLogLimit = 64 << 10
 
-// launchLog records worker diagnostics for one launch. The normal destination
-// is <data-dir>/logs/<id>.log, next to the launch registry, so a failed launch
-// stays diagnosable after the native window is gone. The headless worker seam
-// (AGENTREPO_WORKER_STDIO=1) has no native console and forwards to stderr
-// instead, which is what the Playwright harness captures.
+// launchLog records worker diagnostics for one launch. Every launch writes
+// <data-dir>/logs/<id>.log, including hidden launches: with no console window
+// the log is the only post-mortem surface, so its stderr diagnostics must not go
+// to the null device. The headless test seam (AGENTREPO_WORKER_STDIO=1) mirrors
+// the same lines to stderr so the Playwright harness can still capture them.
 type launchLog struct {
 	mu     sync.Mutex
 	path   string
 	file   *os.File
-	stderr bool
+	mirror bool
 	size   int64
 }
 
 func newLaunchLog(specPath string, spec Spec) *launchLog {
-	log := &launchLog{}
-	if os.Getenv("AGENTREPO_WORKER_STDIO") == "1" {
-		log.stderr = true
-		return log
-	}
+	log := &launchLog{mirror: os.Getenv("AGENTREPO_WORKER_STDIO") == "1"}
 	id := spec.ID
 	if id == "" {
 		id = strings.TrimSuffix(filepath.Base(specPath), filepath.Ext(specPath))
@@ -43,13 +39,13 @@ func newLaunchLog(specPath string, spec Spec) *launchLog {
 	// blocking the launch itself.
 	dir := filepath.Join(filepath.Dir(filepath.Dir(specPath)), "logs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.stderr = true
+		log.mirror = true
 		return log
 	}
 	path := filepath.Join(dir, id+".log")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		log.stderr = true
+		log.mirror = true
 		return log
 	}
 	log.path = path
@@ -71,12 +67,12 @@ func (l *launchLog) printf(format string, args ...any) {
 	defer l.mu.Unlock()
 	message := time.Now().UTC().Format("2006-01-02T15:04:05.000Z") + " " +
 		fmt.Sprintf(format, args...) + "\n"
-	if l.stderr {
+	if l.file == nil {
 		_, _ = os.Stderr.WriteString(message)
 		return
 	}
-	if l.file == nil {
-		return
+	if l.mirror {
+		_, _ = os.Stderr.WriteString(message)
 	}
 	if l.size+int64(len(message)) > launchLogLimit {
 		l.rotateLocked()
@@ -104,7 +100,7 @@ func (l *launchLog) rotateLocked() {
 	}
 	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		l.stderr = true
+		l.mirror = true
 		return
 	}
 	l.file = file

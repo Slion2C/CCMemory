@@ -16,7 +16,8 @@ import (
 )
 
 // Run is the internal worker entry point: one launch spec becomes exactly one
-// PTY driving exactly one Agent process in this process's native console.
+// PTY driving exactly one Agent process. The worker normally has no console
+// window; the browser terminal is its surface.
 //
 // It is invoked as `agentrepo __terminal <spec>` by Manager.Open. The worker
 // never touches native transcripts; it only inherits the native home via the
@@ -38,14 +39,24 @@ func runWithIO(specPath string, in io.Reader, out io.Writer) error {
 // runWorker owns the launch lifecycle shared by both entry points: read the
 // spec, claim the session lock, report opening, run the Agent, then release the
 // lock and the console handles.
-func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) error {
+func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) (err error) {
 	spec, err := readSpec(specPath)
 	if err != nil {
 		return err
 	}
 	log := newLaunchLog(specPath, spec)
 	defer log.Close()
-	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
+	// The final error must also reach the log file: a hidden worker has no
+	// console, so its stderr is the null device. This runs before Close because
+	// defers unwind last-in-first-out.
+	defer func() {
+		if err != nil {
+			log.printf("Worker 退出：错误：%v", err)
+		}
+	}()
+	// The worker pid is recorded for hidden launches: with no console window the
+	// log is the only place an operator or a test can find the process again.
+	log.printf("Worker 启动：pid=%d id=%s agent=%s cwd=%s home=%s", os.Getpid(), spec.ID, spec.Agent, spec.CWD, spec.Home)
 	report := newReporter(spec, specPath, log)
 	// Ticket #12: the worker owns the per-session lock for its whole lifetime.
 	// The service only reserves the key with O_EXCL and probes this lock; it
@@ -76,10 +87,10 @@ func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), er
 	return runErr
 }
 
-// workerIO wires the worker to its native console. AGENTREPO_WORKER_STDIO=1 is
-// the headless seam used by Playwright: the test process starts the worker with
-// piped standard streams instead of a desktop console, exactly like the
-// non-Windows fallback. Production never sets it.
+// workerIO wires the worker to its console when one exists. AGENTREPO_WORKER_STDIO=1
+// is the default hidden mode (and the Playwright seam): the worker uses piped
+// standard streams instead of a desktop console. Production hidden launches get
+// the null device, so every diagnostic goes to <data-dir>/logs/<id>.log.
 func workerIO() (io.Reader, io.Writer, func(), error) {
 	if os.Getenv("AGENTREPO_WORKER_STDIO") == "1" {
 		return os.Stdin, os.Stdout, func() {}, nil

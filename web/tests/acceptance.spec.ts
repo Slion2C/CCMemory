@@ -193,7 +193,7 @@ async function openTerminal(page: Page) {
   await page.goto(url);
   await expect(mainCard(page).getByTestId("open-terminal")).toBeVisible();
   await mainCard(page).getByTestId("open-terminal").click();
-  await expect(page.getByTestId("terminal-dialog")).toBeVisible();
+  await expect(page.getByTestId("session-panel")).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
 }
 
@@ -486,10 +486,13 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
   }) => {
     await page.goto(url);
     await mainCard(page).click();
+    await page.getByTestId("panel-tab-history").click();
 
     const panel = page.getByTestId("history-panel");
     await expect(panel).toBeVisible();
-    await expect(panel.getByRole("heading", { name: "验收主会话" })).toBeVisible();
+    await expect(
+      page.getByTestId("session-panel").getByRole("heading", { name: "验收主会话" }),
+    ).toBeVisible();
 
     // The newest page is bounded by the 2 MiB window: it ends at the newest
     // message and does not already carry the oldest ones.
@@ -532,9 +535,11 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     await expect(panel).not.toContainText("内部推理");
 
     // Claude thinking blocks are filtered the same way; the visible answer
-    // remains readable.
-    await panel.getByRole("button", { name: "关闭对话历史" }).click();
+    // remains readable. Switching the panel to another session starts on 终端,
+    // so the history tab is selected again explicitly.
+    await page.getByTestId("panel-close").click();
     await claudeCard(page).click();
+    await page.getByTestId("panel-tab-history").click();
     const claudePanel = page.getByTestId("history-panel");
     await expect(claudePanel.getByText("Claude 可见回答", { exact: true })).toBeVisible();
     await expect(claudePanel).not.toContainText("Claude 内部思考");
@@ -573,8 +578,8 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     expect(readNativeLog()).not.toContain("ECHO:browser-readonly-marker");
 
     // Closing the browser view does not stop the native worker.
-    await page.getByTestId("close-terminal").click();
-    await expect(page.getByTestId("terminal-dialog")).toHaveCount(0);
+    await page.getByTestId("panel-close").click();
+    await expect(page.getByTestId("session-panel")).toHaveCount(0);
     worker!.process.stdin!.write("after-close-marker\r");
     await expect.poll(readNativeLog).toContain("ECHO:after-close-marker");
     const records = await launchesForKey(mainKey);
@@ -589,7 +594,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     page,
   }) => {
     await openTerminal(page);
-    const panel = page.getByTestId("terminal-dialog");
+    const panel = page.getByTestId("session-panel");
     const terminal = page.locator(".xterm-rows");
 
     // Read-only is the default at both UI and protocol level.
@@ -667,7 +672,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     expect(readNativeLog()).not.toContain("ECHO:blocked-after-off");
 
     // Leave the launch-level input switch off for the following scenarios.
-    await panel.getByTestId("close-terminal").click();
+    await panel.getByTestId("panel-close").click();
     expect(hash(mainTranscript)).toBe(mainHash);
   });
 
@@ -810,7 +815,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // disturbed and no process is killed.
     await card.getByTestId("acknowledge-launch").click();
     await expect(card.getByTestId("launch-status")).toHaveText(
-      "原生终端已退出",
+      "终端已退出",
       { timeout: 15000 },
     );
     await expect(card.getByTestId("continue-session")).toBeEnabled();

@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, FolderGit2, Plus, RefreshCw, SquareTerminal } from "lucide-react";
 import { agentName, api, type Launch, type Session } from "./api";
-import HistoryPanel from "./HistoryPanel";
 import { isActiveLaunch, launchStatusLabels, useStatusLaunches } from "./launches";
 import MetadataBanner from "./MetadataBanner";
 import NewSessionDialog from "./NewSessionDialog";
 import SearchBox from "./SearchBox";
 import SessionList from "./SessionList";
-import TerminalOverlay from "./TerminalOverlay";
+import SessionPanel from "./SessionPanel";
 import Warnings from "./Warnings";
 
 const REFRESH_INTERVAL_MS = 5000;
@@ -32,10 +31,10 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
   const [newOpen, setNewOpen] = useState(false);
-  // terminalLaunch is the page-level terminal overlay. It serves launches that
-  // have no catalog row yet (a new session) and re-opens one from the launch
-  // list after the new-session dialog has closed.
-  const [terminalLaunch, setTerminalLaunch] = useState<Launch>();
+  // panelLaunch keeps a launch that has no catalog row yet (a new session) or
+  // that the user re-opened from the recent-launch list. The right-hand panel
+  // shows that launch's terminal instead of a session's history.
+  const [panelLaunch, setPanelLaunch] = useState<Launch>();
   // appliedQuery is the query the server last matched; the periodic refresh and
   // the manual refresh both keep it so a search survives a rescan.
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -113,9 +112,8 @@ export default function App() {
     [sessions],
   );
 
-  // Launch entries that do not need a catalog row: a new session has no native
-  // ID (and therefore no card) until the Agent writes its first transcript, so
-  // /api/status is the only place its live terminal stays reachable.
+  // The single /api/status poll loop: session cards resolve their launch by key,
+  // the panel also matches new-session launches, and a bare launch polls by ID.
   const launches = useStatusLaunches();
   const recentLaunches = useMemo(
     () => launches.filter(isActiveLaunch).slice(-5).reverse(),
@@ -148,10 +146,10 @@ export default function App() {
     [sessions, view],
   );
 
-  // The history panel follows the live catalog entry so a refresh that lists a
-  // newer size keeps the same session open; a removed session closes it.
-  const selected = sessions.find((session) => session.key === selectedKey);
-  const closeHistory = useCallback(() => setSelectedKey(""), []);
+  // The panel follows the live catalog entry so a refresh that lists a newer
+  // size keeps the same session open; a removed session closes it.
+  const panelSession = sessions.find((session) => session.key === selectedKey);
+  const panelOpen = Boolean(panelSession || panelLaunch);
 
   const refresh = async () => {
     setBusy(true);
@@ -167,6 +165,24 @@ export default function App() {
     setProject("all");
   };
 
+  // Selecting a session opens the panel on its terminal tab. Clicking a card
+  // never starts a native window; the launch only appears after an explicit
+  // 「在网页终端中继续」.
+  const selectSession = useCallback((session: Session) => {
+    setPanelLaunch(undefined);
+    setSelectedKey(session.key);
+  }, []);
+
+  const viewLaunchTerminal = useCallback((launch: Launch) => {
+    setSelectedKey("");
+    setPanelLaunch(launch);
+  }, []);
+
+  const closePanel = useCallback(() => {
+    setSelectedKey("");
+    setPanelLaunch(undefined);
+  }, []);
+
   const handleSaved = useCallback((updated: Session) => {
     setSessions((previous) =>
       previous.map((session) =>
@@ -176,7 +192,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app">
+    <div className={`app${panelOpen ? " with-panel" : ""}`}>
       <aside className="sidebar" aria-label="项目导航">
         <div className="brand">
           <FolderGit2 size={20} aria-hidden />
@@ -259,8 +275,8 @@ export default function App() {
                   <button
                     type="button"
                     data-testid="launch-terminal"
-                    aria-label={`查看终端：${launch.cwd}`}
-                    onClick={() => setTerminalLaunch(launch)}
+                    aria-label={`在面板中查看终端：${launch.cwd}`}
+                    onClick={() => viewLaunchTerminal(launch)}
                   >
                     <SquareTerminal size={13} aria-hidden />
                     查看终端
@@ -336,7 +352,9 @@ export default function App() {
             query={appliedQuery}
             hiddenMatches={hiddenMatches}
             selectedKey={selectedKey}
-            onSelect={(session) => setSelectedKey(session.key)}
+            onSelect={selectSession}
+            launches={launches}
+            onViewTerminal={selectSession}
             hiddenView={view === "hidden"}
             onShowHidden={() => selectView("hidden")}
             onSaved={handleSaved}
@@ -347,10 +365,10 @@ export default function App() {
         <footer className="main-foot">
           每 5 秒刷新 · 搜索覆盖标题、工作路径与原生 ID，范围为当前视图 ·
           项目按本机原生工作路径聚合，不代表跨设备仓库身份 · 内容来自 Codex 与
-          Claude Code 原生 JSONL
+          Claude Code 原生 JSONL · 终端默认在右侧网页面板中运行，不会弹出原生窗口
           <span data-testid="terminal-scope-note">
             {" "}
-            · 仅管理由 AgentRepo 打开的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内
+            · 仅管理由 AgentRepo 启动的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内
           </span>
           <span data-testid="loopback-note">
             {" "}
@@ -359,7 +377,14 @@ export default function App() {
         </footer>
       </main>
 
-      {selected && <HistoryPanel session={selected} onClose={closeHistory} />}
+      {panelOpen && (
+        <SessionPanel
+          session={panelSession}
+          launch={panelLaunch}
+          launches={launches}
+          onClose={closePanel}
+        />
+      )}
 
       {newOpen && (
         <NewSessionDialog
@@ -367,17 +392,8 @@ export default function App() {
           onClose={() => setNewOpen(false)}
           onViewTerminal={(launch) => {
             setNewOpen(false);
-            setTerminalLaunch(launch);
+            viewLaunchTerminal(launch);
           }}
-        />
-      )}
-
-      {terminalLaunch && (
-        <TerminalOverlay
-          launchId={terminalLaunch.id}
-          title="实时终端"
-          subtitle={terminalLaunch.cwd}
-          onClose={() => setTerminalLaunch(undefined)}
         />
       )}
     </div>

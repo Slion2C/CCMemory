@@ -1,6 +1,6 @@
 # 网页实时终端协议（工单 #9 / #10）
 
-网页实时终端让浏览器看到并操作原生窗口正在使用的**同一个 PTY 与同一个 Agent 进程**。浏览器仍是观察窗：断开或关闭页面都不会终止原生终端。本文记录通道、帧格式、显式输入开关、Ctrl+C、尺寸与背压行为。
+网页实时终端让浏览器看到并操作 Worker 持有的**同一个 PTY 与同一个 Agent 进程**。Worker 默认没有原生控制台窗口，网页右侧面板就是终端的操作界面；`--native-terminal` 才会额外打开可见的原生窗口，两种模式共享同一 PTY。浏览器仍是观察窗：断开或关闭页面都不会终止终端进程。本文记录通道、帧格式、显式输入开关、Ctrl+C、尺寸与背压行为。
 
 ## 拓扑
 
@@ -8,11 +8,11 @@
 浏览器 ── WebSocket ──> 本地服务（127.0.0.1:7433）── WebSocket ──> Worker（127.0.0.1:随机端口）
                                                                     │
                                                                     └── 唯一 PTY ── 唯一 Agent 进程
-                                                                              └── 原生控制台窗口
+                                                                              └── 原生控制台窗口（仅 --native-terminal）
 ```
 
 - 浏览器只连接服务：`GET /api/launches/{id}/terminal` 升级为 WebSocket，服务按登记记录代理到 Worker。浏览器拿不到 Worker 地址与凭据，也无法指定任意代理目标。
-- Worker 独占 PTY 与 Agent 进程；原生控制台输入输出和浏览器输出都来自同一 PTY。
+- Worker 独占 PTY 与 Agent 进程；原生控制台输入输出（存在时）和浏览器输出都来自同一 PTY。
 - Worker 启动时在 `<data-dir>/launches/<id>.endpoint` 写入 `{"address":"127.0.0.1:<port>","token":"<随机 64 位十六进制>"}`（权限 0600），退出时删除。服务读取该文件并用 `Authorization: Bearer <token>` 连接；Worker 只监听 `127.0.0.1`，并拒绝带浏览器 `Origin` 的请求。
 - 启动记录与 Worker 状态仍由 `<data-dir>/launches/<id>.json`、`<id>.state` 管理；网页终端的可用前提是 `<id>.endpoint` 存在，即 Worker 仍在运行。
 
