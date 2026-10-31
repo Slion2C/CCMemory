@@ -7,31 +7,10 @@ package agents
 
 import (
 	"fmt"
-	"sort"
-	"strings"
 )
 
-// WarningKind classifies a non-fatal problem found while reading native data.
-// Keeping the kind explicit is what lets user-facing warnings distinguish a
-// valid-but-unsupported record from genuinely corrupt data.
-type WarningKind string
-
-const (
-	// Unsupported marks a valid native record or content block that this
-	// release cannot interpret (for example a newly introduced event type).
-	Unsupported WarningKind = "unsupported"
-	// Corrupt marks data that cannot be parsed at all (malformed JSON or a
-	// structurally broken record).
-	Corrupt WarningKind = "corrupt"
-)
-
-// Warning is one non-fatal problem discovered in a native transcript.
-type Warning struct {
-	Kind   WarningKind
-	Detail string
-}
-
-func (w Warning) String() string { return w.Detail }
+// WarningKind, Warning and their constructors live in warnings.go, so scanning
+// and history share exactly one taxonomy.
 
 // Info is the Agent-neutral identity the catalog needs from one transcript.
 type Info struct {
@@ -90,55 +69,42 @@ func For(agent string) (Adapter, bool) {
 }
 
 // recording collects non-fatal record problems while an adapter inspects one
-// transcript, so warnings are aggregated instead of repeated per record.
+// transcript, so warnings are aggregated per kind instead of repeated per
+// record. It is a thin wrapper over the shared Aggregator.
 type recording struct {
-	corruptFirst int
-	corruptCount int
-	unsupported  map[string]int // record type -> first 1-based line
+	agg *Aggregator
 }
 
 func newRecording() *recording {
-	return &recording{unsupported: map[string]int{}}
+	return &recording{agg: NewAggregator()}
 }
 
 func (r *recording) corrupt(line int) {
-	r.corruptCount++
-	if r.corruptFirst == 0 {
-		r.corruptFirst = line
+	r.agg.Add(NewCorruptWarning(), line)
+}
+
+func (r *recording) truncated(line int) {
+	r.agg.Add(NewTruncatedWarning(), line)
+}
+
+// problem classifies a JSON parse error as a torn write or real corruption.
+func (r *recording) problem(err error, line int) {
+	if jsonProblemKind(err) == Truncated {
+		r.truncated(line)
+		return
 	}
+	r.corrupt(line)
 }
 
 func (r *recording) unknown(typ string, line int) {
-	if _, seen := r.unsupported[typ]; !seen {
-		r.unsupported[typ] = line
-	}
+	r.agg.Add(NewUnsupportedWarning(fmt.Sprintf("记录类型 %q", typ)), line)
 }
 
-// warnings renders the aggregated problems, Unsupported before Corrupt. The
-// Chinese wording is what users read in the scan-warning panel.
+func (r *recording) oversized(limit string) {
+	r.agg.Add(NewOversizedWarning(limit), 0)
+}
+
+// warnings renders the aggregated problems for the scan-warning panel.
 func (r *recording) warnings() []Warning {
-	out := []Warning{}
-	if len(r.unsupported) > 0 {
-		types := make([]string, 0, len(r.unsupported))
-		first := 0
-		for typ, line := range r.unsupported {
-			types = append(types, typ)
-			if first == 0 || line < first {
-				first = line
-			}
-		}
-		sort.Strings(types)
-		out = append(out, Warning{
-			Kind: Unsupported,
-			Detail: fmt.Sprintf("第 %d 行起出现暂不支持的记录类型（%s），已跳过",
-				first, strings.Join(types, "、")),
-		})
-	}
-	if r.corruptCount > 0 {
-		out = append(out, Warning{
-			Kind:   Corrupt,
-			Detail: fmt.Sprintf("第 %d 行的记录已损坏，无法解析（共 %d 条），已跳过", r.corruptFirst, r.corruptCount),
-		})
-	}
-	return out
+	return r.agg.Summaries(func(line int) string { return fmt.Sprintf("第 %d 行", line) })
 }
