@@ -76,9 +76,12 @@ func run(cfg config) error {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
 
-	// This ticket serves Codex only. The Claude root and Agent executables are
-	// wired in by the adapters and terminal tickets using the flags above.
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: cfg.codexHome}})
+	// Both native homes are scanned read-only; format differences live behind
+	// the adapters in internal/agents.
+	catalog := sessions.New([]sessions.Root{
+		{Agent: "codex", Home: cfg.codexHome},
+		{Agent: "claude", Home: cfg.claudeHome},
+	})
 	items, warnings := catalog.Refresh()
 	for _, warning := range warnings {
 		log.Print(warning)

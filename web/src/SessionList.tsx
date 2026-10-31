@@ -42,8 +42,8 @@ export default function SessionList({ sessions }: { sessions: Session[] }) {
       <div className="empty" data-testid="empty-state">
         <h2>没有发现本地会话</h2>
         <p>
-          使用 Codex 产生一次会话后点击“刷新”。目录只读取本机原生 JSONL
-          记录，不会修改或移动任何文件。
+          使用 Codex 或 Claude Code 产生一次会话后点击“刷新”。目录只读取本机原生
+          JSONL 记录，不会修改或移动任何文件。
         </p>
       </div>
     );

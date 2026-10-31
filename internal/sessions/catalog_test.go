@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	codexID = "11111111-1111-4111-8111-111111111111"
-	otherID = "22222222-2222-4222-8222-222222222222"
+	codexID  = "11111111-1111-4111-8111-111111111111"
+	otherID  = "22222222-2222-4222-8222-222222222222"
+	claudeID = "33333333-3333-4333-8333-333333333333"
 )
 
 // writeCodexSession writes a synthetic native Codex transcript and returns its path.
@@ -62,6 +63,69 @@ func codexMessage(role, text string) any {
 			"role":    role,
 			"content": []any{map[string]string{"type": blockType, "text": text}},
 		},
+	}
+}
+
+// writeClaudeSession writes a synthetic native Claude transcript and returns its path.
+func writeClaudeSession(t *testing.T, home, rel, id, cwd string, lines ...any) string {
+	t.Helper()
+	path := filepath.Join(home, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		data, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func claudeLine(typ, id, cwd string) map[string]any {
+	return map[string]any{
+		"type":        typ,
+		"sessionId":   id,
+		"cwd":         cwd,
+		"isSidechain": false,
+		"timestamp":   "2026-10-28T09:00:01Z",
+	}
+}
+
+// claudeUser writes a user turn whose message.content is a text block array.
+func claudeUser(id, cwd, text string) map[string]any {
+	line := claudeLine("user", id, cwd)
+	line["message"] = map[string]any{
+		"role":    "user",
+		"content": []any{map[string]string{"type": "text", "text": text}},
+	}
+	return line
+}
+
+// claudeUserPlain writes a user turn whose message.content is a plain string.
+func claudeUserPlain(id, cwd, text string) map[string]any {
+	line := claudeLine("user", id, cwd)
+	line["message"] = map[string]any{"role": "user", "content": text}
+	return line
+}
+
+func claudeAssistant(id, cwd, text string) map[string]any {
+	line := claudeLine("assistant", id, cwd)
+	line["message"] = map[string]any{"role": "assistant", "content": text}
+	return line
+}
+
+func claudeSummary(id, text string) map[string]any {
+	return map[string]any{
+		"type":      "summary",
+		"sessionId": id,
+		"summary":   text,
 	}
 }
 
@@ -140,6 +204,163 @@ func TestScanCodexSessionsListFields(t *testing.T) {
 	}
 	if st, err := os.Stat(path); err != nil || st.ModTime().IsZero() {
 		t.Fatalf("native transcript stat failed: %v", err)
+	}
+}
+
+func TestScanListsClaudeAndCodexSessions(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	codexWork := t.TempDir()
+	claudeWork := t.TempDir()
+
+	codexPath := writeCodexSession(t, codexHome, "sessions/2026/10/28/rollout.jsonl", codexID, codexWork,
+		codexMeta(codexID, codexWork),
+		codexMessage("user", "Codex 会话标题"),
+	)
+	// A Claude transcript uses the projects/<slug>/<uuid>.jsonl layout. The
+	// optional summary record is a recognised native record, not a warning.
+	time.Sleep(10 * time.Millisecond)
+	claudePath := writeClaudeSession(t, claudeHome, "projects/D--work-app/"+claudeID+".jsonl", claudeID, claudeWork,
+		claudeUser(claudeID, claudeWork, "Claude 块数组标题"),
+		claudeAssistant(claudeID, claudeWork, "好的，我来处理。"),
+		claudeSummary(claudeID, "旧版本写入的摘要记录"),
+	)
+
+	codexBefore := sha256File(t, codexPath)
+	claudeBefore := sha256File(t, claudePath)
+
+	catalog := New([]Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	items, warnings := catalog.Refresh()
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(items) != 2 {
+		t.Fatalf("want both agents in one list, got %d: %+v", len(items), items)
+	}
+	if items[0].ID != claudeID || items[1].ID != codexID {
+		t.Fatalf("unexpected order: %s then %s", items[0].ID, items[1].ID)
+	}
+
+	got, ok := catalog.Get(Key("claude", claudeID))
+	if !ok {
+		t.Fatal("claude session not addressable by stable key")
+	}
+	if got.Agent != "claude" || got.ID != claudeID {
+		t.Fatalf("unexpected identity: %+v", got)
+	}
+	if got.Title != "Claude 块数组标题" {
+		t.Fatalf("title = %q", got.Title)
+	}
+	if got.CWD != claudeWork || got.Project != claudeWork {
+		t.Fatalf("paths must be raw and grouped by cwd: %+v", got)
+	}
+	if got.Size <= 0 {
+		t.Fatalf("size not reported: %+v", got)
+	}
+	if got.Updated.IsZero() || time.Since(got.Updated) > 5*time.Minute {
+		t.Fatalf("updated not derived from native mtime: %+v", got)
+	}
+
+	// Both native trees must be untouched byte for byte.
+	if after := sha256File(t, claudePath); after != claudeBefore {
+		t.Fatal("claude transcript bytes changed during scan")
+	}
+	if after := sha256File(t, codexPath); after != codexBefore {
+		t.Fatal("codex transcript bytes changed during scan")
+	}
+}
+
+func TestScanWarnsOnUnsupportedAndCorruptRecords(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	work := t.TempDir()
+	unknownID := "44444444-4444-4444-8444-444444444444"
+	corruptID := "55555555-5555-4555-8555-555555555555"
+
+	// A clean Claude session must stay listed no matter what other files do.
+	writeClaudeSession(t, claudeHome, "projects/D--work-app/"+claudeID+".jsonl", claudeID, work,
+		claudeUser(claudeID, work, "不受影响的会话"),
+	)
+	// A record type this release does not know about is a warning, not a crash.
+	writeClaudeSession(t, claudeHome, "projects/D--work-app/"+unknownID+".jsonl", unknownID, work,
+		claudeUser(unknownID, work, "含未知事件的会话"),
+		map[string]any{"type": "mystery-event", "sessionId": unknownID, "cwd": work},
+	)
+	// Malformed JSON is reported as corrupt data, distinct from unsupported.
+	corruptPath := filepath.Join(claudeHome, "projects", "D--work-app", corruptID+".jsonl")
+	clean, err := json.Marshal(claudeUser(corruptID, work, "损坏之外的记录"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, append(clean, []byte("\nnot json at all\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Codex uses the same warning taxonomy for unknown records.
+	writeCodexSession(t, codexHome, "sessions/2026/10/28/future.jsonl", otherID, work,
+		codexMeta(otherID, work),
+		codexMessage("user", "Codex 未知事件"),
+		map[string]any{"type": "future-record", "payload": map[string]any{}},
+	)
+
+	catalog := New([]Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	items, warnings := catalog.Refresh()
+	if len(items) != 4 {
+		t.Fatalf("warnings must not drop sessions, got %d: %+v", len(items), items)
+	}
+	if _, ok := catalog.Get(Key("claude", claudeID)); !ok {
+		t.Fatal("clean claude session disappeared because of unrelated warnings")
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, "暂不支持") || !strings.Contains(joined, "mystery-event") {
+		t.Fatalf("unknown claude record must warn as unsupported, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "损坏") || !strings.Contains(joined, "无法解析") {
+		t.Fatalf("malformed JSON must warn as corrupt, got:\n%s", joined)
+	}
+	// The two categories must be distinguishable in the warning text.
+	if !strings.Contains(joined, "future-record") {
+		t.Fatalf("unknown codex record must warn too, got:\n%s", joined)
+	}
+}
+
+func TestScanExcludesClaudeSubagentAndSidechain(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	sidechainOnlyID := "66666666-6666-4666-8666-666666666666"
+
+	// The main transcript starts with a sidechain (sub-agent) turn. It must not
+	// become the session title or a listed conversation.
+	sidechainTurn := claudeUser(claudeID, work, "子代理内部提问")
+	sidechainTurn["isSidechain"] = true
+	writeClaudeSession(t, home, "projects/D--work-app/"+claudeID+".jsonl", claudeID, work,
+		sidechainTurn,
+		claudeUser(claudeID, work, "主会话标题"),
+	)
+	// Claude stores Task sub-agent transcripts in a deeper directory.
+	writeClaudeSession(t, home, "projects/D--work-app/"+claudeID+"/subagents/agent-abc.jsonl", otherID, work,
+		claudeUser(otherID, work, "子代理会话"),
+	)
+	// A transcript made only of sidechain turns is a sub-agent conversation too.
+	onlySidechain := claudeUser(sidechainOnlyID, work, "仅有子代理回合")
+	onlySidechain["isSidechain"] = true
+	writeClaudeSession(t, home, "projects/D--work-app/"+sidechainOnlyID+".jsonl", sidechainOnlyID, work, onlySidechain)
+
+	catalog := New([]Root{{Agent: "claude", Home: home}})
+	items, warnings := catalog.Refresh()
+	if len(items) != 1 || items[0].ID != claudeID {
+		t.Fatalf("sub-agent transcripts must be excluded, got %+v", items)
+	}
+	if items[0].Title != "主会话标题" {
+		t.Fatalf("sidechain turn leaked into the title: %q", items[0].Title)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
 	}
 }
 
@@ -232,6 +453,43 @@ func TestScanRejectsLinkedRoot(t *testing.T) {
 	}
 	if len(warnings) == 0 {
 		t.Fatal("expected a warning for the linked root")
+	}
+}
+
+func TestClaudeScanDoesNotFollowDirectoryLinks(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	outside := t.TempDir()
+	writeClaudeSession(t, outside, "projects/D--outside/"+otherID+".jsonl", otherID, work,
+		claudeUser(otherID, work, "外部链接会话"),
+	)
+	writeClaudeSession(t, home, "projects/D--work-app/"+claudeID+".jsonl", claudeID, work,
+		claudeUser(claudeID, work, "真实会话"),
+	)
+	makeDirLink(t, filepath.Join(outside, "projects"), filepath.Join(home, "projects", "linked"))
+
+	catalog := New([]Root{{Agent: "claude", Home: home}})
+	items, _ := catalog.Refresh()
+	if len(items) != 1 || items[0].ID != claudeID {
+		t.Fatalf("linked transcript trees must be ignored for claude too, got %+v", items)
+	}
+}
+
+func TestClaudeScanRejectsLinkedRoot(t *testing.T) {
+	realHome := t.TempDir()
+	work := t.TempDir()
+	writeClaudeSession(t, realHome, "projects/D--work-app/"+claudeID+".jsonl", claudeID, work,
+		claudeUser(claudeID, work, "真实会话"))
+	linkHome := filepath.Join(t.TempDir(), "claude-home")
+	makeDirLink(t, realHome, linkHome)
+
+	catalog := New([]Root{{Agent: "claude", Home: linkHome}})
+	items, warnings := catalog.Refresh()
+	if len(items) != 0 {
+		t.Fatalf("linked claude root must not be followed, got %+v", items)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected a warning for the linked claude root")
 	}
 }
 
