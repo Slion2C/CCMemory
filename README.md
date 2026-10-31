@@ -34,7 +34,7 @@ go build -o bin\agentrepo.exe .\cmd\agentrepo
   --claude-home "$env:USERPROFILE\.claude"
 ```
 
-如果 PATH 中的 `codex` / `claude` 是 npm 的 `.cmd` / `.ps1` 包装器，需要显式指定可直接执行的入口：
+如果 PATH 中的 `codex` / `claude` 是 npm 的 `.cmd` / `.ps1` 包装器，需要显式指定可直接执行的入口（下面的路径以本机实际安装位置为准）：
 
 ```powershell
 .\bin\agentrepo.exe --port 7433 `
