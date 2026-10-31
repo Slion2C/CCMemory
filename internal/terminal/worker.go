@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +25,10 @@ func Run(specPath string) error {
 	if err != nil {
 		return err
 	}
-	report := newReporter(spec, specPath)
+	log := newLaunchLog(specPath, spec)
+	defer log.Close()
+	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
+	report := newReporter(spec, specPath, log)
 	report.set(StatusOpening, "")
 
 	in, out, cleanup, err := workerIO()
@@ -33,7 +37,7 @@ func Run(specPath string) error {
 		return err
 	}
 	defer cleanup()
-	return runSpec(spec, specPath, report, in, out)
+	return runSpec(spec, specPath, report, in, out, log)
 }
 
 // workerIO wires the worker to its native console. AGENTREPO_WORKER_STDIO=1 is
@@ -55,9 +59,12 @@ func RunWithIO(specPath string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	report := newReporter(spec, specPath)
+	log := newLaunchLog(specPath, spec)
+	defer log.Close()
+	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
+	report := newReporter(spec, specPath, log)
 	report.set(StatusOpening, "")
-	return runSpec(spec, specPath, report, in, out)
+	return runSpec(spec, specPath, report, in, out, log)
 }
 
 func readSpec(path string) (Spec, error) {
@@ -77,12 +84,14 @@ func readSpec(path string) (Spec, error) {
 type reporter struct {
 	mu    sync.Mutex
 	path  string
+	log   *launchLog
 	state State
 }
 
-func newReporter(spec Spec, specPath string) *reporter {
+func newReporter(spec Spec, specPath string, log *launchLog) *reporter {
 	return &reporter{
 		path: statePathFor(specPath),
+		log:  log,
 		state: State{
 			ID:      spec.ID,
 			Key:     spec.Key,
@@ -100,6 +109,13 @@ func (r *reporter) set(status, message string) {
 	r.state.Status = status
 	r.state.Error = message
 	r.state.Updated = time.Now().UTC()
+	if r.log != nil {
+		if message == "" {
+			r.log.printf("状态：%s", status)
+		} else {
+			r.log.printf("状态：%s；错误：%s", status, message)
+		}
+	}
 	data, err := json.Marshal(r.state)
 	if err != nil {
 		return
@@ -143,8 +159,8 @@ func writeAtomic(path string, data []byte) error {
 // runSpec owns the status transitions around one Agent run. Errors before the
 // Agent starts are launch failures; errors after it starts mean the native
 // process exited and are reported as exited with a diagnostic.
-func runSpec(spec Spec, specPath string, report *reporter, in io.Reader, out io.Writer) error {
-	started, err := runAgent(spec, specPath, in, out, func() { report.set(StatusRunning, "") })
+func runSpec(spec Spec, specPath string, report *reporter, in io.Reader, out io.Writer, log *launchLog) error {
+	started, err := runAgent(spec, specPath, in, out, func() { report.set(StatusRunning, "") }, log)
 	if err != nil {
 		if started {
 			report.set(StatusExited, err.Error())
@@ -159,13 +175,27 @@ func runSpec(spec Spec, specPath string, report *reporter, in io.Reader, out io.
 
 // runAgent is the single PTY / single process seam. The browser bridge fans the
 // same PTY output out to the service while the native console keeps working;
-// neither side owns the process lifecycle. Ticket #13 wraps the start with Job
-// Object supervision.
-func runAgent(spec Spec, specPath string, in io.Reader, out io.Writer, onRunning func()) (started bool, err error) {
+// neither side owns the process lifecycle. Before any Agent process exists it
+// joins this worker to a kill-on-close Job Object (Windows), and refuses the
+// launch if that supervision cannot be established (ticket #13).
+func runAgent(spec Spec, specPath string, in io.Reader, out io.Writer, onRunning func(), log *launchLog) (started bool, err error) {
 	cmd, err := Command(spec)
 	if err != nil {
 		return false, err
 	}
+	log.printf("Agent 命令：%s %s；工作目录：%s", cmd.Path, strings.Join(cmd.Args[1:], " "), cmd.Dir)
+
+	// Ticket #13: the worker must be inside a KILL_ON_JOB_CLOSE Job Object
+	// before the PTY and Agent exist. Without it a worker crash would leave the
+	// Agent (and its children) running as orphans, so the launch fails closed
+	// with a readable reason instead of starting an unmanaged process tree.
+	if err := protectWorker(); err != nil {
+		readable := fmt.Errorf("无法建立 Job Object 进程树监督，已拒绝启动 Agent：%w", err)
+		log.printf("Job Object 监督建立失败：%v", err)
+		return false, readable
+	}
+	log.printf("Job Object 监督就绪：Worker 已加入启用 KILL_ON_JOB_CLOSE 的进程树")
+
 	terminalPTY, err := pty.New()
 	if err != nil {
 		return false, fmt.Errorf("无法创建 PTY：%w", err)
@@ -193,7 +223,11 @@ func runAgent(spec Spec, specPath string, in io.Reader, out io.Writer, onRunning
 	agent.Dir = cmd.Dir
 	agent.Env = append(append([]string{}, cmd.Env...), "TERM=xterm-256color")
 	if err := agent.Start(); err != nil {
+		log.printf("Agent 启动失败：%v", err)
 		return false, fmt.Errorf("无法启动 Agent 进程：%w", err)
+	}
+	if agent.Process != nil {
+		log.printf("Agent 已启动：pid=%d", agent.Process.Pid)
 	}
 	onRunning()
 
@@ -236,9 +270,15 @@ func runAgent(spec Spec, specPath string, in io.Reader, out io.Writer, onRunning
 	case <-outputDone:
 	case <-time.After(time.Second):
 	}
+	exitCode := -1
+	if agent.ProcessState != nil {
+		exitCode = agent.ProcessState.ExitCode()
+	}
 	if waitErr != nil {
+		log.printf("Agent 已退出：exit code=%d；错误：%v", exitCode, waitErr)
 		return true, fmt.Errorf("Agent 进程退出：%w", waitErr)
 	}
+	log.printf("Agent 已退出：exit code=%d", exitCode)
 	return true, nil
 }
 
