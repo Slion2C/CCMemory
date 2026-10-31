@@ -19,7 +19,7 @@
 ## 帧格式
 
 控制帧均为 UTF-8 JSON 文本帧；终端字节流为二进制帧。帧类型、尺寸上下限与重放声明由
-`internal/terminal/protocol.go` 定义，`web/src/protocol.ts` 是浏览器的同源镜像；两侧都只从这
+`internal/service/terminal/protocol.go` 定义，`web/src/protocol.ts` 是浏览器的同源镜像；两侧都只从这
 一个模块取常量与类型。
 
 Worker → 服务 → 浏览器（连接后依次发送）：

@@ -1,6 +1,6 @@
 /**
  * Browser mirror of the terminal wire protocol in
- * `internal/terminal/protocol.go`; `docs/m1.0/local-terminal-protocol.md` describes
+ * `internal/service/terminal/protocol.go`; `docs/m1.0/local-terminal-protocol.md` describes
  * both sides. Keep frame discriminators, bounds and the replay caveat in this
  * one module instead of repeating string literals in components.
  */

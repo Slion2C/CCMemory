@@ -13,9 +13,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"agentrepo/internal/server"
-	"agentrepo/internal/sessions"
-	"agentrepo/internal/terminal"
+	"agentrepo/internal/handler"
+	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/service/terminal"
 	"agentrepo/web"
 )
 
@@ -116,7 +116,7 @@ func run(cfg config) error {
 	}
 
 	// Both native homes are scanned read-only; format differences live behind
-	// the adapters in internal/agents.
+	// the adapters in internal/repository/native.
 	catalog := sessions.New([]sessions.Root{
 		{Agent: "codex", Home: cfg.codexHome},
 		{Agent: "claude", Home: cfg.claudeHome},
@@ -160,12 +160,12 @@ func run(cfg config) error {
 		return err
 	}
 
-	app := &server.Server{
+	app := &handler.Server{
 		Catalog:      catalog,
 		Metadata:     metadata,
 		Terminal:     terminals,
 		Assets:       assets,
-		AllowedHosts: server.Hosts(port),
+		AllowedHosts: handler.Hosts(port),
 	}
 	httpServer := &http.Server{
 		Handler:           app.Handler(),

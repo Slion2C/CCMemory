@@ -54,7 +54,7 @@ test("括号粘贴标记与控制字节原样通过分片", () => {
 
 
 test("协议常量与帧类型只有一个 TS 来源，重放声明可被断言", () => {
-  // web/src/protocol.ts mirrors internal/terminal/protocol.go; the input module
+  // web/src/protocol.ts mirrors internal/service/terminal/protocol.go; the input module
   // re-exports the chunk size instead of keeping a second literal.
   expect(PROTOCOL_CHUNK_BYTES).toBe(16 * 1024);
   expect(INPUT_CHUNK_BYTES).toBe(PROTOCOL_CHUNK_BYTES);
