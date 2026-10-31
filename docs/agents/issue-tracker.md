@@ -4,10 +4,9 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 ## Prerequisite
 
-This file assumes the `gh` CLI. It is **not installed on this machine yet**
-(`gh: command not found`, checked 2026-10-31). Install it and run `gh auth login`
-before any skill reaches the issue tracker. Repo: `Slion2C/CCMemory`
-(`git remote -v`).
+This file assumes the `gh` CLI. It is installed (winget, `C:\Program Files\GitHub CLI\gh.exe`,
+version 2.103.3) and authenticated against `Slion2C/CCMemory` (`git remote -v`).
+Shells started before the install may need `"C:/Program Files/GitHub CLI/gh.exe"` explicitly.
 
 ## Conventions
 
