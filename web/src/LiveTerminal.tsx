@@ -324,11 +324,13 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
       <p className="terminal-note size-note" data-testid="size-note">
         {SIZE_NOTICE}
       </p>
-      {replayBytes !== null && (
-        <p className="terminal-replay" data-testid="terminal-replay">
-          已重放最近 {replayBytes} 字节输出；这不是完整屏幕快照。
-        </p>
-      )}
+      <div className="terminal-replay-slot">
+        {replayBytes !== null && (
+          <p className="terminal-replay" data-testid="terminal-replay">
+            已重放最近 {replayBytes} 字节输出；这不是完整屏幕快照。
+          </p>
+        )}
+      </div>
       <div className="terminal-scroll">
         <div
           ref={host}
