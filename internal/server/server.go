@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"agentrepo/internal/agents"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/terminal"
 )
@@ -49,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
+	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +186,90 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	launch, err := s.Terminal.Launch(session.Key, session.Agent, session.ID, session.CWD, session.Home)
+	if err != nil {
+		if message, ok := terminal.UserMessage(err); ok {
+			fail(w, http.StatusConflict, message)
+			return
+		}
+		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
+		return
+	}
+	response(w, launch)
+}
+
+// newSession starts a brand-new Agent session in an existing directory. It
+// calls the same Manager.Launch as openSession, with an empty native session
+// ID, so the worker/PTY path and the launch registry are shared; only the
+// launch key is derived from (agent, normalized cwd), because no native ID
+// exists until the Agent writes its first transcript.
+//
+// Malformed or unsupported input is HTTP 400; a directory or Agent install the
+// user can fix is HTTP 409, matching openSession.
+func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
+	if s.Terminal == nil {
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
+		return
+	}
+	var body struct {
+		Agent string `json:"agent"`
+		CWD   string `json:"cwd"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	agent := strings.TrimSpace(body.Agent)
+	if agent == "" {
+		fail(w, http.StatusBadRequest, "请选择 Agent（codex 或 claude）")
+		return
+	}
+	if _, ok := agents.For(agent); !ok {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("不支持的 Agent：%s", agent))
+		return
+	}
+	cwd := strings.TrimSpace(body.CWD)
+	if cwd == "" {
+		fail(w, http.StatusBadRequest, "请填写已存在的工作目录")
+		return
+	}
+	if !filepath.IsAbs(cwd) {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("工作目录必须是绝对路径：%s（例如 D:\\work）", cwd))
+		return
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("无法解析工作目录：%v", err))
+		return
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			fail(w, http.StatusConflict, fmt.Sprintf("工作目录不存在：%s（请先创建目录再新建会话）", abs))
+			return
+		}
+		fail(w, http.StatusConflict, fmt.Sprintf("无法访问工作目录：%s（%v）", abs, err))
+		return
+	}
+	if !info.IsDir() {
+		fail(w, http.StatusConflict, fmt.Sprintf("工作目录不是目录：%s", abs))
+		return
+	}
+	// The new session inherits the same native home as a resumed one. An
+	// unconfigured Agent cannot be launched without guessing where it would
+	// write its transcript, so it is a request error, not a launch failure.
+	home := ""
+	for _, root := range s.Catalog.Roots {
+		if root.Agent == agent {
+			home = root.Home
+			break
+		}
+	}
+	if home == "" {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("此 Agent 未配置原生目录，无法新建会话：%s", agent))
+		return
+	}
+
+	launch, err := s.Terminal.Launch("", agent, "", abs, home)
 	if err != nil {
 		if message, ok := terminal.UserMessage(err); ok {
 			fail(w, http.StatusConflict, message)

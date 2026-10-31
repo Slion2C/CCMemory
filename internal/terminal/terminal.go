@@ -143,9 +143,12 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		return Launch{}, err
 	}
 	spec.Key = key
-	if id == "" && key == "" {
-		// New-session key seam for ticket #11; no HTTP route exists yet.
-		spec.Key = "new-" + agent + "-" + hashPath(cwd)
+	if id == "" {
+		// A new session has no native session ID yet, so its stable identity
+		// for this launch's lifetime is (agent, normalized cwd). Deriving it
+		// here keeps every new-session caller on the same key, including a
+		// retry with a trailing separator or another path spelling.
+		spec.Key = newSessionKey(agent, spec.CWD)
 	}
 	spec.ID = randomHex(16)
 	spec.Token = randomHex(32)
@@ -245,6 +248,8 @@ func Build(agent, id, cwd, home, executable string) (Spec, error) {
 	if cwd == "" || !filepath.IsAbs(cwd) {
 		return spec, launchf("会话的工作目录必须是绝对路径：%s", cwd)
 	}
+	cwd = filepath.Clean(cwd)
+	spec.CWD = cwd
 	st, err := os.Stat(cwd)
 	if err != nil || !st.IsDir() {
 		return spec, launchf("会话的工作目录不存在：%s（请先恢复该目录后再继续会话）", cwd)
@@ -470,6 +475,17 @@ func randomHex(size int) string {
 		return ""
 	}
 	return hex.EncodeToString(b)
+}
+
+// newSessionKey is the stable identity of a new session before the Agent has
+// written a native transcript: (agent, normalized cwd). Windows paths are
+// case-insensitive, so the hash ignores case there while the displayed cwd
+// keeps the user's spelling.
+func newSessionKey(agent, cwd string) string {
+	if runtime.GOOS == "windows" {
+		cwd = strings.ToLower(cwd)
+	}
+	return "new-" + agent + "-" + hashPath(cwd)
 }
 
 // hashPath derives a deterministic key for ticket #11's new-session launches

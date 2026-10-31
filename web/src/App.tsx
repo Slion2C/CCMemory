@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EyeOff, FolderGit2, RefreshCw } from "lucide-react";
+import { EyeOff, FolderGit2, Plus, RefreshCw } from "lucide-react";
 import { api, type Session } from "./api";
 import HistoryPanel from "./HistoryPanel";
 import MetadataBanner from "./MetadataBanner";
+import NewSessionDialog from "./NewSessionDialog";
 import SearchBox from "./SearchBox";
 import SessionList from "./SessionList";
 import Warnings from "./Warnings";
@@ -28,6 +29,7 @@ export default function App() {
   const [project, setProject] = useState("all");
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
+  const [newOpen, setNewOpen] = useState(false);
   // appliedQuery is the query the server last matched; the periodic refresh and
   // the manual refresh both keep it so a search survives a rescan.
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -94,6 +96,16 @@ export default function App() {
     }
     return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [scoped]);
+
+  // Directory suggestions for the new-session form: every native working
+  // path already in the catalog, independent of the current view or search.
+  const projectPaths = useMemo(
+    () =>
+      [...new Set(sessions.map((session) => session.cwd).filter(Boolean))].sort(
+        (a, b) => a.localeCompare(b),
+      ),
+    [sessions],
+  );
 
   // A search can drop the selected project from the sidebar. Fall back to all
   // projects instead of showing an empty list for a project that no longer has
@@ -226,6 +238,15 @@ export default function App() {
             <SearchBox onSearch={setAppliedQuery} />
             <button
               className="primary"
+              onClick={() => setNewOpen(true)}
+              aria-label="新建会话"
+              data-testid="new-session-open"
+            >
+              <Plus size={16} aria-hidden />
+              新建会话
+            </button>
+            <button
+              className="primary"
               disabled={busy}
               onClick={() => void refresh()}
               aria-label="刷新会话"
@@ -275,6 +296,15 @@ export default function App() {
       </main>
 
       {selected && <HistoryPanel session={selected} onClose={closeHistory} />}
+
+      {/* terminalHref arrives with the browser terminal view (#9); until then
+          the dialog reports the launch status only. */}
+      {newOpen && (
+        <NewSessionDialog
+          projects={projectPaths}
+          onClose={() => setNewOpen(false)}
+        />
+      )}
     </div>
   );
 }
