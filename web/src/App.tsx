@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FolderGit2, RefreshCw } from "lucide-react";
+import { EyeOff, FolderGit2, RefreshCw } from "lucide-react";
 import { api, type Session } from "./api";
 import HistoryPanel from "./HistoryPanel";
+import MetadataBanner from "./MetadataBanner";
 import SessionList from "./SessionList";
 
 const REFRESH_INTERVAL_MS = 5000;
+
+type View = "visible" | "hidden";
+
+type SessionResponse = { sessions: Session[]; metadataError?: string };
 
 export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState("");
+  const [metadataError, setMetadataError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [project, setProject] = useState("all");
   const [selectedKey, setSelectedKey] = useState("");
+  const [view, setView] = useState<View>("visible");
 
   const load = useCallback(async (scan: boolean) => {
     try {
@@ -21,8 +28,9 @@ export default function App() {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
         setWarnings(result.warnings);
       }
-      const result = await api<{ sessions: Session[] }>("/sessions");
+      const result = await api<SessionResponse>("/sessions");
       setSessions(result.sessions);
+      setMetadataError(result.metadataError ?? "");
       setError("");
     } catch (cause) {
       setError("无法连接本地服务：" + String(cause));
@@ -37,23 +45,38 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [load]);
 
+  const hiddenCount = useMemo(
+    () => sessions.filter((session) => session.hidden).length,
+    [sessions],
+  );
+
+  // The API returns every session; the visible/hidden views only filter the
+  // display, so a hidden session can always be restored from the hidden view.
+  const scoped = useMemo(
+    () =>
+      sessions.filter((session) =>
+        view === "hidden" ? session.hidden : !session.hidden,
+      ),
+    [sessions, view],
+  );
+
   const projects = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const session of sessions) {
+    for (const session of scoped) {
       const name = session.project || "未知工作目录";
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
     return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
-  }, [sessions]);
+  }, [scoped]);
 
   const visible = useMemo(
     () =>
       project === "all"
-        ? sessions
-        : sessions.filter(
+        ? scoped
+        : scoped.filter(
             (session) => (session.project || "未知工作目录") === project,
           ),
-    [sessions, project],
+    [scoped, project],
   );
 
   // The history panel follows the live catalog entry so a refresh that lists a
@@ -70,6 +93,19 @@ export default function App() {
     }
   };
 
+  const selectView = (next: View) => {
+    setView(next);
+    setProject("all");
+  };
+
+  const handleSaved = useCallback((updated: Session) => {
+    setSessions((previous) =>
+      previous.map((session) =>
+        session.key === updated.key ? updated : session,
+      ),
+    );
+  }, []);
+
   return (
     <div className="app">
       <aside className="sidebar" aria-label="项目导航">
@@ -83,14 +119,26 @@ export default function App() {
 
         <nav className="project-nav">
           <button
-            aria-pressed={project === "all"}
-            className={project === "all" ? "selected" : ""}
-            onClick={() => setProject("all")}
+            aria-pressed={view === "visible" && project === "all"}
+            className={view === "visible" && project === "all" ? "selected" : ""}
+            onClick={() => selectView("visible")}
           >
             <span>全部会话</span>
-            <small>{sessions.length}</small>
+            <small>{sessions.length - hiddenCount}</small>
           </button>
-          <p className="section-label">项目目录</p>
+          <button
+            aria-pressed={view === "hidden"}
+            className={view === "hidden" ? "selected" : ""}
+            data-testid="hidden-nav"
+            onClick={() => selectView("hidden")}
+          >
+            <EyeOff size={15} aria-hidden />
+            <span>已隐藏</span>
+            <small>{hiddenCount}</small>
+          </button>
+          <p className="section-label">
+            {view === "hidden" ? "隐藏会话的项目" : "项目目录"}
+          </p>
           {projects.map(([path, count]) => (
             <button
               key={path}
@@ -104,7 +152,11 @@ export default function App() {
               <small>{count}</small>
             </button>
           ))}
-          {projects.length === 0 && <p className="nav-hint">尚未发现项目</p>}
+          {projects.length === 0 && (
+            <p className="nav-hint">
+              {view === "hidden" ? "没有隐藏的会话" : "尚未发现项目"}
+            </p>
+          )}
         </nav>
 
         <footer className="sidebar-foot">
@@ -117,8 +169,12 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           <div>
-            <h1>本地会话</h1>
-            <p>按项目浏览本机 Codex 与 Claude Code 会话，路径与原生 ID 保持原样显示。</p>
+            <h1>{view === "hidden" ? "已隐藏的会话" : "本地会话"}</h1>
+            <p>
+              {view === "hidden"
+                ? "隐藏的会话仍保留在原生目录中，恢复后回到项目列表。"
+                : "按项目浏览本机 Codex 与 Claude Code 会话，可重命名、收藏或隐藏；显示名独立保存，不写入原生记录。"}
+            </p>
           </div>
           <button
             className="primary"
@@ -130,6 +186,8 @@ export default function App() {
             刷新
           </button>
         </header>
+
+        <MetadataBanner message={metadataError} />
 
         {error && (
           <div className="banner error" role="alert">
@@ -153,6 +211,9 @@ export default function App() {
             sessions={visible}
             selectedKey={selectedKey}
             onSelect={(session) => setSelectedKey(session.key)}
+            hiddenView={view === "hidden"}
+            onSaved={handleSaved}
+            onError={setError}
           />
         )}
 

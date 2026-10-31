@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/terminal"
@@ -19,9 +21,10 @@ import (
 
 // Server wires the read-only session catalog to the local HTTP surface.
 //
-// Metadata arrives with a later ticket; Terminal is the launch registry.
+// Metadata holds user-owned display state; Terminal is the launch registry.
 type Server struct {
 	Catalog      *sessions.Catalog
+	Metadata     *sessions.Metadata
 	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
@@ -47,6 +50,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 	})
@@ -103,6 +107,19 @@ func (s *Server) guard(next http.Handler) http.Handler {
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	items := s.Catalog.List()
+	if s.Metadata != nil {
+		// Problem first: it reloads a repaired file, so ApplyAll below sees
+		// the repaired annotations in the same request.
+		problem := s.Metadata.Problem()
+		items = s.Metadata.ApplyAll(items)
+		// The metadata file is independent of the native catalog: a damaged
+		// file must never hide the catalog. The UI shows metadataError as a
+		// warning banner and keeps management actions disabled.
+		if problem != nil {
+			response(w, map[string]any{"sessions": items, "metadataError": problem.Error()})
+			return
+		}
+	}
 	if items == nil {
 		items = []sessions.Session{}
 	}
@@ -192,6 +209,73 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(w, http.StatusInternalServerError, "无法读取会话历史")
 	}
+}
+
+// annotate applies the user-managed attributes of one session. Omitted fields
+// keep their current value; a present but blank title clears the override and
+// returns the native title.
+func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	current, ok := s.Catalog.Get(key)
+	if !ok {
+		fail(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	if s.Metadata == nil {
+		fail(w, http.StatusServiceUnavailable, "管理属性存储未就绪")
+		return
+	}
+
+	var body struct {
+		Title    *string `json:"title"`
+		Favorite *bool   `json:"favorite"`
+		Hidden   *bool   `json:"hidden"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+
+	annotation := s.Metadata.Get(key)
+	if body.Title != nil {
+		title := strings.TrimSpace(*body.Title)
+		if utf8.RuneCountInString(title) > 200 {
+			fail(w, http.StatusBadRequest, "显示名称不能超过 200 字")
+			return
+		}
+		annotation.Title = title
+	}
+	if body.Favorite != nil {
+		annotation.Favorite = *body.Favorite
+	}
+	if body.Hidden != nil {
+		annotation.Hidden = *body.Hidden
+	}
+
+	if err := s.Metadata.Set(key, annotation); err != nil {
+		if errors.Is(err, sessions.ErrMetadataCorrupt) {
+			fail(w, http.StatusConflict, err.Error())
+			return
+		}
+		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
+		return
+	}
+	response(w, s.Metadata.Apply(current))
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		fail(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
+		return false
+	}
+	// Reject trailing data so a malformed body cannot be half-applied.
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		fail(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
+		return false
+	}
+	return true
 }
 
 func response(w http.ResponseWriter, value any) {

@@ -18,6 +18,7 @@ let root = "";
 let cwd = "";
 let transcript = "";
 let shortTranscript = "";
+let fullTranscript = "";
 let beforeHash = "";
 let url = "";
 
@@ -90,10 +91,9 @@ test.beforeAll(async () => {
       payload: { padding: "x".repeat(40000) },
     });
   }
-  writeFileSync(
-    transcript,
-    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-  );
+  fullTranscript =
+    records.map((record) => JSON.stringify(record)).join("\n") + "\n";
+  writeFileSync(transcript, fullTranscript);
   writeFileSync(
     path.join(codex, "session_index.jsonl"),
     JSON.stringify({ id: nativeID, thread_name: "原生标题（端到端）" }) + "\n",
@@ -221,4 +221,75 @@ test("历史游标失效时重置到最新一页并给出提示", async ({ page 
   await expect(page.getByTestId("load-older")).toHaveCount(0);
   await expect(page.getByText("端到端目录会话", { exact: false })).toBeVisible();
   await expect(page.getByText("历史消息第 59 条", { exact: false })).toHaveCount(0);
+
+  // Restore the long transcript: this case only simulated a writer replacing
+  // the file, and later cases still assert the original bytes are untouched.
+  writeFileSync(transcript, fullTranscript);
+  expect(hash(transcript)).toBe(beforeHash);
+});
+
+test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page }) => {
+  await page.goto(url);
+  await expect(page.getByTestId("session-card")).toHaveCount(1);
+
+  // Inline rename.
+  await page.getByTestId("rename-button").click();
+  await page.getByTestId("rename-input").fill("我的端到端会话");
+  await page.getByTestId("rename-input").press("Enter");
+  await expect(page.getByTestId("session-title")).toHaveText(
+    "我的端到端会话",
+  );
+
+  // Cross-feature: the same UI build opens the history of the renamed session.
+  await page.getByTestId("session-card").click();
+  const history = page.getByTestId("history-panel");
+  await expect(history).toBeVisible();
+  await expect(
+    history.getByRole("heading", { name: "我的端到端会话" }),
+  ).toBeVisible();
+  await history.getByRole("button", { name: "关闭对话历史" }).click();
+  await expect(history).toHaveCount(0);
+
+  // Favorite shows its current state and pins the card.
+  const favorite = page.getByTestId("favorite-toggle");
+  await expect(favorite).toHaveAttribute("aria-pressed", "false");
+  await favorite.click();
+  await expect(favorite).toHaveAttribute("aria-pressed", "true");
+  await expect(favorite).toContainText("已收藏");
+  await expect(page.getByTestId("pinned-badge")).toBeVisible();
+
+  // A reload proves the server owns the attributes, not React state.
+  await page.reload();
+  await expect(page.getByTestId("session-title")).toHaveText(
+    "我的端到端会话",
+  );
+  await expect(page.getByTestId("favorite-toggle")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+
+  // Hide removes the card from the visible list; the hidden view restores it.
+  await page.getByTestId("hide-toggle").click();
+  await expect(page.getByTestId("session-card")).toHaveCount(0);
+  await page.getByTestId("hidden-nav").click();
+  await expect(page.getByTestId("session-card")).toHaveCount(1);
+  await expect(page.getByTestId("hide-toggle")).toContainText("恢复");
+  await page.getByTestId("hide-toggle").click();
+  await expect(page.getByTestId("session-card")).toHaveCount(0);
+  await expect(page.getByTestId("empty-state")).toBeVisible();
+
+  await page.getByRole("button", { name: "全部会话" }).click();
+  await expect(page.getByTestId("session-card")).toHaveCount(1);
+
+  const response = await page.request.get(url + "/api/sessions");
+  expect(response.status()).toBe(200);
+  const body = (await response.json()) as {
+    sessions: Array<Record<string, unknown>>;
+  };
+  expect(body.sessions[0].title).toBe("我的端到端会话");
+  expect(body.sessions[0].favorite).toBe(true);
+  expect(body.sessions[0].hidden).toBe(false);
+
+  // Management operations never touch the native transcript.
+  expect(hash(transcript)).toBe(beforeHash);
 });

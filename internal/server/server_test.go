@@ -60,12 +60,24 @@ func writeCodexTranscript(t *testing.T, home, cwd string) string {
 
 func testServer(t *testing.T, codexHome string) *Server {
 	t.Helper()
+	return testServerWithData(t, codexHome, t.TempDir())
+}
+
+// testServerWithData recreates the server exactly as main does: a fresh
+// catalog scan plus a metadata store loaded from dataDir. Reusing one dataDir
+// models a service restart.
+func testServerWithData(t *testing.T, codexHome, dataDir string) *Server {
+	t.Helper()
 	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
+	metadata, err := sessions.OpenMetadata(dataDir)
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
 	var assets fs.FS = fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
 	}
-	return &Server{Catalog: catalog, Assets: assets, AllowedHosts: Hosts("7433")}
+	return &Server{Catalog: catalog, Metadata: metadata, Assets: assets, AllowedHosts: Hosts("7433")}
 }
 
 func serve(t *testing.T, s *Server, method, path, host, origin, secFetchSite, contentType, body string) *httptest.ResponseRecorder {
@@ -353,4 +365,239 @@ func hashFile(t *testing.T, path string) string {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// listFiles returns every regular file below root as a slash-separated
+// relative path, used to prove no sidecar files appear next to native data.
+func listFiles(t *testing.T, root string) []string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+type sessionList struct {
+	Sessions      []sessions.Session `json:"sessions"`
+	MetadataError string             `json:"metadataError"`
+}
+
+func getSessionList(t *testing.T, s *Server) sessionList {
+	t.Helper()
+	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/sessions: %d %s", w.Code, w.Body.String())
+	}
+	var payload sessionList
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode sessions: %v (%s)", err, w.Body.String())
+	}
+	return payload
+}
+
+func TestPatchSessionAttributesPersistAcrossRestart(t *testing.T) {
+	codexHome := t.TempDir()
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	path := writeCodexTranscript(t, codexHome, cwd)
+	nativeBefore := hashFile(t, path)
+	nativeFilesBefore := listFiles(t, codexHome)
+	key := sessions.Key("codex", testID)
+
+	s := testServerWithData(t, codexHome, dataDir)
+	w := serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"title":"  我的会话  ","favorite":true,"hidden":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PATCH: %d %s", w.Code, w.Body.String())
+	}
+	var updated sessions.Session
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Key != key || updated.Title != "我的会话" || !updated.Favorite || !updated.Hidden {
+		t.Fatalf("PATCH must return the updated session: %+v", updated)
+	}
+
+	// Reads see the managed values, without changing the native row identity.
+	listed := getSessionList(t, s)
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", listed.Sessions)
+	}
+	got := listed.Sessions[0]
+	if got.Title != "我的会话" || !got.Favorite || !got.Hidden {
+		t.Fatalf("list did not apply attributes: %+v", got)
+	}
+	if got.ID != testID || got.CWD != cwd || got.Agent != "codex" {
+		t.Fatalf("attributes must not alter native fields: %+v", got)
+	}
+
+	// Partial updates keep the fields that were omitted.
+	w = serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"favorite":false}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("partial PATCH: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != "我的会话" || updated.Favorite || !updated.Hidden {
+		t.Fatalf("partial PATCH overwrote omitted fields: %+v", updated)
+	}
+
+	// Recreate catalog + metadata store from the same data dir: a restart.
+	restarted := testServerWithData(t, codexHome, dataDir)
+	listed = getSessionList(t, restarted)
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("sessions after restart = %+v", listed.Sessions)
+	}
+	got = listed.Sessions[0]
+	if got.Title != "我的会话" || got.Favorite || !got.Hidden {
+		t.Fatalf("attributes did not survive a restart: %+v", got)
+	}
+
+	// A stored title is an override; clearing it restores the native title.
+	w = serve(t, restarted, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"title":"   "}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear title: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != "修复登录按钮" || updated.Favorite || !updated.Hidden {
+		t.Fatalf("empty title must clear only the override: %+v", updated)
+	}
+
+	// The entire flow left native records byte-identical and sidecar-free.
+	if after := hashFile(t, path); after != nativeBefore {
+		t.Fatal("PATCH changed native transcript bytes")
+	}
+	if after := listFiles(t, codexHome); strings.Join(after, ",") != strings.Join(nativeFilesBefore, ",") {
+		t.Fatalf("native home gained or lost files: before %v after %v", nativeFilesBefore, after)
+	}
+}
+
+func TestPatchSessionValidation(t *testing.T) {
+	codexHome := t.TempDir()
+	writeCodexTranscript(t, codexHome, t.TempDir())
+	s := testServer(t, codexHome)
+	key := sessions.Key("codex", testID)
+
+	cases := []struct {
+		name, key, contentType, body string
+		want                         int
+	}{
+		{name: "unknown key", key: "deadbeef", contentType: "application/json", body: `{"title":"x"}`, want: 404},
+		{name: "invalid json", key: key, contentType: "application/json", body: `{"title":`, want: 400},
+		{name: "unknown field", key: key, contentType: "application/json", body: `{"colour":"red"}`, want: 400},
+		{name: "title too long", key: key, contentType: "application/json",
+			body: `{"title":"` + strings.Repeat("字", 201) + `"}`, want: 400},
+		{name: "non json", key: key, contentType: "text/plain", body: `{"title":"x"}`, want: 415},
+		{name: "form", key: key, contentType: "application/x-www-form-urlencoded", body: "title=x", want: 415},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := serve(t, s, "PATCH", "/api/sessions/"+c.key, "127.0.0.1:7433", "", "", c.contentType, c.body)
+			if w.Code != c.want {
+				t.Fatalf("status = %d, want %d: %s", w.Code, c.want, w.Body.String())
+			}
+			var failure map[string]string
+			if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil || failure["error"] == "" {
+				t.Fatalf("error must use the shared Chinese JSON shape: %q", w.Body.String())
+			}
+		})
+	}
+
+	// A 200-rune title is accepted; trimming happens before the limit.
+	w := serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"title":"  `+strings.Repeat("字", 200)+`  "}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("200-rune title rejected: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCorruptMetadataServesCatalogButRejectsWrites(t *testing.T) {
+	codexHome := t.TempDir()
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	path := writeCodexTranscript(t, codexHome, cwd)
+	nativeBefore := hashFile(t, path)
+	key := sessions.Key("codex", testID)
+
+	metadataPath := filepath.Join(dataDir, "metadata.json")
+	corrupt := []byte(`{"broken": `)
+	if err := os.WriteFile(metadataPath, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Startup succeeds and the read-only catalog still works.
+	s := testServerWithData(t, codexHome, dataDir)
+	listed := getSessionList(t, s)
+	if len(listed.Sessions) != 1 || listed.Sessions[0].ID != testID {
+		t.Fatalf("catalog must keep working with corrupt metadata: %+v", listed.Sessions)
+	}
+	if !strings.Contains(listed.MetadataError, "损坏") {
+		t.Fatalf("UI banner must receive a clear Chinese warning, got %q", listed.MetadataError)
+	}
+	if listed.Sessions[0].Favorite || listed.Sessions[0].Hidden {
+		t.Fatalf("corrupt metadata must not invent attributes: %+v", listed.Sessions[0])
+	}
+
+	// Writes are refused with a readable error and never reset the file.
+	w := serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"title":"不应写入"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("PATCH on corrupt metadata: %d %s", w.Code, w.Body.String())
+	}
+	var failure map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil || failure["error"] == "" {
+		t.Fatalf("rejection must be readable JSON: %q", w.Body.String())
+	}
+	raw, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != string(corrupt) {
+		t.Fatalf("corrupt metadata was overwritten: %q", raw)
+	}
+	if after := hashFile(t, path); after != nativeBefore {
+		t.Fatal("native transcript changed while metadata was corrupt")
+	}
+
+	// Once the user repairs the file, the banner clears and writes resume.
+	fixed := []byte(`{"` + key + `": {"title": "修复后的名称", "favorite": false, "hidden": false}}`)
+	if err := os.WriteFile(metadataPath, fixed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listed = getSessionList(t, s)
+	if listed.MetadataError != "" {
+		t.Fatalf("banner must clear after repair: %q", listed.MetadataError)
+	}
+	if listed.Sessions[0].Title != "修复后的名称" {
+		t.Fatalf("repaired metadata not applied: %+v", listed.Sessions[0])
+	}
+	w = serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"favorite":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("writes must resume after repair: %d %s", w.Code, w.Body.String())
+	}
+	listed = getSessionList(t, s)
+	if !listed.Sessions[0].Favorite || listed.Sessions[0].Title != "修复后的名称" {
+		t.Fatalf("post-repair attributes wrong: %+v", listed.Sessions[0])
+	}
 }

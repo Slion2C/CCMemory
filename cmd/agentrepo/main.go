@@ -90,6 +90,18 @@ func run(cfg config) error {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
 
+	// Management attributes live in the data directory, independent of the
+	// native transcripts. A corrupt file must not stop the read-only catalog:
+	// the server warns, refuses metadata writes, and the UI shows a banner.
+	metadata, err := sessions.OpenMetadata(cfg.dataDir)
+	if err != nil {
+		return fmt.Errorf("无法打开管理属性目录：%w", err)
+	}
+	if problem := metadata.Problem(); problem != nil {
+		log.Printf("警告：%v", problem)
+		log.Print("服务将以只读属性模式启动：修复或移走该文件后自动恢复保存。")
+	}
+
 	// Both native homes are scanned read-only; format differences live behind
 	// the adapters in internal/agents.
 	catalog := sessions.New([]sessions.Root{
@@ -128,6 +140,7 @@ func run(cfg config) error {
 
 	app := &server.Server{
 		Catalog:      catalog,
+		Metadata:     metadata,
 		Terminal:     terminals,
 		Assets:       assets,
 		AllowedHosts: server.Hosts(port),
