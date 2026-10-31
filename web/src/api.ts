@@ -42,6 +42,13 @@ export type RefreshResult = {
   warningDetails?: WarningDetail[];
 };
 
+export type Status = {
+  roots: { agent: Agent; home: string }[];
+  launches: Launch[];
+  time: string;
+  terminalScope: string;
+};
+
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. */
 export class ApiError extends Error {

@@ -1,5 +1,6 @@
 import { Star } from "lucide-react";
 import type { Session } from "./api";
+import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
 
 const agentNames: Record<string, string> = {
@@ -49,22 +50,52 @@ function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
 
 type Props = {
   sessions: Session[];
+  query?: string;
+  hiddenMatches?: number;
   selectedKey?: string;
   onSelect?: (session: Session) => void;
   hiddenView: boolean;
+  onShowHidden?: () => void;
   onSaved: (session: Session) => void;
   onError: (message: string) => void;
 };
 
 export default function SessionList({
   sessions,
+  query = "",
+  hiddenMatches = 0,
   selectedKey,
   onSelect,
   hiddenView,
+  onShowHidden,
   onSaved,
   onError,
 }: Props) {
   if (sessions.length === 0) {
+    // A search miss is a normal empty result, never an error. The query is
+    // echoed so the user can see what was actually matched, and the scope rule
+    // is stated because hidden sessions live in a separate view.
+    if (query) {
+      return (
+        <div className="empty" data-testid="search-empty">
+          <h2>没有匹配的会话</h2>
+          <p data-testid="search-scope">
+            没有匹配“{query}”的会话。搜索范围为当前视图的标题、工作路径与原生
+            ID，不区分大小写。
+          </p>
+          {hiddenMatches > 0 && (
+            <>
+              <p data-testid="hidden-match-hint">
+                另有 {hiddenMatches} 个已隐藏会话匹配，切换到「已隐藏」可以查看。
+              </p>
+              <button type="button" onClick={onShowHidden} data-testid="show-hidden-matches">
+                查看已隐藏的匹配
+              </button>
+            </>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="empty" data-testid="empty-state">
         <h2>{hiddenView ? "没有隐藏的会话" : "没有发现本地会话"}</h2>
@@ -151,6 +182,9 @@ export default function SessionList({
                       <dd data-testid="session-size">{formatSize(session.size)}</dd>
                     </div>
                   </dl>
+                  <div onClick={(event) => event.stopPropagation()}>
+                    <LaunchStatus session={session} />
+                  </div>
                   <div onClick={(event) => event.stopPropagation()}>
                     <SessionActions
                       session={session}

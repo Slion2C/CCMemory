@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, FolderGit2, RefreshCw } from "lucide-react";
 import { api, type Session } from "./api";
 import HistoryPanel from "./HistoryPanel";
 import MetadataBanner from "./MetadataBanner";
+import SearchBox from "./SearchBox";
 import SessionList from "./SessionList";
 import Warnings from "./Warnings";
 
@@ -11,6 +12,10 @@ const REFRESH_INTERVAL_MS = 5000;
 type View = "visible" | "hidden";
 
 type SessionResponse = { sessions: Session[]; metadataError?: string };
+
+function sessionsPath(query: string): string {
+  return query ? `/sessions?q=${encodeURIComponent(query)}` : "/sessions";
+}
 
 export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -23,21 +28,32 @@ export default function App() {
   const [project, setProject] = useState("all");
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
+  // appliedQuery is the query the server last matched; the periodic refresh and
+  // the manual refresh both keep it so a search survives a rescan.
+  const [appliedQuery, setAppliedQuery] = useState("");
+  const queryRef = useRef("");
+  // Only the newest request may update the list: a slow response from an
+  // earlier query must not overwrite a newer search result.
+  const requestRef = useRef(0);
 
   const load = useCallback(async (scan: boolean) => {
+    const request = ++requestRef.current;
     try {
       if (scan) {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
+        if (request !== requestRef.current) return;
         setWarnings(result.warnings);
       }
-      const result = await api<SessionResponse>("/sessions");
+      const result = await api<SessionResponse>(sessionsPath(queryRef.current));
+      if (request !== requestRef.current) return;
       setSessions(result.sessions);
       setMetadataError(result.metadataError ?? "");
       setError("");
     } catch (cause) {
+      if (request !== requestRef.current) return;
       setError("无法连接本地服务：" + String(cause));
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) setLoading(false);
     }
   }, []);
 
@@ -46,6 +62,14 @@ export default function App() {
     const timer = window.setInterval(() => void load(true), REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [load]);
+
+  // The search box debounces; only a settled query is fetched. The guard keeps
+  // the initial empty value from triggering a second load on mount.
+  useEffect(() => {
+    if (appliedQuery === queryRef.current) return;
+    queryRef.current = appliedQuery;
+    void load(false);
+  }, [appliedQuery, load]);
 
   const hiddenCount = useMemo(
     () => sessions.filter((session) => session.hidden).length,
@@ -71,14 +95,30 @@ export default function App() {
     return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [scoped]);
 
+  // A search can drop the selected project from the sidebar. Fall back to all
+  // projects instead of showing an empty list for a project that no longer has
+  // a matching session.
+  const activeProject =
+    project === "all" || projects.some(([path]) => path === project)
+      ? project
+      : "all";
+
   const visible = useMemo(
     () =>
-      project === "all"
+      activeProject === "all"
         ? scoped
         : scoped.filter(
-            (session) => (session.project || "未知工作目录") === project,
+            (session) => (session.project || "未知工作目录") === activeProject,
           ),
-    [scoped, project],
+    [scoped, activeProject],
+  );
+
+  // A query may match only hidden sessions while the visible view is showing.
+  // Count them so the empty state can offer the explicit next step instead of
+  // silently dropping the match.
+  const hiddenMatches = useMemo(
+    () => (view === "visible" ? sessions.filter((session) => session.hidden).length : 0),
+    [sessions, view],
   );
 
   // The history panel follows the live catalog entry so a refresh that lists a
@@ -121,8 +161,10 @@ export default function App() {
 
         <nav className="project-nav">
           <button
-            aria-pressed={view === "visible" && project === "all"}
-            className={view === "visible" && project === "all" ? "selected" : ""}
+            aria-pressed={view === "visible" && activeProject === "all"}
+            className={
+              view === "visible" && activeProject === "all" ? "selected" : ""
+            }
             onClick={() => selectView("visible")}
           >
             <span>全部会话</span>
@@ -145,8 +187,8 @@ export default function App() {
             <button
               key={path}
               title={path}
-              aria-pressed={project === path}
-              className={project === path ? "selected" : ""}
+              aria-pressed={activeProject === path}
+              className={activeProject === path ? "selected" : ""}
               onClick={() => setProject(path)}
             >
               <FolderGit2 size={15} aria-hidden />
@@ -162,9 +204,11 @@ export default function App() {
         </nav>
 
         <footer className="sidebar-foot">
-          只读扫描原生记录
+          只读扫描原生记录，不修改任何会话文件。
           <br />
-          <span>不修改任何会话文件</span>
+          <span data-testid="grouping-note">
+            项目按本机原生工作路径分组，不代表跨设备仓库身份。
+          </span>
         </footer>
       </aside>
 
@@ -175,18 +219,21 @@ export default function App() {
             <p>
               {view === "hidden"
                 ? "隐藏的会话仍保留在原生目录中，恢复后回到项目列表。"
-                : "按项目浏览本机 Codex 与 Claude Code 会话，可重命名、收藏或隐藏；显示名独立保存，不写入原生记录。"}
+                : "按项目浏览本机 Codex 与 Claude Code 会话，可按标题、工作路径或原生 ID 搜索；可重命名、收藏或隐藏；显示名独立保存，不写入原生记录。"}
             </p>
           </div>
-          <button
-            className="primary"
-            disabled={busy}
-            onClick={() => void refresh()}
-            aria-label="刷新会话"
-          >
-            <RefreshCw size={16} aria-hidden />
-            刷新
-          </button>
+          <div className="topbar-actions">
+            <SearchBox onSearch={setAppliedQuery} />
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() => void refresh()}
+              aria-label="刷新会话"
+            >
+              <RefreshCw size={16} aria-hidden />
+              刷新
+            </button>
+          </div>
         </header>
 
         <MetadataBanner message={metadataError} />
@@ -209,16 +256,21 @@ export default function App() {
         ) : (
           <SessionList
             sessions={visible}
+            query={appliedQuery}
+            hiddenMatches={hiddenMatches}
             selectedKey={selectedKey}
             onSelect={(session) => setSelectedKey(session.key)}
             hiddenView={view === "hidden"}
+            onShowHidden={() => selectView("hidden")}
             onSaved={handleSaved}
             onError={setError}
           />
         )}
 
         <footer className="main-foot">
-          每 5 秒刷新 · 会话内容来自 Codex 与 Claude Code 原生 JSONL
+          每 5 秒刷新 · 搜索覆盖标题、工作路径与原生 ID，范围为当前视图 ·
+          项目按本机原生工作路径聚合，不代表跨设备仓库身份 · 内容来自 Codex 与
+          Claude Code 原生 JSONL
         </footer>
       </main>
 

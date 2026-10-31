@@ -226,6 +226,62 @@ code {
   background: #194333;
 }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 270px;
+  padding: 0 10px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.search-field:focus-within {
+  border-color: var(--green);
+  box-shadow: 0 0 0 1px var(--green);
+}
+
+.search-field > svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.search-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  outline: none;
+}
+
+.search-field input::placeholder {
+  color: #8a918a;
+}
+
+.search-clear {
+  flex: none;
+  padding: 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.search-clear:hover {
+  background: var(--soft);
+}
+
 .banner {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -420,6 +476,44 @@ code {
   line-height: 1.7;
 }
 
+.launch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.continue {
+  border-color: #b6cabc;
+  color: var(--green);
+  background: var(--soft);
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.continue:hover {
+  background: #dde8dd;
+}
+
+.launch-status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.launch-status.running {
+  color: var(--green);
+}
+
+.launch-status.failed {
+  color: #7d2f23;
+}
+
 .empty {
   border: 1px dashed var(--line);
   border-radius: 10px;
@@ -438,6 +532,14 @@ code {
   margin: 0 auto;
   max-width: 460px;
   line-height: 1.7;
+}
+
+.empty p + p {
+  margin-top: 8px;
+}
+
+.empty button {
+  margin-top: 14px;
 }
 
 .main-foot {
@@ -712,6 +814,16 @@ code {
 
   .topbar {
     flex-direction: column;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .search-field {
+    flex: 1;
+    min-width: 0;
   }
 
   .session-cards {

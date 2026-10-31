@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -172,6 +174,13 @@ const claudeTestID = "33333333-3333-4333-8333-333333333333"
 
 func writeClaudeTranscript(t *testing.T, home, cwd string) string {
 	t.Helper()
+	return writeClaudeTranscriptTitled(t, home, cwd, "Claude 会话标题")
+}
+
+// writeClaudeTranscriptTitled lets a test pin the first user message, which is
+// what the adapter uses as the native title heuristic.
+func writeClaudeTranscriptTitled(t *testing.T, home, cwd, firstMessage string) string {
+	t.Helper()
 	path := filepath.Join(home, "projects", "D--work-app", claudeTestID+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -185,7 +194,7 @@ func writeClaudeTranscript(t *testing.T, home, cwd string) string {
 			"timestamp":   "2026-10-28T09:00:01Z",
 			"message": map[string]any{
 				"role":    "user",
-				"content": []any{map[string]string{"type": "text", "text": "Claude 会话标题"}},
+				"content": []any{map[string]string{"type": "text", "text": firstMessage}},
 			},
 		},
 		map[string]any{
@@ -256,6 +265,141 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 	}
 	if _, ok := byAgent["codex"]; !ok {
 		t.Fatalf("codex session missing from the shared list: %+v", payload.Sessions)
+	}
+}
+
+// searchServer builds a two-agent catalog whose working directories share the
+// basename "app" but differ in their parent, so path search and project
+// grouping are exercised against the same fixture.
+func searchServer(t *testing.T, dataDir string) *Server {
+	t.Helper()
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	root := t.TempDir()
+	codexCWD := filepath.Join(root, "alpha", "app")
+	claudeCWD := filepath.Join(root, "beta", "app")
+	writeCodexTranscript(t, codexHome, codexCWD)
+	writeClaudeTranscriptTitled(t, claudeHome, claudeCWD, "Fix Login Button")
+
+	catalog := sessions.New([]sessions.Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	if _, warnings := catalog.Refresh(); len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	metadata, err := sessions.OpenMetadata(dataDir)
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
+	return &Server{Catalog: catalog, Metadata: metadata, Assets: assets, AllowedHosts: Hosts("7433")}
+}
+
+func searchIDs(t *testing.T, s *Server, query string) []string {
+	t.Helper()
+	w := serve(t, s, "GET", "/api/sessions?q="+url.QueryEscape(query), "127.0.0.1:7433", "", "", "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("q=%q: %d %s", query, w.Code, w.Body.String())
+	}
+	var payload struct {
+		Sessions []sessions.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("q=%q: decode %v (%s)", query, err, w.Body.String())
+	}
+	ids := make([]string, 0, len(payload.Sessions))
+	for _, session := range payload.Sessions {
+		ids = append(ids, session.ID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func TestSearchSessionsAcrossTitlePathAndID(t *testing.T) {
+	// Titles: codex "修复登录按钮" (CJK), claude "Fix Login Button" (Latin),
+	// both in different parents but the same basename "app".
+	s := searchServer(t, t.TempDir())
+
+	cases := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{name: "title substring cjk", query: "登录", want: []string{testID}},
+		{name: "title latin case insensitive", query: "fix LOGIN", want: []string{claudeTestID}},
+		{name: "trimmed query", query: "  login  ", want: []string{claudeTestID}},
+		{name: "native working path substring", query: "beta", want: []string{claudeTestID}},
+		{name: "native working path case insensitive", query: "ALPHA", want: []string{testID}},
+		{name: "native id prefix", query: strings.ToUpper(claudeTestID[:8]), want: []string{claudeTestID}},
+		{name: "native id middle", query: testID[9:13], want: []string{testID}},
+		{name: "no match", query: "没有这个会话", want: []string{}},
+		{name: "blank query returns all", query: "   ", want: []string{testID, claudeTestID}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := searchIDs(t, s, c.query)
+			if strings.Join(got, ",") != strings.Join(c.want, ",") {
+				t.Fatalf("q=%q: got %v want %v", c.query, got, c.want)
+			}
+		})
+	}
+
+	// A miss must encode an array, so the UI can render an empty state without
+	// treating it as an error.
+	w := serve(t, s, "GET", "/api/sessions?q=nothing-matches", "127.0.0.1:7433", "", "", "", "")
+	if got := strings.TrimSpace(w.Body.String()); got != `{"sessions":[]}` {
+		t.Fatalf("search miss body = %q", got)
+	}
+
+	// Project grouping keys off the complete native cwd: the two "app" roots
+	// stay separate instead of colliding on their shared basename.
+	listed := getSessionList(t, s)
+	projects := map[string]string{}
+	for _, session := range listed.Sessions {
+		projects[session.ID] = session.Project
+	}
+	if projects[testID] == projects[claudeTestID] {
+		t.Fatalf("different cwd values collapsed into one project: %v", projects)
+	}
+	for id, project := range projects {
+		if filepath.Base(project) != "app" {
+			t.Fatalf("project %q for %s is not the native cwd", project, id)
+		}
+	}
+	if !strings.HasSuffix(projects[testID], filepath.Join("alpha", "app")) ||
+		!strings.HasSuffix(projects[claudeTestID], filepath.Join("beta", "app")) {
+		t.Fatalf("projects must keep the full native cwd: %v", projects)
+	}
+}
+
+func TestSearchUsesManagedTitlesAndReturnsHiddenMatches(t *testing.T) {
+	dataDir := t.TempDir()
+	s := searchServer(t, dataDir)
+	key := sessions.Key("codex", testID)
+
+	// The searchable title is the displayed one, including a stored display
+	// name override.
+	w := serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
+		"application/json", `{"title":"发布脚本","hidden":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PATCH: %d %s", w.Code, w.Body.String())
+	}
+	if got := searchIDs(t, s, "发布脚本"); strings.Join(got, ",") != testID {
+		t.Fatalf("managed title is not searchable: %v", got)
+	}
+
+	// Hidden sessions still match: the server searches the whole catalog and
+	// the UI decides which view may show them. Hiding a session must not
+	// silently drop it from the API result.
+	if got := searchIDs(t, s, "发布脚本"); strings.Join(got, ",") != testID {
+		t.Fatalf("hidden session must remain a title match: %v", got)
+	}
+	if got := searchIDs(t, s, "alpha"); strings.Join(got, ",") != testID {
+		t.Fatalf("hidden session must remain a path match: %v", got)
+	}
+	if got := searchIDs(t, s, claudeTestID[9:13]); strings.Join(got, ",") != claudeTestID {
+		t.Fatalf("visible session lost its id match: %v", got)
 	}
 }
 
