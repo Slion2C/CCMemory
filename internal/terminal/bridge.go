@@ -35,11 +35,23 @@ const (
 	// writeTimeout bounds one WebSocket write; a client that cannot take a frame
 	// in this window is treated as slow.
 	writeTimeout = 5 * time.Second
-	// maxClientFrame bounds browser-to-service frames (paste is handled by
-	// ticket #10 with explicit fragmentation).
-	maxClientFrame = 64 << 10
+	// inputChunkBytes is the documented browser-side chunk size (16 KiB). The
+	// web client never sends a larger keyboard/paste frame; keep in sync with
+	// web/src/input.ts.
+	inputChunkBytes = 16 << 10
+	// maxClientFrame bounds browser-to-service frames: four documented chunks.
+	// A large paste is split by the client instead of tripping this limit.
+	maxClientFrame = 4 * inputChunkBytes
 	// maxServerFrame leaves room for a full 1 MiB replay plus control frames.
 	maxServerFrame = 2 << 20
+
+	// Browser-requested PTY sizes are clamped to these bounds. Clamping (rather
+	// than silently dropping an out-of-range request) keeps the browser's fit
+	// and the shared PTY consistent.
+	MinCols = 20
+	MaxCols = 400
+	MinRows = 5
+	MaxRows = 200
 )
 
 // endpoint is the worker's loopback terminal-channel record stored at
@@ -69,6 +81,9 @@ type bridgeClient struct {
 	once    sync.Once
 	writeMu sync.Mutex
 	cancel  context.CancelFunc
+	// seq orders clients by connection time so the input lease can pass to a
+	// deterministic browser when its holder disconnects.
+	seq int64
 }
 
 func (c *bridgeClient) write(ctx context.Context, f frame) error {
@@ -80,8 +95,14 @@ func (c *bridgeClient) write(ctx context.Context, f frame) error {
 }
 
 // Bridge fans the single PTY output stream out to browsers, keeps the rolling
-// replay window, and gates input. It is the worker side of the ticket #9
+// replay window, and gates input. It is the worker side of the terminal
 // protocol; the service proxies to it over loopback.
+//
+// Writability is launch-wide and owned here: the explicit mode frame flips
+// b.writable, and the bridge is the single authority the service and every
+// browser follow. When input is enabled exactly one attached browser holds the
+// input lease (b.writer) so two writable windows can never interleave bytes
+// silently; everyone else is told who is typing.
 type Bridge struct {
 	mu       sync.Mutex
 	inputMu  sync.Mutex
@@ -92,6 +113,8 @@ type Bridge struct {
 	cols     int
 	rows     int
 	writable bool
+	writer   *bridgeClient
+	nextSeq  int64
 	closed   bool
 	// queue is the per-client frame budget; tests may lower it.
 	queue int
@@ -108,28 +131,122 @@ func newBridge(p pty.Pty, cols, rows int, writable bool) *Bridge {
 	}
 }
 
-// Writable reports the current protocol mode. Ticket #9 keeps it false; ticket
-// #10 adds the explicit enable switch that flips it.
+// Writable reports the current launch-wide protocol mode.
 func (b *Bridge) Writable() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.writable
 }
 
-// SetWritable is the ticket #10 seam: an explicit, server-side enable switch.
-// Ticket #9 never calls it with true.
+// SetWritable flips the explicit, worker-owned input switch without a requesting
+// browser. The worker normally goes through the mode control frame (which also
+// assigns the writer lease); this seam exists for tests and future embedding.
 func (b *Bridge) SetWritable(writable bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.setWritableLocked(writable, nil)
+}
+
+// setWritableLocked applies a mode change and broadcasts the resulting
+// per-browser view. Disabling always drops the lease so input stops
+// immediately; enabling grants it to the requester when it is still free.
+func (b *Bridge) setWritableLocked(writable bool, requester *bridgeClient) {
 	b.writable = writable
+	switch {
+	case !writable:
+		b.writer = nil
+	case b.writer != nil:
+		// Keep the current single writer.
+	case requester != nil && b.hasClientLocked(requester):
+		b.writer = requester
+	default:
+		b.writer = b.oldestLocked()
+	}
+	b.broadcastModeLocked()
+}
+
+func (b *Bridge) hasClientLocked(client *bridgeClient) bool {
+	_, ok := b.clients[client]
+	return ok
+}
+
+// oldestLocked picks the longest-connected browser as the next writer.
+func (b *Bridge) oldestLocked() *bridgeClient {
+	var oldest *bridgeClient
+	for client := range b.clients {
+		if oldest == nil || client.seq < oldest.seq {
+			oldest = client
+		}
+	}
+	return oldest
+}
+
+// broadcastModeLocked sends every attached browser its own writability view:
+// the launch-wide mode plus whether this particular client may type.
+func (b *Bridge) broadcastModeLocked() {
+	for client := range b.clients {
+		writer := b.writable && b.writer == client
+		b.enqueueControlLocked(client, modeFrame(b.writable, writer, modeReason(b.writable, writer)))
+	}
+}
+
+// broadcastSizeLocked reports the applied PTY size to every browser.
+func (b *Bridge) broadcastSizeLocked() {
+	size := mustJSON(map[string]any{"type": "size", "cols": b.cols, "rows": b.rows})
+	for client := range b.clients {
+		b.enqueueControlLocked(client, size)
+	}
+}
+
+// enqueueControlLocked never blocks on a browser. A browser that cannot take a
+// control frame is already being dropped by the output backpressure path; the
+// worker stays authoritative and the next mode change re-syncs it.
+func (b *Bridge) enqueueControlLocked(client *bridgeClient, data []byte) {
+	select {
+	case client.send <- frame{kind: websocket.MessageText, data: data}:
+	default:
+	}
 }
 
 // WriteInput writes to the shared PTY under the same lock the native console
-// input uses, so native and (future) browser input cannot interleave bytes.
+// input uses, so native and browser input cannot interleave mid-frame.
 func (b *Bridge) WriteInput(p []byte) (int, error) {
 	b.inputMu.Lock()
 	defer b.inputMu.Unlock()
 	return b.pty.Write(p)
+}
+
+// resize clamps, applies and broadcasts an explicit browser size. It is the
+// only path that changes the shared PTY size from the web side; the native
+// console does not resize it automatically either.
+func (b *Bridge) resize(cols, rows int) {
+	cols, rows = clampSize(cols, rows)
+	b.mu.Lock()
+	if b.closed || (b.cols == cols && b.rows == rows) {
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+
+	// Serialize with PTY writes so the new size is in effect before the next
+	// input frame reaches the console.
+	b.inputMu.Lock()
+	err := b.pty.Resize(cols, rows)
+	b.inputMu.Unlock()
+	if err != nil {
+		return
+	}
+
+	b.mu.Lock()
+	if !b.closed {
+		b.cols, b.rows = cols, rows
+		b.broadcastSizeLocked()
+	}
+	b.mu.Unlock()
+}
+
+func clampSize(cols, rows int) (int, int) {
+	return min(max(cols, MinCols), MaxCols), min(max(rows, MinRows), MaxRows)
 }
 
 // Write records output in the rolling replay window and fans it out. It never
@@ -183,6 +300,15 @@ func (b *Bridge) dropLocked(client *bridgeClient) {
 		close(client.done)
 		client.cancel()
 	})
+	if b.writer == client {
+		// The remaining browser gets the lease so web input keeps working, and
+		// everyone is told who may type now.
+		b.writer = nil
+		if b.writable {
+			b.writer = b.oldestLocked()
+		}
+		b.broadcastModeLocked()
+	}
 }
 
 func (b *Bridge) remove(client *bridgeClient) {
@@ -231,14 +357,22 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusGoingAway, "原生终端已退出，请重新打开会话")
 		return
 	}
+	b.nextSeq++
+	client.seq = b.nextSeq
 	b.clients[client] = struct{}{}
+	// With input already enabled and no other window holding the lease, the
+	// newly attached browser becomes the writer; otherwise it is an observer
+	// and is told who is typing.
+	if b.writable && b.writer == nil {
+		b.writer = client
+	}
 	replay := b.recentLocked()
 	dropped := b.total - int64(len(replay))
-	writable, cols, rows := b.writable, b.cols, b.rows
+	writable, writer, cols, rows := b.writable, b.writable && b.writer == client, b.cols, b.rows
 	b.mu.Unlock()
 
 	initial := []frame{
-		{kind: websocket.MessageText, data: modeFrame(writable, readOnlyReason(writable))},
+		{kind: websocket.MessageText, data: modeFrame(writable, writer, modeReason(writable, writer))},
 		{kind: websocket.MessageText, data: mustJSON(map[string]any{
 			"type": "size", "cols": cols, "rows": rows,
 		})},
@@ -285,10 +419,10 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if kind == websocket.MessageBinary {
-			b.input(data)
+			b.input(client, data)
 			continue
 		}
-		b.control(client, ctx, data)
+		b.control(client, data)
 	}
 
 	b.remove(client)
@@ -296,55 +430,62 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	<-writerDone
 }
 
-// input applies the protocol-level read-only gate to binary input frames.
-func (b *Bridge) input(data []byte) {
-	if !b.Writable() {
+// input applies the worker-level gate to raw PTY input frames: the launch must
+// be writable and this browser must hold the single-writer lease.
+func (b *Bridge) input(client *bridgeClient, data []byte) {
+	b.mu.Lock()
+	allowed := !b.closed && b.writable && b.writer == client
+	b.mu.Unlock()
+	if !allowed {
 		return
 	}
 	_, _ = b.WriteInput(data)
 }
 
-// control handles the designed JSON control frames. Ticket #9 exposes mode and
-// size but keeps both ineffective: mode cannot be enabled and size is not
-// enforced (that is ticket #10).
-func (b *Bridge) control(client *bridgeClient, ctx context.Context, data []byte) {
+// control handles the designed JSON control frames. The worker is the single
+// authority for writability and the applied size; browsers only request
+// changes and then follow the broadcast state.
+func (b *Bridge) control(client *bridgeClient, data []byte) {
 	var message struct {
 		Type     string `json:"type"`
 		Writable bool   `json:"writable"`
 		Data     string `json:"data"`
+		Cols     int    `json:"cols"`
+		Rows     int    `json:"rows"`
 	}
 	if json.Unmarshal(data, &message) != nil {
 		return
 	}
 	switch message.Type {
 	case "mode":
-		// Authoritative answer: the browser may not enable writing in #9.
-		writable := b.Writable()
-		_ = client.write(ctx, frame{kind: websocket.MessageText, data: modeFrame(writable, readOnlyReason(writable))})
+		b.mu.Lock()
+		b.setWritableLocked(message.Writable, client)
+		b.mu.Unlock()
 	case "input":
-		if !b.Writable() {
-			return
-		}
 		raw, err := base64.StdEncoding.DecodeString(message.Data)
 		if err != nil {
 			return
 		}
-		_, _ = b.WriteInput(raw)
+		b.input(client, raw)
 	case "size":
-		// Size enforcement arrives with ticket #10. The frame is accepted by the
-		// protocol but never resizes the shared PTY from a browser in #9.
+		b.resize(message.Cols, message.Rows)
 	}
 }
 
-func readOnlyReason(writable bool) string {
-	if writable {
+// modeReason explains, for one browser, why it can or cannot type right now.
+func modeReason(writable, writer bool) string {
+	switch {
+	case writable && writer:
 		return ""
+	case writable:
+		return "另一个窗口正在输入；关闭该窗口或将其切回只读后，本窗口才能输入"
+	default:
+		return "网页终端当前为只读模式；开启“网页输入”后才能输入"
 	}
-	return "网页终端当前为只读模式，输入会被丢弃；开启输入属于后续工单"
 }
 
-func modeFrame(writable bool, reason string) []byte {
-	message := map[string]any{"type": "mode", "writable": writable}
+func modeFrame(writable, writer bool, reason string) []byte {
+	message := map[string]any{"type": "mode", "writable": writable, "writer": writer}
 	if reason != "" {
 		message["reason"] = reason
 	}
@@ -420,41 +561,48 @@ func (c *workerChannel) Close() {
 // the service-side seam used by the HTTP WebSocket route; arbitrary proxy
 // destinations are impossible because only <data-dir>/launches records are
 // accepted and the address must be loopback.
-func (m *Manager) Connect(ctx context.Context, id string) (*websocket.Conn, bool, error) {
+//
+// The launch record is validated here, but its writable field is not a gate:
+// ticket #10 makes the running worker authoritative, and the proxy learns the
+// live mode from the worker's first mode frame.
+func (m *Manager) Connect(ctx context.Context, id string) (*websocket.Conn, error) {
 	if !validLaunchID(id) {
-		return nil, false, launchf("无效的终端 ID")
+		return nil, launchf("无效的终端 ID")
 	}
 	base := filepath.Join(m.Dir, "launches", id)
 	specData, err := os.ReadFile(base + ".json")
 	if err != nil {
-		return nil, false, launchf("终端尚未就绪或已退出，请刷新后重试")
+		return nil, launchf("终端尚未就绪或已退出，请刷新后重试")
 	}
 	var spec Spec
 	if err := json.Unmarshal(specData, &spec); err != nil {
-		return nil, false, launchf("终端启动登记已损坏，请重新打开会话")
+		return nil, launchf("终端启动登记已损坏，请重新打开会话")
+	}
+	if spec.ID != id {
+		return nil, launchf("终端启动登记与请求的终端不一致")
 	}
 	endpointData, err := os.ReadFile(base + ".endpoint")
 	if err != nil {
-		return nil, false, launchf("终端尚未就绪或已退出，请刷新后重试")
+		return nil, launchf("终端尚未就绪或已退出，请刷新后重试")
 	}
 	var ep endpoint
 	if err := json.Unmarshal(endpointData, &ep); err != nil {
-		return nil, false, launchf("终端连接信息已损坏，请重新打开会话")
+		return nil, launchf("终端连接信息已损坏，请重新打开会话")
 	}
 	host, port, err := net.SplitHostPort(ep.Address)
 	if err != nil || host != "127.0.0.1" || port == "" {
-		return nil, false, launchf("终端连接地址不是本机回环地址")
+		return nil, launchf("终端连接地址不是本机回环地址")
 	}
 	if ep.Token == "" {
-		return nil, false, launchf("终端连接凭据缺失，请重新打开会话")
+		return nil, launchf("终端连接凭据缺失，请重新打开会话")
 	}
 	conn, _, err := websocket.Dial(ctx, "ws://"+ep.Address+"/terminal", &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + ep.Token}},
 	})
 	if err != nil {
-		return nil, false, launchf("无法连接终端 Worker：%v", err)
+		return nil, launchf("无法连接终端 Worker：%v", err)
 	}
-	return conn, spec.Writable, nil
+	return conn, nil
 }
 
 // validLaunchID accepts only the 32 lowercase hex characters Manager.Launch
@@ -471,11 +619,33 @@ func validLaunchID(id string) bool {
 	return true
 }
 
-// Proxy relays one browser WebSocket to the worker channel. When the launch is
-// read-only the service enforces it independently of the worker: binary frames
-// and JSON input frames never cross, and mode requests get an authoritative
-// read-only answer. Size requests are forwarded for ticket #10.
-func Proxy(w http.ResponseWriter, r *http.Request, upstream *websocket.Conn, writable bool) {
+// proxyMode is the service-side view of one browser's writability. The service
+// starts closed and only opens after the worker's authoritative mode frame, so
+// input can never cross before an explicit enable; a read-only request closes it
+// immediately, before the worker's confirmation round trip.
+type proxyMode struct {
+	mu       sync.Mutex
+	canWrite bool
+}
+
+func (p *proxyMode) set(canWrite bool) {
+	p.mu.Lock()
+	p.canWrite = canWrite
+	p.mu.Unlock()
+}
+
+func (p *proxyMode) writable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canWrite
+}
+
+// Proxy relays one browser WebSocket to the worker channel. Read-only is
+// enforced here as well as in the worker: the service starts closed, follows the
+// worker's per-browser mode frames, drops binary/JSON input unless this browser
+// is the confirmed writer, and forwards mode and size requests so the worker can
+// apply them.
+func Proxy(w http.ResponseWriter, r *http.Request, upstream *websocket.Conn) {
 	// A proxied WebSocket must not inherit the HTTP server's deadlines.
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Time{})
@@ -491,6 +661,7 @@ func Proxy(w http.ResponseWriter, r *http.Request, upstream *websocket.Conn, wri
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	mode := &proxyMode{}
 
 	var writeMu sync.Mutex
 	writeBrowser := func(kind websocket.MessageType, data []byte) error {
@@ -501,7 +672,15 @@ func Proxy(w http.ResponseWriter, r *http.Request, upstream *websocket.Conn, wri
 		return down.Write(writeCtx, kind, data)
 	}
 
-	// Worker -> browser: output and controls pass through unchanged.
+	forward := func(kind websocket.MessageType, data []byte) error {
+		writeCtx, done := context.WithTimeout(ctx, writeTimeout)
+		defer done()
+		return upstream.Write(writeCtx, kind, data)
+	}
+
+	// Worker -> browser: output and controls pass through unchanged. The mode
+	// frame is parsed before it is forwarded so the gate is already in the
+	// confirmed state when the browser observes it.
 	go func() {
 		defer cancel()
 		for {
@@ -509,42 +688,77 @@ func Proxy(w http.ResponseWriter, r *http.Request, upstream *websocket.Conn, wri
 			if err != nil {
 				return
 			}
+			if kind == websocket.MessageText && controlType(data) == "mode" {
+				mode.set(modeAllowsWriting(data))
+			}
 			if writeBrowser(kind, data) != nil {
 				return
 			}
 		}
 	}()
 
-	// Browser -> worker: read-only launches only forward the size control.
+	// Browser -> worker: input only crosses while the worker has confirmed this
+	// browser as the writer. Mode and size requests always cross.
 	for {
 		kind, data, err := down.Read(ctx)
 		if err != nil {
 			return
 		}
-		if !writable {
-			if kind == websocket.MessageBinary {
-				// Protocol-level read-only: raw input never crosses the service.
-				continue
+		if kind == websocket.MessageBinary {
+			if mode.writable() {
+				if forward(kind, data) != nil {
+					return
+				}
 			}
-			switch controlType(data) {
-			case "mode":
-				_ = writeBrowser(websocket.MessageText, modeFrame(false, readOnlyReason(false)))
-				continue
-			case "input":
-				continue
-			case "size":
-				// Forwarded below; enforcement belongs to ticket #10.
-			default:
-				continue
-			}
+			continue
 		}
-		writeCtx, done := context.WithTimeout(ctx, writeTimeout)
-		err = upstream.Write(writeCtx, kind, data)
-		done()
-		if err != nil {
-			return
+		switch controlType(data) {
+		case "mode":
+			// Closing is safe to apply locally first: it must stop accepting
+			// input immediately, even before the worker's broadcast returns.
+			if !requestedWritable(data) {
+				mode.set(false)
+			}
+			if forward(kind, data) != nil {
+				return
+			}
+		case "input":
+			if mode.writable() {
+				if forward(kind, data) != nil {
+					return
+				}
+			}
+		case "size":
+			if forward(kind, data) != nil {
+				return
+			}
+		default:
+			// Unknown control frames never reach the worker.
 		}
 	}
+}
+
+// modeAllowsWriting reads the worker's authoritative per-browser mode frame.
+func modeAllowsWriting(data []byte) bool {
+	var message struct {
+		Type     string `json:"type"`
+		Writable bool   `json:"writable"`
+		Writer   bool   `json:"writer"`
+	}
+	if json.Unmarshal(data, &message) != nil || message.Type != "mode" {
+		return false
+	}
+	return message.Writable && message.Writer
+}
+
+func requestedWritable(data []byte) bool {
+	var message struct {
+		Writable bool `json:"writable"`
+	}
+	if json.Unmarshal(data, &message) != nil {
+		return false
+	}
+	return message.Writable
 }
 
 func controlType(data []byte) string {

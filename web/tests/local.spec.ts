@@ -399,8 +399,12 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   await expect(page.getByTestId("terminal-note")).toContainText("1 MiB");
   await expect(page.getByTestId("terminal-note")).toContainText("不是完整屏幕快照");
 
-  // Ticket #9 exposes no input controls; #10 adds the explicit enable switch.
-  await expect(page.getByRole("button", { name: "启用网页输入" })).toHaveCount(0);
+  // Ticket #10: input stays off by default; the explicit switch is present and
+  // unchecked until the user turns it on.
+  await expect(page.getByTestId("input-toggle")).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
 
   // UI-level negative: typing in a read-only terminal never reaches the PTY.
   await page.locator(".terminal-host").click();

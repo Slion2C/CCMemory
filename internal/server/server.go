@@ -207,7 +207,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "终端功能未启用")
 		return
 	}
-	upstream, writable, err := s.Terminal.Connect(r.Context(), r.PathValue("id"))
+	upstream, err := s.Terminal.Connect(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if message, ok := terminal.UserMessage(err); ok {
 			fail(w, http.StatusConflict, message)
@@ -217,7 +217,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.CloseNow()
-	terminal.Proxy(w, r, upstream, writable)
+	terminal.Proxy(w, r, upstream)
 }
 
 // newSession starts a brand-new Agent session in an existing directory. It
