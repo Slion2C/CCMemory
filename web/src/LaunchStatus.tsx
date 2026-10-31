@@ -1,58 +1,44 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Play, ShieldCheck, SquareTerminal } from "lucide-react";
-import { ApiError, api, type Launch, type Session, type Status } from "./api";
-import { fetchLaunch, isActiveLaunch, launchStatusLabels, pickLaunch, useLaunchPoll } from "./launches";
-import TerminalOverlay from "./TerminalOverlay";
+import { ApiError, type Launch, type Session } from "./api";
+import {
+  acknowledgeLaunch,
+  fetchLaunch,
+  isActiveLaunch,
+  launchStatusLabels,
+  mergeLaunch,
+  openSession,
+  pickSessionLaunch,
+} from "./launches";
 
-// LaunchStatus resumes one session in its native terminal and shows the
-// launch state the worker writes back. It also discovers an already-running
-// launch for the same session (for example after a page reload) so the live
-// terminal can be reopened without starting a second process.
+type Props = {
+  session: Session;
+  /** Polled /api/status view; the App owns the single poll loop. */
+  launches: Launch[];
+  /** Open the right-hand panel on this session (its terminal tab). */
+  onViewTerminal?: () => void;
+};
+
+// LaunchStatus resumes one session in its terminal and shows the launch state
+// the worker writes back. A launch started before this page loaded is resolved
+// from the shared /api/status view, so a reload cannot hide a running terminal
+// or offer to launch it again.
 //
 // Ticket #12: while a launch is opening/running the open button is disabled, so
 // a double click cannot even ask for a second worker; the server would answer
 // 409 with the existing launch ID anyway. An unknown launch keeps the button
-// disabled until the user confirms the original window is gone.
-export default function LaunchStatus({ session }: { session: Session }) {
-  const [launch, setLaunch] = useState<Launch>();
+// disabled until the user confirms the original process is gone.
+export default function LaunchStatus({ session, launches, onViewTerminal }: Props) {
+  const [local, setLocal] = useState<Launch>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [terminalOpen, setTerminalOpen] = useState(false);
   // busyRef is synchronous: two click events fired before React re-renders must
   // still produce one request, not two racing opens.
   const busyRef = useRef(false);
-  const launchID = launch?.id ?? "";
+  const launch = mergeLaunch(local, pickSessionLaunch(launches, session));
   const active = launch ? isActiveLaunch(launch) : false;
   const unknown = launch?.status === "unknown";
   const canOpen = !busy && !active && !unknown;
-
-  // Adopt the authoritative record from /api/status by ID. Used after a 409 and
-  // after acknowledging, so the card always reflects the server's view.
-  const adopt = useCallback(async (id: string): Promise<Launch | undefined> => {
-    const found = await fetchLaunch(id);
-    if (found) setLaunch(found);
-    return found;
-  }, []);
-
-  // Discover a launch created before this page loaded. A reload must not hide
-  // the running native terminal or offer to launch it again.
-  useEffect(() => {
-    let cancelled = false;
-    api<Status>("/status")
-      .then((result) => {
-        if (cancelled) return;
-        const found = pickLaunch(result.launches, session.key);
-        if (found) setLaunch((current) => current ?? found);
-      })
-      .catch(() => {
-        // The regular status poll and manual actions retry later.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [session.key]);
-
-  useLaunchPoll(launchID, active, setLaunch);
 
   const open = async () => {
     if (busyRef.current) return;
@@ -60,18 +46,18 @@ export default function LaunchStatus({ session }: { session: Session }) {
     setBusy(true);
     setError("");
     try {
-      const created = await api<Launch>(
-        `/sessions/${encodeURIComponent(session.key)}/open`,
-        "POST",
-        {},
-      );
-      setLaunch(created);
+      const created = await openSession(session.key);
+      setLocal(created);
+      // The panel is the only surface: opening a session never falls back to a
+      // native window, so show the terminal tab immediately.
+      onViewTerminal?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       if (cause instanceof ApiError && cause.launchId) {
         // Someone else (another tab, another click) already owns this session:
         // show that launch instead of asking the server again.
-        await adopt(cause.launchId);
+        const found = await fetchLaunch(cause.launchId);
+        if (found) setLocal(found);
       }
     } finally {
       busyRef.current = false;
@@ -87,13 +73,9 @@ export default function LaunchStatus({ session }: { session: Session }) {
     setBusy(true);
     setError("");
     try {
-      await api(`/launches/${encodeURIComponent(launch.id)}/acknowledge`, "POST", {
-        confirmed: true,
-      });
-      const found = await adopt(launch.id);
-      if (!found) {
-        setLaunch({ ...launch, status: "exited", error: undefined });
-      }
+      await acknowledgeLaunch(launch.id);
+      const found = await fetchLaunch(launch.id);
+      setLocal(found ?? { ...launch, status: "exited", error: undefined });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -102,13 +84,11 @@ export default function LaunchStatus({ session }: { session: Session }) {
     }
   };
 
-  const closeTerminal = useCallback(() => setTerminalOpen(false), []);
-
   const label = launch ? launchStatusLabels[launch.status] : "";
   const openLabel = busy
     ? "正在打开…"
     : active
-      ? "原生终端已打开"
+      ? "终端已打开"
       : "继续会话";
   return (
     <div className="launch">
@@ -119,14 +99,14 @@ export default function LaunchStatus({ session }: { session: Session }) {
           data-testid="continue-session"
           title={
             active
-              ? "此会话已有由 AgentRepo 打开的原生终端"
+              ? "此会话已有由 AgentRepo 启动的终端"
               : unknown
-                ? "请先确认原终端已关闭并解除"
+                ? "请先确认原终端进程已退出并解除"
                 : undefined
           }
           onClick={(event) => {
-            // The session card itself opens history on click; resuming must not
-            // be interpreted as selecting the card.
+            // The session card itself opens the panel on click; resuming must
+            // not be interpreted as selecting the card.
             event.stopPropagation();
             void open();
           }}
@@ -136,19 +116,19 @@ export default function LaunchStatus({ session }: { session: Session }) {
           <Play size={14} aria-hidden />
           {openLabel}
         </button>
-        {launch?.status === "running" && (
+        {launch && isActiveLaunch(launch) && onViewTerminal && (
           <button
             type="button"
             className="view-terminal"
             data-testid="open-terminal"
             onClick={(event) => {
               event.stopPropagation();
-              setTerminalOpen(true);
+              onViewTerminal();
             }}
             onKeyDown={(event) => event.stopPropagation()}
           >
             <SquareTerminal size={14} aria-hidden />
-            查看实时终端
+            在面板中查看终端
           </button>
         )}
         {unknown && (
@@ -180,7 +160,7 @@ export default function LaunchStatus({ session }: { session: Session }) {
       )}
       {unknown && (
         <p className="launch-hint" data-testid="unknown-hint">
-          只在确认原终端窗口已经关闭后才解除；如果窗口仍在运行，请先在窗口中退出。
+          只在确认原终端进程已经退出后才解除；如果进程仍在运行，请先在网页终端中退出。
           解除不会结束任何进程。
         </p>
       )}
@@ -190,16 +170,8 @@ export default function LaunchStatus({ session }: { session: Session }) {
         </p>
       )}
       <p className="launch-scope" data-testid="launch-scope">
-        仅管理由 AgentRepo 打开的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内。
+        仅管理由 AgentRepo 启动的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内。
       </p>
-      {terminalOpen && launch && (
-        <TerminalOverlay
-          launchId={launch.id}
-          title="实时终端"
-          subtitle={session.title}
-          onClose={closeTerminal}
-        />
-      )}
     </div>
   );
 }

@@ -144,7 +144,7 @@ test("双击继续会话只产生一个启动记录，随后运行中展示查�
   await continueButton.dblclick();
 
   await expect(page.getByTestId("launch-status")).toHaveText(
-    /正在打开原生终端|原生终端运行中/,
+    /正在启动终端|终端运行中/,
     { timeout: 20000 },
   );
   const running = await waitForStatus(
@@ -246,12 +246,12 @@ test("Worker 消失后显示 unknown，确认后才可再次打开", async ({ pa
   expect(unknown?.status).toBe("unknown");
 
   await acknowledge.click();
-  await expect(status).toHaveText("原生终端已退出", { timeout: 15000 });
+  await expect(status).toHaveText("终端已退出", { timeout: 15000 });
   await expect(page.getByTestId("continue-session")).toBeEnabled();
 
   // After confirming, the same session opens again with a fresh launch ID.
   await page.getByTestId("continue-session").click();
-  await expect(status).toHaveText(/正在打开原生终端|原生终端运行中/, {
+  await expect(status).toHaveText(/正在启动终端|终端运行中/, {
     timeout: 20000,
   });
   const reopened = await waitForStatus(

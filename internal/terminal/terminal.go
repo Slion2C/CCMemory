@@ -1,5 +1,10 @@
-// Package terminal opens one native Agent CLI per launch in its own console
-// window.
+// Package terminal opens one Agent CLI per launch in a worker process.
+//
+// By default the worker runs without any console window: the browser terminal is
+// the primary surface, and workers keep their diagnostics in
+// <data-dir>/logs/<id>.log. --native-terminal opts back into a visible native
+// console; both modes share the same PTY, the same Agent process and the same
+// browser bridge.
 //
 // The server writes a launch spec, starts this same binary's internal worker
 // subcommand, and the worker owns exactly one PTY plus exactly one Agent
@@ -139,8 +144,9 @@ type Manager struct {
 	Dir         string
 	Self        string
 	Executables map[string]string
-	// Open starts the worker in a native console window. Injectable so tests
-	// (and platform variants) never open a real window.
+	// Open starts the worker. The default (OpenHidden) creates no console
+	// window; --native-terminal injects OpenNative instead. Injectable so tests
+	// never open a real window.
 	Open func(self, specPath string) error
 	// dataLock is the ticket #12 data-directory lock. It is held for the whole
 	// service lifetime so a second service cannot share one data directory.
@@ -178,8 +184,10 @@ func New(dir string) (*Manager, error) {
 		Dir:         dir,
 		Self:        self,
 		Executables: map[string]string{},
-		Open:        openTerminal,
-		dataLock:    dataLock,
+		// Hidden is the default: a launch must never pop a native console. The
+		// service switches to OpenNative only when --native-terminal is passed.
+		Open:     OpenHidden,
+		dataLock: dataLock,
 	}, nil
 }
 
@@ -246,11 +254,11 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		return Launch{}, fmt.Errorf("无法写入终端启动登记：%w", err)
 	}
 	if m.Open == nil {
-		m.Open = openTerminal
+		m.Open = OpenHidden
 	}
 	if err := m.Open(m.Self, path); err != nil {
 		_ = os.Remove(path)
-		return Launch{}, fmt.Errorf("无法打开原生终端窗口：%w", err)
+		return Launch{}, fmt.Errorf("无法启动终端 Worker：%w", err)
 	}
 	claimed = false
 	return launchFromSpec(spec, State{}), nil

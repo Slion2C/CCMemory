@@ -44,3 +44,29 @@ func TestLaunchLogRotatesAndStaysBounded(t *testing.T) {
 		t.Fatalf("rotated log size = %d, want (0, %d]", rotated.Size(), launchLogLimit)
 	}
 }
+
+// Hidden launches have no console window, so their diagnostics must still land
+// in <data-dir>/logs/<id>.log instead of the null device. The headless seam only
+// mirrors the same lines to stderr for the Playwright harness.
+func TestLaunchLogStillWritesFileForHiddenWorker(t *testing.T) {
+	t.Setenv("AGENTREPO_WORKER_STDIO", "1")
+	dir := t.TempDir()
+	id := strings.Repeat("cd", 16)
+	specPath := writeLaunchSpec(t, dir, Spec{ID: id})
+
+	log := newLaunchLog(specPath, Spec{ID: id})
+	if log.path == "" {
+		t.Fatal("hidden worker did not open a log file")
+	}
+	log.printf("隐藏模式诊断")
+	log.Close()
+
+	wantPath := filepath.Join(dir, "logs", id+".log")
+	data, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("hidden worker log is missing: %v", err)
+	}
+	if !strings.Contains(string(data), "隐藏模式诊断") {
+		t.Fatalf("hidden worker log does not carry the diagnostic:\n%s", data)
+	}
+}

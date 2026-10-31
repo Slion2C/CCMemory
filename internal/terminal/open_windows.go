@@ -10,41 +10,45 @@ import (
 )
 
 const (
-	// createNewConsole gives the worker its own visible console window.
+	// createNewConsole gives the worker its own visible console window. It is
+	// only used by the opt-in --native-terminal mode.
 	createNewConsole = 0x00000010
-	// createNoWindow suppresses a console entirely. It is used only by the
-	// test-only hidden mode, which also enables the headless stdio seam.
+	// createNoWindow suppresses a console entirely. This is the default mode:
+	// the browser terminal is the primary surface, so a launch must never pop a
+	// native window on its own.
 	createNoWindow = 0x08000000
 )
 
-// openTerminal starts the worker subcommand in a new native console. The worker
-// opens CONIN$ / CONOUT$ itself because Go's STARTF_USESTDHANDLES means the
-// inherited handles do not belong to the new console.
-func openTerminal(self, specPath string) error {
-	return startWorker(newConsoleCommand(self, specPath))
-}
-
-// OpenHidden is the test-only worker opener: no console window is created and
-// the worker uses the existing AGENTREPO_WORKER_STDIO headless seam. Manual
-// launches keep calling openTerminal, so a user still gets the native window.
+// OpenHidden starts the worker without any console window. The worker keeps the
+// headless stdio seam and writes its diagnostics to <data-dir>/logs/<id>.log.
+// This is the default opener: the web terminal is where a launch is watched and
+// operated.
 func OpenHidden(self, specPath string) error {
 	return startWorker(hiddenConsoleCommand(self, specPath))
 }
 
-// newConsoleCommand is the normal manual launch command. It is split from
-// Start so tests can assert the visible-console flags without opening a window.
+// OpenNative starts the worker in a new native console. It restores the
+// pre-change behaviour and is wired only by --native-terminal; the web terminal
+// still shares the same PTY and the same Agent process.
+func OpenNative(self, specPath string) error {
+	return startWorker(newConsoleCommand(self, specPath))
+}
+
+// newConsoleCommand is the opt-in visible-console launch command. It is split
+// from OpenNative so tests can assert the visible-console flags without opening
+// a window.
 func newConsoleCommand(self, specPath string) *exec.Cmd {
 	cmd := exec.Command(self, "__terminal", specPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewConsole}
-	// A normal manual launch must be visible even if the parent environment
-	// happens to carry the headless test seam.
+	// A visible launch must be visible even if the parent environment happens to
+	// carry the headless test seam.
 	cmd.Env = withoutWorkerStdio(os.Environ())
 	return cmd
 }
 
-// hiddenConsoleCommand is the automation-only launch command. CREATE_NO_WINDOW
-// prevents any console window; AGENTREPO_WORKER_STDIO=1 keeps the worker on the
-// headless stdio path instead of trying to open CONIN$ / CONOUT$.
+// hiddenConsoleCommand is the default launch command. CREATE_NO_WINDOW prevents
+// any console window; AGENTREPO_WORKER_STDIO=1 keeps the worker on the headless
+// stdio path instead of trying to open CONIN$ / CONOUT$.
 func hiddenConsoleCommand(self, specPath string) *exec.Cmd {
 	cmd := exec.Command(self, "__terminal", specPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}

@@ -99,6 +99,12 @@ code {
   min-height: 100vh;
 }
 
+/* The right-hand session panel is an inline third column, not an overlay. When
+ * nothing is selected the panel is absent and the list keeps the full width. */
+.app.with-panel {
+  grid-template-columns: 290px minmax(0, 1fr) clamp(480px, 34vw, 560px);
+}
+
 .sidebar {
   display: flex;
   flex-direction: column;
@@ -770,66 +776,6 @@ code {
   font-size: 11px;
 }
 
-.history-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 10;
-  border: 0;
-  border-radius: 0;
-  padding: 0;
-  background: rgb(28 36 33 / 28%);
-}
-
-.history-backdrop:hover {
-  background: rgb(28 36 33 / 28%);
-}
-
-.history-panel {
-  position: fixed;
-  inset: 0 0 0 auto;
-  z-index: 11;
-  width: min(720px, 100vw);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 20px 24px;
-  background: var(--paper);
-  border-left: 1px solid var(--line);
-  box-shadow: -12px 0 32px rgb(36 44 42 / 18%);
-}
-
-.history-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-}
-
-.history-identity {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  min-width: 0;
-}
-
-.history-identity h2 {
-  font-size: 17px;
-}
-
-.history-identity p {
-  margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
-.history-close {
-  flex: none;
-}
-
 .history-notice {
   margin: 0;
   border: 1px solid #cfba7a;
@@ -838,6 +784,14 @@ code {
   color: #6a5820;
   padding: 9px 12px;
   line-height: 1.6;
+}
+
+.history-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
 }
 
 .history-body {
@@ -1063,66 +1017,123 @@ code {
   }
 }
 
-/* Read-only live terminal (ticket #9): dark area beside the light catalogs. */
-.terminal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgb(18 24 22 / 62%);
-}
-
-.terminal-panel {
+/* Right-hand session panel: header + tabs stay light, the terminal tab is the
+ * dark reading/operating area. No backdrop and no focus trap. */
+.session-panel {
+  position: sticky;
+  top: 0;
+  align-self: start;
   display: flex;
   flex-direction: column;
-  width: min(1080px, 100%);
-  height: min(78vh, 760px);
+  height: 100vh;
+  min-height: 0;
   overflow: hidden;
-  border: 1px solid #2a3a35;
-  border-radius: 12px;
-  background: #121a18;
-  color: #e4ebe3;
-  box-shadow: 0 24px 64px rgb(0 0 0 / 45%);
+  border-left: 1px solid var(--line);
+  background: var(--paper);
 }
 
-.terminal-head {
+.panel-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 18px;
-  border-bottom: 1px solid #2a3a35;
+  gap: 12px;
+  padding: 18px 16px 12px;
+  border-bottom: 1px solid var(--line);
 }
 
-.terminal-head h2 {
+.panel-identity {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.panel-identity h2 {
+  font-size: 16px;
+}
+
+.panel-identity p {
   margin: 0;
-  font-size: 15px;
-  color: #e4ebe3;
-}
-
-.terminal-head p {
-  margin: 4px 0 0;
-  color: #9fb0a8;
+  color: var(--muted);
   font-size: 11px;
   overflow-wrap: anywhere;
 }
 
-.terminal-head button {
+.panel-close {
   flex: none;
-  border-color: #3a4d47;
-  background: transparent;
-  color: #dbe6df;
-  padding: 5px 10px;
+  padding: 5px 9px;
   font-size: 12px;
 }
 
-.terminal-head button:hover {
-  background: #1e2a26;
+.panel-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 14px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
 }
 
+.panel-tabs button {
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  padding: 7px 14px;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+}
+
+.panel-tabs button[aria-selected="true"] {
+  border-color: var(--line);
+  background: var(--soft);
+  color: var(--green);
+  font-weight: 600;
+}
+
+.panel-terminal {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: #17201e;
+}
+
+.panel-history {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 14px 16px;
+  background: var(--paper);
+}
+
+.panel-launch {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 16px;
+  background: var(--paper);
+  color: #242c2a;
+}
+
+.panel-launch .primary {
+  align-self: flex-start;
+}
+
+.panel-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.panel-launch .banner.error {
+  margin: 0;
+}
+
+/* Read-only live terminal (ticket #9): dark area beside the light catalogs. */
 .live-terminal {
   display: flex;
   flex: 1;
@@ -1248,15 +1259,29 @@ code {
   background: transparent !important;
 }
 
-@media (max-width: 820px) {
-  .terminal-overlay {
-    padding: 0;
-  }
-
-  .terminal-panel {
-    width: 100%;
-    height: 100vh;
-    border: 0;
-    border-radius: 0;
+@media (max-width: 1180px) {
+  .app.with-panel {
+    grid-template-columns: 240px minmax(0, 1fr) clamp(420px, 38vw, 520px);
   }
 }
+
+@media (max-width: 900px) {
+  .app,
+  .app.with-panel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .session-panel {
+    position: static;
+    height: auto;
+    min-height: 70vh;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .panel-terminal,
+  .panel-history {
+    min-height: 60vh;
+  }
+}
+

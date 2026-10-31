@@ -3,7 +3,7 @@
 本文是 M1.0「本地会话管理」的可重复验收说明，包含两部分：
 
 1. **自动化验收**：用合成原生目录和 PTY 回显假 Agent 驱动真实 Go 服务，覆盖目录、历史、终端共享、输入开关、断线重连、互斥/未知状态与健壮性。**不调用任何模型，不依赖真实 Codex / Claude 安装或登录。**
-2. **真实 Agent 验收清单**：Codex 与 Claude 各完成一次「保存 → 退出 → 恢复 → 继续」，并核对原生窗口与网页确实是同一进程。**这一部分无法由模拟测试替代。**
+2. **真实 Agent 验收清单**：Codex 与 Claude 各完成一次「保存 → 退出 → 恢复 → 继续」，并核对网页终端确实操作的是同一个 Agent 进程（默认隐藏终端；需要可见窗口时用 `--native-terminal`）。**这一部分无法由模拟测试替代。**
 
 > 结论先行：自动化验收证明的是**服务契约、进程/PTY 拓扑、页面路由与错误处理**；它不能证明原生登录/审批/沙箱仍被保留、原生恢复的上下文完整、真实 JSONL 的格式与增长行为，以及真实 CLI 的 TUI 在共享 PTY 下的表现。发布前必须完成第 4 节的真实 Agent 验收。
 
@@ -62,7 +62,7 @@ npx playwright test tests/acceptance.spec.ts
 运行前注意：
 
 - 端到端测试会各自启动真实服务（`--port 0`）、使用独立临时 `--data-dir`，不会互相占用端口或数据目录；不要为了“清理”而按进程名批量结束 `agentrepo-e2e`，那会打断并行 worktree 的其他测试。只在确认某个 PID 是本轮遗留时按 PID 结束。
-- 自动化测试统一用 `--hidden-terminal` 启动服务：Worker 以 `CREATE_NO_WINDOW` 加 `AGENTREPO_WORKER_STDIO=1` 运行，**不会弹出显示假 Agent 输出的原生终端窗口**。这是测试专用参数；手动运行不要加它，正常打开会话仍会显示原生终端窗口。
+- 自动化测试统一使用服务的默认终端模式（隐藏 Worker，无原生控制台窗口）：Worker 以 `CREATE_NO_WINDOW` 加 `AGENTREPO_WORKER_STDIO=1` 运行，**不会在桌面上弹出窗口**。网页终端是默认界面；`--native-terminal` 是唯一的可见窗口开关。诊断在 `<data-dir>/logs/<id>.log`。
 - 若前一轮异常退出遗留了 `work/agentrepo-e2e.exe` 进程并锁住输出文件，先按 PID 结束该遗留进程再构建。
 - `web/dist` 是提交进仓库的构建产物；修改 `web/src` 后必须重新 `npm run build` 并提交，否则 `go build` 会嵌入旧页面。
 
@@ -82,7 +82,7 @@ npx playwright test tests/acceptance.spec.ts
 | 8 | 未知：无锁的 running 记录与确认解除 | `未知：无存活锁的 running 记录显示 unknown，确认后解除且不扰动运行中的终端` | 手工种下 `launches/<id>.json` + `.state`（`running`）且无锁时显示 `unknown`；确认后状态变 `exited`、可再次打开；确认不会影响另一个运行中的终端 | 真实 Worker 崩溃原因诊断 |
 | 9 | 健壮性：损坏/不支持记录告警 | `健壮性：损坏与不支持的原生文件给出扫描提示，且不隐藏有效会话` | 损坏 JSON 与未来记录类型只产生扫描提示；有效会话（含不支持文件中可读的会话）仍显示；移除坏文件后提示消失 | 所有未来格式；真实版本升级兼容性 |
 
-除此之外，现有 24 个 Playwright 用例（`local.spec.ts`、`search.spec.ts`、`new-session.spec.ts`、`terminal-input.spec.ts`、`locks.spec.ts`、`input-chunk.spec.ts`）继续保持通过；它们是本验收包的回归基础，不得跳过或弱化。
+除此之外，现有 31 个 Playwright 用例（`local.spec.ts`、`search.spec.ts`、`new-session.spec.ts`、`terminal-input.spec.ts`、`locks.spec.ts`、`input-chunk.spec.ts`、`panel.spec.ts`）继续保持通过；加上本验收包的 9 个用例共 40 个。它们是本验收包的回归基础，不得跳过或弱化。`panel.spec.ts` 覆盖右侧内嵌终端面板：点击会话不启动进程、显式继续后启动隐藏 Worker、历史分页、关闭面板不影响运行中的终端，以及新建会话在面板中打开。
 
 ### 2.3 只读与隔离断言
 
@@ -97,7 +97,7 @@ npx playwright test tests/acceptance.spec.ts
 
 **模拟回显程序不能替代真实 Agent 验收。** 自动化测试中的“Agent”只做三件事：回显输入、响应 Ctrl+C、报告 PTY 尺寸。它没有登录、审批、沙箱、模型、工具调用、真实 TUI，也没有原生 JSONL 写入。因此以下内容只能由第 4 节证明：
 
-- **登录与账号状态**：真实 Agent 可能要求登录/选择账号；AgentRepo 不检测、不代办，登录必须发生在原生窗口。
+- **登录与账号状态**：真实 Agent 可能要求登录/选择账号；AgentRepo 不检测、不代办，登录必须发生在终端自己的交互流程中（默认在网页面板里完成；用 `--native-terminal` 时也可以在原生窗口完成）。
 - **审批与沙箱**：命令审批、文件权限、网络/沙箱策略仍是原生 Agent 的职责；共享 PTY 不能改变这些流程。
 - **原生恢复保真度**：`resume`/`--resume` 后上下文、工具状态、工作区状态是否与原生一致。
 - **真实 JSONL 增长**：Agent 自己的追加写、会话 ID 稳定性、格式与轮转行为。
@@ -128,7 +128,10 @@ npx playwright test tests/acceptance.spec.ts
    --claude-bin "D:\InstallPath\nodejs\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
    ```
 
-   打开终端打印的 `http://127.0.0.1:7433`，确认页面标题为「本地会话」。
+   打开终端打印的 `http://127.0.0.1:7433`，确认页面标题为「本地会话」。**默认不会有原生控制台窗口**；
+   所有终端操作都在右侧内嵌面板中完成。如果验收需要同时看到原生控制台（例如首次登录/审批的交互），
+   在启动命令后加 `--native-terminal`：每个会话会额外打开一个可见窗口，网页与它共享同一个 PTY 与
+   同一个 Agent 进程。`--hidden-terminal` 已弃用（隐藏是默认行为），不要再使用。
 
 2. 记录基线：
 
@@ -151,13 +154,14 @@ npx playwright test tests/acceptance.spec.ts
 ### 4.1 Codex：保存一次真实对话
 
 1. 在 AgentRepo 中点击「新建会话」，Agent 选 `Codex`，工作目录填一个**已存在**的测试目录（例如 `D:\acceptance\codex-demo`），提交。
-2. 在随后弹出的**原生 Codex 窗口**中发送一条带唯一标记的消息，例如：
+2. 点击「在面板中查看终端」，在右侧**网页终端**中发送一条带唯一标记的消息，例如：
 
    ```text
    请记住验收标记 ACCEPT-CODEX-2026，并回复“已保存”。
    ```
 
-   等待 Codex 完成回复。
+   如果没有开启网页输入，先点「开启网页输入」。等待 Codex 完成回复。使用 `--native-terminal`
+   启动时，同一个进程也出现在原生窗口里；两边看到的是同一段输出。
 3. 找到该会话的原生 JSONL（通常在 `%USERPROFILE%\.codex\sessions\<年>\<月>\<日>\rollout-*.jsonl`），记录：
 
    ```powershell
@@ -180,7 +184,8 @@ npx playwright test tests/acceptance.spec.ts
 
 ### 4.2 Codex：退出
 
-1. 在**原生 Codex 窗口**中正常退出（`/exit` 或 Ctrl+D，按该版本支持的方式）。
+1. 在**网页终端**中正常退出（输入 `/exit` 或 Ctrl+D，按该版本支持的方式）；使用
+   `--native-terminal` 时也可以在原生窗口退出。
 2. 确认 AgentRepo 中该会话的启动状态变为 `exited`；`GET /api/status` 中对应 launch 不是 `running`。
 3. 确认没有遗留的 Codex 进程：
 
@@ -198,8 +203,8 @@ npx playwright test tests/acceptance.spec.ts
 
 ### 4.3 Codex：按原生 ID 恢复
 
-1. 在网页点击该会话的「继续会话」。
-2. 在原生窗口出现后，检查启动登记只包含恢复参数：
+1. 点击该会话卡片，在右侧面板的「终端」标签点「在网页终端中继续」。
+2. 终端在面板中启动后，检查启动登记只包含恢复参数：
 
    ```powershell
    $id = "<原生会话 ID>"
@@ -211,7 +216,8 @@ npx playwright test tests/acceptance.spec.ts
 
    期望 `args` **恰好**是 `["resume", "<UUID>"]`，没有 `--dangerously-*`、审批绕过、沙箱关闭或额外提示词参数。
 
-3. 确认原生窗口恢复了**上一轮上下文**（能看到 4.1 的消息与 ACCEPT-CODEX-2026 标记），网页卡片显示 `running`。
+3. 确认面板终端恢复了**上一轮上下文**（能看到 4.1 的消息与 ACCEPT-CODEX-2026 标记），网页卡片显示 `running`。
+   同时可确认 `<data-dir>/logs/<launch-id>.log` 记录了 Worker PID、Agent 命令与工作目录。
 4. 记录进程与状态：
 
    ```powershell
@@ -225,25 +231,22 @@ npx playwright test tests/acceptance.spec.ts
 
    **证据**：`codex-resume-spec.json`、`codex-resume-process.txt`、`codex-resume-status.json`、原生窗口与网页并排截图 `codex-resume.png`。
 
-### 4.4 Codex：继续并确认原生窗口与网页是同一进程
+   **证据**：`codex-resume-spec.json`、`codex-resume-process.txt`、`codex-resume-status.json`、`codex-resume-worker.log`、网页面板截图 `codex-resume.png`。
 
-1. 在**原生窗口**输入唯一标记：
+### 4.4 Codex：继续并确认网页终端与 Agent 是同一进程
 
-   ```text
-   原生标记 NATIVE-CODEX-ONE
-   ```
-
-   确认网页实时终端出现同一行。
-
-2. 在网页点击「开启网页输入」，输入唯一标记：
+1. 在**网页终端**（开启网页输入后）输入唯一标记：
 
    ```text
    网页标记 WEB-CODEX-TWO
    ```
 
-   确认**原生窗口**出现同一行。
+   确认输出里出现同一行；使用 `--native-terminal` 时原生窗口也会显示同一行。
 
-3. 在网页点击一次「Ctrl+C」，确认原生窗口与网页都看到中断/取消；随后原生窗口仍可继续输入。
+2. 在 `--native-terminal` 模式下，还可以从**原生窗口**输入 `NATIVE-CODEX-ONE`，确认网页终端出现同一行。
+   默认隐藏模式没有原生窗口，可跳过这一步，改由 4.3 的进程列表证明只有一个 Agent 进程。
+
+3. 在网页点击一次「Ctrl+C」，确认终端看到中断/取消；随后仍可继续输入。
 
 4. 再让 Codex 生成一条回复，确认 JSONL **由 Codex 自己增长**，且其中的 `sessionId` 仍是原 UUID：
 
@@ -253,7 +256,7 @@ npx playwright test tests/acceptance.spec.ts
    Select-String -Path $jsonl.FullName -Pattern $id -SimpleMatch | Select-Object -First 3
    ```
 
-   **证据**：`codex-shared-native.png`、`codex-shared-web.png`、`codex-shared-process.txt`（同一 PID）、`codex-jsonl-after-continue.txt`。三张截图的时间戳/标记必须能互相对应。
+   **证据**：`codex-shared-native.png`（`--native-terminal` 时）或 `codex-shared-web.png`、`codex-shared-process.txt`（同一 PID）、`codex-jsonl-after-continue.txt`。截图的时间戳/标记必须能互相对应。
 
 ### 4.5 Claude：保存 → 退出 → 恢复 → 继续
 
@@ -265,15 +268,15 @@ Claude 的步骤与 4.1–4.4 相同，替换为：
 - 原生环境变量为 `CLAUDE_CONFIG_DIR`，不是 `CODEX_HOME`；
 - 标记改为 `ACCEPT-CLAUDE-2026`、`NATIVE-CLAUDE-ONE`、`WEB-CLAUDE-TWO`。
 
-**证据**：与 Codex 对应的 `claude-*` 文件：JSONL 前后快照、目录卡片、退出状态、恢复参数、单一进程、双方标记截图、继续后的 JSONL 增长。
+**证据**：与 Codex 对应的 `claude-*` 文件：JSONL 前后快照、目录卡片、退出状态、恢复参数、单一进程、双方标记截图（使用 `--native-terminal` 时）或网页终端截图、继续后的 JSONL 增长。
 
 ### 4.6 失败场景检查（Codex 与 Claude 至少各做一次，或共用同一套服务）
 
 | 检查 | 操作 | 期望与证据 |
 | --- | --- | --- |
-| 工作目录缺失 | 关闭原生终端后，把会话的原工作目录改名/移走，再点「继续会话」 | `409` + 中文「会话的工作目录不存在：…（请先恢复该目录后再继续会话）」；**不打开**原生窗口；`GET /api/status` 无新 launch。证据：`missing-cwd.json`，恢复目录后重试成功 |
+| 工作目录缺失 | 在网页终端退出后，把会话的原工作目录改名/移走，再点「在网页终端中继续」 | `409` + 中文「会话的工作目录不存在：…（请先恢复该目录后再继续会话）」；**不启动** Worker；`GET /api/status` 无新 launch。证据：`missing-cwd.json`，恢复目录后重试成功 |
 | 可执行文件缺失 | 用 `--codex-bin C:\does-not-exist.exe`（或 `--claude-bin`）启动服务，打开会话 | `409`，提示 `--codex-bin 指定的可执行文件不存在`；无 Agent 进程。证据：`missing-bin.json` + 进程列表 |
-| 重复打开 | 在一个终端 `running` 时，双击「继续会话」/直接 `POST /api/sessions/{key}/open` | 按钮禁用；API 返回 `409` 且 `launchId/status` 指向已有启动；`launches` 中活动记录仍为 1；进程列表只有 1 个 Agent。证据：`duplicate-open.json`、`duplicate-open-process.txt` |
+| 重复打开 | 在一个终端 `running` 时，双击「在网页终端中继续」/直接 `POST /api/sessions/{key}/open` | 按钮禁用；API 返回 `409` 且 `launchId/status` 指向已有启动；`launches` 中活动记录仍为 1；进程列表只有 1 个 Agent。证据：`duplicate-open.json`、`duplicate-open-process.txt` |
 | 未知状态 | 找到服务的 Worker 子进程（命令行包含 `__terminal`），按 PID 结束它，保留 `.state` 仍为 `running` | 约一个状态轮询周期后显示 `unknown`；不会自动重开；点「确认原终端已关闭并解除」后变 `exited` 并可再次打开；确认动作**不杀进程**（对仍持有锁的 Worker 执行确认应返回 `409`）。证据：`unknown-before.json`、`unknown-after.json`、`unknown-acknowledge.json`、进程列表前后对比 |
 
 补充：验证「确认不杀进程」时，先在另一个仍 `running` 的会话上调用确认接口，期望 `409` 且该会话进程仍然存活；这比在已死 Worker 上确认更能证明语义。
@@ -287,7 +290,7 @@ Claude 的步骤与 4.1–4.4 相同，替换为：
 - [ ] 目录卡片截图（标题、完整工作路径、原生 ID）
 - [ ] `launches/<id>.json` 的 `agent/sessionId/cwd/home/executable/args`
 - [ ] `GET /api/status` 在启动、退出、恢复后的 JSON
-- [ ] 同一个 Markdown/文本文件记录：原生窗口与网页互相看到的唯一标记、截图时间、Agent 进程 PID 与父 PID
+- [ ] 同一个 Markdown/文本文件记录：网页终端（以及 `--native-terminal` 时的原生窗口）互相看到的唯一标记、截图时间、Agent 进程 PID 与父 PID、`logs/<id>.log` 中的 Worker PID
 - [ ] 失败场景的 HTTP 状态码、中文错误、进程列表（证明没有偷偷启动第二个进程）
 - [ ] Agent 版本、Windows 版本、验收日期、执行人
 
