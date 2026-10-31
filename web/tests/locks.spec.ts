@@ -133,6 +133,8 @@ test.beforeAll(async () => {
       "0",
       "--data-dir",
       data,
+      // Test-only: keep the fake Agent off the desktop.
+      "--hidden-terminal",
       "--codex-home",
       codex,
       "--claude-home",
@@ -323,6 +325,8 @@ test("数据目录锁拒绝第二个服务，重启后保留启动登记", async
       "0",
       "--data-dir",
       data,
+      // Test-only: keep the fake Agent off the desktop.
+      "--hidden-terminal",
       "--codex-home",
       codex,
       "--claude-home",

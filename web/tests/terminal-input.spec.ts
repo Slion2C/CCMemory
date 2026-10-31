@@ -234,6 +234,8 @@ test.beforeEach(async () => {
       "0",
       "--data-dir",
       data,
+      // Test-only: keep any terminal this harness ever opens off the desktop.
+      "--hidden-terminal",
       "--codex-home",
       codex,
       "--claude-home",
