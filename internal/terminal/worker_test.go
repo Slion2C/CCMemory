@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -123,7 +124,9 @@ func TestWorkerOwnsOnePTYAndReportsLifecycle(t *testing.T) {
 	before := hashBytes(t, transcript)
 
 	t.Setenv("AGENTREPO_FAKE_AGENT", "hold")
+	t.Setenv("AGENTREPO_WORKER_STDIO", "")
 	specPath := writeLaunchSpec(t, dir, Spec{
+		ID:         strings.Repeat("a", 32),
 		Key:        strings.Repeat("12", 16),
 		Agent:      "codex",
 		SessionID:  testSessionID,
@@ -164,6 +167,18 @@ func TestWorkerOwnsOnePTYAndReportsLifecycle(t *testing.T) {
 	}
 	if after := hashBytes(t, transcript); after != before {
 		t.Fatal("worker changed the native transcript bytes")
+	}
+
+	// Ticket #13: the worker log is the post-mortem artifact. It names the Agent
+	// command, the working directory and the Agent exit code.
+	logData, err := os.ReadFile(filepath.Join(dir, "logs", strings.Repeat("a", 32)+".log"))
+	if err != nil {
+		t.Fatalf("worker log is missing: %v", err)
+	}
+	for _, want := range []string{"Agent 命令", cwd, "exit code=0"} {
+		if !strings.Contains(string(logData), want) {
+			t.Fatalf("worker log does not mention %q:\n%s", want, logData)
+		}
 	}
 }
 
@@ -213,6 +228,85 @@ func TestWorkerMissingExecutableFailsReadably(t *testing.T) {
 	}
 }
 
+// TestJobObjectFailureRefusesLaunchAndIsDiagnosable pins ticket #13's refusal
+// contract: if process-tree supervision cannot be established the worker must
+// not start the Agent, must report a failed launch (the state file is what
+// /api/status and the UI read), and must leave a readable reason in the worker
+// log under <data-dir>/logs.
+func TestJobObjectFailureRefusesLaunchAndIsDiagnosable(t *testing.T) {
+	dir := t.TempDir()
+	cwd := t.TempDir()
+	startedMarker := filepath.Join(dir, "agent-started.pid")
+	t.Setenv("AGENTREPO_FAKE_AGENT", "hold")
+	t.Setenv("AGENTREPO_FAKE_AGENT_PID", startedMarker)
+
+	id := strings.Repeat("13", 16)
+	specPath := writeLaunchSpec(t, dir, Spec{
+		ID:         id,
+		Key:        strings.Repeat("13", 16),
+		Agent:      "codex",
+		SessionID:  testSessionID,
+		CWD:        cwd,
+		Home:       t.TempDir(),
+		Executable: selfExecutable(t),
+		Args:       []string{"-test.run=^TestFakeAgentProcess$"},
+	})
+
+	original := protectWorker
+	protectWorker = func() error { return errors.New("注入的 Job Object 建立失败") }
+	t.Cleanup(func() { protectWorker = original })
+
+	inReader, inWriter := io.Pipe()
+	defer inWriter.Close()
+	out := &lockedBuffer{}
+	err := RunWithIO(specPath, inReader, out)
+	if err == nil {
+		t.Fatal("worker started the Agent without process-tree supervision")
+	}
+	for _, want := range []string{"进程树监督", "注入的 Job Object 建立失败"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("worker error %q does not mention %q", err, want)
+		}
+	}
+	state, ok := readLaunchState(t, specPath)
+	if !ok || state.Status != StatusFailed {
+		t.Fatalf("state = %+v, present = %v", state, ok)
+	}
+	if !strings.Contains(state.Error, "进程树监督") {
+		t.Fatalf("state error is not readable: %q", state.Error)
+	}
+	if _, err := os.Stat(startedMarker); !os.IsNotExist(err) {
+		t.Fatalf("Agent process started despite failing supervision: %v", err)
+	}
+
+	logData, err := os.ReadFile(filepath.Join(dir, "logs", id+".log"))
+	if err != nil {
+		t.Fatalf("worker log is missing: %v", err)
+	}
+	logText := string(logData)
+	for _, want := range []string{"Agent 命令", cwd, "Job Object", "注入的 Job Object 建立失败", StatusFailed} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("worker log does not mention %q:\n%s", want, logText)
+		}
+	}
+}
+
+// TestWorkerHelper is not a unit test: the Windows crash test starts this test
+// binary as a real worker process so the Job Object can be exercised across
+// process boundaries. Run (not RunWithIO) keeps the production entry point in
+// the test.
+func TestWorkerHelper(t *testing.T) {
+	specPath := os.Getenv("AGENTREPO_TEST_SPEC")
+	if specPath == "" {
+		t.Skip("only runs as a worker subprocess")
+	}
+	if err := Run(specPath); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 // TestFakeAgentProcess is not a unit test: the worker launches this same test
 // binary as if it were codex or claude. Keeping the fake in-process means the
 // automated suite never needs a real Agent login or model call.
@@ -221,7 +315,22 @@ func TestFakeAgentProcess(t *testing.T) {
 	if mode == "" {
 		t.Skip("only runs when the worker starts the fake agent")
 	}
+	if pidPath := os.Getenv("AGENTREPO_FAKE_AGENT_PID"); pidPath != "" {
+		_ = os.WriteFile(pidPath, []byte(fmt.Sprint(os.Getpid())), 0o600)
+	}
 	fmt.Println("FAKE-READY")
+	if mode == "hang" {
+		// Deliberately never reads stdin and leaves the console: closing the PTY
+		// must not be a reason for this process to exit, so the crash test can
+		// only pass when the Job Object reaps it.
+		if err := detachFromConsole(); err != nil {
+			fmt.Fprintln(os.Stderr, "detach from console:", err)
+			os.Exit(1)
+		}
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
 	if mode == "exit" {
 		os.Exit(0)
 	}
