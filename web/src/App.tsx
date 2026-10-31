@@ -1,17 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EyeOff, FolderGit2, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import {
+  EyeOff,
+  FolderGit2,
+  Plus,
+  RefreshCw,
+  SquareTerminal,
+  PanelLeft,
+  Star,
+  MessagesSquare,
+  SquarePen,
+} from "lucide-react";
 import { agentName, api, type Launch, type Session } from "./api";
-import { isActiveLaunch, launchStatusLabels, useStatusLaunches } from "./launches";
+import {
+  isActiveLaunch,
+  launchStatusLabels,
+  useStatusLaunches,
+} from "./launches";
 import MetadataBanner from "./MetadataBanner";
 import NewSessionDialog from "./NewSessionDialog";
 import SearchBox from "./SearchBox";
-import SessionList from "./SessionList";
+import SessionList, { projectName } from "./SessionList";
 import SessionPanel from "./SessionPanel";
 import Warnings from "./Warnings";
 
 const REFRESH_INTERVAL_MS = 5000;
 
-type View = "visible" | "hidden";
+type View = "visible" | "hidden" | "favorites";
 
 type SessionResponse = { sessions: Session[]; metadataError?: string };
 
@@ -31,6 +45,15 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
   const [newOpen, setNewOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    () => window.matchMedia("(max-width: 760px)").matches,
+  );
+  const [selectedSession, setSelectedSession] = useState<Session>();
+  const sidebarRef = useRef<HTMLElement>(null);
+  const navToggleRef = useRef<HTMLButtonElement>(null);
+  const restoreNavFocusRef = useRef(false);
   // panelLaunch keeps a launch that has no catalog row yet (a new session) or
   // that the user re-opened from the recent-launch list. The right-hand panel
   // shows that launch's terminal instead of a session's history.
@@ -54,6 +77,12 @@ export default function App() {
       const result = await api<SessionResponse>(sessionsPath(queryRef.current));
       if (request !== requestRef.current) return;
       setSessions(result.sessions);
+      if (!queryRef.current)
+        setSelectedSession((previous) =>
+          previous
+            ? result.sessions.find((item) => item.key === previous.key)
+            : undefined,
+        );
       setMetadataError(result.metadataError ?? "");
       setError("");
     } catch (cause) {
@@ -66,7 +95,10 @@ export default function App() {
 
   useEffect(() => {
     void load(true);
-    const timer = window.setInterval(() => void load(true), REFRESH_INTERVAL_MS);
+    const timer = window.setInterval(
+      () => void load(true),
+      REFRESH_INTERVAL_MS,
+    );
     return () => window.clearInterval(timer);
   }, [load]);
 
@@ -88,7 +120,11 @@ export default function App() {
   const scoped = useMemo(
     () =>
       sessions.filter((session) =>
-        view === "hidden" ? session.hidden : !session.hidden,
+        view === "hidden"
+          ? session.hidden
+          : view === "favorites"
+            ? session.favorite && !session.hidden
+            : !session.hidden,
       ),
     [sessions, view],
   );
@@ -142,13 +178,17 @@ export default function App() {
   // Count them so the empty state can offer the explicit next step instead of
   // silently dropping the match.
   const hiddenMatches = useMemo(
-    () => (view === "visible" ? sessions.filter((session) => session.hidden).length : 0),
+    () =>
+      view === "visible"
+        ? sessions.filter((session) => session.hidden).length
+        : 0,
     [sessions, view],
   );
 
   // The panel follows the live catalog entry so a refresh that lists a newer
   // size keeps the same session open; a removed session closes it.
-  const panelSession = sessions.find((session) => session.key === selectedKey);
+  const panelSession =
+    sessions.find((session) => session.key === selectedKey) ?? selectedSession;
   const panelOpen = Boolean(panelSession || panelLaunch);
 
   const refresh = async () => {
@@ -171,19 +211,27 @@ export default function App() {
   const selectSession = useCallback((session: Session) => {
     setPanelLaunch(undefined);
     setSelectedKey(session.key);
+    setSelectedSession(session);
+    setMobileOpen(false);
   }, []);
 
   const viewLaunchTerminal = useCallback((launch: Launch) => {
     setSelectedKey("");
+    setSelectedSession(undefined);
     setPanelLaunch(launch);
+    setMobileOpen(false);
   }, []);
 
   const closePanel = useCallback(() => {
     setSelectedKey("");
+    setSelectedSession(undefined);
     setPanelLaunch(undefined);
   }, []);
 
   const handleSaved = useCallback((updated: Session) => {
+    setSelectedSession((previous) =>
+      previous?.key === updated.key ? updated : previous,
+    );
     setSessions((previous) =>
       previous.map((session) =>
         session.key === updated.key ? updated : session,
@@ -191,29 +239,140 @@ export default function App() {
     );
   }, []);
 
-  return (
-    <div className={`app${panelOpen ? " with-panel" : ""}`}>
-      <aside className="sidebar" aria-label="项目导航">
-        <div className="brand">
-          <FolderGit2 size={20} aria-hidden />
-          <div>
-            <strong>AgentRepo</strong>
-            <span>本地会话</span>
-          </div>
-        </div>
+  // The small-screen navigation is a drawer. Keep keyboard focus inside it,
+  // return focus to its opener, and let xterm own Escape outside the drawer.
+  useEffect(() => {
+    if (!mobileOpen) {
+      // The main element must lose `inert` before its toggle can receive focus.
+      if (restoreNavFocusRef.current) {
+        restoreNavFocusRef.current = false;
+        navToggleRef.current?.focus();
+      }
+      return;
+    }
+    const first =
+      sidebarRef.current?.querySelector<HTMLButtonElement>("button");
+    first?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        restoreNavFocusRef.current = true;
+        setMobileOpen(false);
+      }
+      if (event.key === "Tab") {
+        const focusable = [
+          ...(sidebarRef.current?.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input, select, [tabindex="0"]',
+          ) ?? []),
+        ].filter((el) => el.getClientRects().length > 0);
+        const first = focusable[0],
+          last = focusable.at(-1);
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [mobileOpen]);
 
-        <nav className="project-nav">
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 760px)");
+    const changed = () => {
+      setIsMobile(media.matches);
+      setMobileOpen(false);
+    };
+    media.addEventListener("change", changed);
+    return () => media.removeEventListener("change", changed);
+  }, []);
+
+  const showNew = () => {
+    setMobileOpen(false);
+    setNewOpen(true);
+  };
+  const toggleSidebar = () => {
+    if (window.matchMedia("(max-width: 760px)").matches)
+      setMobileOpen((open) => !open);
+    else setSidebarCollapsed((collapsed) => !collapsed);
+  };
+
+  return (
+    <div
+      className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
+    >
+      {mobileOpen && (
+        <button
+          className="sidebar-backdrop"
+          aria-label="关闭会话导航"
+          onClick={() => {
+            restoreNavFocusRef.current = true;
+            setMobileOpen(false);
+          }}
+        />
+      )}
+      <aside className="sidebar" aria-label="会话导航" ref={sidebarRef}>
+        <header className="sidebar-head">
+          <div className="brand">
+            <FolderGit2 size={21} aria-hidden />
+            <strong>AgentRepo</strong>
+          </div>
           <button
-            aria-pressed={view === "visible" && activeProject === "all"}
-            className={
-              view === "visible" && activeProject === "all" ? "selected" : ""
-            }
+            type="button"
+            className="icon-button"
+            aria-label="收起会话导航"
+            onClick={() => {
+              restoreNavFocusRef.current = isMobile;
+              setMobileOpen(false);
+              if (!isMobile) setSidebarCollapsed(true);
+              if (!isMobile) navToggleRef.current?.focus();
+            }}
+          >
+            <PanelLeft size={17} aria-hidden />
+          </button>
+        </header>
+        <button
+          className="new-conversation"
+          onClick={showNew}
+          aria-label="新建会话"
+          data-testid="new-session-open"
+        >
+          <SquarePen size={17} aria-hidden />
+          新建会话
+          <Plus size={15} className="new-conversation-plus" aria-hidden />
+        </button>
+        <SearchBox onSearch={setAppliedQuery} />
+        <nav className="view-nav" aria-label="会话范围">
+          <button
+            type="button"
+            aria-label="全部会话"
+            aria-pressed={view === "visible"}
+            className={view === "visible" ? "selected" : ""}
             onClick={() => selectView("visible")}
           >
+            <MessagesSquare size={15} aria-hidden />
             <span>全部会话</span>
             <small>{sessions.length - hiddenCount}</small>
           </button>
           <button
+            type="button"
+            aria-label="收藏会话列表"
+            aria-pressed={view === "favorites"}
+            className={view === "favorites" ? "selected" : ""}
+            onClick={() => selectView("favorites")}
+          >
+            <Star size={15} aria-hidden />
+            <span>收藏</span>
+            <small>
+              {sessions.filter((s) => s.favorite && !s.hidden).length}
+            </small>
+          </button>
+          <button
+            type="button"
             aria-pressed={view === "hidden"}
             className={view === "hidden" ? "selected" : ""}
             data-testid="hidden-nav"
@@ -223,169 +382,195 @@ export default function App() {
             <span>已隐藏</span>
             <small>{hiddenCount}</small>
           </button>
-          <p className="section-label">
-            {view === "hidden" ? "隐藏会话的项目" : "项目目录"}
-          </p>
-          {projects.map(([path, count]) => (
-            <button
-              key={path}
-              title={path}
-              aria-pressed={activeProject === path}
-              className={activeProject === path ? "selected" : ""}
-              onClick={() => setProject(path)}
-            >
-              <FolderGit2 size={15} aria-hidden />
-              <span className="nav-path">{path}</span>
-              <small>{count}</small>
-            </button>
-          ))}
-          {projects.length === 0 && (
-            <p className="nav-hint">
-              {view === "hidden" ? "没有隐藏的会话" : "尚未发现项目"}
-            </p>
-          )}
         </nav>
-
-        <section
-          className="recent-launches"
-          aria-label="最近的终端启动"
-          data-testid="recent-launches"
-        >
-          {recentLaunches.length > 0 && (
-            <>
-              <p className="section-label">最近的终端启动</p>
-              {recentLaunches.map((launch) => (
-                <div
-                  className="launch-item"
-                  data-testid="launch-item"
-                  key={launch.id}
-                >
-                  <span className={`agent-badge ${launch.agent}`}>
-                    {agentName(launch.agent)}
-                  </span>
-                  <span className="launch-item-cwd" title={launch.cwd}>
-                    {launch.cwd}
-                  </span>
-                  <span
-                    className={`launch-status ${launch.status}`}
-                    data-testid="launch-item-status"
-                  >
-                    {launchStatusLabels[launch.status]}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="launch-terminal"
-                    aria-label={`在面板中查看终端：${launch.cwd}`}
-                    onClick={() => viewLaunchTerminal(launch)}
-                  >
-                    <SquareTerminal size={13} aria-hidden />
-                    查看终端
-                  </button>
-                </div>
-              ))}
-            </>
-          )}
-        </section>
-
-        <footer className="sidebar-foot">
-          只读扫描原生记录，不修改任何会话文件。
-          <br />
-          <span data-testid="grouping-note">
-            项目按本机原生工作路径分组，不代表跨设备仓库身份。
+        <div className="sidebar-list-head">
+          <span>
+            {view === "hidden"
+              ? "已隐藏的会话"
+              : view === "favorites"
+                ? "收藏的会话"
+                : "项目与会话"}
           </span>
+          <select
+            className="project-filter"
+            aria-label="筛选项目"
+            value={activeProject}
+            onChange={(e) => setProject(e.target.value)}
+          >
+            <option value="all">全部项目</option>
+            {projects.map(([path]) => (
+              <option value={path} key={path}>
+                {path}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="sidebar-scroll">
+          {loading ? (
+            <p className="loading">正在读取本机会话…</p>
+          ) : (
+            <SessionList
+              sessions={visible}
+              query={appliedQuery}
+              hiddenMatches={hiddenMatches}
+              selectedKey={selectedKey}
+              onSelect={selectSession}
+              launches={launches}
+              onViewTerminal={selectSession}
+              hiddenView={view === "hidden"}
+              favoritesView={view === "favorites"}
+              onShowHidden={() => selectView("hidden")}
+              onSaved={handleSaved}
+              onError={setError}
+            />
+          )}
+          <section
+            className="recent-launches"
+            aria-label="最近的终端启动"
+            data-testid="recent-launches"
+          >
+            {recentLaunches.length > 0 && (
+              <>
+                <h2 className="recent-heading">终端记录</h2>
+                {recentLaunches.map((launch) => (
+                  <div
+                    className="launch-item"
+                    data-testid="launch-item"
+                    key={launch.id}
+                  >
+                    <SquareTerminal size={15} aria-hidden />
+                    <button
+                      type="button"
+                      className="launch-terminal-link"
+                      data-testid="launch-terminal"
+                      aria-label={`在面板中查看终端：${launch.cwd}`}
+                      title={launch.cwd}
+                      onClick={() => viewLaunchTerminal(launch)}
+                    >
+                      <span>{projectName(launch.cwd)}</span>
+                      <small>{agentName(launch.agent)}</small>
+                    </button>
+                    <span
+                      className={`launch-status ${launch.status}`}
+                      data-testid="launch-item-status"
+                    >
+                      {launchStatusLabels[launch.status]}
+                    </span>
+                  </div>
+                ))}
+              </>
+            )}
+          </section>
+        </div>
+        <footer className="sidebar-foot">
+          <span className="local-indicator" />
+          <span>本地工作区</span>
+          <span className="sidebar-readonly">原生记录只读</span>
         </footer>
       </aside>
-
-      <main className="main">
-        <header className="topbar">
-          <div>
-            <h1>{view === "hidden" ? "已隐藏的会话" : "本地会话"}</h1>
-            <p>
-              {view === "hidden"
-                ? "隐藏的会话仍保留在原生目录中，恢复后回到项目列表。"
-                : "按项目浏览本机 Codex 与 Claude Code 会话，可按标题、工作路径或原生 ID 搜索；可重命名、收藏或隐藏；显示名独立保存，不写入原生记录。"}
-            </p>
-          </div>
-          <div className="topbar-actions">
-            <SearchBox onSearch={setAppliedQuery} />
+      <main className="main" inert={mobileOpen}>
+        <header className="workspace-bar">
+          <div className="workspace-breadcrumb">
             <button
-              className="primary"
-              onClick={() => setNewOpen(true)}
-              aria-label="新建会话"
-              data-testid="new-session-open"
+              type="button"
+              className="icon-button"
+              ref={navToggleRef}
+              aria-label="切换会话导航"
+              aria-expanded={isMobile ? mobileOpen : !sidebarCollapsed}
+              data-testid="sidebar-toggle"
+              onClick={toggleSidebar}
             >
-              <Plus size={16} aria-hidden />
-              新建会话
+              <PanelLeft size={18} aria-hidden />
             </button>
+            <span className="workspace-divider" />
+            <FolderGit2 size={15} aria-hidden />
+            <span title={panelSession?.cwd || panelLaunch?.cwd}>
+              {panelSession
+                ? projectName(panelSession.project || panelSession.cwd)
+                : panelLaunch
+                  ? projectName(panelLaunch.cwd)
+                  : "工作区"}
+            </span>
+          </div>
+          <div className="workspace-tools">
+            <span className="workspace-local">本机</span>
             <button
-              className="primary"
+              type="button"
+              className="icon-button"
               disabled={busy}
               onClick={() => void refresh()}
               aria-label="刷新会话"
+              title="刷新会话"
             >
-              <RefreshCw size={16} aria-hidden />
-              刷新
+              <RefreshCw
+                size={16}
+                className={busy ? "refreshing" : ""}
+                aria-hidden
+              />
             </button>
           </div>
         </header>
-
         <MetadataBanner message={metadataError} />
-
         {error && (
           <div className="banner error" role="alert">
             {error}
           </div>
         )}
-
         {warnings.length > 0 && warnings.join("\n") !== dismissedWarnings && (
           <Warnings
             warnings={warnings}
             onDismiss={() => setDismissedWarnings(warnings.join("\n"))}
           />
         )}
-
-        {loading ? (
-          <p className="loading">正在读取本机会话…</p>
-        ) : (
-          <SessionList
-            sessions={visible}
-            query={appliedQuery}
-            hiddenMatches={hiddenMatches}
-            selectedKey={selectedKey}
-            onSelect={selectSession}
+        {panelOpen ? (
+          <SessionPanel
+            session={panelSession}
+            launch={panelLaunch}
             launches={launches}
-            onViewTerminal={selectSession}
-            hiddenView={view === "hidden"}
-            onShowHidden={() => selectView("hidden")}
-            onSaved={handleSaved}
-            onError={setError}
+            onClose={closePanel}
           />
+        ) : (
+          <section className="workspace-welcome" aria-label="工作区入口">
+            <div className="welcome-symbol">
+              <FolderGit2 size={34} strokeWidth={1.4} aria-hidden />
+            </div>
+            <h1>继续你的工作</h1>
+            <p>
+              从左侧选择一个会话，
+              <br />
+              或在工作目录中开始新的会话。
+            </p>
+            <button className="primary" onClick={showNew}>
+              <Plus size={16} aria-hidden />
+              新建会话
+            </button>
+            <div className="welcome-agents">
+              <span>Codex</span>
+              <span className="welcome-separator" />
+              <span>Claude Code</span>
+            </div>
+          </section>
         )}
-
         <footer className="main-foot">
-          每 5 秒刷新 · 搜索覆盖标题、工作路径与原生 ID，范围为当前视图 ·
-          项目按本机原生工作路径聚合，不代表跨设备仓库身份 · 内容来自 Codex 与
-          Claude Code 原生 JSONL · 终端默认在右侧网页面板中运行，不会弹出原生窗口
-          <span data-testid="terminal-scope-note">
-            {" "}
-            · 仅管理由 AgentRepo 启动的终端；在 AgentRepo 之外启动的终端不在互斥保护范围内
-          </span>
-          <span data-testid="loopback-note">
-            {" "}
-            · 服务只监听本机回环地址（127.0.0.1），无认证、单用户；请勿通过反向代理或其他方式暴露到网络。
-          </span>
+          <details className="workspace-info">
+            <summary>本地会话与终端说明</summary>
+            <div>
+              <p data-testid="grouping-note">
+                项目按本机原生工作路径分组，不代表跨设备仓库身份。每 5
+                秒刷新，搜索覆盖标题、工作路径与原生 ID。
+              </p>
+              <p data-testid="terminal-scope-note">
+                仅管理由 AgentRepo 启动的终端；在 AgentRepo
+                之外启动的终端不在互斥保护范围内。终端默认在网页中运行，不会弹出原生窗口。
+              </p>
+              <p data-testid="loopback-note">
+                服务只监听本机回环地址（127.0.0.1），无认证、单用户；请勿通过反向代理或其他方式暴露到网络。
+              </p>
+            </div>
+          </details>
+          <span>Codex / Claude Code</span>
         </footer>
       </main>
-
-      {panelOpen && (
-        <SessionPanel
-          session={panelSession}
-          launch={panelLaunch}
-          launches={launches}
-          onClose={closePanel}
-        />
-      )}
-
       {newOpen && (
         <NewSessionDialog
           projects={projectPaths}

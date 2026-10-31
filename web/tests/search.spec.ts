@@ -220,7 +220,7 @@ test("同名目录按完整工作路径分成两个项目，不会合并", async
   }
 
   // Selecting one project never shows the other session.
-  await page.getByTitle(betaCWD).click();
+  await page.getByRole("combobox", { name: "筛选项目" }).selectOption(betaCWD);
   await expect(page.getByTestId("project-path")).toHaveText([betaCWD]);
   await expect(page.getByTestId("session-cwd")).toHaveText(betaCWD);
 

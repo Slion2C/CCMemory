@@ -133,6 +133,7 @@ test.afterAll(async () => {
 
 test("双击继续会话只产生一个启动记录，随后运行中展示查看终端", async ({ page }) => {
   await page.goto(url);
+  await page.getByTestId("session-options").click();
   const continueButton = page.getByTestId("continue-session");
   await expect(continueButton).toBeEnabled();
 
@@ -235,6 +236,7 @@ test("Worker 消失后显示 unknown，确认后才可再次打开", async ({ pa
   );
 
   await page.goto(url);
+  await page.getByTestId("session-options").click();
   const status = page.getByTestId("launch-status");
   await expect(status).toContainText("状态未知", { timeout: 15000 });
   await expect(page.getByTestId("continue-session")).toBeDisabled();

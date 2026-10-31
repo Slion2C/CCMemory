@@ -120,6 +120,7 @@ const readNativeLog = () => worker?.readLog() ?? "";
 
 async function openTerminal(page: Page) {
   await page.goto(url);
+  await page.getByTestId("session-options").click();
   await expect(page.getByTestId("open-terminal")).toBeVisible();
   await page.getByTestId("open-terminal").click();
   await expect(page.getByTestId("session-panel")).toBeVisible();
@@ -213,7 +214,7 @@ test("默认只读；显式开启后键盘与粘贴进入 PTY，切回只读立�
   await expect(page.getByTestId("terminal-status")).toContainText(
     "已连接 · 只读",
   );
-  await expect(page.getByTestId("input-state")).toHaveText("只读");
+  await expect(page.getByTestId("terminal-status")).toContainText("只读");
   await expect(page.getByTestId("send-ctrl-c")).toBeDisabled();
 
   await page.locator(".terminal-host").click();
@@ -227,7 +228,7 @@ test("默认只读；显式开启后键盘与粘贴进入 PTY，切回只读立�
     "aria-checked",
     "true",
   );
-  await expect(page.getByTestId("input-state")).toContainText("你可以输入");
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
   await expect(page.getByTestId("terminal-status")).toContainText(
     "网页输入已开启",
   );
@@ -245,7 +246,7 @@ test("默认只读；显式开启后键盘与粘贴进入 PTY，切回只读立�
   await expect(terminal).toContainText("ECHO:" + pasted);
 
   await page.getByTestId("input-toggle").click();
-  await expect(page.getByTestId("input-state")).toHaveText("只读");
+  await expect(page.getByTestId("terminal-status")).toContainText("只读");
   await page.locator(".terminal-host").click();
   await page.keyboard.type("after-off\r");
   await page.waitForTimeout(700);
@@ -257,7 +258,7 @@ test("Ctrl+C 按钮发送 0x03 并中断运行中的 Agent", async ({ page }) =>
   await openTerminal(page);
   const terminal = page.locator(".xterm-rows");
   await page.getByTestId("input-toggle").click();
-  await expect(page.getByTestId("input-state")).toContainText("你可以输入");
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
 
   await page.locator(".terminal-host").click();
   await page.keyboard.type("sleep\r");
@@ -273,16 +274,12 @@ test("Ctrl+C 按钮发送 0x03 并中断运行中的 Agent", async ({ page }) =>
   await expect(terminal).toContainText("ECHO:after-interrupt");
 });
 
-test("尺寸显式作用于共享 PTY，并说明不自动跟随原生窗口", async ({ page }) => {
+test("尺寸显式作用于共享 PTY，窗口变化不自动调整", async ({ page }) => {
   await openTerminal(page);
-  await expect(page.getByTestId("size-note")).toContainText(
-    "不会自动跟随原生窗口",
-  );
-  await expect(page.getByTestId("size-note")).toContainText("原生窗口拖拽");
 
   await page.getByTestId("input-toggle").click();
-  await expect(page.getByTestId("input-state")).toContainText("你可以输入");
-  const sizeLabel = page.getByTestId("terminal-size");
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
+  const sizeLabel = page.getByTestId("resize-terminal");
   await expect(sizeLabel).toBeVisible();
 
   let cols = Number(await sizeLabel.getAttribute("data-cols"));
@@ -321,13 +318,11 @@ test("两个可写窗口串行输入，并显示“另一个窗口正在输入�
   await openTerminal(second);
 
   await page.getByTestId("input-toggle").click();
-  await expect(page.getByTestId("input-state")).toContainText("你可以输入");
-  await expect(second.getByTestId("input-state")).toContainText(
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
+  await expect(second.getByTestId("terminal-status")).toContainText(
     "另一个窗口正在输入",
   );
-  await expect(second.getByTestId("terminal-mode-reason")).toContainText(
-    "另一个窗口正在输入",
-  );
+  await expect(second.getByTestId("terminal-status")).toHaveAttribute("title", /另一个窗口正在输入/);
 
   // The second window is writable at the mode level but not the writer, so its
   // keystrokes never reach the shared PTY.
@@ -349,7 +344,7 @@ test("两个可写窗口串行输入，并显示“另一个窗口正在输入�
   // Closing the writer's browser connection hands the lease to the remaining
   // window, which can then type.
   await page.getByTestId("panel-close").click();
-  await expect(second.getByTestId("input-state")).toContainText("你可以输入");
+  await expect(second.getByTestId("terminal-status")).toContainText("网页输入已开启");
   await second.locator(".terminal-host").click();
   await second.keyboard.type("from-second\r");
   await expect(second.locator(".xterm-rows")).toContainText("ECHO:from-second");
@@ -371,7 +366,7 @@ test("网页连接只读取 PTY 尺寸，不静默调整；只有“调整尺寸
   const before = sizeLines().at(-1)!;
 
   await openTerminal(page);
-  const sizeLabel = page.getByTestId("terminal-size");
+  const sizeLabel = page.getByTestId("resize-terminal");
   await expect(sizeLabel).toBeVisible();
   const [beforeCols, beforeRows] = before.split(" ");
 

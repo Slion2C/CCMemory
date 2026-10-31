@@ -1,0 +1,80 @@
+# AgentRepo 构建入口：Go 服务端 + Vite/React 前端（web/dist 由 embed 打包进二进制）
+#
+# 用法：
+#   make            # 显示可用目标
+#   make build      # 构建前端资源并编译二进制到 bin/
+#   make check      # go vet + go test + Playwright 端到端测试
+
+ifeq ($(OS),Windows_NT)
+SHELL   := sh
+EXE     := .exe
+else
+EXE     :=
+endif
+
+GO      ?= go
+NPM     ?= npm
+NPX     ?= npx
+
+BIN_DIR ?= bin
+BIN     := $(BIN_DIR)/agentrepo$(EXE)
+WEB_DIR := web
+PORT    ?= 7433
+
+.DEFAULT_GOAL := help
+.PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run dev-web clean clean-web
+
+help: ## 显示可用目标
+	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+all: build ## 等同于 make build
+
+deps: web-deps ## 安装 Go 与前端依赖
+	$(GO) mod download
+
+web-deps: ## 安装前端依赖（优先使用本地缓存）
+	cd $(WEB_DIR) && $(NPM) install --prefer-offline --no-audit --no-fund
+
+web-build: ## 构建前端到 web/dist（产物随仓库提交）
+	cd $(WEB_DIR) && $(NPM) run build
+
+go-build: ## 仅编译服务端二进制
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -o $(BIN) ./cmd/agentrepo
+
+build: web-build go-build ## 构建前端并编译二进制（完整构建）
+
+vet: ## 运行 go vet
+	$(GO) vet ./...
+
+test: ## 运行 Go 单元测试
+	$(GO) test ./...
+
+test-race: ## 运行带竞态检测的 Go 测试
+	$(GO) test -race ./...
+
+e2e: ## 运行全部 Playwright 端到端测试（会自行编译测试用二进制）
+	cd $(WEB_DIR) && $(NPX) playwright test
+
+e2e-acceptance: ## 仅运行 M1.0 验收用例
+	cd $(WEB_DIR) && $(NPX) playwright test tests/acceptance.spec.ts
+
+check: vet test e2e ## 运行静态检查、单元测试与端到端测试
+
+fmt: ## 格式化 Go 代码
+	$(GO) fmt ./...
+
+fmt-web: ## 格式化前端代码（Prettier）
+	cd $(WEB_DIR) && $(NPX) prettier --write "src/**/*.{ts,tsx,css}" "tests/**/*.ts"
+
+run: go-build ## 在 127.0.0.1 启动服务（端口由 PORT 决定，默认 7433）
+	$(BIN) --port $(PORT)
+
+dev-web: ## 启动 Vite 开发服务器（/api 代理到 127.0.0.1:7433）
+	cd $(WEB_DIR) && $(NPM) run dev
+
+clean: ## 删除构建产物 bin/
+	rm -rf $(BIN_DIR)
+
+clean-web: ## 删除 web/dist（该目录已提交，仅在前端重建前使用）
+	rm -rf $(WEB_DIR)/dist

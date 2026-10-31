@@ -9,8 +9,6 @@ import {
   FRAME_SIZE,
   modeRequest,
   parseControlFrame,
-  REPLAY_NOTICE,
-  SIZE_NOTICE,
   sizeRequest,
   type ControlFrame,
 } from "./protocol";
@@ -43,7 +41,6 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
   const [writer, setWriter] = useState(false);
   const [reason, setReason] = useState("");
   const [modePending, setModePending] = useState(false);
-  const [replayBytes, setReplayBytes] = useState<number | null>(null);
   const [size, setSize] = useState<Size | null>(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -56,7 +53,6 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
     setWriter(false);
     setReason("");
     setModePending(false);
-    setReplayBytes(null);
     setSize(null);
 
     const term = new Terminal({
@@ -142,8 +138,6 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
           }
           break;
         }
-        default:
-          setReplayBytes(message.bytes);
       }
     };
     ws.onclose = () =>
@@ -227,11 +221,6 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const interactive = connection === "connected" && writable && writer;
-  const modeLabel = writable
-    ? writer
-      ? "网页输入已开启（你可以输入）"
-      : "网页输入已开启（另一个窗口正在输入）"
-    : "只读";
 
   return (
     <div className="live-terminal">
@@ -240,11 +229,14 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
           className={`terminal-status ${connection}`}
           role="status"
           data-testid="terminal-status"
+          title={reason || connectionLabels[connection]}
         >
           {connectionLabels[connection]}
           {connection === "connected"
             ? writable
-              ? " · 网页输入已开启"
+              ? writer
+                ? " · 网页输入已开启"
+                : " · 另一个窗口正在输入"
               : " · 只读"
             : ""}
         </span>
@@ -256,7 +248,9 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
             data-testid="input-toggle"
             disabled={connection !== "connected" || modePending}
             onClick={toggleInput}
-            title={writable ? "切回只读，立即停止接受网页输入" : "显式开启网页输入"}
+            title={
+              writable ? "切回只读，立即停止接受网页输入" : "显式开启网页输入"
+            }
           >
             {writable ? "关闭网页输入" : "开启网页输入"}
           </button>
@@ -276,9 +270,11 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
           <button
             type="button"
             data-testid="resize-terminal"
+            data-cols={size?.cols}
+            data-rows={size?.rows}
             disabled={connection !== "connected"}
             onClick={applySize}
-            title="按当前网页面板尺寸调整共享 PTY（显式操作）"
+            title={`${size ? `共享 PTY：${size.cols} 列 × ${size.rows} 行。` : ""}按当前网页面板尺寸调整共享 PTY`}
           >
             调整尺寸
           </button>
@@ -293,42 +289,14 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
           </button>
         </div>
       </div>
-      <div className="terminal-mode">
-        <span data-testid="input-state" role="status">
-          {modeLabel}
-        </span>
-        {size && (
-          <span
-            data-testid="terminal-size"
-            data-cols={size.cols}
-            data-rows={size.rows}
-          >
-            共享 PTY 尺寸：{size.cols} 列 × {size.rows} 行
-          </span>
-        )}
-        {reason && (
-          <span data-testid="terminal-mode-reason">{reason}</span>
-        )}
-      </div>
-      <p className="terminal-note" data-testid="terminal-note">
-        {REPLAY_NOTICE}
-      </p>
-      <p className="terminal-note size-note" data-testid="size-note">
-        {SIZE_NOTICE}
-      </p>
-      <div className="terminal-replay-slot">
-        {replayBytes !== null && (
-          <p className="terminal-replay" data-testid="terminal-replay">
-            已重放最近 {replayBytes} 字节输出；这不是完整屏幕快照。
-          </p>
-        )}
-      </div>
       <div className="terminal-scroll">
         <div
           ref={host}
           className="terminal-host"
           data-testid="terminal-host"
-          aria-label={interactive ? "实时终端（可输入）" : "实时终端输出（只读）"}
+          aria-label={
+            interactive ? "实时终端（可输入）" : "实时终端输出（只读）"
+          }
         />
       </div>
     </div>

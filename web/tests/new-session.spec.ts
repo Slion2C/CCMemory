@@ -204,7 +204,9 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
 
   // The new session has no catalog row yet, so /api/status is what keeps its
   // live terminal reachable after the dialog is gone.
-  const item = page.getByTestId("launch-item").filter({ hasText: listCWD });
+  const item = page.getByTestId("launch-item").filter({
+    has: page.getByRole("button", { name: `在面板中查看终端：${listCWD}`, exact: true }),
+  });
   await expect(item).toBeVisible({ timeout: 10000 });
   await expect(item.getByTestId("launch-item-status")).toContainText("运行中");
   await item.getByTestId("launch-terminal").click();

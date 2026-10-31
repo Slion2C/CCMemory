@@ -158,7 +158,8 @@ test.afterAll(async () => {
 test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ page, request }) => {
   await page.goto(url);
 
-  await expect(page.getByRole("heading", { name: "本地会话" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "继续你的工作" })).toBeVisible();
+  await page.getByTestId("session-options").click();
   await expect(page.getByTestId("project-path")).toHaveText(cwd);
   await expect(page.getByTestId("session-title")).toHaveText("原生标题（端到端）");
   await expect(page.getByTestId("session-cwd")).toHaveText(cwd);
@@ -199,7 +200,7 @@ test("点击会话打开历史面板，并向前分页且不重复", async ({ pa
 
   // Clicking a card opens the right-hand panel on its default 终端 tab; the
   // history view is the 历史 tab, not a second drawer.
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
   await expect(page.getByTestId("session-panel")).toBeVisible();
   await page.getByTestId("panel-tab-history").click();
   const panel = page.getByTestId("history-panel");
@@ -234,7 +235,7 @@ test("点击会话打开历史面板，并向前分页且不重复", async ({ pa
 
 test("历史游标失效时重置到最新一页并给出提示", async ({ page }) => {
   await page.goto(url);
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
   await page.getByTestId("panel-tab-history").click();
   await expect(page.getByTestId("load-older")).toBeVisible();
   await expect(page.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
@@ -258,6 +259,8 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
   await page.goto(url);
   await expect(page.getByTestId("session-card")).toHaveCount(1);
 
+  await page.getByTestId("session-options").click();
+
   // Inline rename.
   await page.getByTestId("rename-button").click();
   // The client limit and hint match the server's 200-rune rule instead of
@@ -272,7 +275,7 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
 
   // Cross-feature: the same UI build opens the renamed session in the panel's
   // 历史 tab.
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
   await page.getByTestId("panel-tab-history").click();
   const history = page.getByTestId("history-panel");
   await expect(history).toBeVisible();
@@ -299,6 +302,8 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
     "aria-pressed",
     "true",
   );
+
+  await page.getByTestId("session-options").click();
 
   // Hide removes the card from the visible list; the hidden view restores it.
   await page.getByTestId("hide-toggle").click();
@@ -331,6 +336,7 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
 
   // The running worker is discovered from /api/status, so a reload does not
   // start a second terminal.
+  await page.getByTestId("session-options").click();
   await expect(page.getByTestId("open-terminal")).toBeVisible();
   await page.getByTestId("open-terminal").click();
 
@@ -339,8 +345,6 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
   await expect(panel).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
   await expect(terminal).toContainText("FAKE-READY", { timeout: 20000 });
-  await expect(page.getByTestId("terminal-note")).toContainText("1 MiB");
-  await expect(page.getByTestId("terminal-note")).toContainText("不是完整屏幕快照");
 
   // Ticket #10: input stays off by default; the explicit switch is present and
   // unchecked until the user turns it on.
@@ -399,14 +403,12 @@ test("网页只读查看原生终端：输入无效、断线不终止、重连�
 
   // Reopening replays output produced while no browser was attached.
   await page.reload();
+  await page.getByTestId("session-options").click();
   await expect(page.getByTestId("open-terminal")).toBeVisible();
   await page.getByTestId("open-terminal").click();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
   await expect(page.locator(".xterm-rows")).toContainText("ECHO:native-proof");
   await expect(page.locator(".xterm-rows")).toContainText("ECHO:after-close");
-  await expect(page.getByTestId("terminal-replay")).toContainText(
-    "不是完整屏幕快照",
-  );
 
   // The native transcript stayed byte-identical throughout.
   expect(hash(transcript)).toBe(beforeHash);

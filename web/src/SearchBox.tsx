@@ -25,9 +25,16 @@ export default function SearchBox({ onSearch }: Props) {
         type="text"
         data-testid="search-input"
         aria-label="搜索会话"
-        placeholder="搜索标题、工作路径或原生 ID"
+        placeholder="搜索会话、路径或 ID"
         value={value}
         onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && value) {
+            event.preventDefault();
+            event.stopPropagation();
+            setValue("");
+          }
+        }}
       />
       {value !== "" && (
         <button

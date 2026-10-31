@@ -191,6 +191,7 @@ function claudeCard(page: Page) {
 
 async function openTerminal(page: Page) {
   await page.goto(url);
+  await mainCard(page).getByTestId("session-options").click();
   await expect(mainCard(page).getByTestId("open-terminal")).toBeVisible();
   await mainCard(page).getByTestId("open-terminal").click();
   await expect(page.getByTestId("session-panel")).toBeVisible();
@@ -398,7 +399,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     page,
   }) => {
     await page.goto(url);
-    await expect(page.getByRole("heading", { name: "本地会话" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "继续你的工作" })).toBeVisible();
     await expect(page.getByTestId("session-card")).toHaveCount(3);
 
     // Three projects, all named "app" on disk: only the complete native path is
@@ -423,8 +424,8 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     await expect(staleCard(page).getByTestId("session-id")).toHaveText(staleID);
 
     // The two Agent labels are user-facing names, not raw enum values.
-    await expect(mainCard(page).locator(".agent-badge")).toHaveText("Codex");
-    await expect(claudeCard(page).locator(".agent-badge")).toHaveText("Claude Code");
+    await expect(mainCard(page).locator(".session-agent")).toHaveText("Codex");
+    await expect(claudeCard(page).locator(".session-agent")).toHaveText("Claude Code");
 
     // Grouping is local path grouping, not a cross-device repository identity.
     await expect(page.getByTestId("grouping-note")).toContainText("本机原生工作路径");
@@ -485,7 +486,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     page,
   }) => {
     await page.goto(url);
-    await mainCard(page).click();
+    await mainCard(page).locator(".session-select").click();
     await page.getByTestId("panel-tab-history").click();
 
     const panel = page.getByTestId("history-panel");
@@ -538,7 +539,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // remains readable. Switching the panel to another session starts on 终端,
     // so the history tab is selected again explicitly.
     await page.getByTestId("panel-close").click();
-    await claudeCard(page).click();
+    await claudeCard(page).locator(".session-select").click();
     await page.getByTestId("panel-tab-history").click();
     const claudePanel = page.getByTestId("history-panel");
     await expect(claudePanel.getByText("Claude 可见回答", { exact: true })).toBeVisible();
@@ -598,7 +599,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     const terminal = page.locator(".xterm-rows");
 
     // Read-only is the default at both UI and protocol level.
-    await expect(page.getByTestId("input-state")).toHaveText("只读");
+    await expect(page.getByTestId("terminal-status")).toContainText("只读");
     await page.locator(".terminal-host").click();
     await page.keyboard.type("blocked-before-toggle\r");
     await page.waitForTimeout(700);
@@ -611,7 +612,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
       "aria-checked",
       "true",
     );
-    await expect(page.getByTestId("input-state")).toContainText("你可以输入");
+    await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
     await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
     await expect(page.getByTestId("send-ctrl-c")).toBeEnabled();
 
@@ -636,7 +637,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     // An explicit size request is applied to the shared PTY, and the Agent
     // reports the applied dimensions through the same PTY.
-    const sizeLabel = page.getByTestId("terminal-size");
+    const sizeLabel = page.getByTestId("resize-terminal");
     await expect(sizeLabel).toBeVisible();
     let cols = Number(await sizeLabel.getAttribute("data-cols"));
     let rows = Number(await sizeLabel.getAttribute("data-rows"));
@@ -663,7 +664,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     // Switching back to read-only blocks input immediately.
     await page.getByTestId("input-toggle").click();
-    await expect(page.getByTestId("input-state")).toHaveText("只读");
+    await expect(page.getByTestId("terminal-status")).toContainText("只读");
     await expect(page.getByTestId("terminal-status")).toContainText("已连接 · 只读");
     await page.locator(".terminal-host").click();
     await page.keyboard.type("blocked-after-off\r");
@@ -676,7 +677,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     expect(hash(mainTranscript)).toBe(mainHash);
   });
 
-  test("断线重连：关闭页面后启动保持运行，重开补显最近输出并声明不是完整屏幕快照", async ({
+  test("断线重连：关闭页面后启动保持运行，重开补显最近输出", async ({
     page,
     context,
   }) => {
@@ -695,6 +696,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     const reopened = await context.newPage();
     await reopened.goto(url);
+    await mainCard(reopened).getByTestId("session-options").click();
     await expect(mainCard(reopened).getByTestId("open-terminal")).toBeVisible();
     await mainCard(reopened).getByTestId("open-terminal").click();
 
@@ -703,14 +705,6 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     );
     await expect(reopened.locator(".xterm-rows")).toContainText(
       "ECHO:while-closed-marker",
-    );
-    // The replay is the recent byte stream, not a reconstructed screen.
-    await expect(reopened.getByTestId("terminal-replay")).toContainText(
-      "不是完整屏幕快照",
-    );
-    await expect(reopened.getByTestId("terminal-note")).toContainText("1 MiB");
-    await expect(reopened.getByTestId("terminal-note")).toContainText(
-      "不是完整屏幕快照",
     );
 
     // The launch is still the same single running record.
@@ -728,6 +722,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     request,
   }) => {
     await page.goto(url);
+    await mainCard(page).getByTestId("session-options").click();
     await expect(mainCard(page).getByTestId("continue-session")).toBeDisabled();
     await expect(mainCard(page).getByTestId("open-terminal")).toBeVisible();
 
@@ -758,6 +753,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     page,
   }) => {
     await page.goto(url);
+    await mainCard(page).getByTestId("session-options").click();
     await expect(mainCard(page).getByTestId("open-terminal")).toBeVisible();
 
     // Ticket #12's rule: a worker-written `running` state without a live
@@ -796,6 +792,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // A fresh page load picks up the seeded registry record.
     await page.reload();
     const card = staleCard(page);
+    await card.getByTestId("session-options").click();
     await expect(card.getByTestId("launch-status")).toContainText("状态未知", {
       timeout: 15000,
     });

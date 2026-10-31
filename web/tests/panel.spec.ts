@@ -120,7 +120,7 @@ test("点击会话在右侧面板打开终端且不启动进程；继续后在�
   };
   expect(before.launches).toHaveLength(0);
 
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
 
   // The panel is part of the layout: no backdrop, no dialog, no focus trap.
   const panel = page.getByRole("complementary", { name: "会话面板" });
@@ -155,7 +155,7 @@ test("点击会话在右侧面板打开终端且不启动进程；继续后在�
   await expect(terminal).toContainText("PANEL-AGENT-READY", { timeout: 20000 });
 
   await page.getByTestId("input-toggle").click();
-  await expect(page.getByTestId("input-state")).toContainText("你可以输入");
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
   await page.locator(".terminal-host").click();
   await page.keyboard.type("panel-echo\r");
   await expect(terminal).toContainText("ECHO:panel-echo", { timeout: 15000 });
@@ -173,7 +173,7 @@ test("点击会话在右侧面板打开终端且不启动进程；继续后在�
     .toBe("running");
 
   // Reopening the panel replays the worker's recent output in the same panel.
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
   await expect(page.getByTestId("session-panel")).toBeVisible();
   await expect(page.getByTestId("terminal-status")).toContainText("已连接", {
     timeout: 20000,
@@ -185,7 +185,7 @@ test("点击会话在右侧面板打开终端且不启动进程；继续后在�
 
 test("面板的“历史”标签仍先开最新页并向前分页；Escape 关闭面板", async ({ page }) => {
   await page.goto(url);
-  await page.getByTestId("session-card").click();
+  await page.getByTestId("session-card").locator(".session-select").click();
   await expect(page.getByTestId("panel-tab-history")).toHaveAttribute(
     "aria-selected",
     "false",

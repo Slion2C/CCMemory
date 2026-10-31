@@ -26,12 +26,17 @@ type Props = {
 };
 
 /**
- * The right-hand session panel: an inline third column, not a modal. It hosts
+ * The right-hand workspace, beside the session navigation. It hosts
  * the embedded terminal (default tab) and the read-only history for a catalog
  * session. There is no backdrop, no aria-modal and no focus trap; the terminal
  * stays in the page layout and closing the panel never stops the launch.
  */
-export default function SessionPanel({ session, launch: bare, launches, onClose }: Props) {
+export default function SessionPanel({
+  session,
+  launch: bare,
+  launches,
+  onClose,
+}: Props) {
   const [tab, setTab] = useState<Tab>("terminal");
   const [local, setLocal] = useState<Launch>();
   const [busy, setBusy] = useState(false);
@@ -119,11 +124,15 @@ export default function SessionPanel({ session, launch: bare, launches, onClose 
     >
       <header className="panel-head">
         <div className="panel-identity">
-          {agent && (
-            <span className={`agent-badge ${agent}`}>{agentName(agent)}</span>
-          )}
-          <h2 data-testid="panel-title">{title}</h2>
-          <p>
+          <div className="panel-title-row">
+            {agent && (
+              <span className={`agent-badge ${agent}`}>{agentName(agent)}</span>
+            )}
+            <h2 data-testid="panel-title" title={title}>
+              {title}
+            </h2>
+          </div>
+          <p title={session ? `${cwd} · ${session.id}` : cwd}>
             <code data-testid="panel-cwd">{cwd || "—"}</code>
             {session && (
               <>
@@ -199,6 +208,7 @@ export default function SessionPanel({ session, launch: bare, launches, onClose 
             />
           ) : (
             <div className="panel-launch" data-testid="panel-launch">
+              <h3>继续这个会话</h3>
               <p className="panel-hint" data-testid="panel-hint">
                 终端在网页中运行，不会弹出原生窗口；关闭面板不会结束终端进程。
               </p>
@@ -245,7 +255,8 @@ export default function SessionPanel({ session, launch: bare, launches, onClose 
               )}
               {launch && !session && (
                 <p className="panel-hint">
-                  这是新建会话的启动记录；Agent 写入第一条原生记录后，刷新目录即可在会话卡片中继续查看。
+                  这是新建会话的启动记录；Agent
+                  写入第一条原生记录后，刷新目录即可在左侧会话列表中继续查看。
                 </p>
               )}
               {error && (
