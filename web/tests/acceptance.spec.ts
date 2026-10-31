@@ -406,6 +406,8 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
         "0",
         "--data-dir",
         data,
+        // Test-only: keep the fake Agent off the desktop.
+        "--hidden-terminal",
         "--codex-home",
         codexHome,
         "--claude-home",

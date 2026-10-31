@@ -62,6 +62,7 @@ npx playwright test tests/acceptance.spec.ts
 运行前注意：
 
 - 端到端测试会各自启动真实服务（`--port 0`）、使用独立临时 `--data-dir`，不会互相占用端口或数据目录；不要为了“清理”而按进程名批量结束 `agentrepo-e2e`，那会打断并行 worktree 的其他测试。只在确认某个 PID 是本轮遗留时按 PID 结束。
+- 自动化测试统一用 `--hidden-terminal` 启动服务：Worker 以 `CREATE_NO_WINDOW` 加 `AGENTREPO_WORKER_STDIO=1` 运行，**不会弹出显示假 Agent 输出的原生终端窗口**。这是测试专用参数；手动运行不要加它，正常打开会话仍会显示原生终端窗口。
 - 若前一轮异常退出遗留了 `work/agentrepo-e2e.exe` 进程并锁住输出文件，先按 PID 结束该遗留进程再构建。
 - `web/dist` 是提交进仓库的构建产物；修改 `web/src` 后必须重新 `npm run build` 并提交，否则 `go build` 会嵌入旧页面。
 
