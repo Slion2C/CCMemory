@@ -275,6 +275,31 @@ func TestWorkerHoldsSessionLockForItsLifetime(t *testing.T) {
 		t.Fatalf("second worker state = %+v (present %v)", second, ok)
 	}
 
+	// Acknowledging a different, stale launch must not touch this live worker:
+	// it still holds its session lock and keeps reporting running.
+	staleKey := strings.Repeat("b1", 16)
+	staleID := strings.Repeat("b2", 16)
+	stalePath := writeLaunchSpec(t, dir, Spec{
+		ID: staleID, Key: staleKey, Agent: "codex", SessionID: testSessionID,
+		CWD: cwd, Home: t.TempDir(), Executable: selfExecutable(t), Created: time.Now().UTC(),
+	})
+	writeLaunchState(t, stalePath, State{
+		ID: staleID, Key: staleKey, Agent: "codex", CWD: cwd,
+		Status: StatusRunning, Created: time.Now().UTC(),
+	})
+	if got := findLaunch(t, manager.States(), staleID).Status; got != StatusUnknown {
+		t.Fatalf("stale launch = %q, want unknown", got)
+	}
+	if err := manager.Acknowledge(staleID); err != nil {
+		t.Fatalf("acknowledge stale launch: %v", err)
+	}
+	if !keyLockHeld(t, dir, lockTestKey) {
+		t.Fatal("acknowledging a stale launch released the live worker's lock")
+	}
+	if state, _ := readLaunchState(t, firstPath); state.Status != StatusRunning {
+		t.Fatalf("acknowledging a stale launch changed the live state: %+v", state)
+	}
+
 	if _, err := inWriter.Write([]byte("quit\r")); err != nil {
 		t.Fatal(err)
 	}
