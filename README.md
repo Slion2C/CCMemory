@@ -68,7 +68,7 @@ npx playwright test
 npx playwright test tests/acceptance.spec.ts
 ```
 
-端到端测试使用合成原生目录与 PTY 回显假 Agent，不调用模型；它不能替代真实 Codex / Claude 验收，见[端到端验收包](docs/acceptance-m1.0.md)。
+端到端测试使用合成原生目录与 PTY 回显假 Agent，不调用模型；测试服务会加 `--hidden-terminal`，不会弹出测试用的原生终端窗口（手动运行不要加这个参数，正常会话仍显示原生终端）。它不能替代真实 Codex / Claude 验收，见[端到端验收包](docs/acceptance-m1.0.md)。
 
 ## 文档导航
 

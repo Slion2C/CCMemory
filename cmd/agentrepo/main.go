@@ -31,6 +31,9 @@ type config struct {
 	codexBin   string
 	claudeBin  string
 	webDir     string
+	// hiddenTerminal is the test-only automation seam: workers run without a
+	// visible native console. Manual launches leave it false.
+	hiddenTerminal bool
 }
 
 func main() {
@@ -72,6 +75,7 @@ func parseFlags() config {
 	flag.StringVar(&cfg.codexBin, "codex-bin", "", "Codex 可执行文件或入口脚本")
 	flag.StringVar(&cfg.claudeBin, "claude-bin", "", "Claude 可执行文件或入口脚本")
 	flag.StringVar(&cfg.webDir, "web-dir", "", "使用外部静态资源目录（开发调试）")
+	flag.BoolVar(&cfg.hiddenTerminal, "hidden-terminal", false, "仅用于自动化测试：不显示原生终端窗口")
 	flag.Parse()
 	return cfg
 }
@@ -129,6 +133,12 @@ func run(cfg config) error {
 	}
 	terminals.Executables["codex"] = cfg.codexBin
 	terminals.Executables["claude"] = cfg.claudeBin
+	if cfg.hiddenTerminal {
+		// Test-only: keep every worker off the desktop. A normal manual launch
+		// still opens the native console so the user can see and operate it.
+		terminals.Open = terminal.OpenHidden
+		log.Print("测试模式：原生终端窗口已隐藏（--hidden-terminal）")
+	}
 
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.port))
 	if err != nil {

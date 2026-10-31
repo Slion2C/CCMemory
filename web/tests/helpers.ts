@@ -102,6 +102,9 @@ export async function startServer(
       "0",
       "--data-dir",
       workspace.data,
+      // Test-only automation seam (ticket #15): workers run without a visible
+      // native console. Manual launches never pass this flag.
+      "--hidden-terminal",
       "--codex-home",
       workspace.codexHome,
       "--claude-home",
