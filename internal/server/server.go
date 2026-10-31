@@ -1,0 +1,120 @@
+// Package server exposes the local AgentRepo HTTP API and static web UI.
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"agentrepo/internal/sessions"
+)
+
+// Server wires the read-only session catalog to the local HTTP surface.
+//
+// Later tickets add Metadata, Terminal and their routes; the struct is kept
+// small here so those additions stay local.
+type Server struct {
+	Catalog      *sessions.Catalog
+	Assets       fs.FS
+	AllowedHosts map[string]bool
+}
+
+// Hosts builds the loopback Host allow-list for the port actually bound.
+func Hosts(port string) map[string]bool {
+	return map[string]bool{
+		fmt.Sprintf("127.0.0.1:%s", port): true,
+		fmt.Sprintf("localhost:%s", port): true,
+	}
+}
+
+// Handler returns the complete HTTP handler, including the local-access and
+// JSON-only request guards.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/sessions", s.listSessions)
+	mux.HandleFunc("POST /api/refresh", s.refresh)
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		fail(w, http.StatusNotFound, "接口不存在")
+	})
+	if s.Assets != nil {
+		mux.Handle("/", http.FileServer(http.FS(s.Assets)))
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			fail(w, http.StatusInternalServerError, "网页资源未打包")
+		})
+	}
+	return s.guard(mux)
+}
+
+// guard enforces the local-only security boundary before any route runs.
+func (s *Server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		// xterm requires per-terminal inline styles; scripts stay same-origin.
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+				"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "+
+				"base-uri 'none'; form-action 'self'")
+		w.Header().Set("Cache-Control", "no-store")
+
+		if !s.AllowedHosts[strings.ToLower(r.Host)] {
+			fail(w, http.StatusForbidden, "仅允许本机地址访问")
+			return
+		}
+		// Reject anything a browser marks as cross-site or same-site. Only
+		// same-origin calls (and non-browser clients without the header) pass.
+		switch r.Header.Get("Sec-Fetch-Site") {
+		case "", "same-origin", "none":
+		default:
+			fail(w, http.StatusForbidden, "不接受跨站请求")
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Scheme != "http" || !strings.EqualFold(u.Host, r.Host) {
+				fail(w, http.StatusForbidden, "请求来源不匹配")
+				return
+			}
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+			fail(w, http.StatusUnsupportedMediaType, "请使用 JSON 请求")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
+	items := s.Catalog.List()
+	if items == nil {
+		items = []sessions.Session{}
+	}
+	response(w, map[string]any{"sessions": items})
+}
+
+func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
+	// The request body is optional JSON; only the Content-Type guard matters
+	// for this write endpoint.
+	_, warnings := s.Catalog.Refresh()
+	if warnings == nil {
+		warnings = []string{}
+	}
+	response(w, map[string]any{"warnings": warnings})
+}
+
+func response(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
