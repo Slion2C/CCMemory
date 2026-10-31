@@ -1,0 +1,265 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"agentrepo/internal/sessions"
+)
+
+const testID = "11111111-1111-4111-8111-111111111111"
+
+func writeCodexTranscript(t *testing.T, home, cwd string) string {
+	t.Helper()
+	path := filepath.Join(home, "sessions", "2026", "10", "28", "rollout-test.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []any{
+		map[string]any{
+			"timestamp": "2026-10-28T09:00:00Z",
+			"type":      "session_meta",
+			"payload":   map[string]any{"id": testID, "cwd": cwd},
+		},
+		map[string]any{
+			"timestamp": "2026-10-28T09:00:01Z",
+			"type":      "response_item",
+			"payload": map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []any{
+					map[string]string{"type": "input_text", "text": "修复登录按钮"},
+				},
+			},
+		},
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		data, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func testServer(t *testing.T, codexHome string) *Server {
+	t.Helper()
+	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog.Refresh()
+	var assets fs.FS = fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
+	}
+	return &Server{Catalog: catalog, Assets: assets, AllowedHosts: Hosts("7433")}
+}
+
+func serve(t *testing.T, s *Server, method, path, host, origin, secFetchSite, contentType, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if host != "" {
+		r.Host = host
+	}
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	if secFetchSite != "" {
+		r.Header.Set("Sec-Fetch-Site", secFetchSite)
+	}
+	if contentType != "" {
+		r.Header.Set("Content-Type", contentType)
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestListSessionsContract(t *testing.T) {
+	codexHome := t.TempDir()
+	cwd := t.TempDir()
+	writeCodexTranscript(t, codexHome, cwd)
+	s := testServer(t, codexHome)
+
+	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("content type = %q", ct)
+	}
+	// Security headers apply to API responses too.
+	for header, want := range map[string]string{
+		"Cache-Control":          "no-store",
+		"X-Frame-Options":        "DENY",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+	} {
+		if got := w.Header().Get(header); got != want {
+			t.Errorf("%s = %q, want %q", header, got, want)
+		}
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "script-src 'unsafe-inline'") {
+		t.Errorf("unexpected CSP: %q", csp)
+	}
+
+	var payload struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", payload.Sessions)
+	}
+	got := payload.Sessions[0]
+	for _, field := range []string{"key", "id", "agent", "title", "cwd", "project", "updated", "size", "favorite", "hidden"} {
+		if _, ok := got[field]; !ok {
+			t.Errorf("missing field %q in %+v", field, got)
+		}
+	}
+	if got["agent"] != "codex" || got["id"] != testID {
+		t.Errorf("unexpected identity: %+v", got)
+	}
+	if got["title"] != "修复登录按钮" {
+		t.Errorf("title = %v", got["title"])
+	}
+	if got["cwd"] != cwd || got["project"] != cwd {
+		t.Errorf("paths must be returned raw: cwd=%v project=%v want %q", got["cwd"], got["project"], cwd)
+	}
+	if key, _ := got["key"].(string); key != sessions.Key("codex", testID) {
+		t.Errorf("key = %q, want stable hash", key)
+	}
+	updated, _ := got["updated"].(string)
+	if _, err := time.Parse(time.RFC3339, updated); err != nil {
+		t.Errorf("updated %q is not RFC3339: %v", updated, err)
+	}
+	if size, _ := got["size"].(float64); size <= 0 {
+		t.Errorf("size = %v", got["size"])
+	}
+	if got["favorite"] != false || got["hidden"] != false {
+		t.Errorf("management flags must default to false: %+v", got)
+	}
+}
+
+func TestLocalAccessBoundary(t *testing.T) {
+	codexHome := t.TempDir()
+	writeCodexTranscript(t, codexHome, t.TempDir())
+	s := testServer(t, codexHome)
+
+	cases := []struct {
+		name, method, path, host, origin, secFetchSite, contentType, body string
+		want                                                              int
+	}{
+		{name: "loopback host", method: "GET", path: "/api/sessions", host: "127.0.0.1:7433", want: 200},
+		{name: "localhost host", method: "GET", path: "/api/sessions", host: "localhost:7433", want: 200},
+		{name: "non-loopback host", method: "GET", path: "/api/sessions", host: "evil.example:7433", want: 403},
+		{name: "non-loopback host on static", method: "GET", path: "/", host: "192.168.1.2:7433", want: 403},
+		{name: "cross-site fetch", method: "GET", path: "/api/sessions", host: "127.0.0.1:7433", secFetchSite: "cross-site", want: 403},
+		{name: "same-site fetch", method: "GET", path: "/api/sessions", host: "127.0.0.1:7433", secFetchSite: "same-site", want: 403},
+		{name: "same-origin fetch", method: "GET", path: "/api/sessions", host: "127.0.0.1:7433", secFetchSite: "same-origin", want: 200},
+		{name: "foreign origin", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", origin: "https://evil.example", contentType: "application/json", body: "{}", want: 403},
+		{name: "foreign port origin", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", origin: "http://127.0.0.1:9999", contentType: "application/json", body: "{}", want: 403},
+		{name: "same origin", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", origin: "http://127.0.0.1:7433", contentType: "application/json", body: "{}", want: 200},
+		{name: "plain text post", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", contentType: "text/plain", body: "{}", want: 415},
+		{name: "missing content type", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", body: "{}", want: 415},
+		{name: "form post", method: "POST", path: "/api/refresh", host: "127.0.0.1:7433", contentType: "application/x-www-form-urlencoded", body: "a=b", want: 415},
+		{name: "unknown api", method: "GET", path: "/api/does-not-exist", host: "127.0.0.1:7433", want: 404},
+		{name: "static asset", method: "GET", path: "/", host: "127.0.0.1:7433", want: 200},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := serve(t, s, c.method, c.path, c.host, c.origin, c.secFetchSite, c.contentType, c.body)
+			if w.Code != c.want {
+				t.Fatalf("%s %s host=%s origin=%s sfs=%s ct=%s: got %d want %d body=%s",
+					c.method, c.path, c.host, c.origin, c.secFetchSite, c.contentType, w.Code, c.want, w.Body.String())
+			}
+			if w.Code == 403 || w.Code == 415 || w.Code == 404 {
+				var failure map[string]string
+				if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil || failure["error"] == "" {
+					t.Fatalf("error response is not the shared JSON shape: %q (%v)", w.Body.String(), err)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshEndpointScansReadOnly(t *testing.T) {
+	codexHome := t.TempDir()
+	s := testServer(t, codexHome)
+
+	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
+	if got := strings.TrimSpace(w.Body.String()); got != `{"sessions":[]}` {
+		t.Fatalf("empty catalog must encode an array, got %q", got)
+	}
+
+	cwd := t.TempDir()
+	path := writeCodexTranscript(t, codexHome, cwd)
+	before := hashFile(t, path)
+
+	w = serve(t, s, "POST", "/api/refresh", "127.0.0.1:7433", "", "", "application/json", "{}")
+	if w.Code != 200 {
+		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+	}
+	var refreshed struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Warnings == nil {
+		t.Fatal("warnings must encode as an array, not null")
+	}
+
+	w = serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
+	var payload struct {
+		Sessions []sessions.Session `json:"sessions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Sessions) != 1 || payload.Sessions[0].CWD != cwd {
+		t.Fatalf("refresh did not surface the native transcript: %+v", payload.Sessions)
+	}
+	if after := hashFile(t, path); after != before {
+		t.Fatal("scanning through the API changed native transcript bytes")
+	}
+}
+
+func TestHosts(t *testing.T) {
+	hosts := Hosts("0")
+	for _, want := range []string{"127.0.0.1:0", "localhost:0"} {
+		if !hosts[want] {
+			t.Errorf("missing allowed host %q in %v", want, hosts)
+		}
+	}
+	for _, reject := range []string{"0.0.0.0:0", "evil.example:0", ""} {
+		if hosts[reject] {
+			t.Errorf("host %q must not be allowed", reject)
+		}
+	}
+}
+
+func hashFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}

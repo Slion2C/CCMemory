@@ -1,0 +1,155 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"time"
+
+	"agentrepo/internal/server"
+	"agentrepo/internal/sessions"
+	"agentrepo/web"
+)
+
+// config mirrors the shared flag contract. Fields used by later tickets
+// (Claude home, Agent executables) are parsed now so the command line does not
+// change between tickets.
+type config struct {
+	port       int
+	dataDir    string
+	codexHome  string
+	claudeHome string
+	codexBin   string
+	claudeBin  string
+	webDir     string
+}
+
+func main() {
+	if err := run(parseFlags()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func parseFlags() config {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defaultHome := func(env, fallback string) string {
+		if value := os.Getenv(env); value != "" {
+			return value
+		}
+		return filepath.Join(home, fallback)
+	}
+
+	var cfg config
+	flag.IntVar(&cfg.port, "port", 7433, "本地 HTTP 端口（仅监听 127.0.0.1；0 表示随机端口）")
+	flag.StringVar(&cfg.dataDir, "data-dir", filepath.Join(home, ".agentrepo"), "管理数据目录")
+	flag.StringVar(&cfg.codexHome, "codex-home", defaultHome("CODEX_HOME", ".codex"), "Codex 原生会话目录")
+	flag.StringVar(&cfg.claudeHome, "claude-home", defaultHome("CLAUDE_CONFIG_DIR", ".claude"), "Claude 原生会话目录")
+	flag.StringVar(&cfg.codexBin, "codex-bin", "", "Codex 可执行文件或入口脚本")
+	flag.StringVar(&cfg.claudeBin, "claude-bin", "", "Claude 可执行文件或入口脚本")
+	flag.StringVar(&cfg.webDir, "web-dir", "", "使用外部静态资源目录（开发调试）")
+	flag.Parse()
+	return cfg
+}
+
+func run(cfg config) error {
+	if cfg.port < 0 || cfg.port > 65535 {
+		return fmt.Errorf("无效端口：%d", cfg.port)
+	}
+	for _, dir := range []*string{&cfg.dataDir, &cfg.codexHome, &cfg.claudeHome} {
+		abs, err := filepath.Abs(*dir)
+		if err != nil {
+			return err
+		}
+		*dir = abs
+	}
+	if err := os.MkdirAll(cfg.dataDir, 0o700); err != nil {
+		return fmt.Errorf("无法创建数据目录：%w", err)
+	}
+
+	// This ticket serves Codex only. The Claude root and Agent executables are
+	// wired in by the adapters and terminal tickets using the flags above.
+	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: cfg.codexHome}})
+	items, warnings := catalog.Refresh()
+	for _, warning := range warnings {
+		log.Print(warning)
+	}
+	log.Printf("已发现 %d 个本地会话", len(items))
+
+	assets, err := webAssets(cfg.webDir)
+	if err != nil {
+		return err
+	}
+
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.port))
+	if err != nil {
+		return fmt.Errorf("无法监听回环端口：%w", err)
+	}
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		return err
+	}
+
+	app := &server.Server{
+		Catalog:      catalog,
+		Assets:       assets,
+		AllowedHosts: server.Hosts(port),
+	}
+	httpServer := &http.Server{
+		Handler:           app.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	// Native directories are rescanned every five seconds; POST /api/refresh
+	// forces an immediate scan.
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				catalog.Refresh()
+			}
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdown)
+	}()
+
+	log.Printf("AgentRepo: http://127.0.0.1:%s（Ctrl+C 停止服务）", port)
+	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func webAssets(webDir string) (fs.FS, error) {
+	if webDir != "" {
+		return os.DirFS(webDir), nil
+	}
+	sub, err := fs.Sub(web.Assets, "dist")
+	if err != nil {
+		return nil, fmt.Errorf("无法读取内嵌网页资源：%w", err)
+	}
+	return sub, nil
+}
