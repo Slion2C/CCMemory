@@ -29,6 +29,7 @@ func TestTerminalProxyFollowsWorkerWritability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close() })
 
 	received := make(chan string, 64)
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

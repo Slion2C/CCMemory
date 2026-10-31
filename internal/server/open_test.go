@@ -20,6 +20,7 @@ func testTerminalServer(t *testing.T, catalog *sessions.Catalog, dataDir string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close() })
 	manager.Executables["codex"] = selfPath(t)
 	manager.Executables["claude"] = selfPath(t)
 	var assets fs.FS = fstest.MapFS{

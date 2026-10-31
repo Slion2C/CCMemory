@@ -36,10 +36,11 @@ func openConsole() (io.Reader, io.Writer, func(), error) {
 	if old, err := term.MakeRaw(int(in.Fd())); err == nil {
 		restore = func() { _ = term.Restore(int(in.Fd()), old) }
 	}
-	cleanup := func() {
-		restore()
-		_ = in.Close()
-		_ = out.Close()
-	}
+	// The input goroutine is parked in ReadConsole on CONIN$ for the whole
+	// lifetime; closing that handle here makes teardown block until the read is
+	// cancelled, which never happens for a console. The worker process exits
+	// immediately after this function returns, so the OS closes both handles;
+	// only the console mode needs restoring.
+	cleanup := func() { restore() }
 	return in, out, cleanup, nil
 }

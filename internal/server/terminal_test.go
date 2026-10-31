@@ -100,6 +100,7 @@ func TestTerminalProxyProxiesWorkerAndEnforcesReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close() })
 	received := make(chan string, 16)
 	worker := fakeWorkerTerminal(t, "secret-token", received)
 	defer worker.Close()
@@ -196,6 +197,7 @@ func TestTerminalProxyRejectsUnknownLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close() })
 	app := &Server{Terminal: manager, AllowedHosts: map[string]bool{}}
 	appServer := httptest.NewServer(app.Handler())
 	defer appServer.Close()

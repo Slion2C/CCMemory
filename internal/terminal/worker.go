@@ -29,6 +29,16 @@ func Run(specPath string) error {
 	defer log.Close()
 	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
 	report := newReporter(spec, specPath, log)
+	// Ticket #12: the worker owns the per-session lock for its whole lifetime.
+	// The service only reserves the key with O_EXCL and probes this lock; it
+	// never holds or releases a live worker's lock. Refusing here is the last
+	// line of defence against a second PTY for one native session.
+	lock, err := holdSessionLock(spec, specPath)
+	if err != nil {
+		report.set(StatusFailed, err.Error())
+		return err
+	}
+	defer releaseSessionLock(lock)
 	report.set(StatusOpening, "")
 
 	in, out, cleanup, err := workerIO()
@@ -36,8 +46,16 @@ func Run(specPath string) error {
 		report.set(StatusFailed, fmt.Sprintf("无法连接原生终端窗口：%v", err))
 		return err
 	}
-	defer cleanup()
-	return runSpec(spec, specPath, report, in, out, log)
+	runErr := runSpec(spec, specPath, report, in, out, log)
+	// Release the session lock before console teardown. The Agent has exited and
+	// the reported state is already terminal, so a new open must not see a
+	// stale "still running" verdict while the console handles are closed. The
+	// deferred release below stays as a guard for the early-error paths.
+	releaseSessionLock(lock)
+	log.printf("Worker 收尾：会话锁已释放")
+	cleanup()
+	log.printf("Worker 收尾完成")
+	return runErr
 }
 
 // workerIO wires the worker to its native console. AGENTREPO_WORKER_STDIO=1 is
@@ -63,6 +81,12 @@ func RunWithIO(specPath string, in io.Reader, out io.Writer) error {
 	defer log.Close()
 	log.printf("Worker 启动：id=%s agent=%s cwd=%s home=%s", spec.ID, spec.Agent, spec.CWD, spec.Home)
 	report := newReporter(spec, specPath, log)
+	lock, err := holdSessionLock(spec, specPath)
+	if err != nil {
+		report.set(StatusFailed, err.Error())
+		return err
+	}
+	defer releaseSessionLock(lock)
 	report.set(StatusOpening, "")
 	return runSpec(spec, specPath, report, in, out, log)
 }

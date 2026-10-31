@@ -15,8 +15,9 @@ agentrepo --port 7433 --data-dir "$HOME\.agentrepo" `
 ## 继续会话
 
 在会话卡片上点击“继续会话”，AgentRepo 会在原生窗口按原生 ID 恢复该会话，网页与会话卡片显示
-`opening / running / exited / failed` 状态。原生 JSONL 始终只读，启动参数只包含恢复所需的
-`resume`/`--resume`，不带任何绕过登录、审批或沙箱的参数。
+`opening / running / exited / failed / unknown` 状态。同一会话同时只允许一个由 AgentRepo 打开的
+终端；`unknown` 需要用户确认原终端已关闭后才能再次打开（见下）。原生 JSONL 始终只读，启动参数
+只包含恢复所需的 `resume`/`--resume`，不带任何绕过登录、审批或沙箱的参数。
 
 ## 新建会话
 
@@ -61,12 +62,68 @@ AgentRepo **不检测登录状态，也不代为登录**。未登录时新建/�
 
 ## 启动状态
 
-`GET /api/status` 返回每个由 AgentRepo 启动的终端：
+`GET /api/status` 返回每个由 AgentRepo 启动的终端（按时间从旧到新，最多返回最近 200 条）：
 
 - `opening`：已写启动登记，正在打开原生窗口；
 - `running`：Agent 进程已启动；
 - `exited`：Agent 已退出，`error` 可能带退出原因；
 - `failed`：窗口、可执行文件或工作目录导致启动失败，`error` 是可读原因；
-- `unknown`：保留给后续的重复打开/未知状态处理，M1.0 当前不会自动重开。
+- `unknown`：最后一次记录的 `opening`/`running` 已无法由 Worker 证明（见下）。
 
 新建表单会轮询该接口并显示状态；状态来源与会话卡片一致，不存在第二条启动路径。
+
+## 互斥、未知状态与确认解除
+
+### 数据目录级锁
+
+同一数据目录同时只允许一个服务：服务启动时对 `<data-dir>/server.lock` 加独占文件锁并持有到
+进程退出。第二个实例会直接退出并打印中文说明；要同时运行两个服务，请使用不同的 `--data-dir`。
+这把锁只保护数据目录，不保护原生记录。
+
+### 会话级互斥
+
+- 打开一个会话前，服务先用 `O_EXCL` 在 `<data-dir>/launches/<key>.reserve` 原子预留该会话 key，
+  写入 launch ID，然后才写启动登记并拉起 Worker。并发/重复点击同一会话只会产生一个 Worker，
+  其余请求得到 `409`，响应体带有已存在启动的 ID：
+
+  ```json
+  { "error": "此会话已在 AgentRepo 中打开，未重复启动", "launchId": "…", "status": "opening" }
+  ```
+
+  网页据此禁用“继续会话”并显示“查看实时终端”，不会开启第二个进程。
+- Worker 在启动 Agent 前获取 `<data-dir>/launches/<key>.lock`，并持有到 PTY / Agent 进程结束；
+  服务只读探测这把锁，从不释放运行中 Worker 的锁。若 Worker 抢不到锁，会写入 `failed` 状态并
+  拒绝启动 Agent，绝不接管已有终端。
+- 启动失败（窗口打不开、登记写失败等）会一并回收预留，不会把会话永久卡住。
+
+### `unknown` 的判定
+
+`unknown` 的判定不依赖超时自动重开，而是“最后一次记录说它还活着，但 Worker 已经不在”：
+
+- 状态文件记录为 `opening` / `running`，但会话锁空闲（Worker 进程已不在）→ `unknown`；
+- 尚无状态文件的启动记录：会话锁被持有，或启动不足 30 秒 → `opening`；超过 30 秒仍无锁 →
+  `unknown`；
+- `exited` / `failed` 保持记录值，不会被改写成 `unknown`。
+
+`unknown` 不会自动重开、也不会因等待而消失；在用户确认前，打开该会话会继续返回 `409`。
+
+### 确认解除（acknowledge）
+
+```
+POST /api/launches/{id}/acknowledge
+Content-Type: application/json
+
+{ "confirmed": true }
+```
+
+- `confirmed` 必须为 `true`，否则返回 `400`；不存在的终端 ID 返回 `404`。
+- 该动作只把该条启动记录标为 `exited` 并清除它的启动预留，随后同一会话可以再次打开。
+- **确认只解除状态，不杀进程**：若 Worker 仍持有会话锁（终端真的还在运行），服务返回 `409`
+  并保持原状态；对另一条过期记录的确认也不会影响任何正在运行的终端。
+- 网页在 `unknown` 卡片上提供“确认原终端已关闭并解除”按钮；确认前“继续会话”保持禁用。
+
+### 不在保护范围内的终端
+
+互斥只覆盖 **由 AgentRepo 打开** 的终端。用户直接在自己的终端里运行的 `codex` / `claude`，
+或由其他工具、其他数据目录的服务启动的终端，都不在会话锁保护范围内；AgentRepo 无法阻止同一
+原生会话在外部被再次打开，也不会去结束这些进程。
