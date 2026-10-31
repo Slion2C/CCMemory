@@ -12,21 +12,26 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/terminal"
 )
 
 // Server wires the read-only session catalog to the local HTTP surface.
 //
-// Later tickets add Terminal and its routes; the struct is kept small here so
-// those additions stay local.
+// Metadata holds user-owned display state; Terminal is the launch registry.
 type Server struct {
 	Catalog      *sessions.Catalog
 	Metadata     *sessions.Metadata
+	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
 }
+
+// terminalScope states exactly what the launch registry protects.
+const terminalScope = "仅管理 AgentRepo 打开的原生终端；不接管外部已启动的终端"
 
 // Hosts builds the loopback Host allow-list for the port actually bound.
 func Hosts(port string) map[string]bool {
@@ -43,6 +48,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
+	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
+	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
@@ -155,6 +162,50 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		warnings = []string{}
 	}
 	response(w, map[string]any{"warnings": warnings})
+}
+
+// openSession resumes one native session in its original working directory.
+// Validation failures the user can fix are HTTP 409 with a readable Chinese
+// message; the launch itself is returned immediately in the opening state.
+func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
+	if s.Terminal == nil {
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
+		return
+	}
+	session, ok := s.Catalog.Get(r.PathValue("key"))
+	if !ok {
+		fail(w, http.StatusConflict, "会话不存在或已从目录移除，请刷新后重试")
+		return
+	}
+	launch, err := s.Terminal.Launch(session.Key, session.Agent, session.ID, session.CWD, session.Home)
+	if err != nil {
+		if message, ok := terminal.UserMessage(err); ok {
+			fail(w, http.StatusConflict, message)
+			return
+		}
+		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
+		return
+	}
+	response(w, launch)
+}
+
+// status reports the scanned roots and every managed launch, including the
+// worker-written error text the UI displays.
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	roots := []map[string]string{}
+	for _, root := range s.Catalog.Roots {
+		roots = append(roots, map[string]string{"agent": root.Agent, "home": root.Home})
+	}
+	launches := []terminal.Launch{}
+	if s.Terminal != nil {
+		launches = s.Terminal.States()
+	}
+	response(w, map[string]any{
+		"roots":         roots,
+		"launches":      launches,
+		"time":          time.Now().UTC(),
+		"terminalScope": terminalScope,
+	})
 }
 
 // history serves one page of a session, newest first. before is the byte

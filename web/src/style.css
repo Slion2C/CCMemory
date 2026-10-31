@@ -436,6 +436,44 @@ code {
   line-height: 1.7;
 }
 
+.launch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.continue {
+  border-color: #b6cabc;
+  color: var(--green);
+  background: var(--soft);
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.continue:hover {
+  background: #dde8dd;
+}
+
+.launch-status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.launch-status.running {
+  color: var(--green);
+}
+
+.launch-status.failed {
+  color: #7d2f23;
+}
+
 .empty {
   border: 1px dashed var(--line);
   border-radius: 10px;

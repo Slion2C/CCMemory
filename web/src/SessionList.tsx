@@ -1,5 +1,6 @@
 import { Star } from "lucide-react";
 import type { Session } from "./api";
+import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
 
 const agentNames: Record<string, string> = {
@@ -181,6 +182,9 @@ export default function SessionList({
                       <dd data-testid="session-size">{formatSize(session.size)}</dd>
                     </div>
                   </dl>
+                  <div onClick={(event) => event.stopPropagation()}>
+                    <LaunchStatus session={session} />
+                  </div>
                   <div onClick={(event) => event.stopPropagation()}>
                     <SessionActions
                       session={session}
