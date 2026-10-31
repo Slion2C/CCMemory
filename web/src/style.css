@@ -384,6 +384,88 @@ code {
   font-size: 11px;
 }
 
+.card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pinned-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid #cfba7a;
+  border-radius: 999px;
+  background: #fbf7e8;
+  color: #6a5820;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #eceee8;
+}
+
+.session-actions button {
+  padding: 5px 9px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.session-actions button.active {
+  border-color: #cfba7a;
+  background: #fbf7e8;
+  color: #6a5820;
+}
+
+.session-actions button.icon {
+  padding: 5px 7px;
+}
+
+.session-actions input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--green);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--paper);
+  color: inherit;
+}
+
+.session-actions input:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.banner.metadata-error {
+  border-color: #c46a5a;
+  background: #fbf0ed;
+  color: #7d2f23;
+}
+
+.banner.metadata-error strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.banner.metadata-error p {
+  margin: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.banner.metadata-error p + p {
+  margin-top: 4px;
+  color: #8f4a3d;
+}
+
 @media (max-width: 820px) {
   .app {
     grid-template-columns: minmax(0, 1fr);

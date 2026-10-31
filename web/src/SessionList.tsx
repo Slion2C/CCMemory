@@ -1,4 +1,6 @@
+import { Star } from "lucide-react";
 import type { Session } from "./api";
+import SessionActions from "./SessionActions";
 
 const agentNames: Record<string, string> = {
   codex: "Codex",
@@ -25,6 +27,15 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// Favorites pin to the top of their project group; Array.prototype.sort is
+// stable, so sessions that share a favorite state keep the API's newest-first
+// order.
+function favoriteFirst(items: Session[]): Session[] {
+  return [...items].sort(
+    (a, b) => Number(b.favorite) - Number(a.favorite),
+  );
+}
+
 function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
   const groups = new Map<string, Session[]>();
   for (const session of sessions) {
@@ -36,14 +47,27 @@ function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
   return [...groups.entries()];
 }
 
-export default function SessionList({ sessions }: { sessions: Session[] }) {
+type Props = {
+  sessions: Session[];
+  hiddenView: boolean;
+  onSaved: (session: Session) => void;
+  onError: (message: string) => void;
+};
+
+export default function SessionList({
+  sessions,
+  hiddenView,
+  onSaved,
+  onError,
+}: Props) {
   if (sessions.length === 0) {
     return (
       <div className="empty" data-testid="empty-state">
-        <h2>没有发现本地会话</h2>
+        <h2>{hiddenView ? "没有隐藏的会话" : "没有发现本地会话"}</h2>
         <p>
-          使用 Codex 或 Claude Code 产生一次会话后点击“刷新”。目录只读取本机原生
-          JSONL 记录，不会修改或移动任何文件。
+          {hiddenView
+            ? "在会话卡片上点击“隐藏”后，可在这里找到并恢复。"
+            : "使用 Codex 或 Claude Code 产生一次会话后点击“刷新”。目录只读取本机原生 JSONL 记录，不会修改或移动任何文件。"}
         </p>
       </div>
     );
@@ -63,19 +87,29 @@ export default function SessionList({ sessions }: { sessions: Session[] }) {
             <span className="project-count">{items.length} 个会话</span>
           </header>
           <div className="session-cards">
-            {items.map((session) => (
+            {favoriteFirst(items).map((session) => (
               <article
                 className="session-card"
                 data-testid="session-card"
+                data-favorite={session.favorite}
+                data-hidden={session.hidden}
                 key={session.key}
               >
                 <div className="card-top">
                   <span className={`agent-badge ${session.agent}`}>
                     {agentNames[session.agent] ?? session.agent}
                   </span>
-                  <time dateTime={session.updated}>
-                    {formatTime(session.updated)}
-                  </time>
+                  <span className="card-meta">
+                    {session.favorite && (
+                      <span className="pinned-badge" data-testid="pinned-badge">
+                        <Star size={12} aria-hidden fill="currentColor" />
+                        已收藏
+                      </span>
+                    )}
+                    <time dateTime={session.updated}>
+                      {formatTime(session.updated)}
+                    </time>
+                  </span>
                 </div>
                 <h3 data-testid="session-title">{session.title}</h3>
                 <dl className="session-facts">
@@ -96,6 +130,11 @@ export default function SessionList({ sessions }: { sessions: Session[] }) {
                     <dd data-testid="session-size">{formatSize(session.size)}</dd>
                   </div>
                 </dl>
+                <SessionActions
+                  session={session}
+                  onSaved={onSaved}
+                  onError={onError}
+                />
               </article>
             ))}
           </div>
