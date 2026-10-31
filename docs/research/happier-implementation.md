@@ -2,6 +2,8 @@
 
 状态：源码研究，尚未验证运行；核对日期：2026-10-28。
 
+> **v2 注记（2026-10-31）**：本文对 Happier 固定提交的源码描述保持原样。文中建议采用 PostgreSQL + pgx/sqlc、用会话分支保存代码检查点、以及沿用多阶段在线交接，均已取消，见 [已决事项](../decisions.md)。平台会话与原生会话分开、停止确认不能只用界面上的 owner、交接包要保存实际发送内容，这些观察仍然有效。
+
 ## 研究范围与证据边界
 
 - 上游：`happier-dev/happier`，本次固定源码 SHA：`c1e74e521fa2e725702ae21b472afe46a9d2d6c6`。
@@ -27,6 +29,8 @@ SessionMessage 另外记录本地消息 ID、顺序、角色、内容、源时�
 对 AgentRepo 的建议：继续采用 Go＋PostgreSQL＋pgx/sqlc；借鉴独立会话 ID、版本化元数据、消息顺序与幂等键。
 会话内容使用数据库及受控文件存储，不因代码使用 Git 就把完整聊天放进 Git。
 首版无需为参考上游而增加多种数据库后端。
+
+> **v2 注记**：存储改为 Go + SQLite，不使用 pgx/sqlc（[D17](../decisions.md)、[D20](../decisions.md)）。独立会话 ID、版本化元数据和幂等键仍然采用。聊天历史放在 Hub，不放进 Git；Git 只保存代码快照的隐藏引用。
 
 ## 2. 设备 daemon 与连接
 
@@ -63,6 +67,8 @@ SessionMessage 另外记录本地消息 ID、顺序、角色、内容、源时�
 先确认旧 runner 停止，再授权新执行；设备失联仅表示停止状态未知，不自动视作可接管。
 带版本的执行权只能约束受控接口，不能自行阻止断网机器上的任意本地写入；必须依靠 Runner 的进程监督和离线策略。
 
+> **v2 注记**：保存检查点与从检查点恢复是两个操作，不再做成双方同时在线的多阶段交接状态机（[D9](../decisions.md)）。源设备在线时仍先确认停止再移交执行权。失联不自动接管，但增加了用户发起的 Force Takeover（[D10](../decisions.md)）。执行权版本约束不了断网机器上的本地写入，这一点不变；旧设备重连后终止残留进程。
+
 ## 4. 原生会话传输与工作区传输
 
 已见实现：Claude bundle 保存 remoteSessionId 及对应 JSONL transcript 的文件范围。
@@ -89,6 +95,8 @@ Codex bundle 会递归收集 paginated history 的基底 rollout，检查缺失�
 M2 继续采用 Git 托管＋会话分支＋明确 SHA 的代码检查点；保留原生会话与工作区的独立 artifact 清单。
 暂不引入上游的 P2P、relay、blob pack 和持续复制整套引擎。
 
+> **v2 注记**：代码检查点使用 `refs/agentrepo/checkpoints/...` 上的 stash 对象，不使用会话分支（[D11](../decisions.md)）。原生包与 Git 快照仍然分列在同一份检查点清单里。不引入 P2P、relay 和持续目录复制。阶段号见 [里程碑](../milestones.md)：同 Agent 恢复是 M1.5，跨 Agent 交接是现在的 M2。
+
 ## 5. 跨 Agent 切换与实际交接内容
 
 已见实现：跨 Agent 协调器采用严格 idle、确认停止、提交目标视图、分界记录、持久 Pending 输入和目标激活的流程。
@@ -111,6 +119,8 @@ M2 继续采用 Git 托管＋会话分支＋明确 SHA 的代码检查点；保�
 M3 应将实际发送的交接包持久化并计算摘要，关联源检查点、目标 Run 和历史边界，避免事后重建冒充当时输入。
 跨机器与跨 Agent 组合交接需要 AgentRepo 自己的完整验收，不能把上游两个单项能力相加当作证明。
 
+> **v2 注记**：交接包的持久化保留，阶段改为现在的 M2（[D12](../decisions.md)）。生成方式是本地确定性模板，可选附加源 Agent 的自总结；不依赖事后重建。Codex 分页历史链的上游实现只作背景，本项目不把 `history_base` 解析列为恢复前提（[D16](../decisions.md)）。
+
 ## 6. 已阅读的测试源码与仍待验证事项
 
 - 测试源码：协调器覆盖先检查能力再修改源状态、existing-state 及完整步骤顺序。[测试](https://github.com/happier-dev/happier/blob/c1e74e521fa2e725702ae21b472afe46a9d2d6c6/apps/cli/src/session/handoff/orchestration/sessionHandoffCoordinator.test.ts#L115-L152)
@@ -120,6 +130,8 @@ M3 应将实际发送的交接包持久化并计算摘要，关联源检查点�
 - 尚未验证：断网源执行者的写入约束、崩溃重试、附件可达性，以及 Git 检查点与原生历史在同一边界的一致性。
 
 ## 7. 对 AgentRepo 的落地结论
+
+> **v2 注记**：下表沿用修订前的 M1–M4。现行阶段是 M1.0、M1.5、M2、M3。表中“Go 控制服务 + 本机 Runner”的分工仍然成立，实现上是一个程序的三种模式，存储是 SQLite。
 
 | 里程碑 | 采用的思想 | 保持自己的实现边界 |
 | --- | --- | --- |

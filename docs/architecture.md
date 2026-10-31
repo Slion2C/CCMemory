@@ -1,245 +1,197 @@
 # 总体架构
 
-状态：建议架构；尚未实现。整理日期：2026-10-27。
+状态：v2 已确认。整理日期：2026-10-31。
 
-领域对象与产品约束以[产品需求](requirements.md)为准；阶段范围见[里程碑](milestones.md)。以下是逻辑组件边界，不要求每个模块部署为独立服务。
+领域对象以 [产品需求](requirements.md) 为准，检查点字节级约定以 [检查点](checkpoint.md) 为准，阶段范围见 [里程碑](milestones.md)。下面的模块是一个 Go 进程里的边界，不是分别部署的服务。
 
-## 组件关系
+## 三种模式
+
+同一个程序，三种启动方式，共用领域模型和网页前端。
+
+| 模式 | 进程里有什么 | 典型用途 |
+| --- | --- | --- |
+| `local`（默认） | Hub + 本机 Runner + 网页。默认只监听本机 | 单机使用。需要给其他设备当中心时，改为监听使用者的 Tailscale 地址 |
+| `hub` | Hub + 网页，不启动 Agent | NAS 或一台常开的自己的机器 |
+| `runner` | Runner。经 WSS 连接已有 Hub | 第二、第三台设备 |
+
+`local` 里的 Runner 通过进程内 Hub API 访问存储，这样和远程 Runner 的依赖方向相同。
+
+`local` 把 Hub 和 Runner 放在同一进程。`hub` 只启动 Hub，`runner` 只启动 Runner，并用 WSS 连到别处的 Hub。下图按 `local` 画出两侧，远程模式下连线改为网络上的 Hub API。
 
 ```mermaid
 flowchart TB
-    UI["统一客户端<br/>仓库 · 会话 · 设备 · 任务"]
+    UI["网页与原生终端窗口<br/>观看同一 PTY"]
 
-    subgraph Control["平台控制层"]
-        API["API 与事件推送"]
-        Repo["仓库与任务管理"]
-        Session["会话与执行管理"]
-        Handoff["检查点与交接协调<br/>运行权 · 完整性 · 恢复条件"]
-        Collab["协作消息与任务分派"]
-        Memory["文档知识与共享记忆"]
-    end
-
-    subgraph Persistence["持久化职责"]
-        DB[("元数据与事件<br/>会话 · 执行 · 消息 · 检查点清单")]
-        Content[("上下文与附件<br/>原始历史 · 原生状态 · 日志")]
-        Knowledge[("项目知识与检索索引")]
-    end
-
-    subgraph Devices["设备执行层"]
-        subgraph A["电脑 A"]
-            RunnerA["Runner<br/>连接 · 启停 · 同步 · 恢复"]
-            AdapterA["Agent 适配器<br/>Claude Code / Codex"]
-            WorkA["隔离 worktree"]
-            RunnerA --> AdapterA --> WorkA
+    subgraph App["local：同一进程"]
+        subgraph Hub["Hub"]
+            API["HTTP / WSS / SSE"]
+            Session["会话、执行权、输入锁"]
+            Cp["检查点清单"]
+            Mem["记忆与 FTS5"]
         end
-        subgraph B["电脑 B / 服务器"]
-            RunnerB["Runner<br/>连接 · 启停 · 同步 · 恢复"]
-            AdapterB["Agent 适配器<br/>Claude Code / Codex"]
-            WorkB["隔离 worktree"]
-            RunnerB --> AdapterB --> WorkB
+        subgraph Run["Runner"]
+            Pty["PTY 与进程树监督"]
+            Watch["JSONL Watcher"]
+            Ad["Agent 适配器"]
+            Ws["worktree 与 Git"]
         end
     end
 
-    Git["Git 托管平台<br/>提交 · 会话分支 · Issue / PR"]
+    DB[("SQLite")]
+    Blob[("内容寻址目录")]
+    Git["Git 远程<br/>refs/agentrepo/..."]
 
     UI <--> API
-    API --> Repo
     API --> Session
-    API --> Handoff
-    API --> Collab
-    API --> Memory
-    Repo --> DB
+    API --> Cp
+    API --> Mem
     Session --> DB
-    Session --> Content
-    Handoff --> DB
-    Handoff --> Content
-    Collab --> DB
-    Memory --> Knowledge
-    Memory -. "来源回查" .-> Content
-    Session <--> RunnerA
-    Session <--> RunnerB
-    Handoff <--> RunnerA
-    Handoff <--> RunnerB
-    Collab <--> RunnerA
-    Collab <--> RunnerB
-    RunnerA <--> Content
-    RunnerB <--> Content
-    AdapterA <--> Memory
-    AdapterB <--> Memory
-    Repo <--> Git
-    WorkA <--> Git
-    WorkB <--> Git
+    Cp --> DB
+    Mem --> DB
+    Cp --> Blob
+    Pty --> Ad
+    Watch --> Ad
+    Ad --> Ws
+    Run <--> API
+    Ws --> Git
 ```
 
-图中设备均具备运行能力，但同一会话不会同时在两个设备执行。并行任务使用不同会话和隔离工作区。
+Runner 到 SQLite 和 blob 目录没有连线。适配器到记忆没有连线。记忆注入由 Runner 向 Hub 读取后写入 `.agentrepo/memory.md` 或应答 MCP，见 [需求中的记忆](requirements.md#文档与记忆)。
 
 ## 模块职责
 
-| 模块 | 职责 | 实施边界 |
+| 模块 | 职责 | 边界 |
 | --- | --- | --- |
-| 仓库管理 | 仓库身份、远程地址、本地路径映射、文档及 Issue / PR 关联 | 仓库身份不使用本地绝对路径作为全局键 |
-| 会话管理 | 统一历史、平台会话与原生会话映射、执行生命周期 | 原始记录与平台归一化事件分别保留 |
-| 交接协调 | 停止确认、运行权版本、检查点发布、目标恢复与失败处理 | 代码持久保存与执行权变更是不同状态 |
-| 设备 Runner | Agent 发现、能力报告、进程管理、工作区采集与恢复 | 设备凭据保持本地，向平台报告是否就绪 |
-| Agent 适配器 | 启停、恢复、消息输入、事件转换和原生状态处理 | 逐项声明支持能力，不能静默降级 |
-| 协作模块 | 定向通信、任务委派、进度和结果关联 | 投递状态与任务状态分开 |
-| 知识模块 | 文档索引、记忆存取、来源与有效性 | 索引可重建，原始依据需要持久保存 |
+| Hub API | 会话与设备目录、执行权、检查点登记、网页事件、blob 上传下载 | 唯一可以写 SQLite 和 blob 目录的一侧 |
+| 会话与执行权 | `session_key`、`run_id`、`owner_version`、设备可达性 | 心跳超时只更新可达性 |
+| 输入锁 | `client_id` 与 `input_lock_version` | 只在持有执行权的设备上发放 |
+| 检查点 | READY 判定、恢复记录 | 不驱动另一台设备的在线握手 |
+| 记忆 | 确认状态、FTS5、来源 | 待确认内容不注入 |
+| Runner | PTY、进程树、Git 快照、调用 Hub API | 不打开 Hub 的数据库文件 |
+| 适配器 | 按 Agent 启动 CLI、定位 JSONL、声明 resume 所需伴随文件 | 不读取记忆库，不解析 `history_base` 分页链 |
+| Watcher | 增量读取已完成的 JSONL 行，记录偏移 | 上传前由 Runner 脱敏 |
+| 网页 | 仓库、会话、检查点、看板和终端 | 终端字节流经 Hub 转发到当前 Runner |
 
-## 数据权威与存储
+稳定的 `device_id`、一次进程的 `runtime_id`、一次执行的 `run_id` 和一次 PTY 的 `launch_id` 分开存储。连接归属不代替会话执行权。
 
-| 数据 | 权威记录 | 本地状态 |
+## 交互通道
+
+Agent CLI 运行在 Runner 分配的 PTY 上。本机原生终端窗口附着这个 PTY。网页上的终端经 Hub 接到同一个 PTY。两条入口看到的是同一进程的屏幕，不会各自再启动一个 CLI。
+
+Watcher 独立于终端渲染。它读取 Agent 落在磁盘上的原生 JSONL，按完整行推进偏移，供历史查看和检查点打包。终端里的 ANSI 画面不作为历史的权威记录。
+
+控制与状态走浏览器的 REST 和 SSE。SSE 使用事件 ID，Hub 从 SQLite 的事件表补读，不把进程内存当作唯一历史。PTY 的双向字节走 WebSocket：浏览器连 Hub，Hub 转发到持有执行权的 Runner。Runner 不对公网开放 PTY 端口。
+
+设备控制通道是 Runner 主动发起的 WSS，使用 `coder/websocket`。大文件走 [检查点文档中的 HTTP 分片](checkpoint.md#大文件通道)。Codex 或 Claude 的本机协议不暴露为 Hub 的对外入口。
+
+## 数据权威
+
+| 数据 | 权威 | 设备上的副本 |
 | --- | --- | --- |
-| 已同步代码 | Git 托管上的提交及平台指定的 commit SHA | 各设备 checkout / worktree |
-| 会话归属、运行权、交接状态 | 平台持久化元数据 | Runner 缓存及本地执行记录 |
-| 原始对话、原生状态和附件 | 平台持久内容及版本引用 | 原生工具文件及上传前暂存 |
-| 项目知识 | 有来源和有效状态的知识记录 | 派生检索索引或缓存 |
+| 已发布的代码快照 | Git 远程上的 `refs/agentrepo/checkpoints/...` 与清单中的 SHA | 恢复出来的 worktree |
+| 会话、执行权、输入锁、检查点状态 | Hub SQLite | Runner 为重连缓存的版本号 |
+| 原生会话包与附件 | Hub 内容寻址目录中的哈希 | 本机原始 JSONL。上传副本经过脱敏 |
+| 已确认记忆 | Hub SQLite | `.agentrepo/memory.md` 是注入结果，可随时重写 |
+| 未上传的本地修改 | 源设备工作区 | 失联接管后变为 `refs/agentrepo/orphans/...` |
 
-Git 负责代码版本，平台负责哪次代码检查点属于哪个会话及由谁运行。使用 Git 方案后，首版无需另建代码对象存储；上下文与附件仍需独立持久化职责。推荐基线采用 PostgreSQL 保存元数据、控制服务器持久磁盘保存上下文与附件；后续通过存储接口扩展对象存储。该选型尚未实施，理由和验证门槛见[技术栈选择](technology-stack.md)。
+SQLite 使用 WAL，设置 `busy_timeout`，全文使用 FTS5。同一时刻只有 Hub 进程写这个库。Runner 数量增加不增加数据库写者。
 
-## 执行与交接状态
+事件和状态变更放在同一个 SQLite 事务中，事件表使用自增序号。WSS 与 SSE 从已确认序号继续。不使用独立的 Outbox 服务或消息队列。流式终端输出可以合并后再落盘；界面上未写入 Hub 的增量，不显示为已同步。
 
-执行实例的建议状态：
+## 执行权与输入锁
+
+执行实例：
 
 ```text
 PREPARING → RUNNING → STOPPING → STOPPED
-     └───────────→ FAILED ←────────┘
 
-失联时记录可达性异常及停止状态未知，不能直接等同 STOPPED。
+RUNNING 在设备不可达时记为 UNKNOWN。版本不变，也不自动变成 STOPPED。
+用户 Force Takeover 之后，原执行记为 SUPERSEDED。
 ```
 
-交接的建议状态：
+`UNKNOWN` 不是 `STOPPED`。`SUPERSEDED` 表示版本已经过期，原设备重连后只能收尾，不能继续发布。
 
-```text
-REQUESTED → QUIESCING → CHECKPOINT_READY → RESTORING → READY → COMPLETED
-任一步骤可进入 FAILED；按交接 ID 重试，已完成步骤需可识别。
-```
+输入锁是另一条短状态：空闲，或被某个 `client_id` 持有。规则如下。
 
-目标只有获得有效执行权且恢复检查完成后才能启动 Agent。首版跨设备运行权转移要求源执行停止确认；无法确认时停止推进。单纯租约过期不能证明旧设备停止执行。
+M1.0 只有本机，输入锁先在本机的原生窗口和浏览器标签之间生效。M1.5 起，执行权在哪一台设备，输入锁就只发给那一台。
 
-平台保存执行权版本。Runner 在启动、续接和重连时校验；旧执行权不能继续提交平台状态。后续如需失联自动接管，还必须设计实际执行与写入隔离，仅有数据库锁或拒绝旧事件不足以防止旧进程改文件。
+1. 多个客户端可以同时接收 PTY 输出。
+2. 只有执行权所在设备可以获得输入锁。其他设备上的网页是观看者。M1.0 的本机就是执行所在的设备。
+3. 锁空闲时，该设备上的原生窗口或任一标签页可以获取。
+4. 另一客户端抢占时立即成功，`input_lock_version` 加一。原客户端变为观看者，并看到“输入已由另一窗口接管”。
+5. 送入 PTY 的输入必须带当前 `input_lock_version`。Runner 丢弃过期输入。
+6. 换设备继续要取得新的 `owner_version`。输入锁不能跨设备当成执行权。
 
-## 跨设备、同 Agent 接手
+`owner_version` 的更新是一条带期望版本的 SQLite 条件更新。事务只包住版本和事件，不包住 Agent 的整个运行过程。数据库里的版本不能杀死旧进程；杀进程由持有旧版本的 Runner 在重连时执行。
 
-适用于电脑 A / Claude Code → 电脑 B / Claude Code，或电脑 A / Codex → 电脑 B / Codex。平台会话 ID 保持不变，在目标设备创建新的执行实例；优先恢复已保存的 Agent 原生会话，而不是仅发送摘要后创建空白会话。
+## 检查点的发布与订阅
 
-下图描述正常交接成功路径。M1 要求双方工作区预先准备在同一确定提交且状态干净；M2 增加代码检查点上传与目标恢复能力。恢复准备与 Agent 启动分开，目标拿到会话文件时尚未获得启动许可。
+跨设备不再使用一条从“请求交接”走到“目标启动完成”的在线状态机。两个操作各自完成：
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor U as 用户
-    participant P as 控制服务器
-    participant A as 设备 A / Runner / 同一 Agent
-    participant S as 服务器持久化会话存储
-    participant G as Git 托管平台
-    participant B as 设备 B / Runner / 同一 Agent
+| 操作 | 谁发起 | 完成标准 |
+| --- | --- | --- |
+| 发布 | 当前执行设备 | Git 引用可读取，原生包与偏移在 Hub 中校验通过，状态 READY |
+| 订阅并恢复 | 目标设备 | 拿到新的 `owner_version`，worktree 校验通过，并已启动。M1.5 启动方式是原生 resume；M2 起，resume 失败可以改走交接包 |
 
-    U->>P: 请求将会话切换到 B，携带请求 ID
-    P->>P: 按会话串行受理，校验当前执行者及运行权版本
-    P->>B: 预检 Agent、版本、认证、路径与工作区条件
-    B-->>P: 报告具备恢复条件
+发布步骤、恢复步骤、Force Takeover 和旧设备重连见 [检查点](checkpoint.md)。代码对象的生成见 [工作区一致性方案](workspace-consistency.md)。
 
-    P->>A: 暂停接收新输入，停止当前执行
-    A->>A: 确认 Agent 和受控写入停止，原生状态落盘
-    alt M1：工作区已预先对齐
-        A->>A: 确认源工作区干净，记录基准 commit SHA
-    else M2：由平台保存代码检查点
-        A->>G: 上传代码检查点及必要提交
-        G-->>A: 确认检查点可获取
-    end
-    A->>S: 上传原生会话快照、历史和必要附件
-    S-->>A: 确认内容持久保存，返回版本引用
-    A->>P: 提交停止确认、会话同步位置和检查点清单
-    P->>S: 校验原生状态、历史及附件完整性
-    S-->>P: 返回校验结果
-    P->>P: 保存完整检查点和源执行停止记录
-    Note over A,P: 源设备此后可以离线；其原执行不能自行重启
+正常换设备时，源设备在线则先停止并确认，再让出版本。源设备不可达时，只有用户明确的 Force Takeover 可以递增版本，并且只能恢复已有的 READY 检查点。
 
-    P->>P: 条件更新运行权版本，失效旧权并指定 B 为恢复目标
-    P->>B: 下发检查点、路径映射及目标运行权版本
-    B->>S: 下载指定版本的原生状态、历史与附件
-    S-->>B: 返回持久化内容
-    alt M1：校验已有工作区
-        B->>B: 再次确认工作区干净且提交匹配
-    else M2：恢复会话工作区
-        B->>G: 获取指定代码检查点
-        G-->>B: 返回必要 Git 对象
-        B->>B: 在隔离 worktree 恢复并校验代码
-    end
-    B->>B: 按适配器规则导入原生状态，暂不启动 Agent
-    B-->>P: 报告准备完成，提交本地原生会话映射
-    P->>P: 保存新 Run 与原生会话映射，校验运行权仍有效
-    P->>B: 下发启动许可，绑定 Run ID 和运行权版本
-    B->>B: 按 Run ID 去重，使用原生恢复能力启动 Agent
-    B-->>P: 回报运行状态及后续会话事件
-    P-->>U: 切换完成，展示执行设备和恢复位置
-```
+## 同 Agent 恢复
 
-### 原生状态与存储边界
+平台 `session_key` 不变。目标设备创建新的 `run_id`，resume 该 Agent 类型原生链上的最新会话，并注入离开期间的补齐说明。补齐说明的字节按交接包的方式保存。
 
-- 原生快照由 Agent 适配器采集和导入，包括恢复需要的文件与元数据；登录凭据仍由目标设备自身提供。
-- 控制服务器的持久化存储保存版本化的会话内容，元数据记录快照引用和同步位置。各设备保留实际运行使用的本地副本。
-- 目标设备按适配器规则处理路径和原生标识。原生 ID 是否保持不变取决于 Agent 能力，平台会话 ID 始终保持不变。
-- 校验会话快照与代码检查点的对应关系，不能将更新的原生状态与更早的代码版本任意组合。
-- 同步历史仅用于查看仍不足以证明原生恢复成功；启动后还应检查实际恢复的原生会话和执行映射。
+恢复准备和允许启动分开。原生包下载并校验之后才启动 PTY。启动应答丢失时按 `run_id` 查询，不第二次 spawn。
 
-### 异常与离线分支
+## 跨 Agent 交接
+
+M2 在同一次检查点之上生成 [交接包](checkpoint.md#交接包与补齐说明)。接收方建立自己的 `native_session_id`，链与源 Agent 的链并列。回到源 Agent 时按 [需求中的原生会话链](requirements.md#原生会话链) resume，并用补齐说明覆盖离开期间的检查点与交接包。
+
+源设备可以在发布 READY 之后离线。目标设备不需要和源设备同时在线。
+
+## 进程监督
+
+Runner 用参数数组启动已安装的 CLI，不把用户输入拼进 shell。PTY 上的程序仍使用 Agent 自己的审批和沙箱。
+
+Unix 将 CLI 放在独立进程组。Windows 使用 Job Object，并在关闭最后句柄时终止作业内进程。`CommandContext` 取消只说明向直接子进程发出了取消，不能单独当作整棵进程树已退出。停止证据是监督范围内的进程已经退出。强制结束后，只有在此之前已经 READY 的检查点可以恢复。
+
+原生 Windows 与 WSL 是两种 Runner。Windows 上的 Runner 管理 Windows 上的 CLI，WSL 内的 Runner 管理 WSL 内的 CLI。关闭 `wsl.exe` 包装进程不算 Linux 侧任务已停止。
+
+每个 Run 拥有自己的受管进程树。首版不共享一个跨 Run 的 app-server。
+
+## 安全与隐私
+
+使用者是同一个人，设备是自己的两三台机器，Hub 跑在自己控制的环境里。不按互相不信任的租户来划分权限。
+
+要保护的内容是源代码、未提交修改、写进对话的秘密，以及设备上的 Git 与 Agent 登录。登录凭据和模型 API Key 不上传。
 
 | 情况 | 处理 |
 | --- | --- |
-| B 预检失败 | 保持 A 的执行归属，返回缺失条件，不开始停止与迁移 |
-| A 停止失败或状态未知 | 暂停交接，阻止 B 启动；心跳超时不作为停止确认 |
-| 原生状态或代码上传不完整 | 不发布该检查点，不将交接显示为完成 |
-| A 已离线，但停止确认与检查点完整 | 从已保存检查点进入目标预检及恢复流程，无需重新联系 A |
-| A 突然失联，缺少停止确认 | 可以查看已同步历史；首版不自动启动 B 接管运行 |
-| B 在恢复时失败 | 保持会话未运行，保留检查点；按交接 ID 重试，不自动重启 A |
-| 启动响应丢失 | 查询同一 Run ID 的状态，避免重新创建 Agent 进程 |
-| 交接期间收到新输入 | 持久保存并排队，切换完成后交给唯一有效执行者 |
-| A 重连并报告旧运行权 | 拒绝旧执行的受控操作和状态变更，保留残留文件供检查 |
+| Hub 磁盘或备份被读到 | 上传前脱敏。若开启端到端加密，对话、附件和记忆正文是密文，密钥只在配对设备上 |
+| 对话里出现密钥 | 扫描私钥块、常见令牌、`.env` 式赋值和 Authorization 头，替换上传副本。本机原始 JSONL 不改 |
+| 快照带上 `.env` 或依赖目录 | 排除清单生效后才生成 stash 对象 |
+| 旧设备在接管后继续写 | 过期 `owner_version` 不能发布；重连后终止残留进程，改动进入孤立引用 |
+| 过期标签页继续输入 | `input_lock_version` 不匹配则丢弃 |
+| 仓库内容不可信 | 仍由 Agent 自己的审批与沙箱处理。平台不提供关闭这些开关的路径 |
 
-上述异常应在状态机中保留已完成步骤和失败原因。M1 的恢复前提未满足时，不能自动跳到 M2 或改用新建空会话来绕过校验。
+端到端加密默认关闭，以便 Hub 上的 FTS5 索引已确认记忆。开启之后，记忆正文不再进入 FTS5，检索在持有密钥的 Runner 上完成。检查点状态、哈希、`session_key` 和偏移保持明文，否则无法列出可恢复点。加密在脱敏之后进行。
 
-## 跨设备、跨 Agent 接手
+浏览器会话使用 HttpOnly cookie。设备使用短期、可撤销的配对凭据。日志使用 `log/slog`，关联 `session_key`、`run_id` 和 `checkpoint_id`。诊断日志不复制对话正文和凭据。
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor U as 用户
-    participant A as 电脑 A / Claude
-    participant P as 平台
-    participant G as Git 托管
-    participant S as 上下文存储
-    participant B as 电脑 B / Codex
+## 建议工程结构
 
-    U->>P: 请求交接
-    P->>A: 停止执行并采集稳定状态
-    A->>A: 确认 Agent 和受控写入停止
-    A->>G: 推送代码检查点
-    A->>S: 上传历史、原生状态及附件
-    A->>P: 提交停止确认和检查点清单
-    P->>G: 确认代码检查点可获取
-    P->>S: 校验必要内容完整性
-    P->>P: 持久保存可恢复检查点
-    Note over A: 此后源设备可以下线
-    P->>B: 检查目标能力、环境和工作区
-    B-->>P: 报告恢复条件
-    P->>P: 失效旧执行权，分配目标恢复权
-    B->>G: 获取并恢复指定代码版本
-    B->>B: 校验工作区及必要环境
-    P->>S: 保存实际发送的交接包
-    P->>B: 发送交接包与历史引用
-    B->>B: 建立 Codex 原生会话
-    B-->>P: 确认恢复完成
-    P->>B: 允许启动新执行
-    B-->>U: 展示接手结果并继续任务
+M1.5 起按这个边界实现。M1.0 已交付的本机能力向同一程序收敛，而不是长期保留另一套只认 cwd 的服务。
+
+```text
+cmd/agentrepo/          local、hub、runner 三种模式的入口
+internal/hub/           HTTP、WSS、SSE、执行权与检查点登记
+internal/runner/        PTY、进程监督、Git、Hub API 客户端
+internal/domain/        会话、Run、原生链、检查点状态
+internal/protocol/      Go 消息结构；需要时生成网页端类型
+internal/agent/         Claude 与 Codex 的 PTY 适配和 JSONL 定位
+internal/storage/       SQLite 与内容寻址目录
+web/                    React / TypeScript / Vite
+docs/                   需求、设计与调研
 ```
 
-交接允许将源执行已经停止时的最后完整检查点作为起点。源设备突然失联时，恢复素材可能可读，但新执行能否启动仍受独占约束控制。
-
-## 首版模块组织建议
-
-平台控制层可先作为单个应用的内部模块实现，设备 Runner 与平台之间保留明确协议。Agent 适配器通过统一契约声明能力，避免把某个工具的原生会话格式扩散到其他业务模块。
-
-参考[开源实现核对](research/open-source-reference.md)，首版每个 Run 使用独立受管 Agent 进程或 app-server。稳定设备 ID、本次 Runner 的 runtime ID 和 Agent 执行 Run ID 分开；连接 owner 只描述连接归属，不替代会话执行权。恢复计划计算与文件应用分离，目标在准备和校验完成后再启动。
-
-协议至少需要关联仓库 ID、会话 ID、执行 ID、执行权版本、请求幂等标识及检查点 ID。具体接口和数据表在实施阶段制定。
+协议至少携带 `protocol_version`、`message_id`、`session_key`、`run_id`、`owner_version`，输入帧再带 `input_lock_version` 和 `launch_id`。具体路由在实现时按这些字段展开。

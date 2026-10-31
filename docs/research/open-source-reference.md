@@ -1,6 +1,8 @@
 # 开源实现参考与 Go 落地建议
 
-核对日期：2026-10-28。状态：源码研究与设计建议；尚未在 AgentRepo 实现，也未运行上游应用或真实跨设备交接。
+核对日期：2026-10-28。状态：源码研究与设计建议。本文是固定提交上的阅读记录；其中对 AgentRepo 技术栈和里程碑的建议若与 v2 冲突，以 [已决事项](../decisions.md) 为准。
+
+> **v2 注记（2026-10-31）**：下文保留。已被取代的建议包括：PostgreSQL + sqlc、以 app-server 作为每个 Run 的执行面、M4a 的会话间委派，以及把跨机器迁移称为当时的 M1/M2。现行基线是单一 Go 程序、SQLite、共享 PTY 与检查点发布/订阅，阶段为 M1.0 / M1.5 / M2 / M3。
 
 本次参考 Happier、HAPI、Agent Sessions Sync 和 MCP Memory Service 的实际源码。固定提交用于复核实现，不将默认分支代码、源码内文档声明或测试文件存在等同于已发布和实测通过。
 
@@ -22,6 +24,8 @@ Happier 的详细源码链路见[Happier 实现核对](happier-implementation.md
 | 本地 / 远程控制切换 | 输入来自不同客户端，执行机器可能始终相同 | 与执行设备迁移分开命名 |
 | 在原机器恢复会话 | 原机 Runner 重新启动原生会话 | 可作为恢复功能，不等同跨机器搬迁 |
 | 跨机器执行迁移 | 原执行停止，原生状态与代码基础在另一台机器恢复 | 对应 M1 / M2 的核心验收 |
+
+> **v2 注记**：表中“M1 / M2”是修订前的叫法。跨机器、同 Agent 的恢复现在是 M1.5；更换 Agent 是现行 M2。本地与远程控制切换对应输入锁，和执行权迁移仍然分开。
 
 源码中的 local/remote mode、shared session 或 ownership 必须结合具体模块解释。AgentRepo 的 owner 是持续平台会话的有效执行者，不能仅借用 UI 控制模式字段实现独占。
 
@@ -58,6 +62,8 @@ AgentRepo 要保持的差异：交接时持久保存实际发送的交接包。�
 shared runtime 的 shutdown 在确认 engine 已死亡后才释放 ownership，杀进程失败时保留归属信息。该证据只覆盖受控引擎和其监督范围，不能推导任意脱离进程树的后台任务全部停止。[停止实现](https://github.com/tiann/hapi/blob/64f464190fecace26d74228c8e9dc4cbbdc464d3/cli/src/codex/shared/runtime.ts#L117-L150)
 
 AgentRepo M1 建议每个 Run 使用独立受管 Agent 进程或 app-server，暂不引入跨 Run 共享执行引擎。这样可以先证明一个 Run 的停止边界，再考虑多个原生 root 共用引擎的优化；杀死共享引擎可能影响其他会话，而仅 detach 一个 root 又不等于全部后台任务停止。
+
+> **v2 注记**：每个 Run 仍使用自己的受管进程树，这一点保留。执行面改为该进程树上的 PTY，不采用 app-server（[D2](../decisions.md)）。“先证明停止边界，再考虑共享引擎”仍然适用。
 
 ## Agent Sessions Sync：参考同步计划，不把文件同步当作运行权
 
@@ -98,15 +104,23 @@ AgentRepo M1 建议每个 Run 使用独立受管 Agent 进程或 app-server，�
 
 M4b 先实现平台知识模型与来源链，必要时可通过 HTTP / MCP 集成现有服务；不需要为了使用其 Python 模型栈而将 Go 控制服务整体重写。
 
+> **v2 注记**：文中的 M4b 现为 M3。知识仍在 Hub，不把外部 Python 服务当作事实来源。MCP 由本机 Runner 提供，并转调 Hub。
+
 ## 对当前技术栈的结论
 
 保持 Go 控制服务与 Go Runner，网页端保留 React / TypeScript。参考项目提供的是协议、边界和失败处理模式，不要求使用相同语言或运行时。
 
 保留 PostgreSQL + sqlc 的推荐基线。参考项目采用 SQLite 的事实说明 M1 也存在更轻量选择；PostgreSQL 是本项目对长期协作事务和运维方式的取舍，不是独占执行的必要条件。数据库选型本身不保证设备进程已停止。
 
+> **v2 注记**：上一段的 PostgreSQL + sqlc 基线已取消，改为 SQLite（[D17](../decisions.md)、[D20](../decisions.md)）。Go 与 React / TypeScript 的分工保留，并收成一个程序的 `local` / `hub` / `runner`。数据库选型不能证明设备进程已停止，这句话仍然成立。
+
 保持原生 Git CLI 作为代码传输路径，控制服务器保存会话与检查点清单。不上来复制加密 relay、多 root 共享运行时、多种存储后端或跨机器文件镜像的全部实现。
 
+> **v2 注记**：不复制上游的加密 relay。v2 另有可选的内容加密：脱敏后的对话与附件在设备上加密再交给 Hub，密钥不进 Hub，默认关闭，见 [D14](../decisions.md)。这不是多跳转发网络。
+
 ## 实施时的参考清单
+
+> **v2 注记**：下表的 M1、M2、M3、M4a、M4b 是修订前的编号。现行 M1.5 对应跨机器恢复与检查点，现行 M2 对应交接包，现行 M3 对应记忆；会话间可靠委派不再单列阶段，改为任务看板。
 
 | 阶段 | 借鉴模块 | AgentRepo 必须另外完成 |
 | --- | --- | --- |

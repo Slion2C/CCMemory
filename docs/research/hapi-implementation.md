@@ -2,6 +2,8 @@
 
 核对日期：2026-10-28。状态：上游源码研究，未运行 HAPI、安装依赖、调用模型或验证发布版本。
 
+> **v2 注记（2026-10-31）**：本文对 HAPI 源码的描述保持原样。文中建议 AgentRepo 使用 PostgreSQL、按 M1–M4 划分里程碑，以及把 app-server 当作运行方式，均已取消，以 [已决事项](../decisions.md) 和 [里程碑](../milestones.md) 为准。SQLite、Hub / Runner 分工和停止失败时保留归属，仍然值得对照。
+
 源码固定于 [`64f464190fecace26d74228c8e9dc4cbbdc464d3`](https://github.com/tiann/hapi/tree/64f464190fecace26d74228c8e9dc4cbbdc464d3)。下文链接均指向该提交，不能直接推导为已发布版本能力。
 
 ## 结论
@@ -41,6 +43,8 @@ Hub 的 `Store` 直接使用 `bun:sqlite`，开启 WAL；不是把所有会话�
 
 对 AgentRepo 的建议：保留既定 PostgreSQL 选择，不因上游使用 SQLite 而更换；借鉴 local_id、版本和投递状态模型。
 原生快照和附件应有统一清单、校验与上传完成状态；不要依赖执行设备的本地上传目录作为跨设备恢复唯一来源。
+
+> **v2 注记**：上一则建议中的 PostgreSQL 已不采用。元数据改为 Hub 上的 SQLite（[D17](../decisions.md)）。这是本项目自己的决定，不是把 Hub 换成 bun:sqlite。local_id、版本、投递状态，以及“设备本地目录不能充当唯一跨设备来源”仍然有效。原生包经 Hub API 上传。
 
 ## 通信与可靠性
 
@@ -98,6 +102,8 @@ shared runtime 启动 `app-server --listen`，记录 wrapper / server PID 与进
 对 AgentRepo：首版优先一 Run 一受控进程树；共享进程不是必要前提。借鉴“进程身份不能只看 PID、未知存活状态保守阻止恢复、turn interrupt 与执行停止分开”的约束。
 
 ## 对 Go 实现与里程碑的影响
+
+> **v2 注记**：下表的 M1–M4 是修订前的阶段号。对应关系改为 M1.0 本机 PTY、M1.5 同 Agent 检查点、M2 交接包、M3 记忆与看板。下文“不需要复刻 SQLite”指不必为了模仿 HAPI 而绑定它的运行时；v2 另行选用 SQLite。进程入口是同一个程序的 `local` / `hub` / `runner`，不是长期拆开的 control 与 runner 两个服务。共享 app-server 不作为实施路线。
 
 | 阶段 | 可直接借鉴的设计 | AgentRepo 必须补足的能力 |
 | --- | --- | --- |

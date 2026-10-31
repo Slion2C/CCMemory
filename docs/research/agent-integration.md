@@ -1,6 +1,8 @@
 # Agent 接入技术核对
 
-核对日期：2026-10-28。状态：选型研究；尚未实现或验证跨设备恢复。
+核对日期：2026-10-28。状态：选型研究；本文记录的是当时的只读核对，不是 v2 的实施规格。
+
+> **v2 注记（2026-10-31）**：本文保留作接入事实的参考。与 [已决事项](../decisions.md) 冲突的实施建议已被取代：主路径是托管 PTY 加 JSONL Watcher，而不是下文建议的 `codex app-server --stdio` 或 `claude -p` stream-json（[D1](../decisions.md)、[D2](../decisions.md)）。仓库身份不按 cwd 聚合（[D3](../decisions.md)）。CLI 小版本仍尝试 resume，失败时退回交接包（[D15](../decisions.md)）。检查点携带未提交现场，不再要求双方工作区预先干净（[D9](../decisions.md)）。下文原文不删。
 
 本研究以官方文档及本机 CLI 的只读 `--version`、`--help` 为依据。未读取凭据、启动真实模型请求、安装 SDK 或修改 Agent 环境。
 
@@ -10,6 +12,8 @@
 - 先以 **Codex app-server / stdio** 验证平台协议与运行生命周期；这是技术验证顺序，不是已具备生产稳定性或跨设备恢复保证。
 - Claude 使用 Go 调用结构化 CLI 作为基础路径；只有明确需要 TS SDK 特有能力时才评估桥接，并另行核对版本、认证方式及产品用途。
 - 原生跨设备恢复是每个 Agent、版本、操作系统组合的独立能力，必须通过 M1 门槛后才能启用。
+
+> **v2 注记**：上列“先以 app-server / stdio 验证”和“Claude 以结构化 CLI 为基础路径”不作为实施路线。交互式 CLI 跑在共享 PTY 上，历史由 Watcher 读取原生 JSONL。本节之后的协议事实仍用于理解这两条备选接口；官方对 app-server 实验性的说明，也是不把它列为实施路线的理由之一。文中的 “M1 门槛” 对应现在的 M1.5，见 [里程碑](../milestones.md)。
 
 ## Codex：app-server 适合平台集成，但须接受实验性边界
 
@@ -77,6 +81,8 @@ Go 的 CommandContext 默认取消处理针对直接进程，不能单独证明�
 
 Windows Job Object 可管理进程组，支持终止作业内进程及最后句柄关闭时终止；还需处理子进程脱离作业等限制。这是候选监督机制，当前尚未实现。[Microsoft Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
 
+> **v2 注记**：“当前尚未实现”描述的是 2026-10-28 的核对范围。v2 已把 Windows Job Object 与 Unix 进程组定为进程树监督方式，随 M1.5 的停止与 Force Takeover 验收，见 [架构](../architecture.md#进程监督)。
+
 WSL 是独立执行环境。建议 Runner 与 Agent 运行在同一侧：Windows Runner 管 Windows Agent，WSL Runner 管 WSL Agent；不要把关闭 `wsl.exe` 包装进程当成 Linux 内全部任务已停止的证明。
 
 Microsoft 建议 Linux 命令行项目保存在 WSL 文件系统，并说明跨系统路径与大小写差异；原生路径、工作目录、工具配置不能直接互换。[WSL 文件系统](https://learn.microsoft.com/en-us/windows/wsl/filesystems)
@@ -86,6 +92,8 @@ Claude 官方提供 Windows 原生及 WSL 安装路线；Codex 也有 Windows �
 停止协议建议：请求 Agent 中断 → 等待回合结束 → 停止并核验受管进程树 → 保存最终原生状态 → 服务端确认上传完成 → 标记停止确认 → 转移执行权。
 
 强制杀进程后，原生状态可能不完整；只能将已经校验过的版本标为可恢复。心跳超时、RPC 中断成功、父进程退出均不能单独作为交接完成条件。
+
+> **v2 注记**：停止、保存检查点和移交执行权不再绑成一次在线交接。保存可以在本机完成并继续运行；移交只在目标设备恢复时发生。失联时由用户 Force Takeover，而不是在心跳超时后自动转移到下一台设备。强制结束后只能恢复此前已经 READY 的检查点，这一点保留。
 
 ## 适配契约建议
 
@@ -100,6 +108,8 @@ Claude 官方提供 Windows 原生及 WSL 安装路线；Codex 也有 Windows �
 平台事件封套携带 `sessionId`、`runId`、执行权版本、来源事件 ID、序号和原始事件引用；服务端确认持久化位置后才更新同步边界。这是 AgentRepo 的设计要求，不是上述 SDK 自动提供的保证。
 
 ## M1 最小验证门槛
+
+> **v2 注记**：下表是当时拟定的核对门槛。其中“同一干净 commit”，以及“不兼容时阻止恢复、不降级成空会话”，按 v2 改为：恢复携带检查点里的未提交现场；小版本仍尝试 resume；resume 失败在 M2 使用交接包开启新原生会话，并在界面标明，而不是显示成空会话已恢复。表中“cwd”只作为工具实际工作目录的核对项，不再是仓库聚合键。
 
 | 验证 | 必须达到的结果 |
 | --- | --- |
