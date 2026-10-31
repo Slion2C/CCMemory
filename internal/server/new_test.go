@@ -1,0 +1,280 @@
+package server
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/terminal"
+)
+
+// newTestServer builds a server whose catalog knows both Agent homes, so a
+// new-session request can be checked against the same launch seam as resuming.
+func newTestServer(t *testing.T, codexHome, claudeHome string) (*Server, *terminal.Manager) {
+	t.Helper()
+	catalog := sessions.New([]sessions.Root{
+		{Agent: "codex", Home: codexHome},
+		{Agent: "claude", Home: claudeHome},
+	})
+	catalog.Refresh()
+	return testTerminalServer(t, catalog, t.TempDir())
+}
+
+func newSessionBody(t *testing.T, agent, cwd string) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]string{"agent": agent, "cwd": cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func launchFromBody(t *testing.T, s *Server, body string) *terminal.Launch {
+	t.Helper()
+	w := serve(t, s, "POST", "/api/new", "127.0.0.1:7433", "", "", "application/json", body)
+	if w.Code != 200 {
+		t.Fatalf("POST /api/new: %d %s", w.Code, w.Body.String())
+	}
+	var launch terminal.Launch
+	if err := json.Unmarshal(w.Body.Bytes(), &launch); err != nil {
+		t.Fatalf("decode launch: %v (%s)", err, w.Body.String())
+	}
+	return &launch
+}
+
+// TestNewSessionUsesTheSharedLaunchPath pins the contract of POST /api/new: a
+// new session is the same Manager.Launch call as resuming one, only with an
+// empty native session ID, and its key is derived from (agent, normalized cwd)
+// because no native ID exists yet.
+func TestNewSessionUsesTheSharedLaunchPath(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	cwd := t.TempDir()
+	s, manager := newTestServer(t, codexHome, claudeHome)
+
+	var opened []string
+	manager.Open = func(self, specPath string) error {
+		if !samePath(self, manager.Self) {
+			t.Fatalf("worker self = %q, want %q", self, manager.Self)
+		}
+		opened = append(opened, specPath)
+		return nil
+	}
+
+	launch := launchFromBody(t, s, newSessionBody(t, "codex", cwd))
+	if len(launch.ID) != 32 || launch.Created.IsZero() {
+		t.Fatalf("launch identity = %+v", launch)
+	}
+	if launch.Agent != "codex" || launch.CWD != filepath.Clean(cwd) || launch.Status != terminal.StatusOpening {
+		t.Fatalf("launch = %+v", launch)
+	}
+	if !strings.HasPrefix(launch.Key, "new-codex-") {
+		t.Fatalf("launch key = %q, want a new-<agent>-<hash> key", launch.Key)
+	}
+	if len(opened) != 1 || !strings.HasSuffix(opened[0], launch.ID+".json") {
+		t.Fatalf("worker spec = %v (id %s)", opened, launch.ID)
+	}
+
+	specData, err := os.ReadFile(opened[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec terminal.Spec
+	if err := json.Unmarshal(specData, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.SessionID != "" {
+		t.Fatalf("new session must not carry a native session ID: %+v", spec)
+	}
+	if len(spec.Args) != 0 {
+		t.Fatalf("new session must not carry resume arguments: %v", spec.Args)
+	}
+	if spec.Key != launch.Key || spec.Agent != "codex" || spec.CWD != launch.CWD {
+		t.Fatalf("spec identity = %+v, launch = %+v", spec, launch)
+	}
+	if spec.Home != codexHome {
+		t.Fatalf("spec home = %q, want %q", spec.Home, codexHome)
+	}
+	// Same Build/Resolve machinery as continue-session, never a second path.
+	want, err := terminal.Build("codex", "", launch.CWD, codexHome, manager.Executables["codex"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(spec.Executable, want.Executable) || spec.CWD != want.CWD || spec.Home != want.Home {
+		t.Fatalf("spec %+v does not come from Build: %+v", spec, want)
+	}
+	if len(spec.Token) != 64 {
+		t.Fatalf("token = %q, want the shared launch credential", spec.Token)
+	}
+
+	// The launch is registered under the same manager and visible to /api/status.
+	w := serve(t, s, "GET", "/api/status", "127.0.0.1:7433", "", "", "", "")
+	if w.Code != 200 {
+		t.Fatalf("status: %d %s", w.Code, w.Body.String())
+	}
+	var status struct {
+		Launches []terminal.Launch `json:"launches"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Launches) != 1 || status.Launches[0].ID != launch.ID {
+		t.Fatalf("status launches = %+v", status.Launches)
+	}
+
+	// Stable per (agent, cwd), including a trailing separator spelling.
+	again := launchFromBody(t, s, newSessionBody(t, "codex", cwd+string(os.PathSeparator)))
+	if again.Key != launch.Key {
+		t.Fatalf("same dir key changed: %q != %q", again.Key, launch.Key)
+	}
+	if again.ID == launch.ID {
+		t.Fatal("each launch needs its own worker id")
+	}
+
+	otherDir := t.TempDir()
+	other := launchFromBody(t, s, newSessionBody(t, "codex", otherDir))
+	if other.Key == launch.Key {
+		t.Fatalf("different directories share key %q", other.Key)
+	}
+
+	// The same directory under another Agent is another session.
+	claude := launchFromBody(t, s, newSessionBody(t, "claude", cwd))
+	if claude.Key == launch.Key {
+		t.Fatalf("different agents share key %q", claude.Key)
+	}
+	if !strings.HasPrefix(claude.Key, "new-claude-") {
+		t.Fatalf("claude key = %q", claude.Key)
+	}
+	if claude.Agent != "claude" {
+		t.Fatalf("claude launch = %+v", claude)
+	}
+}
+
+// TestNewSessionAppearsInCatalogAfterNativeTranscript proves the documented
+// behavior: the launch itself is not a catalog row; once the Agent writes a
+// native transcript, a refresh lists it under its native key.
+func TestNewSessionAppearsInCatalogAfterNativeTranscript(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	cwd := t.TempDir()
+	s, manager := newTestServer(t, codexHome, claudeHome)
+	manager.Open = func(string, string) error { return nil }
+
+	launch := launchFromBody(t, s, newSessionBody(t, "codex", cwd))
+	if _, ok := s.Catalog.Get(launch.Key); ok {
+		t.Fatal("a new launch must not fake a catalog row before a native transcript exists")
+	}
+
+	writeCodexTranscript(t, codexHome, cwd)
+	w := serve(t, s, "POST", "/api/refresh", "127.0.0.1:7433", "", "", "application/json", "{}")
+	if w.Code != 200 {
+		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+	}
+	listed := getSessionList(t, s)
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", listed.Sessions)
+	}
+	native := listed.Sessions[0]
+	if native.CWD != cwd || native.ID != testID {
+		t.Fatalf("native session = %+v", native)
+	}
+	if native.Key == launch.Key {
+		t.Fatalf("native key %q must differ from the pre-transcript launch key", native.Key)
+	}
+}
+
+func TestNewSessionErrorsAreReadableAndJSON(t *testing.T) {
+	codexHome := t.TempDir()
+	claudeHome := t.TempDir()
+	liveCWD := t.TempDir()
+	fileCWD := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	if err := os.WriteFile(fileCWD, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		body        string
+		contentType string
+		want        int
+		wantMessage string
+	}{
+		{name: "empty agent", body: newSessionBody(t, "", liveCWD),
+			contentType: "application/json", want: 400, wantMessage: "Agent"},
+		{name: "unknown agent", body: newSessionBody(t, "gemini", liveCWD),
+			contentType: "application/json", want: 400, wantMessage: "不支持的 Agent"},
+		{name: "empty cwd", body: newSessionBody(t, "codex", ""),
+			contentType: "application/json", want: 400, wantMessage: "工作目录"},
+		{name: "relative cwd", body: newSessionBody(t, "codex", "work"),
+			contentType: "application/json", want: 400, wantMessage: "绝对路径"},
+		{name: "missing directory", body: newSessionBody(t, "codex", filepath.Join(t.TempDir(), "gone")),
+			contentType: "application/json", want: 409, wantMessage: "不存在"},
+		{name: "not a directory", body: newSessionBody(t, "codex", fileCWD),
+			contentType: "application/json", want: 409, wantMessage: "不是目录"},
+		{name: "invalid json", body: `{"agent":`,
+			contentType: "application/json", want: 400, wantMessage: "JSON"},
+		{name: "unknown field", body: `{"agent":"codex","cwd":".","extra":1}`,
+			contentType: "application/json", want: 400, wantMessage: "JSON"},
+		{name: "non json", body: `{}`,
+			contentType: "text/plain", want: 415, wantMessage: "JSON"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, manager := newTestServer(t, codexHome, claudeHome)
+			manager.Open = func(string, string) error { return nil }
+			w := serve(t, s, "POST", "/api/new", "127.0.0.1:7433", "", "", c.contentType, c.body)
+			if w.Code != c.want {
+				t.Fatalf("status = %d, want %d: %s", w.Code, c.want, w.Body.String())
+			}
+			message := errorMessage(t, w.Body.Bytes())
+			if message == "" || !strings.Contains(message, c.wantMessage) {
+				t.Fatalf("error %q does not mention %q", message, c.wantMessage)
+			}
+			if states := manager.States(); len(states) != 0 {
+				t.Fatalf("rejected request left launch records: %+v", states)
+			}
+		})
+	}
+}
+
+func TestNewSessionUnconfiguredAgentAndMissingExecutable(t *testing.T) {
+	codexHome := t.TempDir()
+	liveCWD := t.TempDir()
+
+	// A server that only scans Codex: Claude has no native home to inherit.
+	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog.Refresh()
+	s, manager := testTerminalServer(t, catalog, t.TempDir())
+	manager.Open = func(string, string) error { return nil }
+
+	w := serve(t, s, "POST", "/api/new", "127.0.0.1:7433", "", "",
+		"application/json", newSessionBody(t, "claude", liveCWD))
+	if w.Code != 400 {
+		t.Fatalf("unconfigured agent: %d %s", w.Code, w.Body.String())
+	}
+	if message := errorMessage(t, w.Body.Bytes()); !strings.Contains(message, "未配置") {
+		t.Fatalf("unconfigured agent error = %q", message)
+	}
+	if states := manager.States(); len(states) != 0 {
+		t.Fatalf("unconfigured agent left launch records: %+v", states)
+	}
+
+	// Reuse the installed-Agent check from ticket #8 and render it as 409.
+	s, manager = newTestServer(t, codexHome, t.TempDir())
+	manager.Open = func(string, string) error { return nil }
+	manager.Executables["codex"] = filepath.Join(t.TempDir(), "missing-codex.exe")
+	w = serve(t, s, "POST", "/api/new", "127.0.0.1:7433", "", "",
+		"application/json", newSessionBody(t, "codex", liveCWD))
+	if w.Code != 409 {
+		t.Fatalf("missing executable: %d %s", w.Code, w.Body.String())
+	}
+	if message := errorMessage(t, w.Body.Bytes()); !strings.Contains(message, "可执行文件") {
+		t.Fatalf("missing executable error = %q", message)
+	}
+	if states := manager.States(); len(states) != 0 {
+		t.Fatalf("missing executable left launch records: %+v", states)
+	}
+}
