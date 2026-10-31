@@ -1,0 +1,290 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-10-31T16:02:23Z",
+  "title": "Design System: AgentRepo",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "深绿操作色",
+        "tonalRamp": [
+          "oklch(0.1500 0.06584 168.76)",
+          "oklch(0.2643 0.06584 168.76)",
+          "oklch(0.3786 0.06584 168.76)",
+          "oklch(0.4929 0.06584 168.76)",
+          "oklch(0.6071 0.06584 168.76)",
+          "oklch(0.7214 0.06584 168.76)",
+          "oklch(0.8357 0.06584 168.76)",
+          "oklch(0.9500 0.06584 168.76)"
+        ]
+      },
+      "primary-hover": {
+        "role": "primary",
+        "displayName": "深绿悬停色",
+        "tonalRamp": [
+          "oklch(0.1500 0.05512 165.53)",
+          "oklch(0.2643 0.05512 165.53)",
+          "oklch(0.3786 0.05512 165.53)",
+          "oklch(0.4929 0.05512 165.53)",
+          "oklch(0.6071 0.05512 165.53)",
+          "oklch(0.7214 0.05512 165.53)",
+          "oklch(0.8357 0.05512 165.53)",
+          "oklch(0.9500 0.05512 165.53)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "墨绿灰正文",
+        "tonalRamp": [
+          "oklch(0.1500 0.01175 178.64)",
+          "oklch(0.2643 0.01175 178.64)",
+          "oklch(0.3786 0.01175 178.64)",
+          "oklch(0.4929 0.01175 178.64)",
+          "oklch(0.6071 0.01175 178.64)",
+          "oklch(0.7214 0.01175 178.64)",
+          "oklch(0.8357 0.01175 178.64)",
+          "oklch(0.9500 0.01175 178.64)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "灰色辅助文字",
+        "tonalRamp": [
+          "oklch(0.1500 0.01337 153.45)",
+          "oklch(0.2643 0.01337 153.45)",
+          "oklch(0.3786 0.01337 153.45)",
+          "oklch(0.4929 0.01337 153.45)",
+          "oklch(0.6071 0.01337 153.45)",
+          "oklch(0.7214 0.01337 153.45)",
+          "oklch(0.8357 0.01337 153.45)",
+          "oklch(0.9500 0.01337 153.45)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "灰绿分隔线",
+        "tonalRamp": [
+          "oklch(0.1500 0.01096 118.04)",
+          "oklch(0.2643 0.01096 118.04)",
+          "oklch(0.3786 0.01096 118.04)",
+          "oklch(0.4929 0.01096 118.04)",
+          "oklch(0.6071 0.01096 118.04)",
+          "oklch(0.7214 0.01096 118.04)",
+          "oklch(0.8357 0.01096 118.04)",
+          "oklch(0.9500 0.01096 118.04)"
+        ]
+      },
+      "background": {
+        "role": "neutral",
+        "displayName": "近白外壳",
+        "tonalRamp": [
+          "oklch(0.1500 0.00283 128.49)",
+          "oklch(0.2643 0.00283 128.49)",
+          "oklch(0.3786 0.00283 128.49)",
+          "oklch(0.4929 0.00283 128.49)",
+          "oklch(0.6071 0.00283 128.49)",
+          "oklch(0.7214 0.00283 128.49)",
+          "oklch(0.8357 0.00283 128.49)",
+          "oklch(0.9500 0.00283 128.49)"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "白色内容",
+        "tonalRamp": [
+          "oklch(0.1500 0.00000 0.00)",
+          "oklch(0.2643 0.00000 0.00)",
+          "oklch(0.3786 0.00000 0.00)",
+          "oklch(0.4929 0.00000 0.00)",
+          "oklch(0.6071 0.00000 0.00)",
+          "oklch(0.7214 0.00000 0.00)",
+          "oklch(0.8357 0.00000 0.00)",
+          "oklch(0.9500 0.00000 0.00)"
+        ]
+      },
+      "sidebar": {
+        "role": "neutral",
+        "displayName": "灰绿目录",
+        "tonalRamp": [
+          "oklch(0.1500 0.00411 121.56)",
+          "oklch(0.2643 0.00411 121.56)",
+          "oklch(0.3786 0.00411 121.56)",
+          "oklch(0.4929 0.00411 121.56)",
+          "oklch(0.6071 0.00411 121.56)",
+          "oklch(0.7214 0.00411 121.56)",
+          "oklch(0.8357 0.00411 121.56)",
+          "oklch(0.9500 0.00411 121.56)"
+        ]
+      },
+      "soft": {
+        "role": "primary",
+        "displayName": "浅绿强调",
+        "tonalRamp": [
+          "oklch(0.1500 0.01238 137.79)",
+          "oklch(0.2643 0.01238 137.79)",
+          "oklch(0.3786 0.01238 137.79)",
+          "oklch(0.4929 0.01238 137.79)",
+          "oklch(0.6071 0.01238 137.79)",
+          "oklch(0.7214 0.01238 137.79)",
+          "oklch(0.8357 0.01238 137.79)",
+          "oklch(0.9500 0.01238 137.79)"
+        ]
+      },
+      "terminal": {
+        "role": "neutral",
+        "displayName": "深绿灰终端",
+        "tonalRamp": [
+          "oklch(0.1500 0.01352 179.98)",
+          "oklch(0.2643 0.01352 179.98)",
+          "oklch(0.3786 0.01352 179.98)",
+          "oklch(0.4929 0.01352 179.98)",
+          "oklch(0.6071 0.01352 179.98)",
+          "oklch(0.7214 0.01352 179.98)",
+          "oklch(0.8357 0.01352 179.98)",
+          "oklch(0.9500 0.01352 179.98)"
+        ]
+      },
+      "error-ink": {
+        "role": "neutral",
+        "displayName": "暗红失败状态",
+        "tonalRamp": [
+          "oklch(0.1500 0.11126 31.06)",
+          "oklch(0.2643 0.11126 31.06)",
+          "oklch(0.3786 0.11126 31.06)",
+          "oklch(0.4929 0.11126 31.06)",
+          "oklch(0.6071 0.11126 31.06)",
+          "oklch(0.7214 0.11126 31.06)",
+          "oklch(0.8357 0.11126 31.06)",
+          "oklch(0.9500 0.11126 31.06)"
+        ]
+      },
+      "warning-ink": {
+        "role": "neutral",
+        "displayName": "黄褐未知状态",
+        "tonalRamp": [
+          "oklch(0.1500 0.09368 83.35)",
+          "oklch(0.2643 0.09368 83.35)",
+          "oklch(0.3786 0.09368 83.35)",
+          "oklch(0.4929 0.09368 83.35)",
+          "oklch(0.6071 0.09368 83.35)",
+          "oklch(0.7214 0.09368 83.35)",
+          "oklch(0.8357 0.09368 83.35)",
+          "oklch(0.9500 0.09368 83.35)"
+        ]
+      }
+    },
+    "shadows": [
+      {
+        "name": "info-popover",
+        "value": "0 6px 20px rgb(36 44 42 / 10%)",
+        "purpose": "说明浮层。"
+      },
+      {
+        "name": "navigation-drawer",
+        "value": "12px 0 32px rgb(25 35 28 / 14%)",
+        "purpose": "窄屏导航抽屉。"
+      },
+      {
+        "name": "new-session-dialog",
+        "value": "0 18px 45px rgb(20 28 24 / 22%)",
+        "purpose": "新建会话对话框。"
+      }
+    ],
+    "motion": [
+      {
+        "name": "refresh-spin",
+        "value": "1s linear infinite",
+        "purpose": "刷新旋转反馈；prefers-reduced-motion 时关闭。"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "drawer",
+        "value": "760px"
+      },
+      {
+        "name": "compact-sidebar",
+        "value": "1100px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "主要按钮",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "启动或继续等主要动作。",
+      "html": "<button class=\"ds-primary\">在网页终端中继续</button>",
+      "css": ".ds-primary{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;font-size:14px;line-height:1.4;cursor:pointer;border:1px solid var(--line,#dddfd7);border-radius:6px;padding:8px 11px;background:var(--green,#235a48);border-color:var(--green,#235a48);color:#fff}.ds-primary:hover{background:#194333}.ds-primary:focus-visible{outline:2px solid var(--green,#235a48);outline-offset:3px;}.ds-primary:disabled{opacity:.55;cursor:not-allowed}"
+    },
+    {
+      "name": "普通按钮",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "次要操作。",
+      "html": "<button class=\"ds-ghost\">载入更早记录</button>",
+      "css": ".ds-ghost{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;font-size:14px;line-height:1.4;cursor:pointer;border:1px solid var(--line,#dddfd7);border-radius:6px;padding:8px 11px;background:transparent;color:#242c2a}.ds-ghost:hover{background:#e9ece5}.ds-ghost:focus-visible{outline:2px solid var(--green,#235a48);outline-offset:3px;}"
+    },
+    {
+      "name": "搜索框",
+      "kind": "input",
+      "refersTo": "search",
+      "description": "搜索会话、路径或原生 ID。",
+      "html": "<label class=\"ds-search\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/></svg><input aria-label=\"搜索会话\" placeholder=\"搜索会话、路径或 ID\"></label>",
+      "css": ".ds-search{display:flex;align-items:center;gap:8px;padding:0 8px;border:1px solid var(--line,#dddfd7);border-radius:7px;background:#fafbf9;color:var(--muted,#69716b)}.ds-search:focus-within{border-color:var(--green,#235a48);outline:1px solid var(--green,#235a48)}.ds-search input{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;font-size:12px;min-width:0;flex:1;border:0;padding:9px 0;background:transparent;color:#242c2a;outline:none}"
+    },
+    {
+      "name": "范围导航",
+      "kind": "nav",
+      "description": "当前会话范围以底色和 aria-pressed 标识。",
+      "html": "<nav class=\"ds-nav\" aria-label=\"会话范围\"><button aria-pressed=\"true\">全部会话</button><button aria-pressed=\"false\">收藏</button></nav>",
+      "css": ".ds-nav{display:flex;flex-direction:column;gap:2px;background:var(--sidebar,#f0f1ee);padding:4px}.ds-nav button{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;font-size:14px;line-height:1.4;cursor:pointer;border:1px solid var(--line,#dddfd7);border-radius:6px;padding:8px 11px;border:0;padding:8px 10px;text-align:left;font-size:13px;background:transparent;color:#242c2a}.ds-nav button:hover{background:#e9ece5}.ds-nav button[aria-pressed=\"true\"]{background:#e2e7df;color:#204d3e}.ds-nav button:focus-visible{outline:2px solid var(--green,#235a48);outline-offset:3px;}"
+    },
+    {
+      "name": "Agent 徽标",
+      "kind": "chip",
+      "refersTo": "agent-badge",
+      "description": "静态来源标识，保留现有两种变体。",
+      "html": "<span class=\"ds-badge\">Codex</span> <span class=\"ds-badge ds-claude\">Claude Code</span>",
+      "css": ".ds-badge{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;border-radius:999px;border:1px solid #bcd0c5;background:var(--soft,#e9efe7);color:#1c4a3a;font-size:11px;font-weight:600;padding:2px 9px}.ds-badge.ds-claude{border-color:#d8c8b0;background:#f6efe3;color:#6a4a1e}"
+    },
+    {
+      "name": "历史消息",
+      "kind": "card",
+      "description": "阅读面的普通消息容器；静态内容无需交互态。",
+      "html": "<article class=\"ds-message\"><div class=\"ds-meta\">assistant</div><p>会话历史内容</p></article>",
+      "css": ".ds-message{font-family:\"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif;font-size:14px;border:0;border-radius:8px;background:#f7f8f4;padding:16px 18px;color:#242c2a}.ds-meta{margin-bottom:6px;font-size:11px;font-weight:600;color:var(--green,#235a48)}.ds-message p{margin:0;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}"
+    }
+  ],
+  "narrative": {
+    "northStar": "本地会话工作台",
+    "overview": "供用户查找、查看和继续本地 Agent 会话的紧凑操作界面。低饱和灰绿目录、白色工作区与深绿操作色建立清晰层级，系统字体与 Lucide SVG 图标延续现有界面。本文件从当前代码提取规则；能力边界见 [PRODUCT.md](PRODUCT.md)。",
+    "keyCharacteristics": [
+      "紧凑目录与单一工作区并列。",
+      "会话细节通过选项展开。",
+      "浅色历史阅读面与深色实时终端各司其职。"
+    ],
+    "rules": [
+      {
+        "name": "状态可读",
+        "body": "运行、未知、失败使用深绿、黄褐、暗红并附状态文字，不只依赖颜色传意。",
+        "section": "colors"
+      },
+      {
+        "name": "独立工作区",
+        "body": "搜索或切换目录范围保留已选会话，直到主动关闭，或无搜索的目录刷新确认该会话已移除。",
+        "section": "layout"
+      }
+    ],
+    "dos": [
+      "**Do** 保持目录、工作区和覆盖层的滚动与焦点边界。",
+      "**Do** 为图标、选中、展开和运行状态保留可访问语义。",
+      "**Do** 沿用系统字体、灰绿层级与深绿焦点。"
+    ],
+    "donts": [
+      "**Don't** 用短目录名合并不同原生路径。",
+      "**Don't** 让搜索结果消失连带关闭已选会话。",
+      "**Don't** 将关闭面板或切换视图表现为终止 Agent。"
+    ]
+  }
+}

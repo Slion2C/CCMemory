@@ -1,0 +1,9 @@
+# Keep every text file checked out with LF so gofmt, web build output and
+# committed blobs agree on all platforms (the repo is developed on Windows).
+* text=auto eol=lf
+
+*.exe binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
