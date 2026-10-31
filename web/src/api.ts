@@ -43,6 +43,18 @@ export type Status = {
   terminalScope: string;
 };
 
+/** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
+ * differently from a generic failure. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const r = await fetch("/api" + path, {
     method,
@@ -51,7 +63,7 @@ export async function api<T>(path: string, method = "GET", body?: unknown): Prom
   });
   if (!r.ok) {
     const value = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
-    throw new Error(value.error ?? `HTTP ${r.status}`);
+    throw new ApiError(value.error ?? `HTTP ${r.status}`, r.status);
   }
   return r.json() as Promise<T>;
 }

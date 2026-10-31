@@ -65,7 +65,13 @@ export default function LaunchStatus({ session }: { session: Session }) {
       <button
         className="continue"
         disabled={busy}
-        onClick={() => void open()}
+        onClick={(event) => {
+          // The session card itself opens history on click; resuming must not
+          // be interpreted as selecting the card.
+          event.stopPropagation();
+          void open();
+        }}
+        onKeyDown={(event) => event.stopPropagation()}
         aria-label={`继续会话：${session.title}`}
       >
         <Play size={14} aria-hidden />

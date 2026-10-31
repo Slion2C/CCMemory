@@ -17,6 +17,7 @@ let server: ChildProcess | undefined;
 let root = "";
 let cwd = "";
 let transcript = "";
+let shortTranscript = "";
 let beforeHash = "";
 let url = "";
 
@@ -41,7 +42,7 @@ test.beforeAll(async () => {
   mkdirSync(claude, { recursive: true });
 
   transcript = path.join(sessionDir, "rollout-e2e.jsonl");
-  const records = [
+  const records: Array<Record<string, unknown>> = [
     { type: "session_meta", payload: { id: nativeID, cwd } },
     {
       type: "response_item",
@@ -62,6 +63,33 @@ test.beforeAll(async () => {
       },
     },
   ];
+  shortTranscript =
+    records.map((record) => JSON.stringify(record)).join("\n") + "\n";
+
+  // The conversation crosses the 2 MiB history window: displayable messages
+  // are interleaved with large records that the reader intentionally ignores,
+  // so paging is exercised without bloating the rendered page.
+  for (let i = 0; i < 60; i++) {
+    records.push({
+      type: "response_item",
+      timestamp: "2026-10-31T10:02:00Z",
+      payload: {
+        type: "message",
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: [
+          {
+            type: i % 2 === 0 ? "input_text" : "output_text",
+            text: `历史消息第 ${i} 条`,
+          },
+        ],
+      },
+    });
+    records.push({
+      type: "turn_context",
+      timestamp: "2026-10-31T10:02:01Z",
+      payload: { padding: "x".repeat(40000) },
+    });
+  }
   writeFileSync(
     transcript,
     records.map((record) => JSON.stringify(record)).join("\n") + "\n",
@@ -143,4 +171,54 @@ test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ 
 
   // The native transcript is byte-identical after listing and scanning.
   expect(hash(transcript)).toBe(beforeHash);
+});
+
+test("点击会话打开历史面板，并向前分页且不重复", async ({ page }) => {
+  await page.goto(url);
+
+  await page.getByTestId("session-card").click();
+  const panel = page.getByTestId("history-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
+  await expect(page.getByTestId("load-older")).toBeVisible();
+
+  const latestTexts = await page.getByTestId("history-text").allTextContents();
+  // The newest page is bounded by the byte window, so the oldest record is not
+  // loaded yet and no record is repeated within a page.
+  expect(latestTexts.some((text) => text.includes("历史消息第 0 条"))).toBe(false);
+  expect(new Set(latestTexts).size).toBe(latestTexts.length);
+
+  // Reading at the top of the panel: prepending must keep the visible records
+  // in place instead of jumping to the new content.
+  await page
+    .getByTestId("history-body")
+    .evaluate((element) => ((element as HTMLElement).scrollTop = 0));
+  await page.getByTestId("load-older").click();
+  await expect(page.getByText("历史消息第 0 条", { exact: false })).toBeVisible();
+
+  const allTexts = await page.getByTestId("history-text").allTextContents();
+  expect(new Set(allTexts).size).toBe(allTexts.length);
+  expect(allTexts.slice(allTexts.length - latestTexts.length)).toEqual(latestTexts);
+  const scrollTop = await page
+    .getByTestId("history-body")
+    .evaluate((element) => element.scrollTop);
+  expect(scrollTop).toBeGreaterThan(100);
+
+  expect(hash(transcript)).toBe(beforeHash);
+});
+
+test("历史游标失效时重置到最新一页并给出提示", async ({ page }) => {
+  await page.goto(url);
+  await page.getByTestId("session-card").click();
+  await expect(page.getByTestId("load-older")).toBeVisible();
+  await expect(page.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
+
+  // Simulate the native writer replacing the transcript between pages.
+  writeFileSync(transcript, shortTranscript);
+  await page.getByTestId("load-older").click();
+
+  await expect(page.getByTestId("history-notice")).toContainText("已回到最新一页");
+  await expect(page.getByTestId("load-older")).toHaveCount(0);
+  await expect(page.getByText("端到端目录会话", { exact: false })).toBeVisible();
+  await expect(page.getByText("历史消息第 59 条", { exact: false })).toHaveCount(0);
 });

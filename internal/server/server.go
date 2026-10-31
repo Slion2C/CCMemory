@@ -3,10 +3,13 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +43,7 @@ func Hosts(port string) map[string]bool {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
+	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/status", s.status)
@@ -157,6 +161,37 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"time":          time.Now().UTC(),
 		"terminalScope": terminalScope,
 	})
+}
+
+// history serves one page of a session, newest first. before is the byte
+// cursor of the previous page; omitting it starts at the newest page.
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.Catalog.Get(r.PathValue("key"))
+	if !ok {
+		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
+		return
+	}
+	before := int64(0)
+	if query := r.URL.Query().Get("before"); query != "" {
+		value, err := strconv.ParseInt(query, 10, 64)
+		if err != nil || value < 0 {
+			fail(w, http.StatusBadRequest, "历史游标无效")
+			return
+		}
+		before = value
+	}
+
+	history, err := sessions.ReadHistory(session, before)
+	switch {
+	case err == nil:
+		response(w, history)
+	case errors.Is(err, sessions.ErrStaleCursor):
+		fail(w, http.StatusConflict, "历史游标已失效，请重新打开会话")
+	case errors.Is(err, os.ErrNotExist):
+		fail(w, http.StatusConflict, "会话文件已不存在，请刷新目录")
+	default:
+		fail(w, http.StatusInternalServerError, "无法读取会话历史")
+	}
 }
 
 func response(w http.ResponseWriter, value any) {

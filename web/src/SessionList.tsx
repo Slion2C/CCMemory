@@ -37,7 +37,15 @@ function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
   return [...groups.entries()];
 }
 
-export default function SessionList({ sessions }: { sessions: Session[] }) {
+export default function SessionList({
+  sessions,
+  selectedKey,
+  onSelect,
+}: {
+  sessions: Session[];
+  selectedKey?: string;
+  onSelect?: (session: Session) => void;
+}) {
   if (sessions.length === 0) {
     return (
       <div className="empty" data-testid="empty-state">
@@ -64,42 +72,57 @@ export default function SessionList({ sessions }: { sessions: Session[] }) {
             <span className="project-count">{items.length} 个会话</span>
           </header>
           <div className="session-cards">
-            {items.map((session) => (
-              <article
-                className="session-card"
-                data-testid="session-card"
-                key={session.key}
-              >
-                <div className="card-top">
-                  <span className={`agent-badge ${session.agent}`}>
-                    {agentNames[session.agent] ?? session.agent}
-                  </span>
-                  <time dateTime={session.updated}>
-                    {formatTime(session.updated)}
-                  </time>
-                </div>
-                <h3 data-testid="session-title">{session.title}</h3>
-                <dl className="session-facts">
-                  <div>
-                    <dt>工作路径</dt>
-                    <dd>
-                      <code data-testid="session-cwd">{session.cwd || "—"}</code>
-                    </dd>
+            {items.map((session) => {
+              const selected = session.key === selectedKey;
+              return (
+                <article
+                  className={`session-card${selected ? " selected" : ""}`}
+                  data-testid="session-card"
+                  key={session.key}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={selected}
+                  aria-label={`查看“${session.title}”的对话历史`}
+                  onClick={() => onSelect?.(session)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelect?.(session);
+                    }
+                  }}
+                >
+                  <div className="card-top">
+                    <span className={`agent-badge ${session.agent}`}>
+                      {agentNames[session.agent] ?? session.agent}
+                    </span>
+                    <time dateTime={session.updated}>
+                      {formatTime(session.updated)}
+                    </time>
                   </div>
-                  <div>
-                    <dt>原生 ID</dt>
-                    <dd>
-                      <code data-testid="session-id">{session.id}</code>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>文件大小</dt>
-                    <dd data-testid="session-size">{formatSize(session.size)}</dd>
-                  </div>
-                </dl>
-                <LaunchStatus session={session} />
-              </article>
-            ))}
+                  <h3 data-testid="session-title">{session.title}</h3>
+                  <dl className="session-facts">
+                    <div>
+                      <dt>工作路径</dt>
+                      <dd>
+                        <code data-testid="session-cwd">{session.cwd || "—"}</code>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>原生 ID</dt>
+                      <dd>
+                        <code data-testid="session-id">{session.id}</code>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>文件大小</dt>
+                      <dd data-testid="session-size">{formatSize(session.size)}</dd>
+                    </div>
+                  </dl>
+                  <LaunchStatus session={session} />
+                  <p className="card-hint">点击查看对话历史</p>
+                </article>
+              );
+            })}
           </div>
         </section>
       ))}
