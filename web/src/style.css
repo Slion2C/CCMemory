@@ -1617,3 +1617,8 @@ code {
     padding: 18px 16px 20px;
   }
 }
+.repo-local-only { font-size: 10px; color: var(--text-muted, #888); white-space: nowrap; }
+.repo-workspaces { padding: 0 14px 8px 28px; font-size: 11px; color: var(--text-muted, #888); }
+.repo-workspace { padding: 5px 0; border-bottom: 1px solid var(--border, #ddd); }
+.repo-workspace code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; font-size: 10px; }
+.repo-workspace > code { display: block; }

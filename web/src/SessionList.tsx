@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, Folder, MoreHorizontal, Star } from "lucide-react";
-import { agentName, type Launch, type Session } from "./api";
+import { agentName, type Launch, type Session, type RepositorySummary } from "./api";
 import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
 import { launchStatusLabels, pickSessionLaunch } from "./launches";
@@ -24,7 +24,7 @@ function formatTime(value: string): string {
 function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
   const groups = new Map<string, Session[]>();
   for (const session of sessions) {
-    const project = session.project || "未知工作目录";
+    const project = session.repoKey || session.project || "未知工作目录";
     const bucket = groups.get(project);
     if (bucket) bucket.push(session);
     else groups.set(project, [session]);
@@ -33,6 +33,7 @@ function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
 }
 
 type Props = {
+  repositories?: RepositorySummary[];
   sessions: Session[];
   query?: string;
   hiddenMatches?: number;
@@ -48,6 +49,7 @@ type Props = {
 };
 
 export default function SessionList({
+  repositories = [],
   sessions,
   query = "",
   hiddenMatches = 0,
@@ -108,21 +110,23 @@ export default function SessionList({
   return (
     <div className="session-groups">
       {groupByProject(sessions).map(([project, items]) => {
+        const repository = repositories.find((repo) => repo.repoKey === project);
+        const name = repository?.name || items[0]?.repoName || projectName(project);
         // Search always reveals results, without discarding the user's folds.
         const folded = !query && collapsed.has(project);
         return (
           <section
             className="project-group"
             data-testid="project-group"
-            aria-label={`项目 ${project}`}
+            aria-label={`项目 ${repository?.localOnly ? items[0]?.project : project}`}
             key={project}
           >
             <button
               className="project-heading"
               type="button"
               aria-expanded={!folded}
-              aria-label={`${folded ? "展开" : "折叠"}项目 ${projectName(project)}`}
-              title={project}
+              aria-label={`${folded ? "展开" : "折叠"}项目 ${name}`}
+              title={repository?.localOnly ? items[0]?.project : project}
               onClick={() =>
                 setCollapsed((previous) => {
                   const next = new Set(previous);
@@ -138,12 +142,29 @@ export default function SessionList({
                 aria-hidden
               />
               <Folder size={15} aria-hidden />
-              <span className="project-name">{projectName(project)}</span>
+              <span className="project-name">{name}</span>
+              {repository?.localOnly && <span className="repo-local-only" data-testid="repo-local-only">仅限本机</span>}
               <span className="project-count">{items.length}</span>
               <span className="sr-only" data-testid="project-path">
-                {project}
+                {repository?.localOnly ? items[0]?.project : project}
               </span>
             </button>
+            {!folded && repository && (
+              <div className="repo-workspaces" data-testid="repo-workspaces">
+                {repository.workspaces.map((workspace) => (
+                  <div className="repo-workspace" key={`${workspace.deviceId}:${workspace.cwd}`}>
+                    <div><strong>{workspace.deviceName || workspace.deviceId}</strong> · {workspace.online ? "在线" : "离线"}</div>
+                    <code title={workspace.cwd}>{workspace.cwd || "未知工作目录"}</code>
+                    {workspace.isGit ? (
+                      <div>
+                        <code title={workspace.headSha}>{workspace.headSha ? workspace.headSha.slice(0, 12) : "无 HEAD"}</code>
+                        {" · "}{workspace.statusKnown ? (workspace.clean ? "干净" : "有未提交改动") : "状态未知"}
+                      </div>
+                    ) : <div>Git 元数据不可用</div>}
+                  </div>
+                ))}
+              </div>
+            )}
             {!folded && (
               <div className="session-cards">
                 {[...items]
@@ -214,6 +235,7 @@ export default function SessionList({
                           <span className={`session-agent ${session.agent}`}>
                             {agentName(session.agent)}
                           </span>
+                          {session.deviceName && <span title={session.cwd}>{session.deviceName}</span>}
                           <span
                             className={`session-status-summary ${launch?.status ?? ""}`}
                           >
