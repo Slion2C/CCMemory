@@ -42,6 +42,7 @@ type Service struct {
 
 	auth    *Authenticator
 	devices *Devices
+	blobs   *Blobs
 }
 
 // SetBeforePersist installs a hook that runs after a native scan and before
@@ -76,6 +77,23 @@ func OpenHub(dataDir string) (*Service, error) {
 	return svc, nil
 }
 
+// OpenHubReadOnly opens an existing hub database without changing it. Offline
+// verification uses this so a restored backup is inspected, not repaired.
+func OpenHubReadOnly(dataDir string) (*Service, error) {
+	st, err := hubdb.OpenReadOnly(DatabasePath(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	svc := &Service{
+		store:    st,
+		content:  fileContent{},
+		deviceID: st.DeviceID(),
+		legacy:   filepath.Join(dataDir, "metadata.json"),
+	}
+	svc.blobs = NewBlobs(dataDir, st)
+	return svc, nil
+}
+
 func open(dataDir string) (*Service, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("无法创建数据目录：%w", err)
@@ -84,12 +102,17 @@ func open(dataDir string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{
+	svc := &Service{
 		store:    st,
 		content:  fileContent{},
 		deviceID: st.DeviceID(),
 		legacy:   filepath.Join(dataDir, "metadata.json"),
-	}, nil
+	}
+	svc.blobs = NewBlobs(dataDir, st)
+	// Expired staging directories are transient; drop them without delaying
+	// startup if the filesystem is slow or read-only.
+	_, _ = svc.blobs.CleanupExpired(context.Background())
+	return svc, nil
 }
 
 // EnableAuth turns on hub login and the device registry. Local mode does not
@@ -106,6 +129,14 @@ func (s *Service) Authenticator() *Authenticator { return s.auth }
 
 // DeviceHub is nil unless EnableAuth ran.
 func (s *Service) DeviceHub() *Devices { return s.devices }
+
+// Blobs is the content-addressed store attached to this service.
+func (s *Service) Blobs() *Blobs { return s.blobs }
+
+// VerifyContent cross-checks every blob reference against its physical file.
+func (s *Service) VerifyContent(ctx context.Context) (VerifyReport, error) {
+	return s.blobs.VerifyAll(ctx)
+}
 
 // SessionsFor lists the directory and drops sessions outside repos.
 func (s *Service) SessionsFor(repos []string) ([]model.Session, string, error) {

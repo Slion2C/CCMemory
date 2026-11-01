@@ -11,8 +11,10 @@ package mode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -40,6 +42,9 @@ const (
 	Local  Kind = "local"
 	Hub    Kind = "hub"
 	Runner Kind = "runner"
+	// Verify checks a stopped hub's SQLite references against its CAS files.
+	// It opens the database, so it takes the same data-directory lock.
+	Verify Kind = "verify"
 )
 
 // Info is reported once the process is ready to serve, or ready to wait.
@@ -82,6 +87,8 @@ type Config struct {
 	// must not call back into the Service. Tests use it to hold a refresh
 	// open across shutdown.
 	BeforePersist func([]model.Session)
+	// Output receives the verify report. Nil means stdout.
+	Output io.Writer
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -92,7 +99,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner:
+	case Local, Hub, Runner, Verify:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
@@ -117,6 +124,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return runLocal(ctx, cfg)
 	case Hub:
 		return runHub(ctx, cfg)
+	case Verify:
+		return runVerify(ctx, cfg)
 	default:
 		return runRunner(ctx, cfg)
 	}
@@ -236,6 +245,53 @@ func runHub(ctx context.Context, cfg Config) error {
 	}
 	log.Printf("Hub 模式：SQLite 目录 %s（无本机扫描，无终端，需要登录）", filepath.Dir(hub.DatabasePath(cfg.DataDir)))
 	return serve(ctx, cfg, svc, nil)
+}
+
+// runVerify is an offline check for a stopped hub. It takes the data lock so
+// it cannot race a live hub writing the same SQLite file and WAL.
+func runVerify(ctx context.Context, cfg Config) error {
+	db := hub.DatabasePath(cfg.DataDir)
+	info, err := os.Stat(db)
+	if err != nil {
+		return fmt.Errorf("找不到 Hub 数据库 %s：%w", db, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("Hub 数据库路径是目录：%s", db)
+	}
+	lock, err := terminal.AcquireDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = lock.Unlock()
+		_ = lock.Close()
+	}()
+
+	svc, err := hub.OpenHubReadOnly(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = svc.Close() }()
+	report, err := svc.VerifyContent(ctx)
+	if err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	out := cfg.Output
+	if out == nil {
+		out = os.Stdout
+	}
+	if _, err := fmt.Fprintln(out, string(body)); err != nil {
+		return err
+	}
+	if !report.OK {
+		return fmt.Errorf("内容校验未通过：缺失 %d 个对象，损坏 %d 个对象，失效引用 %d 条",
+			report.Missing, report.Corrupt, report.BrokenRefs)
+	}
+	return nil
 }
 
 func runRunner(ctx context.Context, cfg Config) error {

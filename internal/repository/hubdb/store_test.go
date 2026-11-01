@@ -3,6 +3,8 @@ package hubdb
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -64,6 +66,36 @@ func TestOpenEnablesWALForeignKeysAndPools(t *testing.T) {
 	}
 }
 
+func TestOpenReadOnlyLeavesDatabaseUntouched(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agentrepo.db")
+
+	missing := filepath.Join(dir, "absent.db")
+	if _, err := OpenReadOnly(missing); err == nil {
+		t.Fatal("missing database must fail")
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only open created a file: %v", err)
+	}
+
+	s := openAt(t, path)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ro.Close() })
+	var count int
+	if err := ro.read.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&count); err != nil || count == 0 {
+		t.Fatalf("read = %d %v", count, err)
+	}
+	if _, err := ro.read.Exec(`DELETE FROM schema_migrations`); err == nil {
+		t.Fatal("read-only pool must reject writes")
+	}
+}
+
 func TestMigrationsApplyOnceAndRejectChecksumDrift(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agentrepo.db")
@@ -74,7 +106,7 @@ func TestMigrationsApplyOnceAndRejectChecksumDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(embedded) != 2 || embedded[0].Version != 1 || embedded[1].Version != 2 {
+	if len(embedded) != 3 || embedded[0].Version != 1 || embedded[1].Version != 2 || embedded[2].Version != 3 {
 		t.Fatalf("embedded migrations = %+v", embedded)
 	}
 	rows, err := s.write.QueryContext(ctx, `SELECT version, name, checksum FROM schema_migrations ORDER BY version`)

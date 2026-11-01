@@ -101,6 +101,20 @@ func TestHubPublicOriginFlagAndEnv(t *testing.T) {
 	}
 }
 
+func TestVerifyCommand(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := parseArgsOutput([]string{"verify", "--data-dir", dir}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Kind != mode.Verify || cfg.DataDir != dir {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if _, err := parseArgsOutput([]string{"verify", "--data-dir"}, discard()); err == nil {
+		t.Fatal("missing data-dir value must fail")
+	}
+}
+
 func TestUnknownCommandAndFlag(t *testing.T) {
 	if _, err := parseArgsOutput([]string{"sync"}, discard()); err == nil || !strings.Contains(err.Error(), "未知命令") {
 		t.Fatalf("unknown command error = %v", err)

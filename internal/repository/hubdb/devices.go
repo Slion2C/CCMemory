@@ -50,11 +50,12 @@ func (s *Store) RedeemPairingToken(ctx context.Context, tokenHash string, device
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var deviceName, expiresRaw string
+	var deviceName, expiresRaw, reposRaw string
 	var used sql.NullString
 	err = tx.QueryRowContext(ctx, `
-		SELECT device_name, expires_at, used_at FROM pairing_tokens WHERE token_hash = ?
-	`, tokenHash).Scan(&deviceName, &expiresRaw, &used)
+		SELECT device_name, allowed_repos, expires_at, used_at
+		FROM pairing_tokens WHERE token_hash = ?
+	`, tokenHash).Scan(&deviceName, &reposRaw, &expiresRaw, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPairingRejected
 	}
@@ -100,11 +101,20 @@ func (s *Store) RedeemPairingToken(ctx context.Context, tokenHash string, device
 	if device.Name == "" {
 		device.Name = "设备"
 	}
+	repos, err := decodeRepos(reposRaw)
+	if err != nil {
+		return err
+	}
+	encodedRepos, err := encodeRepos(repos)
+	if err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO devices (
 			id, name, role, created_at, status, token_hash, runtime_id,
-			os, arch, hostname, capabilities_json, last_seen_at, revoked_at
-		) VALUES (?, ?, 'runner', ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL)
+			os, arch, hostname, capabilities_json, last_seen_at, revoked_at,
+			allowed_repos
+		) VALUES (?, ?, 'runner', ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			status = 'active',
@@ -115,9 +125,11 @@ func (s *Store) RedeemPairingToken(ctx context.Context, tokenHash string, device
 			hostname = excluded.hostname,
 			capabilities_json = excluded.capabilities_json,
 			last_seen_at = excluded.last_seen_at,
-			revoked_at = NULL
+			revoked_at = NULL,
+			allowed_repos = excluded.allowed_repos
 	`, device.ID, device.Name, now, newTokenHash, device.RuntimeID,
-		device.OS, device.Arch, device.Hostname, capabilitiesJSON(device.Capabilities), now)
+		device.OS, device.Arch, device.Hostname, capabilitiesJSON(device.Capabilities), now,
+		encodedRepos)
 	if err != nil {
 		return fmt.Errorf("无法登记设备：%w", err)
 	}
@@ -134,7 +146,7 @@ func (s *Store) DeviceByToken(ctx context.Context, tokenHash string) (model.Devi
 	}
 	row := s.write.QueryRowContext(ctx, `
 		SELECT id, name, role, status, runtime_id, os, arch, hostname,
-			capabilities_json, last_seen_at, revoked_at, created_at
+			capabilities_json, last_seen_at, revoked_at, created_at, allowed_repos
 		FROM devices
 		WHERE token_hash = ? AND status = 'active'
 	`, tokenHash)
@@ -153,7 +165,7 @@ func (s *Store) DeviceByToken(ctx context.Context, tokenHash string) (model.Devi
 func (s *Store) ListRunnerDevices(ctx context.Context) ([]model.Device, error) {
 	rows, err := s.write.QueryContext(ctx, `
 		SELECT id, name, role, status, runtime_id, os, arch, hostname,
-			capabilities_json, last_seen_at, revoked_at, created_at
+			capabilities_json, last_seen_at, revoked_at, created_at, allowed_repos
 		FROM devices
 		WHERE role = 'runner'
 		ORDER BY created_at, id
@@ -234,16 +246,21 @@ func (s *Store) TouchDevice(ctx context.Context, id, runtimeID, osName, arch, ho
 
 func scanDevice(row scanner) (model.Device, error) {
 	var device model.Device
-	var caps, lastSeen, revoked, created string
+	var caps, lastSeen, revoked, created, reposRaw string
 	var lastSeenNull, revokedNull sql.NullString
 	if err := row.Scan(
 		&device.ID, &device.Name, &device.Role, &device.Status, &device.RuntimeID,
 		&device.OS, &device.Arch, &device.Hostname, &caps,
-		&lastSeenNull, &revokedNull, &created,
+		&lastSeenNull, &revokedNull, &created, &reposRaw,
 	); err != nil {
 		return model.Device{}, err
 	}
 	device.Capabilities = parseCapabilities(caps)
+	repos, err := decodeRepos(reposRaw)
+	if err != nil {
+		return model.Device{}, err
+	}
+	device.AllowedRepos = repos
 	if lastSeenNull.Valid {
 		lastSeen = lastSeenNull.String
 		parsed, err := parseStamp(lastSeen)

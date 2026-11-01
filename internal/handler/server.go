@@ -148,6 +148,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/devices", s.listDevices)
 	mux.HandleFunc("POST /api/hub/devices/{id}/revoke", s.revokeDevice)
 	mux.HandleFunc("GET /api/hub/runner/ws", s.runnerSocket)
+	mux.HandleFunc("POST /api/hub/blob-uploads", s.blobUploadInit)
+	mux.HandleFunc("GET /api/hub/blob-uploads/{id}", s.blobUploadStatus)
+	mux.HandleFunc("PUT /api/hub/blob-uploads/{id}/parts/{n}", s.blobUploadPart)
+	mux.HandleFunc("POST /api/hub/blob-uploads/{id}/complete", s.blobUploadComplete)
+	mux.HandleFunc("DELETE /api/hub/blob-uploads/{id}", s.blobUploadAbort)
+	mux.HandleFunc("GET /api/hub/blobs/{sha256}", s.blobDownload)
+	mux.HandleFunc("GET /api/hub/blobs/{sha256}/verify", s.blobVerifyOne)
+	mux.HandleFunc("GET /api/hub/content/verify", s.contentVerify)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 	})
@@ -190,7 +198,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusForbidden, "请求来源不匹配")
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !isBlobPartUpload(r) &&
 			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
 			fail(w, http.StatusUnsupportedMediaType, "请使用 JSON 请求")
 			return
