@@ -74,19 +74,34 @@ func TestMigrationsApplyOnceAndRejectChecksumDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(embedded) != 1 || embedded[0].Version != 1 {
+	if len(embedded) != 2 || embedded[0].Version != 1 || embedded[1].Version != 2 {
 		t.Fatalf("embedded migrations = %+v", embedded)
 	}
-	var version int
-	var name, checksum string
-	if err := s.write.QueryRowContext(ctx, `SELECT version, name, checksum FROM schema_migrations`).Scan(&version, &name, &checksum); err != nil {
+	rows, err := s.write.QueryContext(ctx, `SELECT version, name, checksum FROM schema_migrations ORDER BY version`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if version != 1 || name != embedded[0].Name || checksum != embedded[0].Checksum {
-		t.Fatalf("recorded migration = %d %s %s, embedded = %+v", version, name, checksum, embedded[0])
+	defer rows.Close()
+	recorded := 0
+	for rows.Next() {
+		var version int
+		var name, checksum string
+		if err := rows.Scan(&version, &name, &checksum); err != nil {
+			t.Fatal(err)
+		}
+		if version != embedded[recorded].Version || name != embedded[recorded].Name || checksum != embedded[recorded].Checksum {
+			t.Fatalf("recorded migration %d = %s %s, embedded = %+v", version, name, checksum, embedded[recorded])
+		}
+		recorded++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if recorded != len(embedded) {
+		t.Fatalf("recorded %d migrations, embedded %d", recorded, len(embedded))
 	}
 	n, err := s.migrationCount(ctx)
-	if err != nil || n != 1 {
+	if err != nil || n != len(embedded) {
 		t.Fatalf("migration count = %d, %v", n, err)
 	}
 	if err := s.Close(); err != nil {
@@ -95,7 +110,7 @@ func TestMigrationsApplyOnceAndRejectChecksumDrift(t *testing.T) {
 
 	reopened := openAt(t, path)
 	n, err = reopened.migrationCount(ctx)
-	if err != nil || n != 1 {
+	if err != nil || n != len(embedded) {
 		t.Fatalf("reopen reapplied migrations: %d, %v", n, err)
 	}
 	if err := reopened.Close(); err != nil {
@@ -124,7 +139,7 @@ func TestNewerDatabaseIsNotDowngraded(t *testing.T) {
 	ctx := context.Background()
 	if _, err := s.write.ExecContext(ctx, `
 		INSERT INTO schema_migrations (version, name, checksum, applied_at)
-		VALUES (2, 'future.sql', 'abc', 't')
+		VALUES (99, 'future.sql', 'abc', 't')
 	`); err != nil {
 		t.Fatal(err)
 	}
