@@ -159,6 +159,38 @@ func TestRevokeAndAttachLeaveNoSocket(t *testing.T) {
 	}
 }
 
+func TestKickDoesNotWaitOnABlockedCallback(t *testing.T) {
+	reg := NewRunnerRegistry()
+	release := make(chan struct{})
+	defer close(release)
+	var mu sync.Mutex
+	var ran []int
+	reg.Register("dev-kick0001", func() {
+		mu.Lock()
+		ran = append(ran, 1)
+		mu.Unlock()
+		<-release
+	})
+	reg.Register("dev-kick0001", func() {
+		mu.Lock()
+		ran = append(ran, 2)
+		mu.Unlock()
+	})
+	started := time.Now()
+	reg.Kick("dev-kick0001")
+	if elapsed := time.Since(started); elapsed > 1500*time.Millisecond {
+		t.Fatalf("kick blocked for %s", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ran) != 2 {
+		t.Fatalf("callbacks ran %v", ran)
+	}
+	if reg.Online("dev-kick0001") {
+		t.Fatal("kicked device still online")
+	}
+}
+
 func TestPairRejectsBadIdentity(t *testing.T) {
 	devices := NewDevices(openAuthStore(t), nil)
 	ctx := context.Background()

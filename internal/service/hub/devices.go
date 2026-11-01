@@ -19,6 +19,9 @@ const (
 	prefixDevice  = "ard_"
 	pairingTTL    = 15 * time.Minute
 	maxCapability = 8192
+	// closeBudget bounds revoke so one peer that ignores the close handshake
+	// cannot stall the rest. Callbacks run together and the wait is capped.
+	closeBudget = time.Second
 )
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
@@ -86,10 +89,34 @@ func (r *RunnerRegistry) drain(id string) []func() {
 	return fns
 }
 
-// Kick closes every live socket for id.
+// Kick closes every live socket for id. Callbacks run concurrently and Kick
+// returns within closeBudget even if one of them blocks.
 func (r *RunnerRegistry) Kick(id string) {
-	for _, fn := range r.drain(id) {
-		fn()
+	finishClosers(r.drain(id))
+}
+
+func finishClosers(fns []func()) {
+	if len(fns) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(fns))
+	for _, fn := range fns {
+		go func(fn func()) {
+			defer wg.Done()
+			fn()
+		}(fn)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(closeBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -233,9 +260,7 @@ func (d *Devices) Revoke(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	for _, fn := range fns {
-		fn()
-	}
+	finishClosers(fns)
 	return nil
 }
 

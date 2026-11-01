@@ -112,10 +112,12 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	// Authenticate above can succeed, then Revoke can run, before the socket
 	// is published. Attach checks the token again under the same lock as Revoke.
 	unregister, err := s.Devices.Attach(r.Context(), token, func() {
-		_ = conn.Close(websocket.StatusPolicyViolation, "设备已撤销")
+		// Close waits for a peer close frame and can block for about five
+		// seconds. Revoke must drop the TCP connection without that handshake.
+		_ = conn.CloseNow()
 	})
 	if err != nil {
-		_ = conn.Close(websocket.StatusPolicyViolation, "设备已撤销")
+		_ = conn.CloseNow()
 		return
 	}
 	defer unregister()
