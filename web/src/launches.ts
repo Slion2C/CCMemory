@@ -142,7 +142,11 @@ export function useLaunchPoll(
 export function useStatusLaunches(enabled = true): Launch[] {
   const [launches, setLaunches] = useState<Launch[]>([]);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      // A signed-out identity must not keep the previous launch paths on screen.
+      setLaunches([]);
+      return;
+    }
     let cancelled = false;
     const poll = async () => {
       try {

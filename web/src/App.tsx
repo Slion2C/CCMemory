@@ -14,10 +14,19 @@ import {
   agentName,
   api,
   ApiError,
+  setUnauthorizedHandler,
   type AuthStatus,
   type Launch,
   type Session,
 } from "./api";
+import {
+  afterAuthLoss,
+  displayedSession,
+  invalidateSessionRequests,
+  isAbortError,
+  sessionCurrent,
+  sessionEpoch,
+} from "./authView";
 import DeviceDrawer from "./DeviceDrawer";
 import LoginDialog from "./LoginDialog";
 import {
@@ -76,17 +85,58 @@ export default function App() {
   // Only the newest request may update the list: a slow response from an
   // earlier query must not overwrite a newer search result.
   const requestRef = useRef(0);
+  // Logout and 401 share this. It drops the previous identity before the next
+  // paint and aborts requests that would otherwise restore that session.
+  const forgetRef = useRef<() => void>(() => {});
+  const dropHeldSession = () => {
+    const cleared = afterAuthLoss({
+      sessions,
+      selectedKey,
+      selectedSession,
+      panelLaunch,
+      appliedQuery,
+    });
+    setSessions(cleared.sessions);
+    setSelectedKey(cleared.selectedKey);
+    setSelectedSession(cleared.selectedSession);
+    setPanelLaunch(cleared.panelLaunch);
+    setAppliedQuery(cleared.appliedQuery);
+    queryRef.current = "";
+    setProject("all");
+    setDevicesOpen(false);
+    setNewOpen(false);
+    setMobileOpen(false);
+    setMetadataError("");
+    setError("");
+    setWarnings([]);
+    setDismissedWarnings("");
+    setBusy(false);
+  };
+  forgetRef.current = () => {
+    invalidateSessionRequests();
+    requestRef.current += 1;
+    dropHeldSession();
+    setLoading(false);
+    setAuth({
+      mode: "hub",
+      authenticated: false,
+      admin: false,
+      allowedRepos: [],
+    });
+  };
 
   const load = useCallback(async (scan: boolean) => {
     const request = ++requestRef.current;
+    const epoch = sessionEpoch();
+    const stale = () => request !== requestRef.current || !sessionCurrent(epoch);
     try {
       if (scan) {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
-        if (request !== requestRef.current) return;
+        if (stale()) return;
         setWarnings(result.warnings);
       }
       const result = await api<SessionResponse>(sessionsPath(queryRef.current));
-      if (request !== requestRef.current) return;
+      if (stale()) return;
       setSessions(result.sessions);
       if (!queryRef.current)
         setSelectedSession((previous) =>
@@ -97,31 +147,41 @@ export default function App() {
       setMetadataError(result.metadataError ?? "");
       setError("");
     } catch (cause) {
-      if (request !== requestRef.current) return;
+      if (
+        stale() ||
+        isAbortError(cause) ||
+        (cause instanceof ApiError && cause.status === 0)
+      ) {
+        return;
+      }
       if (cause instanceof ApiError && cause.status === 401) {
-        setAuth((current) =>
-          current
-            ? { ...current, mode: "hub", authenticated: false, admin: false, allowedRepos: [] }
-            : { mode: "hub", authenticated: false, admin: false, allowedRepos: [] },
-        );
-        setSessions([]);
-        setError("");
+        forgetRef.current();
         return;
       }
       setError("无法连接本地服务：" + String(cause));
     } finally {
-      if (request === requestRef.current) setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      forgetRef.current();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
+    const epoch = sessionEpoch();
     api<AuthStatus>("/auth/status")
       .then((status) => {
-        if (!cancelled) setAuth(status);
+        if (!cancelled && sessionCurrent(epoch)) setAuth(status);
       })
       .catch((cause) => {
-        if (!cancelled) setError("无法确认登录状态：" + String(cause));
+        if (cancelled || isAbortError(cause)) return;
+        if (cause instanceof ApiError && (cause.status === 0 || cause.status === 401)) return;
+        setError("无法确认登录状态：" + String(cause));
       });
     return () => {
       cancelled = true;
@@ -194,20 +254,25 @@ export default function App() {
   const launches = useStatusLaunches(sessionReady);
 
   const logout = async () => {
+    // Drop in-flight catalog reads before the POST, so a slow search cannot
+    // repaint the previous session after this identity is gone. The view stays
+    // until the server accepts the logout; a failed POST may still hold the cookie.
+    invalidateSessionRequests();
+    requestRef.current += 1;
     try {
       await api("/auth/logout", "POST");
     } catch (cause) {
+      if (
+        isAbortError(cause) ||
+        (cause instanceof ApiError && (cause.status === 0 || cause.status === 401))
+      ) {
+        return;
+      }
+      setLoading(false);
       setError(cause instanceof Error ? cause.message : "无法退出登录");
       return;
     }
-    setDevicesOpen(false);
-    setSessions([]);
-    setAuth({
-      mode: "hub",
-      authenticated: false,
-      admin: false,
-      allowedRepos: [],
-    });
+    forgetRef.current();
   };
   const recentLaunches = useMemo(
     () => launches.filter(isActiveLaunch).slice(-5).reverse(),
@@ -244,10 +309,16 @@ export default function App() {
   );
 
   // The panel follows the live catalog entry so a refresh that lists a newer
-  // size keeps the same session open; a removed session closes it.
-  const panelSession =
-    sessions.find((session) => session.key === selectedKey) ?? selectedSession;
-  const panelOpen = Boolean(panelSession || panelLaunch);
+  // size keeps the same session open. While a search is active, load leaves
+  // selectedSession in place, so a signed-out identity must clear it or the
+  // next login still shows the previous title, path and native id.
+  const panelSession = displayedSession({
+    sessionReady,
+    sessions,
+    selectedKey,
+    selectedSession,
+  });
+  const panelOpen = sessionReady && Boolean(panelSession || panelLaunch);
 
   const refresh = async () => {
     setBusy(true);
@@ -364,9 +435,9 @@ export default function App() {
       <div className="app login-app">
         <LoginDialog
           onLoggedIn={(status) => {
-            setAuth(status);
-            setError("");
+            dropHeldSession();
             setLoading(true);
+            setAuth(status);
           }}
         />
       </div>
