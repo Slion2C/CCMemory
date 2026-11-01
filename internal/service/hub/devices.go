@@ -151,6 +151,7 @@ type Devices struct {
 	// the socket; both sides now take mu first.
 	mu      sync.Mutex
 	stopped bool
+	refresh map[chan struct{}]bool
 }
 
 // NewDevices binds the device tables to a connection registry. A nil registry
@@ -224,9 +225,20 @@ func (d *Devices) Pair(ctx context.Context, req model.PairRequest) (string, erro
 		Hostname:     trimField(req.Hostname, 128),
 		Capabilities: req.Capabilities,
 	}
+	// Pairing can replace a device's scope. Serialize it with snapshot ingest
+	// and revoke, then disconnect sockets authenticated with the old token.
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return "", ErrDeviceToken
+	}
 	if err := d.store.RedeemPairingToken(ctx, hubdb.HashToken(req.Token), device, hash); err != nil {
+		d.mu.Unlock()
 		return "", err
 	}
+	fns := d.live.drain(device.ID)
+	d.mu.Unlock()
+	finishClosers(fns)
 	return raw, nil
 }
 

@@ -1,0 +1,88 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/gitmeta"
+	"agentrepo/internal/repository/hubdb"
+)
+
+// ApplyWorkspaces atomically replaces the authenticated device's snapshot.
+// Sharing the revoke/attach lock prevents in-flight snapshots restoring rows
+// after a revoke. Identity, ownership and session metadata are server-derived.
+func (d *Devices) ApplyWorkspaces(ctx context.Context, id string, frame model.RunnerFrame) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped {
+		return ErrDeviceToken
+	}
+	repos, err := d.store.DeviceRepos(ctx, id)
+	if err != nil {
+		return ErrDeviceToken
+	}
+	byPath := map[string]model.RepoWorkspace{}
+	for _, raw := range frame.Workspaces {
+		if _, ok := byPath[raw.CWD]; ok {
+			return errors.New("工作区路径重复")
+		}
+		w := gitmeta.ScopeWorkspace(id, raw)
+		w.UpdatedAt = time.Now().UTC()
+		byPath[w.CWD] = w
+	}
+	items := []model.Session{}
+	used := map[string]bool{}
+	keys := map[string]bool{}
+	for _, item := range frame.Sessions {
+		w, ok := byPath[item.CWD]
+		if !ok || !hubdb.NativeKey(item.Key) || keys[item.Key] {
+			return errors.New("会话快照无效")
+		}
+		keys[item.Key] = true
+		item.DeviceID = id
+		item.DeviceName = ""
+		item.RepoKey = w.RepoKey
+		item.RepoName = w.RepoName
+		item.LocalOnly = w.LocalOnly
+		item.File = ""
+		item.Home = ""
+		item.Favorite = false
+		item.Hidden = false
+		if !CanAccessRepo(repos, item.RepoKey, item.RepoName, item.Project) {
+			continue
+		}
+		items = append(items, item)
+		used[item.CWD] = true
+	}
+	workspaces := []model.RepoWorkspace{}
+	for cwd, w := range byPath {
+		if used[cwd] {
+			workspaces = append(workspaces, w)
+		}
+	}
+	return d.store.ReplaceDirectory(ctx, id, items, nil, workspaces)
+}
+
+func (d *Devices) SubscribeRefresh() (chan struct{}, func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ch := make(chan struct{}, 1)
+	if d.refresh == nil {
+		d.refresh = map[chan struct{}]bool{}
+	}
+	d.refresh[ch] = true
+	return ch, func() { d.mu.Lock(); delete(d.refresh, ch); d.mu.Unlock() }
+}
+
+func (d *Devices) BroadcastRefresh() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for ch := range d.refresh {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}

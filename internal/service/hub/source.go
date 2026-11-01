@@ -46,15 +46,21 @@ func (fileContent) History(_ context.Context, s model.Session, before int64) (mo
 // the service is what persists it, so a source never writes SQLite.
 type catalogSource struct {
 	catalog *local.Catalog
+	store   *hubdb.Store
 }
 
-func (s catalogSource) List(context.Context) ([]model.Session, error) {
-	return s.catalog.List(), nil
+func (s catalogSource) List(ctx context.Context) ([]model.Session, error) {
+	items, err := s.store.ListSessions(ctx, s.store.DeviceID())
+	for i := range items {
+		items[i].DeviceID = s.store.DeviceID()
+	}
+	return items, err
 }
 
-func (s catalogSource) Get(_ context.Context, key string) (model.Session, bool, error) {
-	item, ok := s.catalog.Get(key)
-	return item, ok, nil
+func (s catalogSource) Get(ctx context.Context, key string) (model.Session, bool, error) {
+	item, ok, err := s.store.Session(ctx, s.store.DeviceID(), key)
+	item.DeviceID = s.store.DeviceID()
+	return item, ok, err
 }
 
 func (s catalogSource) Roots(context.Context) []model.Root {
@@ -82,11 +88,11 @@ type persistedSource struct {
 }
 
 func (s persistedSource) List(ctx context.Context) ([]model.Session, error) {
-	return s.store.ListSessions(ctx, s.deviceID)
+	return s.store.ListActiveSessions(ctx)
 }
 
 func (s persistedSource) Get(ctx context.Context, key string) (model.Session, bool, error) {
-	return s.store.Session(ctx, s.deviceID, key)
+	return s.store.ActiveSession(ctx, key)
 }
 
 func (s persistedSource) Roots(ctx context.Context) []model.Root {

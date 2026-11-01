@@ -12,15 +12,17 @@ func FullAccess(repos []string) bool {
 	return false
 }
 
-// CanAccessRepo reports whether project is inside the grant. A full grant
-// allows every project, including one the caller is only probing for.
-func CanAccessRepo(repos []string, project string) bool {
+// CanAccessRepo matches stable keys, short names and legacy project values.
+// Callers resolve aliases against visible sessions before accepting a query.
+func CanAccessRepo(repos []string, identities ...string) bool {
 	if FullAccess(repos) {
 		return true
 	}
 	for _, repo := range repos {
-		if repo == project {
-			return true
+		for _, identity := range identities {
+			if identity != "" && repo == identity {
+				return true
+			}
 		}
 	}
 	return false
@@ -37,7 +39,7 @@ func FilterSessions(items []model.Session, repos []string) []model.Session {
 	}
 	out := make([]model.Session, 0)
 	for _, item := range items {
-		if CanAccessRepo(repos, item.Project) {
+		if CanAccessRepo(repos, item.RepoKey, item.RepoName, item.Project) {
 			out = append(out, item)
 		}
 	}
@@ -54,7 +56,7 @@ func Decide(repos []string, item model.Session, ok bool, err error) (model.Sessi
 	if FullAccess(repos) {
 		return item, ok, nil
 	}
-	if !ok || !CanAccessRepo(repos, item.Project) {
+	if !ok || !CanAccessRepo(repos, item.RepoKey, item.RepoName, item.Project) {
 		return model.Session{}, false, ErrForbidden
 	}
 	return item, true, nil

@@ -22,13 +22,16 @@ var ErrUnauthorized = errors.New("Hub 拒绝了设备凭据")
 
 // Client pairs once and then keeps a control websocket open.
 type Client struct {
-	HubURL     string
-	DataDir    string
-	PairToken  string
-	DeviceName string
-	CodexBin   string
-	ClaudeBin  string
-	Heartbeat  time.Duration
+	HubURL          string
+	DataDir         string
+	PairToken       string
+	DeviceName      string
+	CodexBin        string
+	ClaudeBin       string
+	Heartbeat       time.Duration
+	CodexHome       string
+	ClaudeHome      string
+	RefreshInterval time.Duration
 }
 
 var controlClient = &http.Client{Timeout: 15 * time.Second}
@@ -37,6 +40,9 @@ var controlClient = &http.Client{Timeout: 15 * time.Second}
 func (c *Client) Run(ctx context.Context, onReady func()) error {
 	if c.Heartbeat <= 0 {
 		c.Heartbeat = 15 * time.Second
+	}
+	if c.RefreshInterval <= 0 {
+		c.RefreshInterval = 5 * time.Second
 	}
 	var once bool
 	ready := func() {
@@ -183,7 +189,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		}
 		return err
 	}
-	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+	defer func() { _ = conn.CloseNow() }()
 
 	snap := Probe(c.CodexBin, c.ClaudeBin)
 	hello, err := json.Marshal(model.RunnerFrame{
@@ -213,19 +219,36 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		}
 		return err
 	}
+	syncer := newWorkspaceSync(c, id.DeviceID)
+	if err := syncer.send(ctx, conn, true); err != nil {
+		return err
+	}
 	onReady()
 
 	errCh := make(chan error, 1)
+	refreshCh := make(chan struct{}, 1)
+	readCtx, stopRead := context.WithCancel(ctx)
+	defer stopRead()
 	go func() {
 		for {
-			if _, _, err := conn.Read(ctx); err != nil {
+			_, data, err := conn.Read(readCtx)
+			if err != nil {
 				errCh <- err
 				return
+			}
+			var frame model.RunnerFrame
+			if json.Unmarshal(data, &frame) == nil && frame.Type == "refresh" {
+				select {
+				case refreshCh <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}()
 	ticker := time.NewTicker(c.Heartbeat)
 	defer ticker.Stop()
+	scanTicker := time.NewTicker(c.RefreshInterval)
+	defer scanTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -235,6 +258,14 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return nil
 			}
 			return err
+		case <-scanTicker.C:
+			if err := syncer.send(ctx, conn, false); err != nil {
+				return err
+			}
+		case <-refreshCh:
+			if err := syncer.send(ctx, conn, true); err != nil {
+				return err
+			}
 		case <-ticker.C:
 			beat, err := json.Marshal(model.RunnerFrame{Type: "heartbeat", RuntimeID: runtimeID})
 			if err != nil {

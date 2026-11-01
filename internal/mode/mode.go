@@ -314,12 +314,15 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return errors.New("缺少 Hub 地址")
 	}
 	client := &runner.Client{
-		HubURL:     cfg.HubURL,
-		DataDir:    cfg.DataDir,
-		PairToken:  cfg.PairToken,
-		DeviceName: cfg.DeviceName,
-		CodexBin:   cfg.CodexBin,
-		ClaudeBin:  cfg.ClaudeBin,
+		HubURL:          cfg.HubURL,
+		DataDir:         cfg.DataDir,
+		PairToken:       cfg.PairToken,
+		DeviceName:      cfg.DeviceName,
+		CodexBin:        cfg.CodexBin,
+		ClaudeBin:       cfg.ClaudeBin,
+		CodexHome:       cfg.CodexHome,
+		ClaudeHome:      cfg.ClaudeHome,
+		RefreshInterval: cfg.RefreshInterval,
 	}
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {

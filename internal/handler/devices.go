@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -133,8 +134,29 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unregister()
-	conn.SetReadLimit(1 << 16)
-	ctx := r.Context()
+	conn.SetReadLimit(4 << 20)
+	ctx, cancel := context.WithCancel(r.Context())
+	refresh, detachRefresh := s.Devices.SubscribeRefresh()
+	defer detachRefresh()
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-refresh:
+				writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+				err := conn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"refresh"}`))
+				stop()
+				if err != nil {
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-refreshDone }()
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -146,6 +168,10 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		switch frame.Type {
 		case "hello", "heartbeat", "capabilities":
+		case "workspaces":
+			if err := s.Devices.ApplyWorkspaces(ctx, device.ID, frame); err != nil {
+				return
+			}
 		default:
 			continue
 		}

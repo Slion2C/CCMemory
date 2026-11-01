@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/gitmeta"
 	"agentrepo/internal/repository/hubdb"
 	"agentrepo/internal/repository/local"
 )
@@ -62,7 +63,7 @@ func OpenLocal(dataDir string, roots []model.Root) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	svc.source = catalogSource{catalog: local.New(roots)}
+	svc.source = catalogSource{catalog: local.New(roots), store: svc.store}
 	return svc, nil
 }
 
@@ -213,9 +214,13 @@ func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 		if s.beforePersist != nil {
 			s.beforePersist(snap.Sessions)
 		}
-		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, snap.Sessions, snap.Roots); err != nil {
+		items, workspaces := gitmeta.Enrich(context.Background(), s.deviceID, snap.Sessions)
+		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, items, snap.Roots, workspaces); err != nil {
 			return nil, nil, err
 		}
+	}
+	if s.devices != nil {
+		s.devices.BroadcastRefresh()
 	}
 	if snap.Warnings == nil {
 		snap.Warnings = []string{}
@@ -251,6 +256,9 @@ func (s *Service) History(key string, before int64) (model.History, bool, error)
 	s.mu.Unlock()
 	if err != nil || !ok {
 		return model.History{}, ok, err
+	}
+	if !s.IsLocalSession(item) {
+		return model.History{}, true, errors.New("远程设备的会话历史尚不支持读取")
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err
