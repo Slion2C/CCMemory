@@ -19,19 +19,15 @@ type Directory interface {
 	List() ([]model.Session, string, error)
 	Refresh() ([]string, []model.WarningDetail, error)
 	Get(key string) (model.Session, bool, error)
+	History(key string, before int64) (model.History, bool, error)
 	Roots() []model.Root
 	Annotation(key string) (model.Annotation, error)
 	SetAnnotation(key string, a model.Annotation) error
 	Apply(s model.Session) (model.Session, error)
 }
 
-// ApplyAnnotation overlays a stored attribute onto a native session. A blank
-// stored title never replaces the native title.
+// ApplyAnnotation overlays a stored attribute onto a native session. The rule
+// itself lives on model.Annotation.ApplyTo so every store shares it.
 func ApplyAnnotation(s model.Session, a model.Annotation) model.Session {
-	if a.Title != "" {
-		s.Title = a.Title
-	}
-	s.Favorite = a.Favorite
-	s.Hidden = a.Hidden
-	return s
+	return a.ApplyTo(s)
 }

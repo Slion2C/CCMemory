@@ -365,15 +365,6 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 // history serves one page of a session, newest first. before is the byte
 // cursor of the previous page; omitting it starts at the newest page.
 func (s *Server) history(w http.ResponseWriter, r *http.Request) {
-	session, ok, err := s.directory().Get(r.PathValue("key"))
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
-		return
-	}
-	if !ok {
-		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
-		return
-	}
 	before := int64(0)
 	if query := r.URL.Query().Get("before"); query != "" {
 		value, err := strconv.ParseInt(query, 10, 64)
@@ -384,8 +375,10 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		before = value
 	}
 
-	history, err := sessions.ReadHistory(session, before)
+	history, found, err := s.directory().History(r.PathValue("key"), before)
 	switch {
+	case err == nil && !found:
+		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
 	case err == nil:
 		response(w, history)
 	case errors.Is(err, sessions.ErrStaleCursor):

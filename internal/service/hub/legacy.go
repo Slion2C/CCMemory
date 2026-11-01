@@ -50,6 +50,17 @@ func (d Legacy) Get(key string) (model.Session, bool, error) {
 	return s, ok, nil
 }
 
+// History reads one transcript page through the native readers. It reports
+// whether the session exists before any file is opened.
+func (d Legacy) History(key string, before int64) (model.History, bool, error) {
+	item, ok, err := d.Get(key)
+	if err != nil || !ok {
+		return model.History{}, ok, err
+	}
+	history, err := sessions.ReadHistory(item, before)
+	return history, true, err
+}
+
 // Roots returns the configured native homes.
 func (d Legacy) Roots() []model.Root {
 	if d.Catalog == nil {

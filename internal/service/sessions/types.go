@@ -8,3 +8,4 @@ import "agentrepo/internal/model"
 type Session = model.Session
 type Root = model.Root
 type Annotation = model.Annotation
+type History = model.History

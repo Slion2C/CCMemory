@@ -108,12 +108,7 @@ func (m *Metadata) ApplyAll(items []Session) []Session {
 }
 
 func applyLocked(s Session, a Annotation) Session {
-	if a.Title != "" {
-		s.Title = a.Title
-	}
-	s.Favorite = a.Favorite
-	s.Hidden = a.Hidden
-	return s
+	return a.ApplyTo(s)
 }
 
 // Set stores one annotation. An empty annotation removes the entry, which is

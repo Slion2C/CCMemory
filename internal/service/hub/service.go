@@ -22,12 +22,14 @@ func DatabasePath(dataDir string) string {
 	return filepath.Join(dataDir, "hub", "agentrepo.db")
 }
 
-// Service is the in-process Hub. With a catalog it is local mode: scans stay
-// on the native homes and the directory snapshot plus attributes are stored in
-// SQLite. Without a catalog it is hub mode and only reads what was persisted.
+// Service is the in-process Hub. Its source decides where the directory comes
+// from: local mode scans the native homes, hub mode serves the persisted
+// snapshot. Attributes and the legacy import are Hub-owned in both modes, so
+// the rest of the service has no mode branch.
 type Service struct {
 	store    *hubdb.Store
-	catalog  *sessions.Catalog
+	source   source
+	content  content
 	deviceID string
 	legacy   string
 
@@ -52,16 +54,26 @@ func (s *Service) SetBeforePersist(fn func([]model.Session)) {
 // metadata.json is imported by the first list, problem check, or attribute
 // write. Open itself does not read that file.
 func OpenLocal(dataDir string, roots []sessions.Root) (*Service, error) {
-	return open(dataDir, sessions.New(roots))
+	svc, err := open(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	svc.source = catalogSource{catalog: sessions.New(roots)}
+	return svc, nil
 }
 
 // OpenHub opens the database without a native scanner. Directory rows are the
 // ones local mode last persisted.
 func OpenHub(dataDir string) (*Service, error) {
-	return open(dataDir, nil)
+	svc, err := open(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	svc.source = persistedSource{store: svc.store, deviceID: svc.deviceID}
+	return svc, nil
 }
 
-func open(dataDir string, catalog *sessions.Catalog) (*Service, error) {
+func open(dataDir string) (*Service, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("无法创建数据目录：%w", err)
 	}
@@ -71,7 +83,7 @@ func open(dataDir string, catalog *sessions.Catalog) (*Service, error) {
 	}
 	return &Service{
 		store:    st,
-		catalog:  catalog,
+		content:  fileContent{},
 		deviceID: st.DeviceID(),
 		legacy:   filepath.Join(dataDir, "metadata.json"),
 	}, nil
@@ -113,7 +125,7 @@ func (s *Service) List() ([]sessions.Session, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	items, err := s.sessionsLocked()
+	items, err := s.source.List(context.Background())
 	if err != nil {
 		return nil, "", err
 	}
@@ -124,30 +136,30 @@ func (s *Service) List() ([]sessions.Session, string, error) {
 	return out, meta, nil
 }
 
-// Refresh rescans native homes in local mode and replaces the persisted
-// directory snapshot. Hub mode has nothing to scan.
+// Refresh asks the source for a new directory and persists it. A source with
+// nothing to scan (hub mode) leaves the stored snapshot untouched.
 func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.catalog == nil {
-		return []string{}, []model.WarningDetail{}, nil
-	}
-	_, warnings := s.catalog.Refresh()
-	if warnings == nil {
-		warnings = []string{}
-	}
-	details := s.catalog.WarningDetails()
-	if details == nil {
-		details = []model.WarningDetail{}
-	}
-	scanned := s.catalog.List()
-	if s.beforePersist != nil {
-		s.beforePersist(scanned)
-	}
-	if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, scanned, s.catalog.Roots); err != nil {
+	snap, err := s.source.Refresh(context.Background())
+	if err != nil {
 		return nil, nil, err
 	}
-	return warnings, details, nil
+	if snap.Scanned {
+		if s.beforePersist != nil {
+			s.beforePersist(snap.Sessions)
+		}
+		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, snap.Sessions, snap.Roots); err != nil {
+			return nil, nil, err
+		}
+	}
+	if snap.Warnings == nil {
+		snap.Warnings = []string{}
+	}
+	if snap.Details == nil {
+		snap.Details = []model.WarningDetail{}
+	}
+	return snap.Warnings, snap.Details, nil
 }
 
 // Get returns the native session. Attributes are applied by Apply, so history
@@ -155,11 +167,7 @@ func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 func (s *Service) Get(key string) (sessions.Session, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.catalog != nil {
-		item, ok := s.catalog.Get(key)
-		return item, ok, nil
-	}
-	return s.store.Session(context.Background(), s.deviceID, key)
+	return s.source.Get(context.Background(), key)
 }
 
 // Roots returns configured native homes. Hub mode returns the roots last
@@ -167,16 +175,21 @@ func (s *Service) Get(key string) (sessions.Session, bool, error) {
 func (s *Service) Roots() []sessions.Root {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.catalog != nil {
-		out := make([]sessions.Root, len(s.catalog.Roots))
-		copy(out, s.catalog.Roots)
-		return out
+	return s.source.Roots(context.Background())
+}
+
+// History returns one page of a session transcript. The second result reports
+// whether the session is in the directory; the service does not hold the lock
+// while reading, so a large page never delays a refresh.
+func (s *Service) History(key string, before int64) (sessions.History, bool, error) {
+	s.mu.Lock()
+	item, ok, err := s.source.Get(context.Background(), key)
+	s.mu.Unlock()
+	if err != nil || !ok {
+		return sessions.History{}, ok, err
 	}
-	roots, err := s.store.Roots(context.Background(), s.deviceID)
-	if err != nil {
-		return nil
-	}
-	return roots
+	history, err := s.content.History(context.Background(), item, before)
+	return history, true, err
 }
 
 // Annotation returns the stored override. A corrupt legacy file does not
@@ -209,13 +222,6 @@ func (s *Service) Apply(item sessions.Session) (sessions.Session, error) {
 		return sessions.Session{}, err
 	}
 	return ApplyAnnotation(item, a), nil
-}
-
-func (s *Service) sessionsLocked() ([]sessions.Session, error) {
-	if s.catalog != nil {
-		return s.catalog.List(), nil
-	}
-	return s.store.ListSessions(context.Background(), s.deviceID)
 }
 
 func (s *Service) legacyWarningLocked() (string, error) {

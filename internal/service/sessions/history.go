@@ -20,23 +20,6 @@ const historyWindow int64 = 2 << 20 // 2 MiB
 // layer maps it to 409 so the UI can fall back to the newest page.
 var ErrStaleCursor = errors.New("历史游标已失效，请重新打开会话")
 
-// History is one page of a native conversation, decoded for the web API.
-//
-// Before is the byte cursor of the first record in this page: requesting the
-// next page with it returns strictly older records. HasMore reports whether an
-// older page exists. Warnings describe records that could not be shown without
-// discarding the rest of the page.
-type History struct {
-	Messages []native.Message `json:"messages"`
-	Before   int64            `json:"before"`
-	HasMore  bool             `json:"hasMore"`
-	Warnings []string         `json:"warnings"`
-	// WarningDetails is the machine-readable companion of Warnings, using the
-	// same taxonomy as the catalog scan. It is additive so existing clients
-	// that only read warnings keep working.
-	WarningDetails []native.WarningDetail `json:"warningDetails"`
-}
-
 // ReadHistory returns one page of the transcript, newest page first.
 //
 // before = 0 returns the newest page. Otherwise it must be a cursor from a
@@ -153,7 +136,7 @@ func ReadHistory(session Session, before int64) (History, error) {
 		if err != nil {
 			return history, err
 		}
-		history.appendWarnings(native.NewOversizedWarning("2 MiB"))
+		appendWarnings(&history, native.NewOversizedWarning("2 MiB"))
 		history.Before = recordStart
 		history.HasMore = recordStart > 0
 		return history, nil
@@ -167,8 +150,8 @@ func ReadHistory(session Session, before int64) (History, error) {
 	return history, nil
 }
 
-// appendWarnings records a single already-classified warning.
-func (h *History) appendWarnings(warnings ...native.Warning) {
+// appendWarnings records a batch of already-classified warnings on one page.
+func appendWarnings(h *History, warnings ...native.Warning) {
 	for _, warning := range warnings {
 		h.Warnings = append(h.Warnings, warning.Detail)
 		h.WarningDetails = append(h.WarningDetails,
@@ -203,7 +186,7 @@ func decodeHistoryLines(adapter native.Adapter, data []byte, history *History) {
 		}
 	}
 
-	history.appendWarnings(agg.Summaries(func(record int) string {
+	appendWarnings(history, agg.Summaries(func(record int) string {
 		return fmt.Sprintf("本页第 %d 条记录", record)
 	})...)
 }
