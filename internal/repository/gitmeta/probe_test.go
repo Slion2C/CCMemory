@@ -3,6 +3,7 @@ package gitmeta
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,11 +58,86 @@ func TestNormalizeRemoteURL(t *testing.T) {
 	if NormalizeRemoteURL("ssh://git@example.com:2222/a/b.git") != "git:example.com:2222/a/b" {
 		t.Fatal("custom port lost")
 	}
+	got := NormalizeRemoteURL("https://host/org/demo.git.git")
+	if got != "git:host/org/demo.git" {
+		t.Fatalf("repository suffix was over-normalized: %q", got)
+	}
+	if sanitized := SanitizedRemote("https://user:secret@host/org/demo.git.git?token=secret"); sanitized != "https://host/org/demo.git.git" || NormalizeRemoteURL(sanitized) != got {
+		t.Fatalf("sanitized repeated suffix changed identity: %q -> %q", sanitized, NormalizeRemoteURL(sanitized))
+	}
 	for _, raw := range []string{"ssh://user:secret@host:443/a/b.git", "https://user@host:22/a/b.git"} {
 		if NormalizeRemoteURL(SanitizedRemote(raw)) != NormalizeRemoteURL(raw) {
 			t.Fatal("sanitizing changed nondefault port identity")
 		}
 	}
+}
+
+func TestGitEnvironmentDisablesLazyFetchAndCredentials(t *testing.T) {
+	values := map[string]string{}
+	for _, entry := range gitEnvironment() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			values[key] = value
+		}
+	}
+	for key, want := range map[string]string{
+		"GIT_NO_LAZY_FETCH":      "1",
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_ASKPASS":            "",
+		"GIT_ASKPASS_REQUIRE":    "0",
+		"GIT_PROTOCOL_FROM_USER": "0",
+		"GIT_CONFIG_VALUE_0":     "",
+		"GIT_CONFIG_VALUE_1":     "never",
+		"GIT_CONFIG_VALUE_2":     "false",
+	} {
+		if values[key] != want {
+			t.Fatalf("%s = %q, want %q", key, values[key], want)
+		}
+	}
+	if values["GIT_CONFIG_KEY_0"] != "credential.helper" || values["GIT_CONFIG_KEY_1"] != "protocol.allow" || values["GIT_CONFIG_KEY_2"] != "core.fsmonitor" {
+		t.Fatalf("config safety overrides missing: %#v", values)
+	}
+}
+
+func TestProbeMissingObjectReportsUnknownWithoutFetching(t *testing.T) {
+	dir := committedRepo(t)
+	head := fixtureGit(t, dir, "rev-parse", "HEAD")
+	object := filepath.Join(dir, ".git", "objects", head[:2], head[2:])
+	if err := os.Remove(object); err != nil {
+		t.Skipf("fixture commit is packed or otherwise unavailable: %v", err)
+	}
+	before := objectFileSnapshot(t, filepath.Join(dir, ".git", "objects"))
+	w := ProbeDirectory(context.Background(), "device", dir)
+	after := objectFileSnapshot(t, filepath.Join(dir, ".git", "objects"))
+	if w.StatusKnown || w.Clean || w.HeadSHA != "" {
+		t.Fatalf("missing object was reported as usable: %+v", w)
+	}
+	if len(before) != len(after) {
+		t.Fatalf("probe fetched or created objects: before=%v after=%v", before, after)
+	}
+	for path := range before {
+		if !after[path] {
+			t.Fatalf("probe changed object set: before=%v after=%v", before, after)
+		}
+	}
+}
+
+func objectFileSnapshot(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	out := map[string]bool{}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			out[path] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestNormalizeRemoteAndCommonDir(t *testing.T) {
@@ -187,4 +263,34 @@ func TestProbeIgnoresAmbientGitOverridesAndIncludes(t *testing.T) {
 	if w.RepoKey != "git:host/org/demo" || !w.StatusKnown || !w.Clean {
 		t.Fatalf("ambient overrides affected probe: %+v", w)
 	}
+}
+
+func TestProbeStatusDoesNotRunConfiguredCleanFilter(t *testing.T) {
+	dir := committedRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("tracked.txt filter=sideeffect\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, dir, "add", ".gitattributes")
+	fixtureGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "attributes")
+	effect := filepath.Join(dir, "probe-side-effect.txt")
+	// Git invokes configured filters through its shell. The command would
+	// leave a marker and pass stdin through if ProbeDirectory ran status.
+	command := fmt.Sprintf("printf touched >> %s && cat", shellQuote(effect))
+	fixtureGit(t, dir, "config", "filter.sideeffect.clean", command)
+	fixtureGit(t, dir, "config", "filter.sideeffect.required", "true")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("changed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.StatusKnown {
+		t.Fatalf("unsafe filter configuration was reported as known: %+v", w)
+	}
+	if _, err := os.Stat(effect); !os.IsNotExist(err) {
+		t.Fatalf("clean filter ran and created %s", effect)
+	}
+}
+
+func shellQuote(path string) string {
+	path = filepath.ToSlash(path)
+	return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
 }

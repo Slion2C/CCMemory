@@ -17,7 +17,7 @@ func workspaceFrame() model.RunnerFrame {
 }
 
 func TestDeviceSnapshotEnforcesPairingScopesAndSanitizes(t *testing.T) {
-	for _, grant := range []string{"git:github.com/org/demo", "demo", "legacy-demo"} {
+	for _, grant := range []string{"git:github.com/org/demo", "demo", "/a/demo"} {
 		t.Run(grant, func(t *testing.T) {
 			store := openAuthStore(t)
 			d := NewDevices(store, nil)
@@ -66,6 +66,73 @@ func TestDeviceSnapshotEnforcesPairingScopesAndSanitizes(t *testing.T) {
 				t.Fatal("revoked mappings visible")
 			}
 		})
+	}
+}
+
+func TestDeviceSnapshotDerivesProjectBeforeAuthorization(t *testing.T) {
+	store := openAuthStore(t)
+	d := NewDevices(store, nil)
+	ctx := context.Background()
+	code, err := d.CreatePairing(ctx, "desk", []string{"/allowed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "dev-forged-project"
+	if _, err = d.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-forged-project"}); err != nil {
+		t.Fatal(err)
+	}
+	frame := model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{
+			CWD: "/secret", WorktreeRoot: "/secret", RemoteURL: "https://host/org/secret.git", IsGit: true,
+		}},
+		Sessions: []model.Session{{Key: "codex:forged", CWD: "/secret", Project: "/allowed", Updated: time.Now()}},
+	}
+	if err = d.ApplyWorkspaces(ctx, id, frame); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.ListActiveSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("forged project admitted an unauthorized session: %+v", items)
+	}
+	workspaces, err := store.Workspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workspaces) != 0 {
+		t.Fatalf("workspace path survived without an authorized session: %+v", workspaces)
+	}
+}
+
+func TestDeviceSnapshotPreservesRepeatedGitSuffixAcrossStorage(t *testing.T) {
+	store := openAuthStore(t)
+	d := NewDevices(store, nil)
+	ctx := context.Background()
+	code, err := d.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "dev-repeated-git"
+	if _, err = d.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-repeated-git"}); err != nil {
+		t.Fatal(err)
+	}
+	const key = "git:host/org/demo.git"
+	frame := model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{CWD: "/work/demo", WorktreeRoot: "/work/demo", RemoteURL: "https://user:secret@host/org/demo.git.git", IsGit: true}},
+		Sessions:   []model.Session{{Key: "codex:repeated", CWD: "/work/demo", Project: "/work/demo", Updated: time.Now()}},
+	}
+	if err = d.ApplyWorkspaces(ctx, id, frame); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.ListActiveSessions(ctx)
+	if err != nil || len(items) != 1 || items[0].RepoKey != key {
+		t.Fatalf("stored session identity = %+v, err=%v", items, err)
+	}
+	workspaces, err := store.Workspaces(ctx)
+	if err != nil || len(workspaces) != 1 || workspaces[0].RepoKey != key || workspaces[0].RemoteURL != "https://host/org/demo.git.git" {
+		t.Fatalf("stored workspace identity = %+v, err=%v", workspaces, err)
 	}
 }
 

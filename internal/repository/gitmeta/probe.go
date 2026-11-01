@@ -1,6 +1,7 @@
 package gitmeta
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -21,8 +22,9 @@ const probeTimeout = 2 * time.Second
 var commitPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // gitEnvironment ignores inherited Git overrides and global/system config.
-// No credential helper or network command is used; includes are disabled for
-// config reads, and fsmonitor is disabled to prevent status launching helpers.
+// Probes must never fetch missing objects or consult credentials. Every
+// command also supplies the critical -c overrides in readGit, because local
+// repository config is otherwise allowed to override these environment knobs.
 func gitEnvironment() []string {
 	var env []string
 	for _, e := range os.Environ() {
@@ -30,8 +32,22 @@ func gitEnvironment() []string {
 			env = append(env, e)
 		}
 	}
-	return append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM="+os.DevNull, "GIT_CONFIG_GLOBAL="+os.DevNull,
-		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=false")
+	return append(env,
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
+		"GIT_ASKPASS_REQUIRE=0",
+		"GIT_PROTOCOL_FROM_USER=0",
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=credential.helper", "GIT_CONFIG_VALUE_0=",
+		"GIT_CONFIG_KEY_1=protocol.allow", "GIT_CONFIG_VALUE_1=never",
+		"GIT_CONFIG_KEY_2=core.fsmonitor", "GIT_CONFIG_VALUE_2=false",
+	)
 }
 
 type boundedOutput struct{ data []byte }
@@ -45,18 +61,44 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func readGit(ctx context.Context, cwd string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", cwd}, args...)...)
+	data, err := runGit(ctx, cwd, args...)
+	return strings.TrimSpace(string(data)), err
+}
+
+func runGit(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+	cmdArgs := append([]string{
+		"--no-optional-locks",
+		"-c", "credential.helper=",
+		"-c", "protocol.allow=never",
+		"-c", "core.fsmonitor=false",
+		"-C", cwd,
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 	cmd.Env = gitEnvironment()
 	cmd.WaitDelay = 100 * time.Millisecond
 	var out boundedOutput
 	cmd.Stdout = &out
 	// Stderr is discarded: config errors can contain a credential-bearing URL.
 	err := cmd.Run()
-	return strings.TrimSpace(string(out.data)), err
+	return out.data, err
+}
+
+// runGitExit is used for read-only commands where exit code 1 is a meaningful
+// result (for example, diff --quiet means the worktree is dirty).
+func runGitExit(ctx context.Context, cwd string, args ...string) ([]byte, int, error) {
+	data, err := runGit(ctx, cwd, args...)
+	if err == nil {
+		return data, 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return data, exitErr.ExitCode(), nil
+	}
+	return data, -1, err
 }
 
 func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWorkspace {
-	w := model.RepoWorkspace{DeviceID: deviceID, CWD: cwd, Project: cwd, WorktreeRoot: cwd, LocalOnly: true, UpdatedAt: time.Now().UTC()}
+	w := model.RepoWorkspace{DeviceID: deviceID, CWD: cwd, Project: ProjectFromCWD(cwd), WorktreeRoot: cwd, LocalOnly: true, UpdatedAt: time.Now().UTC()}
 	w.RepoKey = localKey(deviceID, cwd)
 	w.RepoName = filepath.Base(cwd)
 	if cwd == "" {
@@ -101,14 +143,116 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWork
 			}
 		}
 	}
-	if head, err := readGit(ctx, cwd, "rev-parse", "--verify", "HEAD^{commit}"); err == nil && commitPattern.MatchString(head) {
+	head, headErr := readGit(ctx, cwd, "rev-parse", "--verify", "HEAD^{commit}")
+	headKnown := headErr == nil && commitPattern.MatchString(head)
+	if headKnown {
 		w.HeadSHA = head
 	}
-	if status, err := readGit(ctx, cwd, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"); err == nil {
-		w.Clean = status == ""
-		w.StatusKnown = true
+	w.Clean, w.StatusKnown = probeStatus(ctx, cwd)
+	if !headKnown {
+		// A repository without a resolvable commit may be empty or may be
+		// missing an object. Both cases are insufficient evidence for a clean
+		// status, so expose unknown rather than allowing a partial clone to
+		// claim cleanliness.
+		w.Clean = false
+		w.StatusKnown = false
 	}
 	return w
+}
+
+// probeStatus avoids git status entirely. status refreshes the index and may
+// execute repository-defined clean/process filters, fsmonitor hooks, or diff
+// helpers. The diff/ls-files primitives below are read-only and are run with
+// external diff/text conversion disabled. If any configured external helper is
+// present, the safe answer is unknown rather than executing it.
+func probeStatus(ctx context.Context, cwd string) (clean, known bool) {
+	config, code, err := runGitExit(ctx, cwd, "config", "--local", "--no-includes", "--get-regexp", `^(filter\..+\.(clean|process|smudge|required)|core\.fsmonitor|diff\..+\.(textconv|external))$`)
+	if err != nil || (code != 0 && code != 1) {
+		return false, false
+	}
+	if strings.TrimSpace(string(config)) != "" {
+		return false, false
+	}
+	worktreeClean, known := probeWorktreeFiles(ctx, cwd)
+	if !known {
+		return false, false
+	}
+	if !worktreeClean {
+		return false, true
+	}
+	_, code, err = runGitExit(ctx, cwd, "diff", "--cached", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	if err != nil || (code != 0 && code != 1) {
+		return false, false
+	}
+	if code == 1 {
+		return false, true
+	}
+	untracked, code, err := runGitExit(ctx, cwd, "ls-files", "--others", "--exclude-standard", "--")
+	if err != nil || code != 0 {
+		return false, false
+	}
+	return strings.TrimSpace(string(untracked)) == "", true
+}
+
+// probeWorktreeFiles reconciles stat-only diff results without refreshing the
+// index. Git's diff-files may report a file as modified solely because an
+// earlier probe observed a different mtime; hashing only those paths gives the
+// same content answer while keeping the index untouched.
+func probeWorktreeFiles(ctx context.Context, cwd string) (clean, known bool) {
+	_, code, err := runGitExit(ctx, cwd, "diff-files", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	if err != nil || (code != 0 && code != 1) {
+		return false, false
+	}
+	if code == 0 {
+		return true, true
+	}
+	summary, code, err := runGitExit(ctx, cwd, "diff-files", "--summary", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	if err != nil || code != 0 {
+		return false, false
+	}
+	if strings.TrimSpace(string(summary)) != "" {
+		return false, true
+	}
+	changed, code, err := runGitExit(ctx, cwd, "diff-files", "--name-only", "-z", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	if err != nil || code != 0 {
+		return false, false
+	}
+	index, code, err := runGitExit(ctx, cwd, "ls-files", "--stage", "-z")
+	if err != nil || code != 0 {
+		return false, false
+	}
+	indexObjects := map[string]string{}
+	for _, record := range bytesSplitNUL(index) {
+		metaEnd := strings.IndexByte(string(record), '\t')
+		if metaEnd < 0 {
+			return false, false
+		}
+		fields := strings.Fields(string(record[:metaEnd]))
+		if len(fields) < 2 {
+			return false, false
+		}
+		indexObjects[string(record[metaEnd+1:])] = fields[1]
+	}
+	for _, rawPath := range bytesSplitNUL(changed) {
+		pathName := string(rawPath)
+		want, ok := indexObjects[pathName]
+		if !ok || pathName == "" {
+			return false, false
+		}
+		got, code, err := runGitExit(ctx, cwd, "hash-object", "--no-filters", "--", pathName)
+		if err != nil || code != 0 || strings.TrimSpace(string(got)) != want {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+func bytesSplitNUL(data []byte) [][]byte {
+	parts := bytes.Split(data, []byte{0})
+	if len(parts) > 0 && len(parts[len(parts)-1]) == 0 {
+		parts = parts[:len(parts)-1]
+	}
+	return parts
 }
 
 // Enrich deduplicates working directories and probes at most four at a time.

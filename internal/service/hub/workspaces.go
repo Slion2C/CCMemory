@@ -46,6 +46,10 @@ func (d *Devices) ApplyWorkspaces(ctx context.Context, id string, frame model.Ru
 		item.RepoKey = w.RepoKey
 		item.RepoName = w.RepoName
 		item.LocalOnly = w.LocalOnly
+		// Project is a legacy presentation field. A runner can forge it, so
+		// derive it from the already-bound CWD exactly as the native catalog
+		// does before applying repository grants or persisting the snapshot.
+		item.Project = gitmeta.ProjectFromCWD(item.CWD)
 		item.File = ""
 		item.Home = ""
 		item.Favorite = false

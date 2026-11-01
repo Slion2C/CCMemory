@@ -81,3 +81,97 @@ func TestRepositoryScopesMatchKeyNameAndLegacyProject(t *testing.T) {
 		})
 	}
 }
+
+func TestRestrictedTokenCannotUseForgedRunnerProject(t *testing.T) {
+	svc, err := hub.OpenHub(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	svc.EnableAuth("admin-pass")
+	srv := &Server{Hub: svc, Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
+	ctx := context.Background()
+	code, err := srv.Devices.CreatePairing(ctx, "secret-device", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deviceID = "dev-forged-project-http"
+	if _, err = srv.Devices.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: deviceID, RuntimeID: "runtime-forged-project-http"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = srv.Devices.ApplyWorkspaces(ctx, deviceID, model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{CWD: "/secret", WorktreeRoot: "/secret", RemoteURL: "https://host/org/secret.git", IsGit: true}},
+		Sessions:   []model.Session{{Key: "codex:secret", ID: authIDA, CWD: "/secret", Project: "/allowed", Updated: time.Now()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	token, _, _, err := srv.Auth.IssueToken(ctx, "restricted", []string{"/allowed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []string{"/api/sessions", "/api/repos"} {
+		got := hubCall(t, srv, http.MethodGet, endpoint, token, "", "", nil)
+		if got.Code != http.StatusOK || strings.Contains(got.Body.String(), "/secret") || strings.Contains(got.Body.String(), "codex:secret") {
+			t.Fatalf("forged project leaked through %s: %d %s", endpoint, got.Code, got.Body.String())
+		}
+		got = hubCall(t, srv, http.MethodGet, endpoint+"?repo="+url.QueryEscape("/allowed"), token, "", "", nil)
+		if got.Code != http.StatusForbidden || strings.Contains(got.Body.String(), "/secret") {
+			t.Fatalf("forged project query through %s: %d %s", endpoint, got.Code, got.Body.String())
+		}
+	}
+}
+
+func TestRepositoryIdentityPreservesRepeatedGitSuffixEndToEnd(t *testing.T) {
+	svc, err := hub.OpenHub(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	svc.EnableAuth("admin-pass")
+	srv := &Server{Hub: svc, Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
+	ctx := context.Background()
+	for i, remote := range []string{"https://host/org/demo.git.git", "https://host/org/demo.git"} {
+		id := "dev-repeated-http-" + string(rune('a'+i))
+		code, err := srv.Devices.CreatePairing(ctx, id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = srv.Devices.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-" + id}); err != nil {
+			t.Fatal(err)
+		}
+		cwd := "/work/demo-" + string(rune('a'+i))
+		if err = srv.Devices.ApplyWorkspaces(ctx, id, model.RunnerFrame{
+			Workspaces: []model.RepoWorkspace{{CWD: cwd, WorktreeRoot: cwd, RemoteURL: remote, IsGit: true}},
+			Sessions:   []model.Session{{Key: "codex:repeated-" + string(rune('a'+i)), CWD: cwd, Project: cwd, Updated: time.Now()}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, _, _, err := srv.Auth.IssueToken(ctx, "all", []string{"*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := hubCall(t, srv, http.MethodGet, "/api/repos", token, "", "", nil)
+	if got.Code != http.StatusOK {
+		t.Fatalf("repos = %d %s", got.Code, got.Body.String())
+	}
+	var payload struct {
+		Repositories []model.RepositorySummary `json:"repositories"`
+	}
+	if err := json.Unmarshal(got.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Repositories) != 2 {
+		t.Fatalf("repeated .git suffixes were merged: %+v", payload.Repositories)
+	}
+	keys := map[string]bool{}
+	for _, repo := range payload.Repositories {
+		keys[repo.RepoKey] = true
+		if len(repo.Workspaces) != 1 || repo.SessionCount != 1 {
+			t.Fatalf("repository mapping lost during storage: %+v", repo)
+		}
+	}
+	if !keys["git:host/org/demo"] || !keys["git:host/org/demo.git"] {
+		t.Fatalf("unexpected repository keys: %v", keys)
+	}
+}
