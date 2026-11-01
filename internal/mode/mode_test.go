@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
 	"agentrepo/internal/service/sessions"
 )
@@ -168,6 +170,103 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 	}
 }
 
+func TestShutdownWaitsForInFlightRefresh(t *testing.T) {
+	const secondID = "22222222-2222-4222-8222-222222222222"
+	data := t.TempDir()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	writeCodex(t, home, cwd)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ready := make(chan struct{})
+	var once sync.Once
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, Config{
+			Kind:            Local,
+			Port:            0,
+			DataDir:         data,
+			CodexHome:       home,
+			ClaudeHome:      t.TempDir(),
+			Assets:          testAssets(),
+			RefreshInterval: 20 * time.Millisecond,
+			BeforePersist: func(items []model.Session) {
+				for _, item := range items {
+					if item.ID != secondID {
+						continue
+					}
+					once.Do(func() { close(started) })
+					<-release
+					return
+				}
+			},
+			Ready: func(Info) { close(ready) },
+		})
+	}()
+
+	select {
+	case <-ready:
+	case err := <-errCh:
+		t.Fatalf("exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup timed out")
+	}
+	// Startup already persisted the original session. The file added now is
+	// visible only to a later scan, so it reaches SQLite only if that refresh
+	// is allowed to finish after shutdown begins.
+	writeCodexSession(t, home, cwd, secondID, "rollout-second.jsonl")
+
+	select {
+	case <-started:
+	case err := <-errCh:
+		t.Fatalf("exited before refresh reached the new session: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("background refresh did not observe the new session")
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		t.Fatalf("shutdown returned while the refresh was still before persist: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish after the in-flight refresh")
+	}
+
+	svc, err := hub.OpenHub(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	items, _, err := svc.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOriginal, foundSecond := false, false
+	for _, item := range items {
+		switch item.ID {
+		case nativeID:
+			foundOriginal = true
+		case secondID:
+			foundSecond = true
+		}
+	}
+	if !foundOriginal || !foundSecond {
+		t.Fatalf("snapshot after shutdown = %+v", items)
+	}
+}
+
 func TestCorruptMetadataSurfacesOnLocalHTTP(t *testing.T) {
 	data := t.TempDir()
 	home := t.TempDir()
@@ -287,7 +386,12 @@ func testAssets() fstest.MapFS {
 
 func writeCodex(t *testing.T, home, cwd string) string {
 	t.Helper()
-	path := filepath.Join(home, "sessions", "2026", "10", "28", "rollout-test.jsonl")
+	return writeCodexSession(t, home, cwd, nativeID, "rollout-test.jsonl")
+}
+
+func writeCodexSession(t *testing.T, home, cwd, id, name string) string {
+	t.Helper()
+	path := filepath.Join(home, "sessions", "2026", "10", "28", name)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +399,7 @@ func writeCodex(t *testing.T, home, cwd string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := `{"timestamp":"2026-10-28T09:00:00Z","type":"session_meta","payload":{"id":"` + nativeID + `","cwd":` + string(cwdJSON) + `}}` + "\n"
+	line := `{"timestamp":"2026-10-28T09:00:00Z","type":"session_meta","payload":{"id":"` + id + `","cwd":` + string(cwdJSON) + `}}` + "\n"
 	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
 		t.Fatal(err)
 	}

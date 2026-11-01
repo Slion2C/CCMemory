@@ -34,6 +34,18 @@ type Service struct {
 	mu            sync.Mutex
 	legacyChecked bool
 	legacyProblem error
+	// beforePersist is invoked with the scanned sessions while mu is held,
+	// before ReplaceDirectory. Nil in production.
+	beforePersist func([]model.Session)
+}
+
+// SetBeforePersist installs a hook that runs after a native scan and before
+// the directory snapshot is written. The service lock is held across the
+// call, so fn must not call back into Service. A nil hook clears it.
+func (s *Service) SetBeforePersist(fn func([]model.Session)) {
+	s.mu.Lock()
+	s.beforePersist = fn
+	s.mu.Unlock()
 }
 
 // OpenLocal opens the database and attaches a read-only native catalog.
@@ -128,7 +140,11 @@ func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 	if details == nil {
 		details = []model.WarningDetail{}
 	}
-	if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, s.catalog.List(), s.catalog.Roots); err != nil {
+	scanned := s.catalog.List()
+	if s.beforePersist != nil {
+		s.beforePersist(scanned)
+	}
+	if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, scanned, s.catalog.Roots); err != nil {
 		return nil, nil, err
 	}
 	return warnings, details, nil

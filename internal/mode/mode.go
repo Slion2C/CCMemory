@@ -21,10 +21,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"agentrepo/internal/handler"
+	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
 	"agentrepo/internal/service/sessions"
 	"agentrepo/internal/service/terminal"
@@ -62,6 +64,14 @@ type Config struct {
 	HubURL string
 	Assets fs.FS
 	Ready  func(Info)
+	// RefreshInterval is how often local mode rescans native homes. Zero
+	// keeps the five-second default. Tests set a shorter interval.
+	RefreshInterval time.Duration
+	// BeforePersist, if set, runs inside each Refresh after the scan and
+	// before the snapshot is written. The service lock is held, so the hook
+	// must not call back into the Service. Tests use it to hold a refresh
+	// open across shutdown.
+	BeforePersist func([]model.Session)
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -170,8 +180,25 @@ func runLocal(ctx context.Context, cfg Config) error {
 		log.Print("提示：--hidden-terminal 已弃用；隐藏终端现为默认行为，无需再传该参数")
 	}
 
-	go refreshLoop(ctx, svc)
-	return serve(ctx, cfg, svc, terminals)
+	if cfg.BeforePersist != nil {
+		svc.SetBeforePersist(cfg.BeforePersist)
+	}
+	// The loop shares the parent context so cancellation stops further scans,
+	// but an in-flight Refresh is allowed to finish. Waiting before return
+	// is what keeps svc.Close from running while that snapshot is still being
+	// written.
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+	var refreshDone sync.WaitGroup
+	refreshDone.Add(1)
+	go func() {
+		defer refreshDone.Done()
+		refreshLoop(loopCtx, svc, cfg.RefreshInterval)
+	}()
+	err = serve(ctx, cfg, svc, terminals)
+	cancelLoop()
+	refreshDone.Wait()
+	return err
 }
 
 func runHub(ctx context.Context, cfg Config) error {
@@ -215,14 +242,19 @@ func runRunner(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-func refreshLoop(ctx context.Context, svc *hub.Service) {
-	ticker := time.NewTicker(5 * time.Second)
+func refreshLoop(ctx context.Context, svc *hub.Service, every time.Duration) {
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Do not select on ctx here. Refresh must run to completion so
+			// the snapshot is committed before the caller closes SQLite.
 			if _, _, err := svc.Refresh(); err != nil {
 				log.Printf("目录刷新失败：%v", err)
 			}
