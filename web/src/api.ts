@@ -1,3 +1,10 @@
+import {
+  isAbortError,
+  sessionCurrent,
+  sessionEpoch,
+  sessionSignal,
+} from "./authView";
+
 export type Agent = "codex" | "claude";
 
 /** User-facing Agent names; the single copy used by every view. */
@@ -60,6 +67,49 @@ export type Status = {
   terminalScope: string;
 };
 
+export type AuthStatus = {
+  mode: "local" | "hub";
+  authenticated: boolean;
+  admin: boolean;
+  allowedRepos: string[];
+};
+
+export type AgentCapability = {
+  name: string;
+  path?: string;
+  version?: string;
+  available: boolean;
+};
+
+export type DeviceInfo = {
+  id: string;
+  name: string;
+  status: string;
+  runtimeId?: string;
+  os?: string;
+  arch?: string;
+  hostname?: string;
+  capabilities: { agents: AgentCapability[] };
+  online: boolean;
+  lastSeenAt?: string;
+};
+
+export { isAbortError };
+
+let onUnauthorized: (() => void) | null = null;
+
+/** App registers this so a 401 clears the previous identity before the next paint. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+export type PairingCode = {
+  token: string;
+  deviceName: string;
+  allowedRepos: string[];
+  expiresAt: string;
+};
+
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. A blocked open also carries the existing
  * launch, so the UI can offer "查看实时终端" instead of restarting it. */
@@ -80,14 +130,34 @@ export class ApiError extends Error {
 type ErrorBody = { error?: string; launchId?: string; status?: string };
 
 export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-  const r = await fetch("/api" + path, {
-    method,
-    headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
-    body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
-  });
-  if (!r.ok) {
-    const value = (await r.json().catch(() => ({ error: `HTTP ${r.status}` }))) as ErrorBody;
-    throw new ApiError(value.error ?? `HTTP ${r.status}`, r.status, value.launchId, value.status);
+  const epoch = sessionEpoch();
+  let response: Response;
+  try {
+    response = await fetch("/api" + path, {
+      method,
+      signal: sessionSignal(),
+      headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
+      body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
+    });
+  } catch (cause) {
+    if (isAbortError(cause) || !sessionCurrent(epoch)) {
+      throw new ApiError("请求已取消", 0);
+    }
+    throw cause;
   }
-  return r.json() as Promise<T>;
+  if (!sessionCurrent(epoch)) {
+    throw new ApiError("请求已取消", 0);
+  }
+  if (!response.ok) {
+    const value = (await response.json().catch(() => ({ error: `HTTP ${response.status}` }))) as ErrorBody;
+    if (
+      response.status === 401 &&
+      path !== "/auth/login" &&
+      sessionCurrent(epoch)
+    ) {
+      onUnauthorized?.();
+    }
+    throw new ApiError(value.error ?? `HTTP ${response.status}`, response.status, value.launchId, value.status);
+  }
+  return response.json() as Promise<T>;
 }

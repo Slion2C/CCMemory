@@ -39,6 +39,9 @@ type Service struct {
 	// beforePersist is invoked with the scanned sessions while mu is held,
 	// before ReplaceDirectory. Nil in production.
 	beforePersist func([]model.Session)
+
+	auth    *Authenticator
+	devices *Devices
 }
 
 // SetBeforePersist installs a hook that runs after a native scan and before
@@ -87,6 +90,36 @@ func open(dataDir string) (*Service, error) {
 		deviceID: st.DeviceID(),
 		legacy:   filepath.Join(dataDir, "metadata.json"),
 	}, nil
+}
+
+// EnableAuth turns on hub login and the device registry. Local mode does not
+// call it, so a nil authenticator stays the open loopback behavior.
+func (s *Service) EnableAuth(password string) {
+	s.auth = NewAuthenticator(s.store, password)
+	if s.devices == nil {
+		s.devices = NewDevices(s.store, nil)
+	}
+}
+
+// Authenticator is nil unless EnableAuth ran.
+func (s *Service) Authenticator() *Authenticator { return s.auth }
+
+// DeviceHub is nil unless EnableAuth ran.
+func (s *Service) DeviceHub() *Devices { return s.devices }
+
+// SessionsFor lists the directory and drops sessions outside repos.
+func (s *Service) SessionsFor(repos []string) ([]model.Session, string, error) {
+	items, warning, err := s.List()
+	if err != nil {
+		return nil, "", err
+	}
+	return FilterSessions(items, repos), warning, nil
+}
+
+// Authorize applies the repository boundary to one session key.
+func (s *Service) Authorize(repos []string, key string) (model.Session, bool, error) {
+	item, ok, err := s.Get(key)
+	return Decide(repos, item, ok, err)
 }
 
 // Close releases the database file. On Windows this must happen before the

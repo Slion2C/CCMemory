@@ -4,9 +4,9 @@
 // cmd/agentrepo only parses flags and calls Run.
 //
 // local is the M1.0 default: an in-process Hub, a native scanner, and the
-// loopback web server. hub serves the persisted directory without scanning.
-// runner is the process skeleton only; device pairing and the network are
-// later milestones and this package does not dial them.
+// loopback web server. hub serves the persisted directory without scanning
+// and requires an administrator login. runner pairs with a hub and keeps a
+// control connection open when a pairing code or a saved device token exists.
 package mode
 
 import (
@@ -28,6 +28,7 @@ import (
 	"agentrepo/internal/handler"
 	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
+	"agentrepo/internal/service/runner"
 	"agentrepo/internal/service/terminal"
 	"agentrepo/web"
 )
@@ -59,10 +60,20 @@ type Config struct {
 	WebDir         string
 	NativeTerminal bool
 	HiddenTerminal bool
-	// HubURL is accepted by runner and is not dialed.
+	// HubURL is the runner's hub. It is dialed only when a pairing code or a
+	// saved device token is present.
 	HubURL string
-	Assets fs.FS
-	Ready  func(Info)
+	// AdminPassword is the hub administrator password. Empty disables password
+	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
+	AdminPassword string
+	// PublicOrigins are trusted browser origins for hub mode behind a TLS
+	// proxy, for example https://hub.example.com. Local mode ignores them.
+	PublicOrigins []string
+	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
+	PairToken  string
+	DeviceName string
+	Assets     fs.FS
+	Ready      func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	RefreshInterval time.Duration
@@ -201,6 +212,9 @@ func runLocal(ctx context.Context, cfg Config) error {
 }
 
 func runHub(ctx context.Context, cfg Config) error {
+	if _, _, err := handler.ParsePublicOrigins(cfg.PublicOrigins); err != nil {
+		return err
+	}
 	// Same server.lock as local mode, taken before the database is opened.
 	lock, err := terminal.AcquireDataLock(cfg.DataDir)
 	if err != nil {
@@ -220,7 +234,7 @@ func runHub(ctx context.Context, cfg Config) error {
 		log.Printf("警告：%v", problem)
 		log.Print("服务将以只读属性模式启动：修复或移走该文件后自动恢复保存。")
 	}
-	log.Printf("Hub 模式：SQLite 目录 %s（无本机扫描，无终端）", filepath.Dir(hub.DatabasePath(cfg.DataDir)))
+	log.Printf("Hub 模式：SQLite 目录 %s（无本机扫描，无终端，需要登录）", filepath.Dir(hub.DatabasePath(cfg.DataDir)))
 	return serve(ctx, cfg, svc, nil)
 }
 
@@ -231,14 +245,32 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
-	// Pairing, credentials and the socket are intentionally absent.
-	log.Print("Runner 骨架已启动：设备配对与网络同步不在本里程碑内，不会连接 Hub。")
-	if cfg.Ready != nil {
-		cfg.Ready(Info{Kind: Runner})
+	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
+		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
+		if cfg.Ready != nil {
+			cfg.Ready(Info{Kind: Runner})
+		}
+		<-ctx.Done()
+		log.Print("Runner 已停止")
+		return nil
 	}
-	<-ctx.Done()
-	log.Print("Runner 已停止")
-	return nil
+	if cfg.HubURL == "" {
+		return errors.New("缺少 Hub 地址")
+	}
+	client := &runner.Client{
+		HubURL:     cfg.HubURL,
+		DataDir:    cfg.DataDir,
+		PairToken:  cfg.PairToken,
+		DeviceName: cfg.DeviceName,
+		CodexBin:   cfg.CodexBin,
+		ClaudeBin:  cfg.ClaudeBin,
+	}
+	log.Print("Runner 正在连接 Hub")
+	return client.Run(ctx, func() {
+		if cfg.Ready != nil {
+			cfg.Ready(Info{Kind: Runner})
+		}
+	})
 }
 
 func refreshLoop(ctx context.Context, svc *hub.Service, every time.Duration) {
@@ -281,6 +313,28 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 		Assets:       assets,
 		AllowedHosts: handler.Hosts(port),
 	}
+	if cfg.Kind == Hub {
+		origins, hosts, err := handler.ParsePublicOrigins(cfg.PublicOrigins)
+		if err != nil {
+			_ = listener.Close()
+			return err
+		}
+		for host := range hosts {
+			app.AllowedHosts[host] = true
+		}
+		app.PublicOrigins = origins
+		svc.EnableAuth(cfg.AdminPassword)
+		app.Auth = svc.Authenticator()
+		app.Devices = svc.DeviceHub()
+	}
+	// Hub control sockets are hijacked. Cancelling this context ends their
+	// reads, and CloseAll drops the TCP connection. Shutdown alone leaves
+	// both the goroutine and the database in use. Serve returns when the
+	// listener closes, which is before Shutdown waits out in-flight handlers,
+	// so both the signal path and the Serve caller join shutdown before the
+	// caller closes SQLite.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	httpServer := &http.Server{
 		Handler:           app.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -288,11 +342,26 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if cfg.Kind == Hub {
+		httpServer.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	}
+	var once sync.Once
+	shutdown := func() {
+		once.Do(func() {
+			cancelBase()
+			// An accepted connection can enter its handler after the listener
+			// has closed. Refuse registration before Shutdown, then wait for
+			// every non-hijacked handler. Hijacked runners are waited below.
+			app.BeginShutdown()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(shutdownCtx)
+			app.WaitRunners()
+		})
+	}
 	go func() {
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdown)
+		shutdown()
 	}()
 
 	addr := listener.Addr().String()
@@ -304,7 +373,11 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 	if cfg.Ready != nil {
 		cfg.Ready(Info{Kind: cfg.Kind, Addr: addr})
 	}
-	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = httpServer.Serve(listener)
+	// Join Shutdown and the runner wait before returning. runLocal and runHub
+	// close SQLite as soon as serve returns.
+	shutdown()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

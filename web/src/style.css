@@ -394,6 +394,85 @@ code {
   border-color: var(--green);
 }
 
+.login-app {
+  min-height: 100vh;
+}
+
+.pairing-reveal {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.pairing-reveal p {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.pairing-reveal code {
+  display: block;
+  margin-bottom: 8px;
+}
+
+.device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.device-card,
+.device-empty {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fff;
+}
+
+.device-card header {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.device-card p,
+.device-empty {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.device-online {
+  color: var(--green);
+  font-size: 12px;
+}
+
+.device-offline {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.device-card button {
+  margin-top: 8px;
+}
+
+.workspace-tools .text-button {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
 .new-session-note {
   margin: 0;
   color: var(--muted);

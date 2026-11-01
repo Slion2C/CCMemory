@@ -8,10 +8,10 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,11 +26,32 @@ import (
 // Hub is the directory, attribute and history implementation used by local and
 // hub mode; the HTTP layer knows no other data source. Terminal is the launch
 // registry.
+//
+// Auth and Devices are nil in local mode. Hub mode sets both, and every API
+// route except login, status and pairing redemption then requires a session.
 type Server struct {
 	Hub          hub.Directory
 	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
+	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
+	// Local mode leaves it nil so the loopback http rule stays unchanged.
+	PublicOrigins map[string]bool
+	Auth          *hub.Authenticator
+	Devices       *hub.Devices
+	// runners counts control-channel handlers that passed the closing check.
+	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
+	// does not track hijacked connections, and their request context is not
+	// cancelled.
+	runners sync.WaitGroup
+	// closeMu guards closing. A handler adds itself to runners only while
+	// closing is false, under this lock, so shutdown cannot observe a zero
+	// count and then have a late handler touch SQLite.
+	closeMu sync.Mutex
+	closing bool
+	// afterRunner, when set, runs at the end of a control handler before the
+	// handler is marked finished. Tests hold it open to prove shutdown waits.
+	afterRunner func()
 }
 
 // directory is the one call path for every session read. A server without a
@@ -44,6 +65,58 @@ func (s *Server) directory() hub.Directory {
 
 // terminalScope states exactly what the launch registry protects.
 const terminalScope = "仅管理 AgentRepo 打开的原生终端；不接管外部已启动的终端"
+
+// markClosing stops new control handlers from registering. It is safe to call
+// more than once. BeginShutdown and WaitRunners both call it.
+func (s *Server) markClosing() {
+	if s == nil {
+		return
+	}
+	s.closeMu.Lock()
+	s.closing = true
+	s.closeMu.Unlock()
+}
+
+// BeginShutdown refuses new control handlers and drops sockets that are already
+// registered. It does not wait. Call it before http.Server.Shutdown, then call
+// WaitRunners after Shutdown returns so a handler that already registered is
+// finished before SQLite is closed.
+func (s *Server) BeginShutdown() {
+	if s == nil {
+		return
+	}
+	s.markClosing()
+	if s.Devices != nil {
+		s.Devices.CloseAll()
+	}
+}
+
+// trackRunner registers the caller with shutdown. It returns false once
+// closing is set, and the caller must not touch the database in that case.
+// The check and the Add share closeMu so they cannot race with markClosing.
+func (s *Server) trackRunner() bool {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.runners.Add(1)
+	return true
+}
+
+// WaitRunners closes every control socket and blocks until registered handlers
+// return. Hub shutdown calls it before closing SQLite. Handlers that have not
+// yet registered observe the closing flag and return without using the database.
+func (s *Server) WaitRunners() {
+	if s == nil {
+		return
+	}
+	s.markClosing()
+	if s.Devices != nil {
+		s.Devices.CloseAll()
+	}
+	s.runners.Wait()
+}
 
 // Hosts builds the loopback Host allow-list for the port actually bound.
 func Hosts(port string) map[string]bool {
@@ -66,6 +139,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
+	mux.HandleFunc("GET /api/auth/status", s.authStatus)
+	mux.HandleFunc("POST /api/auth/login", s.login)
+	mux.HandleFunc("POST /api/auth/logout", s.logout)
+	mux.HandleFunc("POST /api/auth/tokens", s.issueToken)
+	mux.HandleFunc("POST /api/hub/devices/pairing-tokens", s.createPairing)
+	mux.HandleFunc("POST /api/hub/devices/pair", s.pairDevice)
+	mux.HandleFunc("GET /api/hub/devices", s.listDevices)
+	mux.HandleFunc("POST /api/hub/devices/{id}/revoke", s.revokeDevice)
+	mux.HandleFunc("GET /api/hub/runner/ws", s.runnerSocket)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 	})
@@ -76,7 +158,7 @@ func (s *Server) Handler() http.Handler {
 			fail(w, http.StatusInternalServerError, "网页资源未打包")
 		})
 	}
-	return s.guard(mux)
+	return s.guard(s.authenticate(mux))
 }
 
 // guard enforces the local-only security boundary before any route runs.
@@ -104,12 +186,9 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusForbidden, "不接受跨站请求")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			u, err := url.Parse(origin)
-			if err != nil || u.Scheme != "http" || !strings.EqualFold(u.Host, r.Host) {
-				fail(w, http.StatusForbidden, "请求来源不匹配")
-				return
-			}
+		if origin := r.Header.Get("Origin"); origin != "" && !s.originAllowed(r.Host, origin) {
+			fail(w, http.StatusForbidden, "请求来源不匹配")
+			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
 			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
@@ -121,10 +200,37 @@ func (s *Server) guard(next http.Handler) http.Handler {
 }
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
-	items, metadataError, err := s.directory().List()
+	repos, limited := s.scope(r)
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if limited && repo != "" && !hub.CanAccessRepo(repos, repo) {
+		denyRepo(w)
+		return
+	}
+	var (
+		items         []model.Session
+		metadataError string
+		err           error
+	)
+	if svc, ok := s.Hub.(*hub.Service); ok && limited {
+		items, metadataError, err = svc.SessionsFor(repos)
+	} else {
+		items, metadataError, err = s.directory().List()
+		if err == nil && limited {
+			items = hub.FilterSessions(items, repos)
+		}
+	}
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "无法读取会话目录："+err.Error())
 		return
+	}
+	if repo != "" {
+		matched := make([]model.Session, 0)
+		for _, item := range items {
+			if item.Project == repo {
+				matched = append(matched, item)
+			}
+		}
+		items = matched
 	}
 	// The metadata file is independent of the native catalog: a damaged file
 	// must never hide the catalog. The UI shows metadataError as a warning
@@ -189,17 +295,21 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 // Validation failures the user can fix are HTTP 409 with a readable Chinese
 // message; the launch itself is returned immediately in the opening state.
 func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
-	if s.Terminal == nil {
-		fail(w, http.StatusInternalServerError, "终端功能未启用")
+	session, ok, err := s.lookupSession(r, r.PathValue("key"))
+	if errors.Is(err, hub.ErrForbidden) {
+		denyRepo(w)
 		return
 	}
-	session, ok, err := s.directory().Get(r.PathValue("key"))
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return
 	}
 	if !ok {
 		fail(w, http.StatusConflict, "会话不存在或已从目录移除，请刷新后重试")
+		return
+	}
+	if s.Terminal == nil {
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
 		return
 	}
 	launch, err := s.Terminal.Launch(session.Key, session.Agent, session.ID, session.CWD, session.Home)
@@ -254,8 +364,7 @@ func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
 // worker-owned launch registry can only be resolved locally; an unknown or
 // already-exited launch answers with a readable JSON 409 before any upgrade.
 func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
-	if s.Terminal == nil {
-		fail(w, http.StatusInternalServerError, "终端功能未启用")
+	if !s.allowTerminal(w, r) {
 		return
 	}
 	upstream, err := s.Terminal.Connect(r.Context(), r.PathValue("id"))
@@ -341,16 +450,37 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	response(w, launch)
 }
 
-// status reports the scanned roots and every managed launch, including the
-// worker-written error text the UI displays.
+// status reports scanned roots and managed launches, including the worker-written
+// error text the UI displays. A caller who is not fully granted sees only
+// launches inside allowed_repos. Native home paths are omitted for that caller.
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	repos, limited := s.scope(r)
+	scoped := limited && !hub.FullAccess(repos)
 	roots := []map[string]string{}
 	for _, root := range s.directory().Roots() {
-		roots = append(roots, map[string]string{"agent": root.Agent, "home": root.Home})
+		item := map[string]string{"agent": root.Agent}
+		if !scoped {
+			item["home"] = root.Home
+		}
+		roots = append(roots, item)
 	}
 	launches := []terminal.Launch{}
 	if s.Terminal != nil {
 		launches = s.Terminal.States()
+	}
+	if scoped {
+		visible := make([]terminal.Launch, 0, len(launches))
+		for _, launch := range launches {
+			ok, err := s.launchVisible(r, launch)
+			if err != nil {
+				fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+				return
+			}
+			if ok {
+				visible = append(visible, launch)
+			}
+		}
+		launches = visible
 	}
 	response(w, map[string]any{
 		"roots":         roots,
@@ -358,6 +488,72 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"time":          time.Now().UTC(),
 		"terminalScope": terminalScope,
 	})
+}
+
+// launchVisible reports whether a scoped caller may see this launch. An empty
+// key, a missing session and a session outside the grant are all hidden, so
+// the response does not reveal cwd, key or id for those launches.
+func (s *Server) launchVisible(r *http.Request, launch terminal.Launch) (bool, error) {
+	if launch.Key == "" {
+		return false, nil
+	}
+	_, ok, err := s.lookupSession(r, launch.Key)
+	if errors.Is(err, hub.ErrForbidden) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+// allowTerminal applies the repository boundary before the launch registry
+// answers. A scoped caller gets the same 403 for an unknown launch as for a
+// launch outside the grant, so existence does not leak.
+func (s *Server) allowTerminal(w http.ResponseWriter, r *http.Request) bool {
+	repos, limited := s.scope(r)
+	scoped := limited && !hub.FullAccess(repos)
+	if s.Terminal == nil {
+		if scoped {
+			denyRepo(w)
+			return false
+		}
+		fail(w, http.StatusInternalServerError, "终端功能未启用")
+		return false
+	}
+	var launch *model.Launch
+	for _, item := range s.Terminal.States() {
+		if item.ID == r.PathValue("id") {
+			copied := item
+			launch = &copied
+			break
+		}
+	}
+	if launch == nil {
+		if scoped {
+			denyRepo(w)
+			return false
+		}
+		return true
+	}
+	if !scoped {
+		return true
+	}
+	if launch.Key == "" {
+		denyRepo(w)
+		return false
+	}
+	item, ok, err := s.directory().Get(launch.Key)
+	_, _, err = hub.Decide(repos, item, ok, err)
+	if errors.Is(err, hub.ErrForbidden) {
+		denyRepo(w)
+		return false
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+		return false
+	}
+	return true
 }
 
 // history serves one page of a session, newest first. before is the byte
@@ -373,10 +569,30 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		before = value
 	}
 
-	history, found, err := s.directory().History(r.PathValue("key"), before)
-	switch {
-	case err == nil && !found:
+	session, found, err := s.lookupSession(r, r.PathValue("key"))
+	if errors.Is(err, hub.ErrForbidden) {
+		denyRepo(w)
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+		return
+	}
+	if !found {
 		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
+		return
+	}
+	history, found, err := s.directory().History(session.Key, before)
+	if err == nil && !found {
+		repos, limited := s.scope(r)
+		if limited && !hub.FullAccess(repos) {
+			denyRepo(w)
+			return
+		}
+		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
+		return
+	}
+	switch {
 	case err == nil:
 		response(w, history)
 	case errors.Is(err, model.ErrStaleCursor):
@@ -394,7 +610,11 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	dir := s.directory()
-	current, ok, err := dir.Get(key)
+	current, ok, err := s.lookupSession(r, key)
+	if errors.Is(err, hub.ErrForbidden) {
+		denyRepo(w)
+		return
+	}
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return

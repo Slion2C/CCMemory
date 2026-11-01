@@ -139,9 +139,14 @@ export function useLaunchPoll(
  * surface: session cards resolve their launch by key, the panel also matches
  * new-session launches by Agent + cwd, and bare launches poll by ID.
  */
-export function useStatusLaunches(): Launch[] {
+export function useStatusLaunches(enabled = true): Launch[] {
   const [launches, setLaunches] = useState<Launch[]>([]);
   useEffect(() => {
+    if (!enabled) {
+      // A signed-out identity must not keep the previous launch paths on screen.
+      setLaunches([]);
+      return;
+    }
     let cancelled = false;
     const poll = async () => {
       try {
@@ -157,7 +162,7 @@ export function useStatusLaunches(): Launch[] {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [enabled]);
   return launches;
 }
 

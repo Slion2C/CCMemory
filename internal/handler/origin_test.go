@@ -1,0 +1,110 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestParsePublicOrigins(t *testing.T) {
+	origins, hosts, err := ParsePublicOrigins([]string{
+		"https://hub.example.com",
+		" https://alt.example.com:8443 ",
+		"",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !origins["https://hub.example.com:443"] || !origins["https://alt.example.com:8443"] {
+		t.Fatalf("origins = %#v", origins)
+	}
+	for _, host := range []string{"hub.example.com", "hub.example.com:443", "alt.example.com:8443"} {
+		if !hosts[host] {
+			t.Fatalf("hosts = %#v missing %s", hosts, host)
+		}
+	}
+	if hosts["alt.example.com"] {
+		t.Fatalf("non-default port must not allow a bare host: %#v", hosts)
+	}
+	for _, raw := range []string{"https://user:pass@hub.example.com", "https://hub.example.com/app", "ftp://hub.example.com", "https://*.example.com", "*"} {
+		if _, _, err := ParsePublicOrigins([]string{raw}); err == nil || !strings.Contains(err.Error(), "公开来源") {
+			t.Fatalf("origin %q err = %v", raw, err)
+		}
+	}
+}
+
+func TestHubPublicOriginAllowsProxyAndExternalHost(t *testing.T) {
+	srv, _, _, _, _ := newHubServer(t)
+	origins, hosts, err := ParsePublicOrigins([]string{"https://hub.example.com", "https://alt.example.com:8443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.PublicOrigins = origins
+	for host := range hosts {
+		srv.AllowedHosts[host] = true
+	}
+
+	// A TLS proxy rewrites Host to loopback but the browser Origin stays https.
+	proxied := callHost(t, srv, http.MethodPost, "/api/auth/login", "127.0.0.1:7433", "https://hub.example.com", `{"password":"nope"}`)
+	if proxied.Code != http.StatusUnauthorized {
+		t.Fatalf("proxied login = %d %s", proxied.Code, proxied.Body.String())
+	}
+	external := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "")
+	if external.Code != http.StatusOK || !strings.Contains(external.Body.String(), `"mode":"hub"`) {
+		t.Fatalf("external status = %d %s", external.Code, external.Body.String())
+	}
+	alt := callHost(t, srv, http.MethodGet, "/api/auth/status", "alt.example.com:8443", "https://alt.example.com:8443", "")
+	if alt.Code != http.StatusOK {
+		t.Fatalf("alt status = %d %s", alt.Code, alt.Body.String())
+	}
+
+	foreignOrigin := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://evil.example", "")
+	if foreignOrigin.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin = %d %s", foreignOrigin.Code, foreignOrigin.Body.String())
+	}
+	foreignHost := callHost(t, srv, http.MethodGet, "/api/auth/status", "evil.example", "https://hub.example.com", "")
+	if foreignHost.Code != http.StatusForbidden {
+		t.Fatalf("foreign host = %d %s", foreignHost.Code, foreignHost.Body.String())
+	}
+}
+
+func TestLocalModeStillRejectsExternalOrigin(t *testing.T) {
+	srv := testServer(t, t.TempDir())
+	origins, hosts, err := ParsePublicOrigins([]string{"https://hub.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Installing the hub list on a local server is not what mode.Run does.
+	// This case pins the guard itself: with no PublicOrigins, https and a
+	// non-loopback Host stay forbidden.
+	if origins["https://hub.example.com:443"] && hosts["hub.example.com"] {
+		https := callHost(t, srv, http.MethodPost, "/api/refresh", "127.0.0.1:7433", "https://hub.example.com", "{}")
+		if https.Code != http.StatusForbidden {
+			t.Fatalf("local https origin = %d %s", https.Code, https.Body.String())
+		}
+		external := callHost(t, srv, http.MethodGet, "/api/sessions", "hub.example.com", "", "")
+		if external.Code != http.StatusForbidden {
+			t.Fatalf("local external host = %d %s", external.Code, external.Body.String())
+		}
+	}
+	same := callHost(t, srv, http.MethodPost, "/api/refresh", "127.0.0.1:7433", "http://127.0.0.1:7433", "{}")
+	if same.Code != http.StatusOK {
+		t.Fatalf("local same origin = %d %s", same.Code, same.Body.String())
+	}
+}
+
+func callHost(t *testing.T, srv *Server, method, path, host, origin, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Host = host
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
