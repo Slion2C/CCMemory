@@ -237,12 +237,7 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 		return
 	}
 	if repo != "" {
-		matched := make([]model.Session, 0)
-		for _, item := range items {
-			if hub.CanAccessRepo([]string{repo}, item.RepoKey, item.RepoName, item.Project) {
-				matched = append(matched, item)
-			}
-		}
+		matched := hub.FilterByRepo(items, repo)
 		items = matched
 		if limited && !hub.FullAccess(repos) && len(items) == 0 {
 			denyRepo(w)
@@ -578,8 +573,13 @@ func (s *Server) allowTerminal(w http.ResponseWriter, r *http.Request) bool {
 		denyRepo(w)
 		return false
 	}
-	item, ok, err := s.directory().Get(launch.Key)
-	_, _, err = hub.Decide(repos, item, ok, err)
+	var err error
+	if svc, ok := s.Hub.(*hub.Service); ok {
+		_, _, err = svc.Authorize(repos, launch.Key)
+	} else {
+		item, ok, getErr := s.directory().Get(launch.Key)
+		_, _, err = hub.Decide(repos, item, ok, getErr)
+	}
 	if errors.Is(err, hub.ErrForbidden) {
 		denyRepo(w)
 		return false

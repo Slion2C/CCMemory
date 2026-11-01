@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +163,70 @@ func TestRePairNarrowingGrantClearsOldSnapshot(t *testing.T) {
 	items, err := store.ListActiveSessions(ctx)
 	if err != nil || len(items) != 0 {
 		t.Fatalf("old snapshot survived scope change %+v %v", items, err)
+	}
+}
+
+func TestOldConnectionWorkspaceFrameCannotRestoreAfterRepair(t *testing.T) {
+	store := openAuthStore(t)
+	d := NewDevices(store, nil)
+	ctx := context.Background()
+	code, err := d.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "dev-generation01"
+	token, err := d.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-generation01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, unregister, err := d.AttachWithGeneration(ctx, token, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unregister()
+	code, err = d.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-generation02"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.ApplyWorkspacesForGeneration(ctx, id, generation, workspaceFrame()); !errors.Is(err, ErrDeviceToken) {
+		t.Fatalf("stale generation accepted frame: %v", err)
+	}
+	workspaces, err := store.Workspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workspaces) != 0 {
+		t.Fatalf("stale frame restored snapshot: %+v", workspaces)
+	}
+}
+
+func TestNonGitWorkspaceCannotClaimRemoteIdentity(t *testing.T) {
+	store := openAuthStore(t)
+	d := NewDevices(store, nil)
+	ctx := context.Background()
+	code, err := d.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "dev-fake-git01"
+	if _, err = d.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-fake-git01"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.ApplyWorkspaces(ctx, id, model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{CWD: "/plain", RemoteURL: "https://host/org/forged.git", IsGit: false, HeadSHA: strings.Repeat("a", 40), StatusKnown: true, Clean: true}},
+		Sessions:   []model.Session{{Key: "codex:fake", CWD: "/plain", Updated: time.Now()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	workspaces, err := store.Workspaces(ctx)
+	if err != nil || len(workspaces) != 1 {
+		t.Fatalf("workspace = %+v err=%v", workspaces, err)
+	}
+	if workspaces[0].RemoteURL != "" || !workspaces[0].LocalOnly || strings.HasPrefix(workspaces[0].RepoKey, "git:") || workspaces[0].HeadSHA != "" || workspaces[0].StatusKnown || workspaces[0].Clean {
+		t.Fatalf("forged non-Git identity persisted: %+v", workspaces[0])
 	}
 }
 

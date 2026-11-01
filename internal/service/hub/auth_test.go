@@ -96,6 +96,22 @@ func TestCanAccessRepoAndDecideHideMissing(t *testing.T) {
 	}
 }
 
+func TestLegacyRepositoryAliasesRejectAmbiguousIdentities(t *testing.T) {
+	items := []model.Session{
+		{Key: "one", DeviceID: "device-a", RepoKey: "git:host/org/one", RepoName: "demo", Project: "/same/demo"},
+		{Key: "two", DeviceID: "device-b", RepoKey: "git:host/org/two", RepoName: "demo", Project: "/same/demo"},
+	}
+	if got := FilterSessions(items, []string{"demo"}); len(got) != 0 {
+		t.Fatalf("ambiguous short name was authorized: %+v", got)
+	}
+	if got := FilterSessions(items, []string{"/same/demo"}); len(got) != 0 {
+		t.Fatalf("ambiguous project path was authorized: %+v", got)
+	}
+	if got := FilterSessions(items, []string{"git:host/org/one"}); len(got) != 1 || got[0].Key != "one" {
+		t.Fatalf("stable key did not authorize exactly one identity: %+v", got)
+	}
+}
+
 func TestNormalizeRepos(t *testing.T) {
 	if _, err := NormalizeRepos(nil); err == nil {
 		t.Fatal("empty grant must fail")

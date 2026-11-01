@@ -82,6 +82,45 @@ func TestRepositoryScopesMatchKeyNameAndLegacyProject(t *testing.T) {
 	}
 }
 
+func TestRestrictedTokenRejectsAmbiguousLegacyShortName(t *testing.T) {
+	svc, err := hub.OpenHub(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	svc.EnableAuth("admin-pass")
+	srv := &Server{Hub: svc, Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
+	ctx := context.Background()
+	for i, id := range []string{"dev-ambiguous-a", "dev-ambiguous-b"} {
+		code, err := srv.Devices.CreatePairing(ctx, id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = srv.Devices.Pair(ctx, model.PairRequest{Token: code.Token, DeviceID: id, RuntimeID: "runtime-" + id}); err != nil {
+			t.Fatal(err)
+		}
+		cwd := []string{"/one/demo", "/two/demo"}[i]
+		if err = srv.Devices.ApplyWorkspaces(ctx, id, model.RunnerFrame{
+			Workspaces: []model.RepoWorkspace{{CWD: cwd, WorktreeRoot: cwd, RemoteURL: "https://host/org/" + string(rune('a'+i)) + "/demo.git", IsGit: true}},
+			Sessions:   []model.Session{{Key: "codex:ambiguous-" + string(rune('a'+i)), CWD: cwd, Updated: time.Now()}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, _, _, err := srv.Auth.IssueToken(ctx, "ambiguous", []string{"demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := hubCall(t, srv, http.MethodGet, "/api/sessions", token, "", "", nil)
+	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), "/one/demo") || strings.Contains(got.Body.String(), "/two/demo") {
+		t.Fatalf("ambiguous alias leaked sessions: %d %s", got.Code, got.Body.String())
+	}
+	got = hubCall(t, srv, http.MethodGet, "/api/sessions?repo=demo", token, "", "", nil)
+	if got.Code != http.StatusForbidden {
+		t.Fatalf("ambiguous alias query status = %d %s", got.Code, got.Body.String())
+	}
+}
+
 func TestRestrictedTokenCannotUseForgedRunnerProject(t *testing.T) {
 	svc, err := hub.OpenHub(t.TempDir())
 	if err != nil {

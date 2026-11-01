@@ -124,7 +124,7 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 	// Authenticate above can succeed, then Revoke can run, before the socket
 	// is published. Attach checks the token again under the same lock as Revoke.
-	unregister, err := s.Devices.Attach(r.Context(), token, func() {
+	generation, unregister, err := s.Devices.AttachWithGeneration(r.Context(), token, func() {
 		// Close waits for a peer close frame and can block for about five
 		// seconds. Revoke must drop the TCP connection without that handshake.
 		_ = conn.CloseNow()
@@ -169,7 +169,7 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		switch frame.Type {
 		case "hello", "heartbeat", "capabilities":
 		case "workspaces":
-			if err := s.Devices.ApplyWorkspaces(ctx, device.ID, frame); err != nil {
+			if err := s.Devices.ApplyWorkspacesForGeneration(ctx, device.ID, generation, frame); err != nil {
 				return
 			}
 		default:

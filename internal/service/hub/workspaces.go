@@ -14,9 +14,22 @@ import (
 // Sharing the revoke/attach lock prevents in-flight snapshots restoring rows
 // after a revoke. Identity, ownership and session metadata are server-derived.
 func (d *Devices) ApplyWorkspaces(ctx context.Context, id string, frame model.RunnerFrame) error {
+	return d.applyWorkspaces(ctx, id, 0, frame)
+}
+
+// ApplyWorkspacesForGeneration rejects frames decoded by a socket that was
+// replaced by a newer pairing.
+func (d *Devices) ApplyWorkspacesForGeneration(ctx context.Context, id string, generation uint64, frame model.RunnerFrame) error {
+	return d.applyWorkspaces(ctx, id, generation, frame)
+}
+
+func (d *Devices) applyWorkspaces(ctx context.Context, id string, generation uint64, frame model.RunnerFrame) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
+		return ErrDeviceToken
+	}
+	if generation != 0 && generation != d.generation[id] {
 		return ErrDeviceToken
 	}
 	repos, err := d.store.DeviceRepos(ctx, id)
@@ -54,10 +67,10 @@ func (d *Devices) ApplyWorkspaces(ctx context.Context, id string, frame model.Ru
 		item.Home = ""
 		item.Favorite = false
 		item.Hidden = false
-		if !CanAccessRepo(repos, item.RepoKey, item.RepoName, item.Project) {
-			continue
-		}
 		items = append(items, item)
+	}
+	items = FilterSessions(items, repos)
+	for _, item := range items {
 		used[item.CWD] = true
 	}
 	workspaces := []model.RepoWorkspace{}

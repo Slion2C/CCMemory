@@ -151,7 +151,22 @@ func (s *Service) SessionsFor(repos []string) ([]model.Session, string, error) {
 // Authorize applies the repository boundary to one session key.
 func (s *Service) Authorize(repos []string, key string) (model.Session, bool, error) {
 	item, ok, err := s.Get(key)
-	return Decide(repos, item, ok, err)
+	if err != nil {
+		return model.Session{}, false, err
+	}
+	if FullAccess(repos) {
+		return item, ok, nil
+	}
+	items, _, err := s.List()
+	if err != nil {
+		return model.Session{}, false, err
+	}
+	for _, candidate := range FilterSessions(items, repos) {
+		if candidate.Key == key {
+			return item, ok, nil
+		}
+	}
+	return model.Session{}, false, ErrForbidden
 }
 
 // Close releases the database file. On Windows this must happen before the
