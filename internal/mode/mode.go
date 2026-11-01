@@ -1,0 +1,305 @@
+// Package mode is the process composition root, not a handler, service or
+// repository. It wires those layers, holds the data-directory lock around
+// every mode that writes SQLite, and starts the loopback HTTP server.
+// cmd/agentrepo only parses flags and calls Run.
+//
+// local is the M1.0 default: an in-process Hub, a native scanner, and the
+// loopback web server. hub serves the persisted directory without scanning.
+// runner is the process skeleton only; device pairing and the network are
+// later milestones and this package does not dial them.
+package mode
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"agentrepo/internal/handler"
+	"agentrepo/internal/service/hub"
+	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/service/terminal"
+	"agentrepo/web"
+)
+
+// Kind selects one process mode.
+type Kind string
+
+const (
+	Local  Kind = "local"
+	Hub    Kind = "hub"
+	Runner Kind = "runner"
+)
+
+// Info is reported once the process is ready to serve, or ready to wait.
+type Info struct {
+	Kind Kind
+	Addr string
+}
+
+// Config is the resolved command line. Paths may be relative; Run makes them absolute.
+type Config struct {
+	Kind           Kind
+	Port           int
+	DataDir        string
+	CodexHome      string
+	ClaudeHome     string
+	CodexBin       string
+	ClaudeBin      string
+	WebDir         string
+	NativeTerminal bool
+	HiddenTerminal bool
+	// HubURL is accepted by runner and is not dialed.
+	HubURL string
+	Assets fs.FS
+	Ready  func(Info)
+}
+
+// Run blocks until ctx is cancelled or the server fails. It closes the SQLite
+// file before returning so a caller can remove the data directory, including
+// on Windows where an open database cannot be deleted.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Kind == "" {
+		cfg.Kind = Local
+	}
+	switch cfg.Kind {
+	case Local, Hub, Runner:
+	default:
+		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
+	}
+	if cfg.Port < 0 || cfg.Port > 65535 {
+		return fmt.Errorf("无效端口：%d", cfg.Port)
+	}
+	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome} {
+		if *dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(*dir)
+		if err != nil {
+			return err
+		}
+		*dir = abs
+	}
+	if cfg.DataDir == "" {
+		return errors.New("缺少数据目录")
+	}
+	switch cfg.Kind {
+	case Local:
+		return runLocal(ctx, cfg)
+	case Hub:
+		return runHub(ctx, cfg)
+	default:
+		return runRunner(ctx, cfg)
+	}
+}
+
+// NotifyContext stops the process on Ctrl+C and on SIGTERM. SIGTERM is what
+// the end-to-end tests send; handling it lets SQLite close its WAL files
+// before exit.
+func NotifyContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+}
+
+func runLocal(ctx context.Context, cfg Config) error {
+	// The lock must be held before SQLite is opened. Refresh replaces the
+	// persisted session snapshot, so a local process that loses the race with
+	// a hub must fail here instead of wiping that snapshot and only then
+	// discovering the directory is busy.
+	lock, err := terminal.AcquireDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	releaseLock := true
+	defer func() {
+		if releaseLock {
+			_ = lock.Unlock()
+			_ = lock.Close()
+		}
+	}()
+
+	svc, err := hub.OpenLocal(cfg.DataDir, []sessions.Root{
+		{Agent: "codex", Home: cfg.CodexHome},
+		{Agent: "claude", Home: cfg.ClaudeHome},
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = svc.Close() }()
+
+	if problem := svc.Problem(); problem != nil {
+		log.Printf("警告：%v", problem)
+		log.Print("服务将以只读属性模式启动：修复或移走该文件后自动恢复保存。")
+	}
+	warnings, _, err := svc.Refresh()
+	if err != nil {
+		return err
+	}
+	for _, warning := range warnings {
+		log.Print(warning)
+	}
+	items, _, err := svc.List()
+	if err != nil {
+		return err
+	}
+	log.Printf("已发现 %d 个本地会话", len(items))
+
+	// New would TryLock the same file. A second handle fails on Windows even
+	// in this process, so the manager adopts the lock it already holds.
+	terminals, err := terminal.NewAdopted(cfg.DataDir, lock)
+	if err != nil {
+		return err
+	}
+	releaseLock = false
+	defer func() { _ = terminals.Close() }()
+	terminals.Executables["codex"] = cfg.CodexBin
+	terminals.Executables["claude"] = cfg.ClaudeBin
+	if cfg.NativeTerminal {
+		terminals.Open = terminal.OpenNative
+		log.Print("已启用可见原生终端窗口（--native-terminal）：网页终端仍共享同一 PTY 与同一 Agent 进程")
+	}
+	if cfg.HiddenTerminal && !cfg.NativeTerminal {
+		log.Print("提示：--hidden-terminal 已弃用；隐藏终端现为默认行为，无需再传该参数")
+	}
+
+	go refreshLoop(ctx, svc)
+	return serve(ctx, cfg, svc, terminals)
+}
+
+func runHub(ctx context.Context, cfg Config) error {
+	// Same server.lock as local mode, taken before the database is opened.
+	lock, err := terminal.AcquireDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = lock.Unlock()
+		_ = lock.Close()
+	}()
+
+	svc, err := hub.OpenHub(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = svc.Close() }()
+	if problem := svc.Problem(); problem != nil {
+		log.Printf("警告：%v", problem)
+		log.Print("服务将以只读属性模式启动：修复或移走该文件后自动恢复保存。")
+	}
+	log.Printf("Hub 模式：SQLite 目录 %s（无本机扫描，无终端）", filepath.Dir(hub.DatabasePath(cfg.DataDir)))
+	return serve(ctx, cfg, svc, nil)
+}
+
+func runRunner(ctx context.Context, cfg Config) error {
+	if err := validateHubURL(cfg.HubURL); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("无法创建数据目录：%w", err)
+	}
+	// Pairing, credentials and the socket are intentionally absent.
+	log.Print("Runner 骨架已启动：设备配对与网络同步不在本里程碑内，不会连接 Hub。")
+	if cfg.Ready != nil {
+		cfg.Ready(Info{Kind: Runner})
+	}
+	<-ctx.Done()
+	log.Print("Runner 已停止")
+	return nil
+}
+
+func refreshLoop(ctx context.Context, svc *hub.Service) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, _, err := svc.Refresh(); err != nil {
+				log.Printf("目录刷新失败：%v", err)
+			}
+		}
+	}
+}
+
+func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *terminal.Manager) error {
+	assets, err := webAssets(cfg)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.Port))
+	if err != nil {
+		return fmt.Errorf("无法监听回环端口：%w", err)
+	}
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	app := &handler.Server{
+		Hub:          svc,
+		Terminal:     terminals,
+		Assets:       assets,
+		AllowedHosts: handler.Hosts(port),
+	}
+	httpServer := &http.Server{
+		Handler:           app.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdown)
+	}()
+
+	addr := listener.Addr().String()
+	if cfg.Kind == Local {
+		log.Printf("AgentRepo: http://%s（Ctrl+C 停止服务；已打开的终端独立运行）", addr)
+	} else {
+		log.Printf("AgentRepo %s: http://%s", cfg.Kind, addr)
+	}
+	if cfg.Ready != nil {
+		cfg.Ready(Info{Kind: cfg.Kind, Addr: addr})
+	}
+	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func validateHubURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("无效的 Hub 地址：%s", raw)
+	}
+	return nil
+}
+
+func webAssets(cfg Config) (fs.FS, error) {
+	if cfg.Assets != nil {
+		return cfg.Assets, nil
+	}
+	if cfg.WebDir != "" {
+		return os.DirFS(cfg.WebDir), nil
+	}
+	sub, err := fs.Sub(web.Assets, "dist")
+	if err != nil {
+		return nil, fmt.Errorf("无法读取内嵌网页资源：%w", err)
+	}
+	return sub, nil
+}
