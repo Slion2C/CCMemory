@@ -46,9 +46,13 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 		once = true
 		onReady()
 	}
+	id, runtimeID, err := LoadOrCreate(c.DataDir)
+	if err != nil {
+		return err
+	}
 	backoff := 200 * time.Millisecond
 	for {
-		err := c.session(ctx, ready)
+		err := c.session(ctx, &id, runtimeID, ready)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -68,11 +72,7 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 	}
 }
 
-func (c *Client) session(ctx context.Context, onReady func()) error {
-	id, runtimeID, err := LoadOrCreate(c.DataDir)
-	if err != nil {
-		return err
-	}
+func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, onReady func()) error {
 	changed := false
 	if c.DeviceName != "" && id.Name != c.DeviceName {
 		id.Name = c.DeviceName
@@ -82,7 +82,7 @@ func (c *Client) session(ctx context.Context, onReady func()) error {
 		if c.PairToken == "" {
 			return errors.New("缺少设备凭据")
 		}
-		token, err := c.pair(ctx, id, runtimeID)
+		token, err := c.pair(ctx, *id, runtimeID)
 		if err != nil {
 			return err
 		}
@@ -90,11 +90,11 @@ func (c *Client) session(ctx context.Context, onReady func()) error {
 		changed = true
 	}
 	if changed {
-		if err := Save(c.DataDir, id); err != nil {
+		if err := Save(c.DataDir, *id); err != nil {
 			return err
 		}
 	}
-	return c.stream(ctx, id, runtimeID, onReady)
+	return c.stream(ctx, *id, runtimeID, onReady)
 }
 
 func (c *Client) pair(ctx context.Context, id Identity, runtimeID string) (string, error) {
