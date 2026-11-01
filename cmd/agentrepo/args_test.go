@@ -18,6 +18,7 @@ func TestLegacyFlagsSelectLocalMode(t *testing.T) {
 }
 
 func TestExplicitModes(t *testing.T) {
+	t.Setenv("AGENTREPO_ADMIN_PASSWORD", "")
 	for _, kind := range []mode.Kind{mode.Local, mode.Hub, mode.Runner} {
 		args := []string{string(kind), "--data-dir", t.TempDir(), "--port", "0"}
 		if kind == mode.Runner {
@@ -33,6 +34,40 @@ func TestExplicitModes(t *testing.T) {
 		if kind == mode.Runner && cfg.HubURL != "http://127.0.0.1:9" {
 			t.Fatalf("hub url = %s", cfg.HubURL)
 		}
+	}
+}
+
+func TestHubPasswordAndRunnerPairFlags(t *testing.T) {
+	t.Setenv("AGENTREPO_ADMIN_PASSWORD", "from-env")
+	fromEnv, err := parseArgsOutput([]string{"hub", "--data-dir", t.TempDir()}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromEnv.AdminPassword != "from-env" {
+		t.Fatal("hub did not read AGENTREPO_ADMIN_PASSWORD")
+	}
+	fromFlag, err := parseArgsOutput([]string{"hub", "--data-dir", t.TempDir(), "--admin-password", "from-flag"}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromFlag.AdminPassword != "from-flag" {
+		t.Fatal("flag did not override the environment password")
+	}
+	output := discard()
+	cfg, err := parseArgsOutput([]string{
+		"runner", "--data-dir", t.TempDir(),
+		"--hub-url", "http://127.0.0.1:9",
+		"--pair-token", "arp_once",
+		"--device-name", "笔记本",
+	}, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HubURL != "http://127.0.0.1:9" || cfg.PairToken != "arp_once" || cfg.DeviceName != "笔记本" {
+		t.Fatalf("runner flags = %+v", cfg)
+	}
+	if strings.Contains(output.String(), "from-env") || strings.Contains(output.String(), "from-flag") || strings.Contains(output.String(), "arp_once") {
+		t.Fatal("parser wrote a secret to its output")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,9 +20,11 @@ import (
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/hub"
+	"agentrepo/internal/service/runner"
 )
 
 const nativeID = "11111111-1111-4111-8111-111111111111"
+const hubPassword = "hub-test-password"
 
 func TestLocalHubAndRunnerStartAndStop(t *testing.T) {
 	for _, kind := range []Kind{Local, Hub, Runner} {
@@ -117,8 +120,11 @@ func TestLocalModePersistsAttributesAndLeavesNativeFiles(t *testing.T) {
 	before.unchanged(t, native)
 
 	ctx, cancel = context.WithCancel(context.Background())
-	hubProc := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: data, Assets: testAssets()})
-	listed = getSessions(t, hubProc.info.Addr)
+	hubProc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+	})
+	cookie := loginAdmin(t, hubProc.info.Addr)
+	listed = getSessionsAuth(t, hubProc.info.Addr, cookie)
 	if len(listed.Sessions) != 1 || listed.Sessions[0].Title != "网页改名" || !listed.Sessions[0].Favorite || !listed.Sessions[0].Hidden {
 		t.Fatalf("hub list = %+v", listed)
 	}
@@ -145,9 +151,12 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 	localProc.wait(t)
 
 	ctx, cancel = context.WithCancel(context.Background())
-	hubProc := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: data, Assets: testAssets()})
+	hubProc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+	})
 	defer cancel()
-	before := getSessions(t, hubProc.info.Addr)
+	cookie := loginAdmin(t, hubProc.info.Addr)
+	before := getSessionsAuth(t, hubProc.info.Addr, cookie)
 	if len(before.Sessions) != 1 || before.Sessions[0].ID != nativeID {
 		t.Fatalf("hub list before = %+v", before)
 	}
@@ -164,7 +173,7 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 		t.Fatalf("local must fail while hub holds the lock, err = %v", err)
 	}
 	dbBefore.unchanged(t)
-	after := getSessions(t, hubProc.info.Addr)
+	after := getSessionsAuth(t, hubProc.info.Addr, cookie)
 	if len(after.Sessions) != 1 || after.Sessions[0].ID != nativeID || after.Sessions[0].Title != before.Sessions[0].Title {
 		t.Fatalf("hub catalog changed while the lock was held: before %+v after %+v", before, after)
 	}
@@ -267,6 +276,110 @@ func TestShutdownWaitsForInFlightRefresh(t *testing.T) {
 	}
 }
 
+func TestRunnerRequiresHubWhenPairing(t *testing.T) {
+	err := Run(context.Background(), Config{
+		Kind: Runner, DataDir: t.TempDir(), PairToken: "arp_example",
+	})
+	if err == nil || !strings.Contains(err.Error(), "缺少 Hub 地址") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunnerPairRestartAndRevoke(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hubProc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword,
+	})
+	addr := hubProc.info.Addr
+	cookie := loginAdmin(t, addr)
+
+	code, raw := hubJSON(t, addr, http.MethodPost, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"desk"}`)
+	var pairing struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &pairing); err != nil || code != http.StatusOK || !strings.HasPrefix(pairing.Token, "arp_") {
+		t.Fatalf("pairing status = %d prefix-ok = %v", code, strings.HasPrefix(pairing.Token, "arp_"))
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing-agent.exe")
+	runnerData := t.TempDir()
+	runnerCtx, runnerCancel := context.WithCancel(context.Background())
+	runnerProc := start(t, runnerCtx, Config{
+		Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
+		PairToken: pairing.Token, DeviceName: "desk",
+		CodexBin: missing, ClaudeBin: missing,
+	})
+	first := waitDevice(t, addr, cookie, func(device deviceView) bool {
+		return device.Online && device.OS != "" && device.RuntimeID != "" && device.Status == "active"
+	})
+
+	again, againBody := hubJSON(t, addr, http.MethodPost, "/api/hub/devices/pair", "", `{
+		"token":"`+pairing.Token+`",
+		"deviceId":"dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"runtimeId":"rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"name":"desk","os":"test","arch":"amd64","hostname":"h",
+		"capabilities":{"agents":[]}
+	}`)
+	if again != http.StatusUnauthorized {
+		t.Fatalf("reused pairing code = %d %s", again, againBody)
+	}
+
+	runnerCancel()
+	runnerProc.wait(t)
+
+	restartCtx, restartCancel := context.WithCancel(context.Background())
+	defer restartCancel()
+	restart := start(t, restartCtx, Config{
+		Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
+		CodexBin: missing, ClaudeBin: missing,
+	})
+	second := waitDevice(t, addr, cookie, func(device deviceView) bool {
+		return device.ID == first.ID && device.Online && device.RuntimeID != "" && device.RuntimeID != first.RuntimeID
+	})
+	saved := readDeviceFile(t, runnerData)
+	if saved.DeviceID != first.ID || saved.DeviceID != second.ID || !strings.HasPrefix(saved.Token, "ard_") || strings.Contains(saved.Raw, "runtime") {
+		t.Fatalf("device file id = %s token-prefix = %v", saved.DeviceID, strings.HasPrefix(saved.Token, "ard_"))
+	}
+
+	revoked, revokedBody := hubJSON(t, addr, http.MethodPost, "/api/hub/devices/"+first.ID+"/revoke", cookie, `{}`)
+	if revoked != http.StatusOK {
+		t.Fatalf("revoke = %d %s", revoked, revokedBody)
+	}
+	err := restart.errWithin(t, 12*time.Second)
+	if !errors.Is(err, runner.ErrUnauthorized) {
+		t.Fatalf("runner after revoke = %v", err)
+	}
+	offline := waitDevice(t, addr, cookie, func(device deviceView) bool {
+		return device.ID == first.ID && device.Status == "revoked" && !device.Online
+	})
+	if offline.RuntimeID == "" {
+		t.Fatal("revoked device dropped its last runtime id")
+	}
+
+	ready := make(chan Info, 1)
+	rejectedCtx, rejectedCancel := context.WithCancel(context.Background())
+	t.Cleanup(rejectedCancel)
+	rejected := make(chan error, 1)
+	go func() {
+		rejected <- Run(rejectedCtx, Config{
+			Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
+			CodexBin: missing, ClaudeBin: missing,
+			Ready: func(info Info) { ready <- info },
+		})
+	}()
+	select {
+	case err := <-rejected:
+		if !errors.Is(err, runner.ErrUnauthorized) {
+			t.Fatalf("reconnect after revoke = %v", err)
+		}
+	case info := <-ready:
+		t.Fatalf("revoked runner became ready: %+v", info)
+	case <-time.After(12 * time.Second):
+		t.Fatal("revoked runner did not stop")
+	}
+}
+
 func TestCorruptMetadataSurfacesOnLocalHTTP(t *testing.T) {
 	data := t.TempDir()
 	home := t.TempDir()
@@ -315,14 +428,140 @@ func start(t *testing.T, ctx context.Context, cfg Config) *running {
 
 func (p *running) wait(t *testing.T) {
 	t.Helper()
+	if err := p.errWithin(t, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *running) errWithin(t *testing.T, limit time.Duration) error {
+	t.Helper()
 	select {
 	case err := <-p.err:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
+		return err
+	case <-time.After(limit):
 		t.Fatal("shutdown timed out")
 	}
+	return nil
+}
+
+type deviceView struct {
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	RuntimeID string `json:"runtimeId"`
+	OS        string `json:"os"`
+	Online    bool   `json:"online"`
+}
+
+func loginAdmin(t *testing.T, addr string) string {
+	t.Helper()
+	code, raw, cookies := hubDo(t, addr, http.MethodPost, "/api/auth/login", "", `{"password":"`+hubPassword+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("login = %d %s", code, raw)
+	}
+	for _, cookie := range cookies {
+		if cookie.Name == "agentrepo_session" && cookie.Value != "" {
+			return cookie.Value
+		}
+	}
+	t.Fatal("login did not set a session cookie")
+	return ""
+}
+
+func getSessionsAuth(t *testing.T, addr, cookie string) sessionList {
+	t.Helper()
+	code, raw, _ := hubDo(t, addr, http.MethodGet, "/api/sessions", cookie, "")
+	if code != http.StatusOK {
+		t.Fatalf("GET = %d %s", code, raw)
+	}
+	var listed sessionList
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	return listed
+}
+
+func hubJSON(t *testing.T, addr, method, path, cookie, body string) (int, []byte) {
+	t.Helper()
+	code, raw, _ := hubDo(t, addr, method, path, cookie, body)
+	return code, raw
+}
+
+func hubDo(t *testing.T, addr, method, path, cookie, body string) (int, []byte, []*http.Cookie) {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, "http://"+addr+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = addr
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "agentrepo_session", Value: cookie})
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://"+addr)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.StatusCode, raw, res.Cookies()
+}
+
+func waitDevice(t *testing.T, addr, cookie string, match func(deviceView) bool) deviceView {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var last []byte
+	for time.Now().Before(deadline) {
+		code, raw, _ := hubDo(t, addr, http.MethodGet, "/api/hub/devices", cookie, "")
+		last = raw
+		if code == http.StatusOK {
+			var payload struct {
+				Devices []deviceView `json:"devices"`
+			}
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatalf("devices: %v", err)
+			}
+			for _, device := range payload.Devices {
+				if match(device) {
+					return device
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("device condition not met: %s", last)
+	return deviceView{}
+}
+
+type savedDevice struct {
+	DeviceID string
+	Token    string
+	Raw      string
+}
+
+func readDeviceFile(t *testing.T, dataDir string) savedDevice {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "runner", "device.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id struct {
+		DeviceID string `json:"device_id"`
+		Token    string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &id); err != nil {
+		t.Fatal(err)
+	}
+	return savedDevice{DeviceID: id.DeviceID, Token: id.Token, Raw: string(raw)}
 }
 
 type sessionList struct {

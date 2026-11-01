@@ -59,11 +59,20 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs.BoolVar(&cfg.NativeTerminal, "native-terminal", false, "为每次启动打开可见的原生控制台窗口；默认不打开，只使用网页终端")
 	var hidden bool
 	fs.BoolVar(&hidden, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
+	if kind == mode.Hub {
+		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
+	}
 	if kind == mode.Runner {
-		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址（本里程碑只校验格式，不会建立连接）")
+		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
+		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
+		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
+		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
 	}
 	if err := fs.Parse(rest); err != nil {
 		return mode.Config{}, err
+	}
+	if kind == mode.Hub && cfg.AdminPassword == "" {
+		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
 	if fs.NArg() != 0 {
 		return mode.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
