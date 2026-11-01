@@ -450,16 +450,37 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	response(w, launch)
 }
 
-// status reports the scanned roots and every managed launch, including the
-// worker-written error text the UI displays.
+// status reports scanned roots and managed launches, including the worker-written
+// error text the UI displays. A caller who is not fully granted sees only
+// launches inside allowed_repos. Native home paths are omitted for that caller.
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	repos, limited := s.scope(r)
+	scoped := limited && !hub.FullAccess(repos)
 	roots := []map[string]string{}
 	for _, root := range s.directory().Roots() {
-		roots = append(roots, map[string]string{"agent": root.Agent, "home": root.Home})
+		item := map[string]string{"agent": root.Agent}
+		if !scoped {
+			item["home"] = root.Home
+		}
+		roots = append(roots, item)
 	}
 	launches := []terminal.Launch{}
 	if s.Terminal != nil {
 		launches = s.Terminal.States()
+	}
+	if scoped {
+		visible := make([]terminal.Launch, 0, len(launches))
+		for _, launch := range launches {
+			ok, err := s.launchVisible(r, launch)
+			if err != nil {
+				fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+				return
+			}
+			if ok {
+				visible = append(visible, launch)
+			}
+		}
+		launches = visible
 	}
 	response(w, map[string]any{
 		"roots":         roots,
@@ -467,6 +488,23 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"time":          time.Now().UTC(),
 		"terminalScope": terminalScope,
 	})
+}
+
+// launchVisible reports whether a scoped caller may see this launch. An empty
+// key, a missing session and a session outside the grant are all hidden, so
+// the response does not reveal cwd, key or id for those launches.
+func (s *Server) launchVisible(r *http.Request, launch terminal.Launch) (bool, error) {
+	if launch.Key == "" {
+		return false, nil
+	}
+	_, ok, err := s.lookupSession(r, launch.Key)
+	if errors.Is(err, hub.ErrForbidden) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
 }
 
 // allowTerminal applies the repository boundary before the launch registry

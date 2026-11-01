@@ -12,10 +12,12 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/hub"
+	"agentrepo/internal/service/terminal"
 )
 
 const (
@@ -187,6 +189,82 @@ func TestScopedTokenHidesUnauthorizedAndMissingRepos(t *testing.T) {
 	}
 }
 
+func TestScopedStatusHidesRootsAndForeignLaunches(t *testing.T) {
+	srv, projectA, projectB, keyA, keyB := newHubServer(t)
+	manager, err := terminal.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	srv.Terminal = manager
+	orphanCWD := filepath.Join(t.TempDir(), "orphan-secret-cwd")
+	emptyKeyCWD := filepath.Join(t.TempDir(), "empty-key-secret-cwd")
+	const (
+		allowedID   = "launch-allowed-0000000000000001"
+		forbiddenID = "launch-forbidden-00000000000001"
+		orphanID    = "launch-orphan-000000000000000001"
+		emptyKeyID  = "launch-empty-key-00000000000001"
+		orphanKey   = "new-codex-0011223344556677"
+	)
+	now := time.Now().UTC()
+	writeLaunchSpec(t, manager.Dir, terminal.Spec{ID: allowedID, Key: keyA, Agent: "codex", CWD: projectA, Created: now})
+	writeLaunchSpec(t, manager.Dir, terminal.Spec{ID: forbiddenID, Key: keyB, Agent: "codex", CWD: projectB, Created: now})
+	writeLaunchSpec(t, manager.Dir, terminal.Spec{ID: orphanID, Key: orphanKey, Agent: "codex", CWD: orphanCWD, Created: now})
+	writeLaunchSpec(t, manager.Dir, terminal.Spec{ID: emptyKeyID, Agent: "codex", CWD: emptyKeyCWD, Created: now})
+
+	admin := loginAdmin(t, srv)
+	adminRes := hubCall(t, srv, http.MethodGet, "/api/status", "", "", "", headerCookie(admin))
+	if adminRes.Code != http.StatusOK {
+		t.Fatalf("admin status = %d %s", adminRes.Code, adminRes.Body.String())
+	}
+	var full statusBody
+	if err := json.Unmarshal(adminRes.Body.Bytes(), &full); err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Roots) != 1 || full.Roots[0].Agent != "codex" || full.Roots[0].Home == "" {
+		t.Fatalf("admin roots = %+v", full.Roots)
+	}
+	if !statusHasLaunch(full.Launches, allowedID, keyA, projectA) ||
+		!statusHasLaunch(full.Launches, forbiddenID, keyB, projectB) ||
+		!statusHasLaunch(full.Launches, orphanID, orphanKey, orphanCWD) ||
+		!statusHasLaunch(full.Launches, emptyKeyID, "", emptyKeyCWD) {
+		t.Fatalf("admin launches = %+v", full.Launches)
+	}
+
+	issued := hubCall(t, srv, http.MethodPost, "/api/auth/tokens", "", mustJSON(t, map[string]any{
+		"label": "受限", "allowedRepos": []string{projectA},
+	}), "http://127.0.0.1:7433", headerCookie(admin))
+	if issued.Code != http.StatusOK {
+		t.Fatalf("issue = %d %s", issued.Code, issued.Body.String())
+	}
+	var tokenBody struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(issued.Body.Bytes(), &tokenBody); err != nil || tokenBody.Token == "" {
+		t.Fatalf("token body = %s %v", issued.Body.String(), err)
+	}
+	scoped := hubCall(t, srv, http.MethodGet, "/api/status", tokenBody.Token, "", "", nil)
+	if scoped.Code != http.StatusOK {
+		t.Fatalf("scoped status = %d %s", scoped.Code, scoped.Body.String())
+	}
+	var limited statusBody
+	if err := json.Unmarshal(scoped.Body.Bytes(), &limited); err != nil {
+		t.Fatal(err)
+	}
+	if len(limited.Roots) != 1 || limited.Roots[0].Agent != "codex" || limited.Roots[0].Home != "" {
+		t.Fatalf("scoped roots = %+v", limited.Roots)
+	}
+	if len(limited.Launches) != 1 || !statusHasLaunch(limited.Launches, allowedID, keyA, projectA) {
+		t.Fatalf("scoped launches = %+v", limited.Launches)
+	}
+	raw := scoped.Body.String()
+	for _, secret := range []string{full.Roots[0].Home, projectB, keyB, forbiddenID, orphanCWD, orphanID, orphanKey, emptyKeyCWD, emptyKeyID} {
+		if jsonContains(raw, secret) {
+			t.Fatalf("scoped status leaked %q in %s", secret, raw)
+		}
+	}
+}
+
 func TestLocalModeReportsNoLogin(t *testing.T) {
 	srv := testServer(t, t.TempDir())
 	status := hubCall(t, srv, http.MethodGet, "/api/auth/status", "", "", "", nil)
@@ -230,6 +308,38 @@ func newHubServer(t *testing.T) (*Server, string, string, string, string) {
 		Assets:       assets,
 		AllowedHosts: Hosts("7433"),
 	}, projectA, projectB, local.Key("codex", authIDA), local.Key("codex", authIDB)
+}
+
+type statusBody struct {
+	Roots []struct {
+		Agent string `json:"agent"`
+		Home  string `json:"home"`
+	} `json:"roots"`
+	Launches []terminal.Launch `json:"launches"`
+}
+
+func statusHasLaunch(launches []terminal.Launch, id, key, cwd string) bool {
+	for _, launch := range launches {
+		if launch.ID == id && launch.Key == key && launch.CWD == cwd {
+			return true
+		}
+	}
+	return false
+}
+
+func writeLaunchSpec(t *testing.T, dir string, spec terminal.Spec) {
+	t.Helper()
+	path := filepath.Join(dir, "launches", spec.ID+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func writeAuthSession(t *testing.T, home, cwd, id, name string) {
