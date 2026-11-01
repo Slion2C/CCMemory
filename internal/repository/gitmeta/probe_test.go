@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,6 +204,51 @@ func TestProbeDirectoryBoundsSymlinkResolution(t *testing.T) {
 	close(release)
 }
 
+func TestLocalKeyDeduplicatesTimedOutSymlinkResolutions(t *testing.T) {
+	original := evalSymlinks
+	t.Cleanup(func() { evalSymlinks = original })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	evalSymlinks = func(string) (string, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		return "", os.ErrNotExist
+	}
+	path := filepath.Join(t.TempDir(), "same")
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			defer cancel()
+			_ = localKey(ctx, "device", path)
+		}()
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("EvalSymlinks did not start")
+	}
+	wg.Wait()
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("same path spawned %d in-flight resolutions", got)
+	}
+	close(release)
+}
+
 func TestProbeHeadSHAAndCleanStatus(t *testing.T) {
 	dir := committedRepo(t)
 	head := fixtureGit(t, dir, "rev-parse", "HEAD")
@@ -290,7 +336,7 @@ func TestProbeIgnoresAmbientGitOverridesAndIncludes(t *testing.T) {
 	// An explicit config read must not follow repository includes, even when
 	// they override a remote. Ordinary Git metadata reads do not use that URL.
 	included := filepath.Join(t.TempDir(), "included.config")
-	if err := os.WriteFile(included, []byte("[remote \"origin\"]\nurl = https://other/forged/repo\n"), 0600); err != nil {
+	if err := os.WriteFile(included, []byte("[remote \"origin\"]\nurl = https://other/forged/repo\ncanary = NEVER_READ_CANARY\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	fixtureGit(t, dir, "config", "include.path", included)
@@ -306,6 +352,53 @@ func TestProbeIgnoresAmbientGitOverridesAndIncludes(t *testing.T) {
 	w := ProbeDirectory(context.Background(), "device", dir)
 	if w.RepoKey != "git:host/org/demo" || !w.StatusKnown || !w.Clean {
 		t.Fatalf("ambient overrides affected probe: %+v", w)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", w), "NEVER_READ_CANARY") {
+		t.Fatal("include target content appeared in probe result")
+	}
+}
+
+func TestProbeDoesNotOpenRepositoryIncludeTarget(t *testing.T) {
+	dir := committedRepo(t)
+	fixtureGit(t, dir, "config", "remote.origin.url", "https://host/org/safe.git")
+	includeDir := filepath.Join(t.TempDir(), "credential-canary")
+	if err := os.MkdirAll(includeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, dir, "config", "include.path", includeDir)
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.RepoKey != "git:host/org/safe" || !w.StatusKnown || !w.Clean {
+		t.Fatalf("include target affected probe: %+v", w)
+	}
+}
+
+func TestProbeFallsBackFromInvalidOriginToSortedValidRemote(t *testing.T) {
+	dir := committedRepo(t)
+	fixtureGit(t, dir, "config", "remote.origin.url", filepath.Join(dir, "local-remote"))
+	fixtureGit(t, dir, "config", "remote.zeta.url", "https://host/org/valid.git")
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.RepoKey != "git:host/org/valid" || w.LocalOnly || w.RemoteURL != "https://host/org/valid.git" {
+		t.Fatalf("valid fallback remote was not selected: %+v", w)
+	}
+}
+
+func TestScopeWorkspaceRejectsForgedRemoteWhenNotGit(t *testing.T) {
+	w := ScopeWorkspace("device", model.RepoWorkspace{
+		CWD: "/tmp/plain", RemoteURL: "https://host/org/forged.git", IsGit: false,
+		HeadSHA: strings.Repeat("a", 40), StatusKnown: true, Clean: true,
+	})
+	if w.RemoteURL != "" || !w.LocalOnly || !strings.HasPrefix(w.RepoKey, "local:device:") || w.HeadSHA != "" || w.StatusKnown || w.Clean {
+		t.Fatalf("forged non-Git identity survived: %+v", w)
+	}
+}
+
+func TestScopeWorkspaceInvalidHeadForcesUnknownStatus(t *testing.T) {
+	w := ScopeWorkspace("device", model.RepoWorkspace{
+		CWD: "/tmp/repo", RemoteURL: "https://host/org/repo.git", IsGit: true,
+		HeadSHA: "not-a-commit", StatusKnown: true, Clean: true,
+	})
+	if w.HeadSHA != "" || w.StatusKnown || w.Clean {
+		t.Fatalf("invalid HEAD retained clean status: %+v", w)
 	}
 }
 

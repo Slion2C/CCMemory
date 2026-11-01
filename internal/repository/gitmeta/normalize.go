@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"agentrepo/internal/model"
 )
@@ -103,6 +104,12 @@ func ProjectFromCWD(cwd string) string {
 
 var evalSymlinks = filepath.EvalSymlinks
 
+var localResolve = struct {
+	sync.Mutex
+	inFlight map[string]struct{}
+	sem      chan struct{}
+}{inFlight: map[string]struct{}{}, sem: make(chan struct{}, 4)}
+
 // canonicalLocalPath is shared by Runner and Hub. A Hub may receive a
 // Windows path while running on Linux, so filepath.Clean alone is not enough.
 // Drive and UNC paths use Windows' case-insensitive comparison rules; POSIX
@@ -150,8 +157,9 @@ func EnsureLocalSessionIdentity(deviceID string, item model.Session) model.Sessi
 
 // localKey resolves symlinks when possible, but never lets a slow filesystem
 // block a refresh beyond the caller's deadline. EvalSymlinks itself has no
-// cancellation API, so the bounded goroutine is the cancellation boundary;
-// its result channel is buffered so a late syscall completion cannot block.
+// cancellation API, so at most one goroutine per path is allowed to remain in
+// flight and a global semaphore bounds the total number of late syscalls;
+// the result channel is buffered so a late completion cannot block.
 func localKey(ctx context.Context, deviceID, directory string) string {
 	p := filepath.Clean(directory)
 	select {
@@ -159,8 +167,27 @@ func localKey(ctx context.Context, deviceID, directory string) string {
 		return LocalRepoKey(deviceID, p)
 	default:
 	}
+	localResolve.Lock()
+	if _, ok := localResolve.inFlight[p]; ok {
+		localResolve.Unlock()
+		return LocalRepoKey(deviceID, p)
+	}
+	select {
+	case localResolve.sem <- struct{}{}:
+		localResolve.inFlight[p] = struct{}{}
+		localResolve.Unlock()
+	default:
+		localResolve.Unlock()
+		return LocalRepoKey(deviceID, p)
+	}
 	resolved := make(chan string, 1)
 	go func() {
+		defer func() {
+			localResolve.Lock()
+			delete(localResolve.inFlight, p)
+			<-localResolve.sem
+			localResolve.Unlock()
+		}()
 		if value, err := evalSymlinks(p); err == nil {
 			resolved <- value
 		} else {
@@ -179,8 +206,13 @@ func localKey(ctx context.Context, deviceID, directory string) string {
 func ScopeWorkspace(deviceID string, w model.RepoWorkspace) model.RepoWorkspace {
 	w.DeviceID, w.DeviceName, w.Online = deviceID, "", false
 	w.Project = ProjectFromCWD(w.CWD)
-	key := NormalizeRemoteURL(w.RemoteURL)
-	w.RemoteURL = SanitizedRemote(w.RemoteURL)
+	key := ""
+	if w.IsGit {
+		key = NormalizeRemoteURL(w.RemoteURL)
+		w.RemoteURL = SanitizedRemote(w.RemoteURL)
+	} else {
+		w.RemoteURL = ""
+	}
 	w.RepoKey = key
 	w.LocalOnly = w.RepoKey == ""
 	if w.LocalOnly {
@@ -204,8 +236,10 @@ func ScopeWorkspace(deviceID string, w model.RepoWorkspace) model.RepoWorkspace 
 	} else {
 		w.RepoName = path.Base(strings.TrimPrefix(w.RepoKey, "git:"))
 	}
-	if !commitPattern.MatchString(w.HeadSHA) {
+	if !w.IsGit || !commitPattern.MatchString(w.HeadSHA) {
 		w.HeadSHA = ""
+		w.StatusKnown = false
+		w.Clean = false
 	}
 	if !w.IsGit {
 		w.HeadSHA = ""
