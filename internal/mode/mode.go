@@ -28,7 +28,6 @@ import (
 	"agentrepo/internal/handler"
 	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
-	"agentrepo/internal/service/sessions"
 	"agentrepo/internal/service/terminal"
 	"agentrepo/web"
 )
@@ -136,7 +135,7 @@ func runLocal(ctx context.Context, cfg Config) error {
 		}
 	}()
 
-	svc, err := hub.OpenLocal(cfg.DataDir, []sessions.Root{
+	svc, err := hub.OpenLocal(cfg.DataDir, []model.Root{
 		{Agent: "codex", Home: cfg.CodexHome},
 		{Agent: "claude", Home: cfg.ClaudeHome},
 	})

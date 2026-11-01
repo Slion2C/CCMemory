@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/hub"
-	"agentrepo/internal/service/sessions"
 )
 
 const nativeID = "11111111-1111-4111-8111-111111111111"
@@ -94,7 +94,7 @@ func TestLocalModePersistsAttributesAndLeavesNativeFiles(t *testing.T) {
 	cwd := t.TempDir()
 	native := writeCodex(t, home, cwd)
 	before := snapshot(t, native)
-	key := sessions.Key("codex", nativeID)
+	key := local.Key("codex", nativeID)
 	meta := filepath.Join(data, "metadata.json")
 	original := []byte("{\"" + key + "\":{\"title\":\"来自旧文件\",\"favorite\":true,\"hidden\":false}}\n")
 	if err := os.WriteFile(meta, original, 0o600); err != nil {
@@ -134,15 +134,15 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 	writeCodex(t, home, t.TempDir())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	local := start(t, ctx, Config{
+	localProc := start(t, ctx, Config{
 		Kind: Local, Port: 0, DataDir: data, CodexHome: home, Assets: testAssets(),
 	})
-	seeded := getSessions(t, local.info.Addr)
+	seeded := getSessions(t, localProc.info.Addr)
 	if len(seeded.Sessions) != 1 || seeded.Sessions[0].ID != nativeID {
 		t.Fatalf("seed list = %+v", seeded)
 	}
 	cancel()
-	local.wait(t)
+	localProc.wait(t)
 
 	ctx, cancel = context.WithCancel(context.Background())
 	hubProc := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: data, Assets: testAssets()})
@@ -285,7 +285,7 @@ func TestCorruptMetadataSurfacesOnLocalHTTP(t *testing.T) {
 	if len(listed.Sessions) != 1 || !strings.Contains(listed.MetadataError, "损坏") {
 		t.Fatalf("banner missing: %+v", listed)
 	}
-	patchSession(t, proc.info.Addr, sessions.Key("codex", nativeID), `{"title":"不应写入"}`, http.StatusConflict)
+	patchSession(t, proc.info.Addr, local.Key("codex", nativeID), `{"title":"不应写入"}`, http.StatusConflict)
 	cancel()
 	proc.wait(t)
 	before.unchanged(t, meta)

@@ -13,7 +13,7 @@ import (
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/hubdb"
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/repository/local"
 )
 
 // DatabasePath is the SQLite file under a data directory. WAL and SHM files
@@ -53,12 +53,12 @@ func (s *Service) SetBeforePersist(fn func([]model.Session)) {
 // OpenLocal opens the database and attaches a read-only native catalog.
 // metadata.json is imported by the first list, problem check, or attribute
 // write. Open itself does not read that file.
-func OpenLocal(dataDir string, roots []sessions.Root) (*Service, error) {
+func OpenLocal(dataDir string, roots []model.Root) (*Service, error) {
 	svc, err := open(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	svc.source = catalogSource{catalog: sessions.New(roots)}
+	svc.source = catalogSource{catalog: local.New(roots)}
 	return svc, nil
 }
 
@@ -114,7 +114,7 @@ func (s *Service) Problem() error {
 
 // List returns sessions with attributes applied. The second result is the
 // metadata warning for the UI banner.
-func (s *Service) List() ([]sessions.Session, string, error) {
+func (s *Service) List() ([]model.Session, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	meta, err := s.legacyWarningLocked()
@@ -129,7 +129,7 @@ func (s *Service) List() ([]sessions.Session, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	out := make([]sessions.Session, len(items))
+	out := make([]model.Session, len(items))
 	for i, item := range items {
 		out[i] = ApplyAnnotation(item, anns[item.Key])
 	}
@@ -164,7 +164,7 @@ func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 
 // Get returns the native session. Attributes are applied by Apply, so history
 // and terminal launch keep using the file path from the scan.
-func (s *Service) Get(key string) (sessions.Session, bool, error) {
+func (s *Service) Get(key string) (model.Session, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.source.Get(context.Background(), key)
@@ -172,7 +172,7 @@ func (s *Service) Get(key string) (sessions.Session, bool, error) {
 
 // Roots returns configured native homes. Hub mode returns the roots last
 // stored by a local refresh.
-func (s *Service) Roots() []sessions.Root {
+func (s *Service) Roots() []model.Root {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.source.Roots(context.Background())
@@ -181,12 +181,12 @@ func (s *Service) Roots() []sessions.Root {
 // History returns one page of a session transcript. The second result reports
 // whether the session is in the directory; the service does not hold the lock
 // while reading, so a large page never delays a refresh.
-func (s *Service) History(key string, before int64) (sessions.History, bool, error) {
+func (s *Service) History(key string, before int64) (model.History, bool, error) {
 	s.mu.Lock()
 	item, ok, err := s.source.Get(context.Background(), key)
 	s.mu.Unlock()
 	if err != nil || !ok {
-		return sessions.History{}, ok, err
+		return model.History{}, ok, err
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err
@@ -194,21 +194,21 @@ func (s *Service) History(key string, before int64) (sessions.History, bool, err
 
 // Annotation returns the stored override. A corrupt legacy file does not
 // fail the read; SetAnnotation is what refuses the write.
-func (s *Service) Annotation(key string) (sessions.Annotation, error) {
+func (s *Service) Annotation(key string) (model.Annotation, error) {
 	return s.store.Annotation(context.Background(), key)
 }
 
 // SetAnnotation persists one override in SQLite. metadata.json is never
 // rewritten. A damaged legacy file refuses the write so it cannot be silently
 // replaced, matching M1.0.
-func (s *Service) SetAnnotation(key string, a sessions.Annotation) error {
+func (s *Service) SetAnnotation(key string, a model.Annotation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.reconcileLocked(true); err != nil {
 		var lf *legacyFileError
 		if errors.As(err, &lf) {
 			return fmt.Errorf("%w，已停止保存以避免覆盖：%s。请修复或移走该文件后重试。",
-				sessions.ErrMetadataCorrupt, s.legacy)
+				model.ErrMetadataCorrupt, s.legacy)
 		}
 		return err
 	}
@@ -216,10 +216,10 @@ func (s *Service) SetAnnotation(key string, a sessions.Annotation) error {
 }
 
 // Apply overlays the stored override onto s.
-func (s *Service) Apply(item sessions.Session) (sessions.Session, error) {
+func (s *Service) Apply(item model.Session) (model.Session, error) {
 	a, err := s.store.Annotation(context.Background(), item.Key)
 	if err != nil {
-		return sessions.Session{}, err
+		return model.Session{}, err
 	}
 	return ApplyAnnotation(item, a), nil
 }
@@ -250,10 +250,10 @@ func (s *Service) reconcileLocked(force bool) error {
 		s.legacyProblem = &legacyFileError{err: fmt.Errorf("无法读取管理属性文件 %s：%v", s.legacy, err)}
 		return s.legacyProblem
 	}
-	var data map[string]sessions.Annotation
+	var data map[string]model.Annotation
 	if err := json.Unmarshal(raw, &data); err != nil {
 		s.legacyChecked = true
-		s.legacyProblem = &legacyFileError{err: fmt.Errorf("%w：%s（%v）", sessions.ErrMetadataCorrupt, s.legacy, err)}
+		s.legacyProblem = &legacyFileError{err: fmt.Errorf("%w：%s（%v）", model.ErrMetadataCorrupt, s.legacy, err)}
 		return s.legacyProblem
 	}
 	sum := sha256.Sum256(raw)

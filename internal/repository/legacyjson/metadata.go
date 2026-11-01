@@ -1,4 +1,4 @@
-package sessions
+package legacyjson
 
 import (
 	"encoding/json"
@@ -9,19 +9,20 @@ import (
 	"sync"
 
 	"agentrepo/internal/atomicfile"
+	"agentrepo/internal/model"
 )
 
 // ErrMetadataCorrupt reports that metadata.json cannot be parsed. Writes stay
 // refused until the user repairs or removes the file; the file itself is never
 // reset or overwritten, because that would destroy the only copy of the data.
-var ErrMetadataCorrupt = errors.New("管理属性文件已损坏")
+var ErrMetadataCorrupt = model.ErrMetadataCorrupt
 
 // Metadata is the durable map of session key to Annotation. All access is
 // serialized; writes replace the whole file atomically.
 type Metadata struct {
 	mu   sync.Mutex
 	path string
-	data map[string]Annotation
+	data map[string]model.Annotation
 	// problem is non-nil while the on-disk file exists but cannot be read or
 	// parsed. It is re-checked on demand so repairing the file takes effect
 	// without restarting the service.
@@ -37,7 +38,7 @@ func OpenMetadata(dir string) (*Metadata, error) {
 	}
 	m := &Metadata{
 		path: filepath.Join(dir, "metadata.json"),
-		data: map[string]Annotation{},
+		data: map[string]model.Annotation{},
 	}
 	m.loadLocked()
 	return m, nil
@@ -49,7 +50,7 @@ func OpenMetadata(dir string) (*Metadata, error) {
 func (m *Metadata) loadLocked() {
 	raw, err := os.ReadFile(m.path)
 	if errors.Is(err, os.ErrNotExist) {
-		m.data = map[string]Annotation{}
+		m.data = map[string]model.Annotation{}
 		m.problem = nil
 		return
 	}
@@ -57,13 +58,13 @@ func (m *Metadata) loadLocked() {
 		m.problem = fmt.Errorf("无法读取管理属性文件 %s：%v", m.path, err)
 		return
 	}
-	var data map[string]Annotation
+	var data map[string]model.Annotation
 	if err := json.Unmarshal(raw, &data); err != nil {
 		m.problem = fmt.Errorf("%w：%s（%v）", ErrMetadataCorrupt, m.path, err)
 		return
 	}
 	if data == nil {
-		data = map[string]Annotation{}
+		data = map[string]model.Annotation{}
 	}
 	m.data = data
 	m.problem = nil
@@ -82,7 +83,7 @@ func (m *Metadata) Problem() error {
 }
 
 // Get returns the stored annotation for one session key.
-func (m *Metadata) Get(key string) Annotation {
+func (m *Metadata) Get(key string) model.Annotation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.data[key]
@@ -90,24 +91,24 @@ func (m *Metadata) Get(key string) Annotation {
 
 // Apply returns a copy of s with the stored display name, favorite and hidden
 // flags overlaid. A blank stored title never overrides the native title.
-func (m *Metadata) Apply(s Session) Session {
+func (m *Metadata) Apply(s model.Session) model.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return applyLocked(s, m.data[s.Key])
 }
 
 // ApplyAll overlays the store onto a list of catalog sessions in one lock.
-func (m *Metadata) ApplyAll(items []Session) []Session {
+func (m *Metadata) ApplyAll(items []model.Session) []model.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Session, len(items))
+	out := make([]model.Session, len(items))
 	for i, item := range items {
 		out[i] = applyLocked(item, m.data[item.Key])
 	}
 	return out
 }
 
-func applyLocked(s Session, a Annotation) Session {
+func applyLocked(s model.Session, a model.Annotation) model.Session {
 	return a.ApplyTo(s)
 }
 
@@ -115,7 +116,7 @@ func applyLocked(s Session, a Annotation) Session {
 // how clearing a custom title returns the session to its native title. While
 // the file is corrupt, Set first tries to reload it and refuses to write if it
 // is still damaged.
-func (m *Metadata) Set(key string, a Annotation) error {
+func (m *Metadata) Set(key string, a model.Annotation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -128,11 +129,11 @@ func (m *Metadata) Set(key string, a Annotation) error {
 			ErrMetadataCorrupt, m.path)
 	}
 
-	next := make(map[string]Annotation, len(m.data)+1)
+	next := make(map[string]model.Annotation, len(m.data)+1)
 	for k, v := range m.data {
 		next[k] = v
 	}
-	if a == (Annotation{}) {
+	if a == (model.Annotation{}) {
 		delete(next, key)
 	} else {
 		next[key] = a

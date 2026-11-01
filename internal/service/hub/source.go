@@ -5,7 +5,7 @@ import (
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/hubdb"
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/repository/local"
 )
 
 // source is where the session directory comes from. Local mode scans the
@@ -39,13 +39,13 @@ type content interface {
 type fileContent struct{}
 
 func (fileContent) History(_ context.Context, s model.Session, before int64) (model.History, error) {
-	return sessions.ReadHistory(s, before)
+	return local.ReadHistory(s, before)
 }
 
 // catalogSource scans the native homes. Refresh returns the scanned snapshot;
 // the service is what persists it, so a source never writes SQLite.
 type catalogSource struct {
-	catalog *sessions.Catalog
+	catalog *local.Catalog
 }
 
 func (s catalogSource) List(context.Context) ([]model.Session, error) {

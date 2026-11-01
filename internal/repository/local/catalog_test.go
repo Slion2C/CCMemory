@@ -1,4 +1,4 @@
-package sessions
+package local
 
 import (
 	"crypto/sha256"
@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"agentrepo/internal/model"
 )
 
 const (
@@ -156,7 +158,7 @@ func TestScanCodexSessionsListFields(t *testing.T) {
 	)
 
 	before := sha256File(t, path)
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	items, warnings := catalog.Refresh()
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
@@ -173,7 +175,7 @@ func TestScanCodexSessionsListFields(t *testing.T) {
 	if !ok {
 		t.Fatal("session not addressable by stable key")
 	}
-	want := Session{
+	want := model.Session{
 		Key:      Key("codex", codexID),
 		ID:       codexID,
 		Agent:    "codex",
@@ -229,7 +231,7 @@ func TestScanListsClaudeAndCodexSessions(t *testing.T) {
 	codexBefore := sha256File(t, codexPath)
 	claudeBefore := sha256File(t, claudePath)
 
-	catalog := New([]Root{
+	catalog := New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -305,7 +307,7 @@ func TestScanWarnsOnUnsupportedAndCorruptRecords(t *testing.T) {
 		map[string]any{"type": "future-record", "payload": map[string]any{}},
 	)
 
-	catalog := New([]Root{
+	catalog := New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -351,7 +353,7 @@ func TestScanExcludesClaudeSubagentAndSidechain(t *testing.T) {
 	onlySidechain["isSidechain"] = true
 	writeClaudeSession(t, home, "projects/D--work-app/"+sidechainOnlyID+".jsonl", sidechainOnlyID, work, onlySidechain)
 
-	catalog := New([]Root{{Agent: "claude", Home: home}})
+	catalog := New([]model.Root{{Agent: "claude", Home: home}})
 	items, warnings := catalog.Refresh()
 	if len(items) != 1 || items[0].ID != claudeID {
 		t.Fatalf("sub-agent transcripts must be excluded, got %+v", items)
@@ -389,7 +391,7 @@ func TestScanSkipsCorruptAndUnsupportedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	items, warnings := catalog.Refresh()
 	if len(items) != 1 || items[0].ID != codexID {
 		t.Fatalf("want only the valid codex session, got %+v", items)
@@ -431,7 +433,7 @@ func TestScanDoesNotFollowDirectoryLinks(t *testing.T) {
 	)
 	makeDirLink(t, outside, filepath.Join(home, "sessions", "linked"))
 
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	items, _ := catalog.Refresh()
 	if len(items) != 1 || items[0].ID != codexID {
 		t.Fatalf("linked transcript trees must be ignored, got %+v", items)
@@ -446,7 +448,7 @@ func TestScanRejectsLinkedRoot(t *testing.T) {
 	linkHome := filepath.Join(t.TempDir(), "codex-home")
 	makeDirLink(t, realHome, linkHome)
 
-	catalog := New([]Root{{Agent: "codex", Home: linkHome}})
+	catalog := New([]model.Root{{Agent: "codex", Home: linkHome}})
 	items, warnings := catalog.Refresh()
 	if len(items) != 0 {
 		t.Fatalf("linked root must not be followed, got %+v", items)
@@ -468,7 +470,7 @@ func TestClaudeScanDoesNotFollowDirectoryLinks(t *testing.T) {
 	)
 	makeDirLink(t, filepath.Join(outside, "projects"), filepath.Join(home, "projects", "linked"))
 
-	catalog := New([]Root{{Agent: "claude", Home: home}})
+	catalog := New([]model.Root{{Agent: "claude", Home: home}})
 	items, _ := catalog.Refresh()
 	if len(items) != 1 || items[0].ID != claudeID {
 		t.Fatalf("linked transcript trees must be ignored for claude too, got %+v", items)
@@ -483,7 +485,7 @@ func TestClaudeScanRejectsLinkedRoot(t *testing.T) {
 	linkHome := filepath.Join(t.TempDir(), "claude-home")
 	makeDirLink(t, realHome, linkHome)
 
-	catalog := New([]Root{{Agent: "claude", Home: linkHome}})
+	catalog := New([]model.Root{{Agent: "claude", Home: linkHome}})
 	items, warnings := catalog.Refresh()
 	if len(items) != 0 {
 		t.Fatalf("linked claude root must not be followed, got %+v", items)
@@ -504,7 +506,7 @@ func TestNativeIndexTitleWins(t *testing.T) {
 		[]byte(`{"id":"`+codexID+`","thread_name":"原生标题"}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	if _, warnings := catalog.Refresh(); len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -519,7 +521,7 @@ func TestRefreshKeepsResultsAndPicksUpChanges(t *testing.T) {
 	work := t.TempDir()
 	writeCodexSession(t, home, "sessions/2026/10/28/one.jsonl", codexID, work,
 		codexMeta(codexID, work), codexMessage("user", "第一个会话"))
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	first, _ := catalog.Refresh()
 	if len(first) != 1 {
 		t.Fatalf("want 1 session, got %d", len(first))
@@ -610,7 +612,7 @@ func TestScanMixedNativeDataKeepsValidSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	catalog := New([]Root{
+	catalog := New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -679,7 +681,7 @@ func TestScanWarningAggregationIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	catalog := New([]Root{{Agent: "codex", Home: home}})
+	catalog := New([]model.Root{{Agent: "codex", Home: home}})
 	items, warnings := catalog.Refresh()
 	if len(items) != 1 || items[0].ID != codexID {
 		t.Fatalf("noisy file must still produce its session: %+v", items)

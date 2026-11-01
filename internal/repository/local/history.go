@@ -1,4 +1,4 @@
-package sessions
+package local
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/repository/native"
 )
 
@@ -16,22 +17,23 @@ import (
 const historyWindow int64 = 2 << 20 // 2 MiB
 
 // ErrStaleCursor reports a byte cursor that no longer points inside the native
-// transcript, for example because the file was rewritten or shrank. The web
-// layer maps it to 409 so the UI can fall back to the newest page.
-var ErrStaleCursor = errors.New("历史游标已失效，请重新打开会话")
+// transcript. The web layer maps it to 409 so the UI can fall back to the
+// newest page. The canonical value lives in model so callers can match it
+// without importing this implementation package.
+var ErrStaleCursor = model.ErrStaleCursor
 
 // ReadHistory returns one page of the transcript, newest page first.
 //
 // before = 0 returns the newest page. Otherwise it must be a cursor from a
-// previous History.Before and returns the records immediately older than that
-// cursor. The native file is only ever opened for reading.
+// previous page's Before cursor and returns the records immediately older than
+// that cursor. The native file is only ever opened for reading.
 //
 // Paging guarantees: consecutive pages never overlap and never skip a readable
 // record, a torn final line (an in-progress native write) is ignored without an
 // error, and a single record larger than the window is skipped with a warning
 // while the cursor still moves strictly backwards.
-func ReadHistory(session Session, before int64) (History, error) {
-	history := History{
+func ReadHistory(session model.Session, before int64) (model.History, error) {
+	history := model.History{
 		Messages:       []native.Message{},
 		Warnings:       []string{},
 		WarningDetails: []native.WarningDetail{},
@@ -151,7 +153,7 @@ func ReadHistory(session Session, before int64) (History, error) {
 }
 
 // appendWarnings records a batch of already-classified warnings on one page.
-func appendWarnings(h *History, warnings ...native.Warning) {
+func appendWarnings(h *model.History, warnings ...native.Warning) {
 	for _, warning := range warnings {
 		h.Warnings = append(h.Warnings, warning.Detail)
 		h.WarningDetails = append(h.WarningDetails,
@@ -164,7 +166,7 @@ func appendWarnings(h *History, warnings ...native.Warning) {
 // so it is left out instead of being reported as corrupt. Non-fatal record
 // problems go through the same aggregator the catalog uses, so one broken file
 // yields one summary per kind instead of one warning per line.
-func decodeHistoryLines(adapter native.Adapter, data []byte, history *History) {
+func decodeHistoryLines(adapter native.Adapter, data []byte, history *model.History) {
 	agg := native.NewAggregator()
 	ordinal := 0
 

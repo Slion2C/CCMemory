@@ -1,4 +1,4 @@
-package sessions
+package local
 
 import (
 	"encoding/json"
@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"agentrepo/internal/model"
 )
 
 func jsonMarshal(value any) (string, error) {
@@ -29,7 +31,7 @@ func writeRaw(t *testing.T, home, rel string, data string) string {
 	return path
 }
 
-func messageTexts(history History) []string {
+func messageTexts(history model.History) []string {
 	out := make([]string, 0, len(history.Messages))
 	for _, message := range history.Messages {
 		out = append(out, message.Text)
@@ -37,7 +39,7 @@ func messageTexts(history History) []string {
 	return out
 }
 
-func historyContains(history History, want string) bool {
+func historyContains(history model.History, want string) bool {
 	for _, text := range messageTexts(history) {
 		if strings.Contains(text, want) {
 			return true
@@ -46,7 +48,7 @@ func historyContains(history History, want string) bool {
 	return false
 }
 
-func joinedWarnings(history History) string {
+func joinedWarnings(history model.History) string {
 	return strings.Join(history.Warnings, "\n")
 }
 
@@ -66,7 +68,7 @@ func TestHistoryPagingIsCompleteAndOrdered(t *testing.T) {
 	path := writeCodexSession(t, home, "sessions/2026/10/28/long.jsonl", codexID, work, lines...)
 	beforeHash := sha256File(t, path)
 
-	session := Session{Agent: "codex", File: path}
+	session := model.Session{Agent: "codex", File: path}
 
 	var collected []string
 	var pageBefore int64
@@ -155,7 +157,7 @@ func TestHistoryShowsTextAndToolsButNotThinking(t *testing.T) {
 		codexMessage("assistant", "最终回答"),
 	)
 	codexHash := sha256File(t, codexPath)
-	codexSession := Session{Agent: "codex", File: codexPath}
+	codexSession := model.Session{Agent: "codex", File: codexPath}
 	history, err := ReadHistory(codexSession, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +204,7 @@ func TestHistoryShowsTextAndToolsButNotThinking(t *testing.T) {
 		sidechain,
 	)
 	claudeHash := sha256File(t, claudePath)
-	claudeHistory, err := ReadHistory(Session{Agent: "claude", File: claudePath}, 0)
+	claudeHistory, err := ReadHistory(model.Session{Agent: "claude", File: claudePath}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +248,7 @@ func TestHistoryWarnsOnCorruptAndUnsupportedWithoutDroppingRecords(t *testing.T)
 		`{"type":"mystery-record","payload":{}}`,
 	}, "\n")+"\n")
 
-	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	history, err := ReadHistory(model.Session{Agent: "codex", File: path}, 0)
 	if err != nil {
 		t.Fatalf("corrupt records must not fail the page: %v", err)
 	}
@@ -287,7 +289,7 @@ func TestHistoryReportsClassifiedWarningDetails(t *testing.T) {
 		`{"type":"mystery-record","payload":{}}`,
 	}, "\n")+"\n")
 
-	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	history, err := ReadHistory(model.Session{Agent: "codex", File: path}, 0)
 	if err != nil {
 		t.Fatalf("classified records must not fail the page: %v", err)
 	}
@@ -333,7 +335,7 @@ func TestHistoryWarningAggregationIsBounded(t *testing.T) {
 	}
 	path := writeRaw(t, home, "sessions/2026/10/28/noisy.jsonl", strings.Join(lines, "\n")+"\n")
 
-	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	history, err := ReadHistory(model.Session{Agent: "codex", File: path}, 0)
 	if err != nil {
 		t.Fatalf("noisy page must not fail: %v", err)
 	}
@@ -364,7 +366,7 @@ func TestHistoryTreatsTruncatedFinalLineAsInProgress(t *testing.T) {
 		meta+"\n"+complete+"\n"+
 			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"尚未写完"`)
 
-	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	history, err := ReadHistory(model.Session{Agent: "codex", File: path}, 0)
 	if err != nil {
 		t.Fatalf("a torn final line is not an error: %v", err)
 	}
@@ -390,7 +392,7 @@ func TestHistoryOversizedRecordStillMakesProgress(t *testing.T) {
 		codexMessage("user", "超大记录 "+strings.Repeat("x", huge)),
 		codexMessage("assistant", "超大记录之后"),
 	)
-	session := Session{Agent: "codex", File: path}
+	session := model.Session{Agent: "codex", File: path}
 	beforeHash := sha256File(t, path)
 
 	var seen []string
@@ -461,7 +463,7 @@ func TestHistoryOversizedInProgressTailKeepsEarlierRecordsReachable(t *testing.T
 	}
 	_ = file.Close()
 
-	session := Session{Agent: "codex", File: path}
+	session := model.Session{Agent: "codex", File: path}
 	var cursor int64
 	for pages := 0; pages < 8; pages++ {
 		history, err := ReadHistory(session, cursor)
@@ -490,7 +492,7 @@ func TestHistoryRejectsStaleCursor(t *testing.T) {
 		codexMessage("user", strings.Repeat("x", 3<<20)),
 		codexMessage("assistant", "最新"),
 	)
-	session := Session{Agent: "codex", File: path}
+	session := model.Session{Agent: "codex", File: path}
 	history, err := ReadHistory(session, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -505,7 +507,7 @@ func TestHistoryRejectsStaleCursor(t *testing.T) {
 		codexMeta(codexID, work),
 		codexMessage("assistant", "很短"),
 	)
-	_, err = ReadHistory(Session{Agent: "codex", File: small}, history.Before)
+	_, err = ReadHistory(model.Session{Agent: "codex", File: small}, history.Before)
 	if !errors.Is(err, ErrStaleCursor) {
 		t.Fatalf("want ErrStaleCursor, got %v", err)
 	}
@@ -515,7 +517,7 @@ func TestHistoryEmptyFileEncodesArrays(t *testing.T) {
 	home := t.TempDir()
 	path := writeRaw(t, home, "sessions/2026/10/28/empty.jsonl", "")
 
-	history, err := ReadHistory(Session{Agent: "codex", File: path}, 0)
+	history, err := ReadHistory(model.Session{Agent: "codex", File: path}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

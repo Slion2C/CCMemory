@@ -10,11 +10,13 @@ import (
 	"testing/fstest"
 	"time"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
+	"agentrepo/internal/service/hub"
 	"agentrepo/internal/service/terminal"
 )
 
-func testTerminalServer(t *testing.T, catalog *sessions.Catalog, dataDir string) (*Server, *terminal.Manager) {
+func testTerminalServer(t *testing.T, catalog *local.Catalog, dataDir string) (*Server, *terminal.Manager) {
 	t.Helper()
 	manager, err := terminal.New(dataDir)
 	if err != nil {
@@ -26,7 +28,7 @@ func testTerminalServer(t *testing.T, catalog *sessions.Catalog, dataDir string)
 	var assets fs.FS = fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
 	}
-	return &Server{Catalog: catalog, Terminal: manager, Assets: assets, AllowedHosts: Hosts("7433")}, manager
+	return &Server{Hub: hub.Legacy{Catalog: catalog}, Terminal: manager, Assets: assets, AllowedHosts: Hosts("7433")}, manager
 }
 
 func selfPath(t *testing.T) string {
@@ -42,7 +44,7 @@ func TestOpenSessionLaunchesWorkerAndExposesStatus(t *testing.T) {
 	codexHome := t.TempDir()
 	cwd := t.TempDir()
 	writeCodexTranscript(t, codexHome, cwd)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	dataDir := t.TempDir()
 	s, manager := testTerminalServer(t, catalog, dataDir)
@@ -55,7 +57,7 @@ func TestOpenSessionLaunchesWorkerAndExposesStatus(t *testing.T) {
 		return nil
 	}
 
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	w := serve(t, s, "POST", "/api/sessions/"+key+"/open", "127.0.0.1:7433", "", "", "application/json", "{}")
 	if w.Code != 200 {
 		t.Fatalf("open: %d %s", w.Code, w.Body.String())
@@ -139,7 +141,7 @@ func TestOpenSessionErrorsAreReadableAndJSON(t *testing.T) {
 	codexHome := t.TempDir()
 	liveCWD := t.TempDir()
 	writeCodexTranscript(t, codexHome, liveCWD)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	dataDir := t.TempDir()
 	s, manager := testTerminalServer(t, catalog, dataDir)
@@ -154,7 +156,7 @@ func TestOpenSessionErrorsAreReadableAndJSON(t *testing.T) {
 		t.Fatalf("unknown session error = %q", msg)
 	}
 
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	manager.Executables["codex"] = filepath.Join(t.TempDir(), "missing-codex.exe")
 	w := serve(t, s, "POST", "/api/sessions/"+key+"/open",
@@ -185,10 +187,10 @@ func TestOpenSessionErrorsAreReadableAndJSON(t *testing.T) {
 func TestOpenSessionRequiresJSON(t *testing.T) {
 	codexHome := t.TempDir()
 	writeCodexTranscript(t, codexHome, t.TempDir())
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	s, _ := testTerminalServer(t, catalog, t.TempDir())
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	w := serve(t, s, "POST", "/api/sessions/"+key+"/open", "127.0.0.1:7433", "", "", "text/plain", "{}")
 	if w.Code != 415 {
 		t.Fatalf("status = %d, want 415", w.Code)

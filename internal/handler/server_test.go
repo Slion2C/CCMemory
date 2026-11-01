@@ -16,7 +16,10 @@ import (
 	"testing/fstest"
 	"time"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/legacyjson"
+	"agentrepo/internal/repository/local"
+	"agentrepo/internal/service/hub"
 )
 
 const testID = "11111111-1111-4111-8111-111111111111"
@@ -70,16 +73,16 @@ func testServer(t *testing.T, codexHome string) *Server {
 // models a service restart.
 func testServerWithData(t *testing.T, codexHome, dataDir string) *Server {
 	t.Helper()
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
-	metadata, err := sessions.OpenMetadata(dataDir)
+	metadata, err := legacyjson.OpenMetadata(dataDir)
 	if err != nil {
 		t.Fatalf("open metadata: %v", err)
 	}
 	var assets fs.FS = fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
 	}
-	return &Server{Catalog: catalog, Metadata: metadata, Assets: assets, AllowedHosts: Hosts("7433")}
+	return &Server{Hub: hub.Legacy{Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
 }
 
 func serve(t *testing.T, s *Server, method, path, host, origin, secFetchSite, contentType, body string) *httptest.ResponseRecorder {
@@ -155,7 +158,7 @@ func TestListSessionsContract(t *testing.T) {
 	if got["cwd"] != cwd || got["project"] != cwd {
 		t.Errorf("paths must be returned raw: cwd=%v project=%v want %q", got["cwd"], got["project"], cwd)
 	}
-	if key, _ := got["key"].(string); key != sessions.Key("codex", testID) {
+	if key, _ := got["key"].(string); key != local.Key("codex", testID) {
 		t.Errorf("key = %q, want stable hash", key)
 	}
 	updated, _ := got["updated"].(string)
@@ -226,7 +229,7 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 	writeCodexTranscript(t, codexHome, codexCWD)
 	writeClaudeTranscript(t, claudeHome, claudeCWD)
 
-	catalog := sessions.New([]sessions.Root{
+	catalog := local.New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -234,14 +237,14 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
 	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
-	s := &Server{Catalog: catalog, Assets: assets, AllowedHosts: Hosts("7433")}
+	s := &Server{Hub: hub.Legacy{Catalog: catalog}, Assets: assets, AllowedHosts: Hosts("7433")}
 
 	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
 	var payload struct {
-		Sessions []sessions.Session `json:"sessions"`
+		Sessions []model.Session `json:"sessions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -249,7 +252,7 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 	if len(payload.Sessions) != 2 {
 		t.Fatalf("both agents must share one list, got %+v", payload.Sessions)
 	}
-	byAgent := map[string]sessions.Session{}
+	byAgent := map[string]model.Session{}
 	for _, session := range payload.Sessions {
 		byAgent[session.Agent] = session
 	}
@@ -260,7 +263,7 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 	if claude.ID != claudeTestID || claude.Title != "Claude 会话标题" || claude.CWD != claudeCWD {
 		t.Fatalf("unexpected claude session: %+v", claude)
 	}
-	if claude.Key != sessions.Key("claude", claudeTestID) {
+	if claude.Key != local.Key("claude", claudeTestID) {
 		t.Fatalf("claude key = %q, want stable hash", claude.Key)
 	}
 	if _, ok := byAgent["codex"]; !ok {
@@ -281,19 +284,19 @@ func searchServer(t *testing.T, dataDir string) *Server {
 	writeCodexTranscript(t, codexHome, codexCWD)
 	writeClaudeTranscriptTitled(t, claudeHome, claudeCWD, "Fix Login Button")
 
-	catalog := sessions.New([]sessions.Root{
+	catalog := local.New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
 	if _, warnings := catalog.Refresh(); len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
-	metadata, err := sessions.OpenMetadata(dataDir)
+	metadata, err := legacyjson.OpenMetadata(dataDir)
 	if err != nil {
 		t.Fatalf("open metadata: %v", err)
 	}
 	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
-	return &Server{Catalog: catalog, Metadata: metadata, Assets: assets, AllowedHosts: Hosts("7433")}
+	return &Server{Hub: hub.Legacy{Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
 }
 
 func searchIDs(t *testing.T, s *Server, query string) []string {
@@ -303,7 +306,7 @@ func searchIDs(t *testing.T, s *Server, query string) []string {
 		t.Fatalf("q=%q: %d %s", query, w.Code, w.Body.String())
 	}
 	var payload struct {
-		Sessions []sessions.Session `json:"sessions"`
+		Sessions []model.Session `json:"sessions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("q=%q: decode %v (%s)", query, err, w.Body.String())
@@ -376,7 +379,7 @@ func TestSearchSessionsAcrossTitlePathAndID(t *testing.T) {
 func TestSearchUsesManagedTitlesAndReturnsHiddenMatches(t *testing.T) {
 	dataDir := t.TempDir()
 	s := searchServer(t, dataDir)
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	// The searchable title is the displayed one, including a stored display
 	// name override.
@@ -474,7 +477,7 @@ func TestRefreshEndpointScansReadOnly(t *testing.T) {
 
 	w = serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
 	var payload struct {
-		Sessions []sessions.Session `json:"sessions"`
+		Sessions []model.Session `json:"sessions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -537,8 +540,8 @@ func listFiles(t *testing.T, root string) []string {
 }
 
 type sessionList struct {
-	Sessions      []sessions.Session `json:"sessions"`
-	MetadataError string             `json:"metadataError"`
+	Sessions      []model.Session `json:"sessions"`
+	MetadataError string          `json:"metadataError"`
 }
 
 func getSessionList(t *testing.T, s *Server) sessionList {
@@ -561,7 +564,7 @@ func TestPatchSessionAttributesPersistAcrossRestart(t *testing.T) {
 	path := writeCodexTranscript(t, codexHome, cwd)
 	nativeBefore := hashFile(t, path)
 	nativeFilesBefore := listFiles(t, codexHome)
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	s := testServerWithData(t, codexHome, dataDir)
 	w := serve(t, s, "PATCH", "/api/sessions/"+key, "127.0.0.1:7433", "", "",
@@ -569,7 +572,7 @@ func TestPatchSessionAttributesPersistAcrossRestart(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PATCH: %d %s", w.Code, w.Body.String())
 	}
-	var updated sessions.Session
+	var updated model.Session
 	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +643,7 @@ func TestPatchSessionValidation(t *testing.T) {
 	codexHome := t.TempDir()
 	writeCodexTranscript(t, codexHome, t.TempDir())
 	s := testServer(t, codexHome)
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	cases := []struct {
 		name, key, contentType, body string
@@ -681,7 +684,7 @@ func TestCorruptMetadataServesCatalogButRejectsWrites(t *testing.T) {
 	cwd := t.TempDir()
 	path := writeCodexTranscript(t, codexHome, cwd)
 	nativeBefore := hashFile(t, path)
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	metadataPath := filepath.Join(dataDir, "metadata.json")
 	corrupt := []byte(`{"broken": `)

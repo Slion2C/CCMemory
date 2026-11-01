@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
 )
 
 const nativeID = "11111111-1111-4111-8111-111111111111"
@@ -19,7 +20,7 @@ func TestLegacyMetadataImportKeepsFileAndBytes(t *testing.T) {
 	home := t.TempDir()
 	cwd := t.TempDir()
 	native := writeCodex(t, home, cwd)
-	key := sessions.Key("codex", nativeID)
+	key := local.Key("codex", nativeID)
 	meta := filepath.Join(dataDir, "metadata.json")
 	body := []byte("{\n  \"" + key + "\": {\"title\": \"导入的名称\", \"favorite\": true, \"hidden\": false}\n}\n")
 	if err := os.WriteFile(meta, body, 0o600); err != nil {
@@ -46,7 +47,7 @@ func TestLegacyMetadataImportKeepsFileAndBytes(t *testing.T) {
 	nativeBefore.unchanged(t, native)
 
 	// A later edit of the JSON file must not clobber SQLite, and must not be rewritten.
-	if err := svc.SetAnnotation(key, sessions.Annotation{Title: "库里的名称", Favorite: true}); err != nil {
+	if err := svc.SetAnnotation(key, model.Annotation{Title: "库里的名称", Favorite: true}); err != nil {
 		t.Fatal(err)
 	}
 	rewritten := []byte("{\n  \"" + key + "\": {\"title\": \"文件被改过\", \"favorite\": false, \"hidden\": true}\n}\n")
@@ -102,8 +103,8 @@ func TestCorruptLegacyMetadataIsNotReset(t *testing.T) {
 	if items[0].Favorite || items[0].Hidden || items[0].Title == "" {
 		t.Fatalf("corrupt file invented attributes: %+v", items[0])
 	}
-	key := sessions.Key("codex", nativeID)
-	err = svc.SetAnnotation(key, sessions.Annotation{Title: "不应写入"})
+	key := local.Key("codex", nativeID)
+	err = svc.SetAnnotation(key, model.Annotation{Title: "不应写入"})
 	if err == nil || !strings.Contains(err.Error(), "损坏") {
 		t.Fatalf("write error = %v", err)
 	}
@@ -124,7 +125,7 @@ func TestCorruptLegacyMetadataIsNotReset(t *testing.T) {
 	if len(items) != 1 || items[0].Title != "修复后的名称" || !items[0].Hidden {
 		t.Fatalf("repaired attributes = %+v", items)
 	}
-	if err := svc.SetAnnotation(key, sessions.Annotation{Title: "修复后的名称", Hidden: true, Favorite: true}); err != nil {
+	if err := svc.SetAnnotation(key, model.Annotation{Title: "修复后的名称", Hidden: true, Favorite: true}); err != nil {
 		t.Fatal(err)
 	}
 	nativeBefore.unchanged(t, native)
@@ -148,7 +149,7 @@ func TestRefreshListAndAnnotateDoNotTouchNativeFiles(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatalf("list = %+v, %v", items, err)
 	}
-	if err := svc.SetAnnotation(items[0].Key, sessions.Annotation{Title: "只改属性", Favorite: true}); err != nil {
+	if err := svc.SetAnnotation(items[0].Key, model.Annotation{Title: "只改属性", Favorite: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := svc.List(); err != nil {
@@ -162,12 +163,12 @@ func TestHubReadsDirectoryPersistedByLocal(t *testing.T) {
 	home := t.TempDir()
 	cwd := t.TempDir()
 	writeCodex(t, home, cwd)
-	local := openLocal(t, dataDir, home)
-	key := sessions.Key("codex", nativeID)
-	if err := local.SetAnnotation(key, sessions.Annotation{Title: "跨模式", Favorite: true}); err != nil {
+	localSvc := openLocal(t, dataDir, home)
+	key := local.Key("codex", nativeID)
+	if err := localSvc.SetAnnotation(key, model.Annotation{Title: "跨模式", Favorite: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := local.Close(); err != nil {
+	if err := localSvc.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -189,8 +190,8 @@ func TestHubReadsDirectoryPersistedByLocal(t *testing.T) {
 }
 
 func TestApplyAnnotationKeepsBlankTitle(t *testing.T) {
-	native := sessions.Session{Key: "k", Title: "原生标题"}
-	got := ApplyAnnotation(native, sessions.Annotation{Favorite: true})
+	native := model.Session{Key: "k", Title: "原生标题"}
+	got := ApplyAnnotation(native, model.Annotation{Favorite: true})
 	if got.Title != "原生标题" || !got.Favorite {
 		t.Fatalf("apply = %+v", got)
 	}
@@ -198,7 +199,7 @@ func TestApplyAnnotationKeepsBlankTitle(t *testing.T) {
 
 func openLocal(t *testing.T, dataDir, home string) *Service {
 	t.Helper()
-	svc, err := OpenLocal(dataDir, []sessions.Root{{Agent: "codex", Home: home}})
+	svc, err := OpenLocal(dataDir, []model.Root{{Agent: "codex", Home: home}})
 	if err != nil {
 		t.Fatal(err)
 	}

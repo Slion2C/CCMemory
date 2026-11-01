@@ -9,7 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
 )
 
 // writeCodexTranscriptLines writes an arbitrary synthetic Codex transcript.
@@ -72,14 +73,14 @@ func TestHistoryEndpointPaginatesWithoutOverlap(t *testing.T) {
 	beforeHash := hashFile(t, path)
 	s := testServer(t, codexHome)
 
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	base := "/api/sessions/" + key + "/history"
 
 	w := serve(t, s, "GET", base, "127.0.0.1:7433", "", "", "", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("latest page: %d %s", w.Code, w.Body.String())
 	}
-	var latest sessions.History
+	var latest model.History
 	if err := json.Unmarshal(w.Body.Bytes(), &latest); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestHistoryEndpointPaginatesWithoutOverlap(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("older page: %d %s", w.Code, w.Body.String())
 		}
-		page = sessions.History{}
+		page = model.History{}
 		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +147,7 @@ func TestHistoryEndpointValidation(t *testing.T) {
 	cwd := t.TempDir()
 	writeLongCodexTranscript(t, codexHome, cwd, 250)
 	s := testServer(t, codexHome)
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	base := "/api/sessions/" + key + "/history"
 
 	cases := []struct {

@@ -18,30 +18,28 @@ import (
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/native"
 	"agentrepo/internal/service/hub"
-	"agentrepo/internal/service/sessions"
 	"agentrepo/internal/service/terminal"
 )
 
 // Server wires the session directory to the local HTTP surface.
 //
-// Hub is the directory and attribute implementation used by local and hub
-// mode. When it is nil, Catalog and Metadata are adapted to the same Hub
-// interface so existing callers keep working. Terminal is the launch registry.
+// Hub is the directory, attribute and history implementation used by local and
+// hub mode; the HTTP layer knows no other data source. Terminal is the launch
+// registry.
 type Server struct {
 	Hub          hub.Directory
-	Catalog      *sessions.Catalog
-	Metadata     *sessions.Metadata
 	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
 }
 
-// directory is the one call path for catalog scans and management attributes.
+// directory is the one call path for every session read. A server without a
+// directory (for example a terminal-only test) answers with an empty one.
 func (s *Server) directory() hub.Directory {
 	if s.Hub != nil {
 		return s.Hub
 	}
-	return hub.Legacy{Catalog: s.Catalog, Metadata: s.Metadata}
+	return hub.Legacy{}
 }
 
 // terminalScope states exactly what the launch registry protects.
@@ -133,7 +131,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	// banner and keeps management actions disabled.
 	items = searchSessions(items, r.URL.Query().Get("q"))
 	if items == nil {
-		items = []sessions.Session{}
+		items = []model.Session{}
 	}
 	payload := map[string]any{"sessions": items}
 	if metadataError != "" {
@@ -149,12 +147,12 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 // Hidden sessions are included on purpose: the API never hides rows and the
 // web UI decides which view may show a match, so a query that only matches
 // hidden sessions stays an explicit UI decision instead of a silent miss.
-func searchSessions(items []sessions.Session, raw string) []sessions.Session {
+func searchSessions(items []model.Session, raw string) []model.Session {
 	query := strings.ToLower(strings.TrimSpace(raw))
 	if query == "" {
 		return items
 	}
-	matches := make([]sessions.Session, 0, len(items))
+	matches := make([]model.Session, 0, len(items))
 	for _, item := range items {
 		if strings.Contains(strings.ToLower(item.Title), query) ||
 			strings.Contains(strings.ToLower(item.CWD), query) ||
@@ -381,7 +379,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
 	case err == nil:
 		response(w, history)
-	case errors.Is(err, sessions.ErrStaleCursor):
+	case errors.Is(err, model.ErrStaleCursor):
 		fail(w, http.StatusConflict, "历史游标已失效，请重新打开会话")
 	case errors.Is(err, os.ErrNotExist):
 		fail(w, http.StatusConflict, "会话文件已不存在，请刷新目录")
@@ -440,7 +438,7 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := dir.SetAnnotation(key, annotation); err != nil {
-		if errors.Is(err, sessions.ErrMetadataCorrupt) {
+		if errors.Is(err, model.ErrMetadataCorrupt) {
 			fail(w, http.StatusConflict, err.Error())
 			return
 		}

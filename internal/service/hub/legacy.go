@@ -2,15 +2,16 @@ package hub
 
 import (
 	"agentrepo/internal/model"
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/repository/legacyjson"
+	"agentrepo/internal/repository/local"
 )
 
 // Legacy adapts the M1.0 in-memory catalog and metadata.json store to Directory.
 // Production local mode does not use it; existing tests do, so the HTTP
 // handlers have one call path either way.
 type Legacy struct {
-	Catalog  *sessions.Catalog
-	Metadata *sessions.Metadata
+	Catalog  *local.Catalog
+	Metadata *legacyjson.Metadata
 }
 
 // List returns the cached catalog with attributes applied. metadataError is
@@ -57,7 +58,7 @@ func (d Legacy) History(key string, before int64) (model.History, bool, error) {
 	if err != nil || !ok {
 		return model.History{}, ok, err
 	}
-	history, err := sessions.ReadHistory(item, before)
+	history, err := local.ReadHistory(item, before)
 	return history, true, err
 }
 

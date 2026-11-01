@@ -10,20 +10,22 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/legacyjson"
+	"agentrepo/internal/repository/local"
+	"agentrepo/internal/service/hub"
 )
 
 // robustnessServer creates a server without scanning, so tests can decide
 // exactly when the first full scan happens.
-func robustnessServer(t *testing.T, roots []sessions.Root) *Server {
+func robustnessServer(t *testing.T, roots []model.Root) *Server {
 	t.Helper()
-	metadata, err := sessions.OpenMetadata(t.TempDir())
+	metadata, err := legacyjson.OpenMetadata(t.TempDir())
 	if err != nil {
 		t.Fatalf("open metadata: %v", err)
 	}
 	return &Server{
-		Catalog:      sessions.New(roots),
-		Metadata:     metadata,
+		Hub:          hub.Legacy{Catalog: local.New(roots), Metadata: metadata},
 		Assets:       fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}},
 		AllowedHosts: Hosts("7433"),
 	}
@@ -151,7 +153,7 @@ func TestMixedNativeDataIsVisibleAndHarmless(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := robustnessServer(t, []sessions.Root{
+	s := robustnessServer(t, []model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -180,7 +182,7 @@ func TestMixedNativeDataIsVisibleAndHarmless(t *testing.T) {
 		t.Fatalf("GET /api/sessions: %d %s", w.Code, w.Body.String())
 	}
 	var listed struct {
-		Sessions []sessions.Session `json:"sessions"`
+		Sessions []model.Session `json:"sessions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
@@ -200,12 +202,12 @@ func TestMixedNativeDataIsVisibleAndHarmless(t *testing.T) {
 
 	// Reading history of a file with broken records still succeeds and reports
 	// the same classified warnings.
-	badKey := sessions.Key("codex", corruptID)
+	badKey := local.Key("codex", corruptID)
 	w = serve(t, s, "GET", "/api/sessions/"+badKey+"/history", "127.0.0.1:7433", "", "", "", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("history of a damaged session: %d %s", w.Code, w.Body.String())
 	}
-	var history sessions.History
+	var history model.History
 	if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +219,7 @@ func TestMixedNativeDataIsVisibleAndHarmless(t *testing.T) {
 	}
 
 	// The valid transcript is readable too.
-	validKey := sessions.Key("codex", testID)
+	validKey := local.Key("codex", testID)
 	w = serve(t, s, "GET", "/api/sessions/"+validKey+"/history", "127.0.0.1:7433", "", "", "", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("history of the valid session: %d %s", w.Code, w.Body.String())
@@ -275,7 +277,7 @@ func TestFullApiFlowIsReadOnlyForBothAgents(t *testing.T) {
 	codexBefore := snapshotTree(t, codexHome)
 	claudeBefore := snapshotTree(t, claudeHome)
 
-	s := robustnessServer(t, []sessions.Root{
+	s := robustnessServer(t, []model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -321,7 +323,7 @@ func TestFullApiFlowIsReadOnlyForBothAgents(t *testing.T) {
 
 // TestUnsupportedAgentHomeIsReported keeps a misconfigured Agent harmless.
 func TestUnsupportedAgentHomeIsReported(t *testing.T) {
-	s := robustnessServer(t, []sessions.Root{{Agent: "mystery", Home: t.TempDir()}})
+	s := robustnessServer(t, []model.Root{{Agent: "mystery", Home: t.TempDir()}})
 	payload := refresh(t, s)
 	if len(payload.WarningDetails) != 1 || payload.WarningDetails[0].Kind != "unsupported_agent" {
 		t.Fatalf("unexpected warnings: %+v", payload.WarningDetails)

@@ -1,4 +1,4 @@
-package sessions
+package legacyjson
 
 import (
 	"encoding/json"
@@ -8,11 +8,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"agentrepo/internal/model"
 )
 
 // nativeSession is a catalog row before management attributes are applied.
-func nativeSession(key string) Session {
-	return Session{Key: key, ID: "11111111-1111-4111-8111-111111111111", Agent: "codex", Title: "原生标题"}
+func nativeSession(key string) model.Session {
+	return model.Session{Key: key, ID: "11111111-1111-4111-8111-111111111111", Agent: "codex", Title: "原生标题"}
 }
 
 func TestMetadataPersistsAcrossReopen(t *testing.T) {
@@ -25,7 +27,7 @@ func TestMetadataPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("fresh store must be healthy: %v", p)
 	}
 
-	if err := m.Set("abc", Annotation{Title: "我的会话", Favorite: true, Hidden: true}); err != nil {
+	if err := m.Set("abc", model.Annotation{Title: "我的会话", Favorite: true, Hidden: true}); err != nil {
 		t.Fatal(err)
 	}
 	got := m.Apply(nativeSession("abc"))
@@ -47,7 +49,7 @@ func TestMetadataPersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stored map[string]Annotation
+	var stored map[string]model.Annotation
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("metadata file is not valid JSON: %v\n%s", err, raw)
 	}
@@ -61,10 +63,10 @@ func TestMetadataEmptyAnnotationClearsOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Set("abc", Annotation{Title: "临时名称", Favorite: true}); err != nil {
+	if err := m.Set("abc", model.Annotation{Title: "临时名称", Favorite: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Set("abc", Annotation{}); err != nil {
+	if err := m.Set("abc", model.Annotation{}); err != nil {
 		t.Fatal(err)
 	}
 	got := m.Apply(nativeSession("abc"))
@@ -88,7 +90,7 @@ func TestMetadataAtomicReplace(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			key := strings.Repeat("k", n+1)
-			if err := m.Set(key, Annotation{Title: "名称", Favorite: n%2 == 0}); err != nil {
+			if err := m.Set(key, model.Annotation{Title: "名称", Favorite: n%2 == 0}); err != nil {
 				errs <- err
 			}
 		}(i)
@@ -105,7 +107,7 @@ func TestMetadataAtomicReplace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stored map[string]Annotation
+	var stored map[string]model.Annotation
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("metadata file corrupted by concurrent writes: %v\n%s", err, raw)
 	}
@@ -141,7 +143,7 @@ func TestMetadataCorruptFileIsRefusedNotReset(t *testing.T) {
 	}
 
 	// Writes are refused instead of silently replacing the damaged file.
-	if err := m.Set("abc", Annotation{Title: "写入"}); !errors.Is(err, ErrMetadataCorrupt) {
+	if err := m.Set("abc", model.Annotation{Title: "写入"}); !errors.Is(err, ErrMetadataCorrupt) {
 		t.Fatalf("Set error = %v, want ErrMetadataCorrupt", err)
 	}
 	after, err := os.ReadFile(path)
@@ -163,7 +165,7 @@ func TestMetadataRecoversAfterUserFixesFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Set("abc", Annotation{Title: "写入"}); !errors.Is(err, ErrMetadataCorrupt) {
+	if err := m.Set("abc", model.Annotation{Title: "写入"}); !errors.Is(err, ErrMetadataCorrupt) {
 		t.Fatalf("Set error = %v, want ErrMetadataCorrupt", err)
 	}
 
@@ -179,14 +181,14 @@ func TestMetadataRecoversAfterUserFixesFile(t *testing.T) {
 	if got := m.Apply(nativeSession("other")); got.Title != "已有属性" || !got.Favorite {
 		t.Fatalf("repaired entries not adopted: %+v", got)
 	}
-	if err := m.Set("abc", Annotation{Title: "写入"}); err != nil {
+	if err := m.Set("abc", model.Annotation{Title: "写入"}); err != nil {
 		t.Fatalf("writes must resume after repair: %v", err)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stored map[string]Annotation
+	var stored map[string]model.Annotation
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("repaired file was corrupted again: %v\n%s", err, raw)
 	}

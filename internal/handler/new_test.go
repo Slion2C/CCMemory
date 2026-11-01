@@ -8,7 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/terminal"
 )
 
@@ -16,7 +17,7 @@ import (
 // new-session request can be checked against the same launch seam as resuming.
 func newTestServer(t *testing.T, codexHome, claudeHome string) (*Server, *terminal.Manager) {
 	t.Helper()
-	catalog := sessions.New([]sessions.Root{
+	catalog := local.New([]model.Root{
 		{Agent: "codex", Home: codexHome},
 		{Agent: "claude", Home: claudeHome},
 	})
@@ -189,7 +190,7 @@ func TestContinueIsRefusedWhileNewSessionInSameDirectoryIsLive(t *testing.T) {
 	manager.Open = func(string, string) error { return nil }
 
 	created := launchFromBody(t, s, newSessionBody(t, "codex", cwd))
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	blocked := serve(t, s, "POST", "/api/sessions/"+key+"/open",
 		"127.0.0.1:7433", "", "same-origin", "application/json", "{}")
 	if blocked.Code != http.StatusConflict {
@@ -248,7 +249,7 @@ func TestNewSessionAppearsInCatalogAfterNativeTranscript(t *testing.T) {
 	manager.Open = func(string, string) error { return nil }
 
 	launch := launchFromBody(t, s, newSessionBody(t, "codex", cwd))
-	if _, ok := s.Catalog.Get(launch.Key); ok {
+	if _, ok, _ := s.directory().Get(launch.Key); ok {
 		t.Fatal("a new launch must not fake a catalog row before a native transcript exists")
 	}
 
@@ -329,7 +330,7 @@ func TestNewSessionUnconfiguredAgentAndMissingExecutable(t *testing.T) {
 	liveCWD := t.TempDir()
 
 	// A server that only scans Codex: Claude has no native home to inherit.
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	s, manager := testTerminalServer(t, catalog, t.TempDir())
 	manager.Open = func(string, string) error { return nil }
