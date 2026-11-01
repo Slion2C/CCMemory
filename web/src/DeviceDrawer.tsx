@@ -1,0 +1,166 @@
+import { useCallback, useEffect, useState } from "react";
+import { X } from "lucide-react";
+import { api, type DeviceInfo, type PairingCode } from "./api";
+
+type Props = { onClose: () => void };
+
+function capabilityLine(device: DeviceInfo): string {
+  const agents = device.capabilities?.agents ?? [];
+  if (agents.length === 0) return "尚未上报能力";
+  return agents
+    .map((agent) => {
+      if (!agent.available) return `${agent.name} 不可用`;
+      return agent.version ? `${agent.name} ${agent.version}` : agent.name;
+    })
+    .join(" · ");
+}
+
+/** Admin device list: online state, capability summary, one-time pairing code, revoke. */
+export default function DeviceDrawer({ onClose }: Props) {
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [error, setError] = useState("");
+  const [name, setName] = useState("");
+  const [pairing, setPairing] = useState<PairingCode>();
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api<{ devices: DeviceInfo[] }>("/hub/devices");
+      setDevices(result.devices);
+      setError("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法读取设备");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 3000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const createPairing = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      setPairing(
+        await api<PairingCode>("/hub/devices/pairing-tokens", "POST", {
+          deviceName: name.trim(),
+        }),
+      );
+      setName("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法生成配对码");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (id: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/hub/devices/${encodeURIComponent(id)}/revoke`, "POST", {});
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法撤销设备");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        className="new-session-backdrop"
+        aria-label="关闭设备管理"
+        onClick={onClose}
+      />
+      <div
+        className="new-session-dialog device-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="devices-title"
+      >
+        <div className="new-session-head">
+          <div>
+            <h2 id="devices-title">设备</h2>
+            <p>配对码只在这里显示一次，15 分钟内有效，使用后立即失效。</p>
+          </div>
+          <button type="button" className="icon" aria-label="关闭" onClick={onClose}>
+            <X size={18} aria-hidden />
+          </button>
+        </div>
+        <form
+          className="new-session-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void createPairing();
+          }}
+        >
+          <label>
+            设备名称
+            <input
+              value={name}
+              placeholder="例如：笔记本"
+              onChange={(event) => setName(event.target.value)}
+            />
+          </label>
+          <button className="primary" type="submit" disabled={busy}>
+            生成配对码
+          </button>
+        </form>
+        {pairing && (
+          <div className="pairing-reveal" data-testid="pairing-code">
+            <p>配对码（关闭此窗口后不再显示）</p>
+            <code>{pairing.token}</code>
+            <p className="new-session-note">
+              在 Runner 上使用 --pair-token。15 分钟内一次性有效。
+            </p>
+          </div>
+        )}
+        {error && (
+          <p className="banner error" role="alert">
+            {error}
+          </p>
+        )}
+        <ul className="device-list">
+          {devices.length === 0 ? (
+            <li className="device-empty">还没有配对的设备</li>
+          ) : (
+            devices.map((device) => (
+              <li className="device-card" key={device.id}>
+                <header>
+                  <strong>{device.name || device.id}</strong>
+                  <span className={device.online ? "device-online" : "device-offline"}>
+                    {device.status === "revoked"
+                      ? "已撤销"
+                      : device.online
+                        ? "在线"
+                        : "离线"}
+                  </span>
+                </header>
+                <p>
+                  {[device.os, device.arch, device.hostname]
+                    .filter(Boolean)
+                    .join(" · ") || "环境尚未上报"}
+                </p>
+                <p>{capabilityLine(device)}</p>
+                {device.runtimeId && <p>本次运行 {device.runtimeId}</p>}
+                {device.status !== "revoked" && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void revoke(device.id)}
+                  >
+                    撤销
+                  </button>
+                )}
+              </li>
+            ))
+          )}
+        </ul>
+      </div>
+    </>
+  );
+}

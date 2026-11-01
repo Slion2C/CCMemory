@@ -60,6 +60,40 @@ export type Status = {
   terminalScope: string;
 };
 
+export type AuthStatus = {
+  mode: "local" | "hub";
+  authenticated: boolean;
+  admin: boolean;
+  allowedRepos: string[];
+};
+
+export type AgentCapability = {
+  name: string;
+  path?: string;
+  version?: string;
+  available: boolean;
+};
+
+export type DeviceInfo = {
+  id: string;
+  name: string;
+  status: string;
+  runtimeId?: string;
+  os?: string;
+  arch?: string;
+  hostname?: string;
+  capabilities: { agents: AgentCapability[] };
+  online: boolean;
+  lastSeenAt?: string;
+};
+
+export type PairingCode = {
+  token: string;
+  deviceName: string;
+  allowedRepos: string[];
+  expiresAt: string;
+};
+
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. A blocked open also carries the existing
  * launch, so the UI can offer "查看实时终端" instead of restarting it. */
