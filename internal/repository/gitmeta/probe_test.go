@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"agentrepo/internal/model"
 )
 
 // Git writes below are fixture setup only, always inside t.TempDir().
@@ -159,6 +161,48 @@ func TestNormalizeRemoteAndCommonDir(t *testing.T) {
 	}
 }
 
+func TestLocalOnlyHubKeyUsesRunnerPathNormalization(t *testing.T) {
+	a := ScopeWorkspace("device", model.RepoWorkspace{CWD: `C:\Repo`, CommonDir: `C:/Repo/.git`})
+	b := ScopeWorkspace("device", model.RepoWorkspace{CWD: `c:\repo\.`, CommonDir: `c:\repo\.git`})
+	if a.RepoKey != b.RepoKey || a.RepoKey != LocalRepoKey("device", `C:/Repo/.git`) {
+		t.Fatalf("Windows local paths did not normalize together: %+v %+v", a, b)
+	}
+	if a.RepoName != "repo" || b.RepoName != "repo" {
+		t.Fatalf("local repository name = %q, %q", a.RepoName, b.RepoName)
+	}
+	if LocalRepoKey("device", `\\SERVER\Share\Repo\.git`) != LocalRepoKey("device", `//server/share/repo/.git`) {
+		t.Fatal("UNC paths did not receive Windows case normalization")
+	}
+}
+
+func TestProbeDirectoryBoundsSymlinkResolution(t *testing.T) {
+	original := evalSymlinks
+	t.Cleanup(func() { evalSymlinks = original })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	evalSymlinks = func(string) (string, error) {
+		close(started)
+		<-release
+		return "", os.ErrNotExist
+	}
+	done := make(chan model.RepoWorkspace, 1)
+	go func() { done <- ProbeDirectory(context.Background(), "device", t.TempDir()) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("EvalSymlinks was not called")
+	}
+	select {
+	case w := <-done:
+		if w.StatusKnown || w.Clean {
+			t.Fatalf("timed-out probe claimed status: %+v", w)
+		}
+	case <-time.After(probeTimeout + time.Second):
+		t.Fatal("ProbeDirectory remained blocked by EvalSymlinks")
+	}
+	close(release)
+}
+
 func TestProbeHeadSHAAndCleanStatus(t *testing.T) {
 	dir := committedRepo(t)
 	head := fixtureGit(t, dir, "rev-parse", "HEAD")
@@ -287,6 +331,52 @@ func TestProbeStatusDoesNotRunConfiguredCleanFilter(t *testing.T) {
 	}
 	if _, err := os.Stat(effect); !os.IsNotExist(err) {
 		t.Fatalf("clean filter ran and created %s", effect)
+	}
+}
+
+func TestProbeStatusTreatsDisabledFSMonitorAsSafe(t *testing.T) {
+	for _, value := range []string{"false", "0", "no", "off"} {
+		t.Run(value, func(t *testing.T) {
+			dir := committedRepo(t)
+			fixtureGit(t, dir, "config", "core.fsmonitor", value)
+			w := ProbeDirectory(context.Background(), "device", dir)
+			if !w.StatusKnown || !w.Clean {
+				t.Fatalf("disabled fsmonitor was treated as unknown: %+v", w)
+			}
+		})
+	}
+}
+
+func TestProbeStatusDoesNotMisreportBuiltInLineEndingConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{{
+		name: "autocrlf",
+		setup: func(t *testing.T, dir string) {
+			fixtureGit(t, dir, "config", "core.autocrlf", "true")
+		},
+	}, {
+		name: "attributes",
+		setup: func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("tracked.txt text eol=lf\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fixtureGit(t, dir, "add", ".gitattributes")
+			fixtureGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "attributes")
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := committedRepo(t)
+			tc.setup(t, dir)
+			if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("initial\r\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			w := ProbeDirectory(context.Background(), "device", dir)
+			if w.StatusKnown {
+				t.Fatalf("line ending conversion was misreported as known: %+v", w)
+			}
+		})
 	}
 }
 

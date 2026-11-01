@@ -2,6 +2,7 @@
 package gitmeta
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net"
@@ -100,16 +101,77 @@ func ProjectFromCWD(cwd string) string {
 	return cwd
 }
 
-func localKey(deviceID, directory string) string {
-	p := filepath.Clean(directory)
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		p = resolved
-	}
-	p = filepath.ToSlash(p)
-	if runtime.GOOS == "windows" {
+var evalSymlinks = filepath.EvalSymlinks
+
+// canonicalLocalPath is shared by Runner and Hub. A Hub may receive a
+// Windows path while running on Linux, so filepath.Clean alone is not enough.
+// Drive and UNC paths use Windows' case-insensitive comparison rules; POSIX
+// paths retain their case.
+func canonicalLocalPath(directory string) string {
+	raw := strings.ReplaceAll(directory, `\`, "/")
+	windowsStyle := runtime.GOOS == "windows" || isWindowsPath(raw)
+	p := path.Clean(raw)
+	if windowsStyle {
 		p = strings.ToLower(p)
 	}
+	return p
+}
+
+func isWindowsPath(p string) bool {
+	return len(p) >= 2 && p[1] == ':' || strings.HasPrefix(p, "//")
+}
+
+// LocalRepoKey derives a device-scoped identity without touching the local
+// filesystem. Hub callers use it for paths reported by another device and for
+// legacy rows that predate repository identity.
+func LocalRepoKey(deviceID, directory string) string {
+	p := canonicalLocalPath(directory)
 	return fmt.Sprintf("local:%s:%x", deviceID, sha256.Sum256([]byte(p)))
+}
+
+// LocalRepoName is the display name paired with LocalRepoKey.
+func LocalRepoName(directory string) string {
+	return path.Base(canonicalLocalPath(directory))
+}
+
+// EnsureLocalSessionIdentity backfills repository identity for database rows
+// written before repo_key existed. The key includes the authenticated device,
+// so an old local path cannot merge with another device's same-looking path.
+func EnsureLocalSessionIdentity(deviceID string, item model.Session) model.Session {
+	if item.RepoKey != "" {
+		return item
+	}
+	item.RepoKey = LocalRepoKey(deviceID, item.CWD)
+	item.RepoName = LocalRepoName(item.CWD)
+	item.LocalOnly = true
+	item.Project = ProjectFromCWD(item.CWD)
+	return item
+}
+
+// localKey resolves symlinks when possible, but never lets a slow filesystem
+// block a refresh beyond the caller's deadline. EvalSymlinks itself has no
+// cancellation API, so the bounded goroutine is the cancellation boundary;
+// its result channel is buffered so a late syscall completion cannot block.
+func localKey(ctx context.Context, deviceID, directory string) string {
+	p := filepath.Clean(directory)
+	select {
+	case <-ctx.Done():
+		return LocalRepoKey(deviceID, p)
+	default:
+	}
+	resolved := make(chan string, 1)
+	go func() {
+		if value, err := evalSymlinks(p); err == nil {
+			resolved <- value
+		} else {
+			resolved <- p
+		}
+	}()
+	select {
+	case p = <-resolved:
+	case <-ctx.Done():
+	}
+	return LocalRepoKey(deviceID, p)
 }
 
 // ScopeWorkspace treats a runner observation as untrusted. The authenticated
@@ -130,8 +192,15 @@ func ScopeWorkspace(deviceID string, w model.RepoWorkspace) model.RepoWorkspace 
 			dir = w.CWD
 		}
 		// Runner paths may belong to another OS, so do not resolve them on Hub.
-		w.RepoKey = fmt.Sprintf("local:%s:%x", deviceID, sha256.Sum256([]byte(strings.ReplaceAll(dir, `\`, "/"))))
-		w.RepoName = path.Base(strings.ReplaceAll(w.WorktreeRoot, `\`, "/"))
+		w.RepoKey = LocalRepoKey(deviceID, dir)
+		nameDir := w.WorktreeRoot
+		if nameDir == "" {
+			nameDir = w.CWD
+		}
+		if nameDir == "" {
+			nameDir = dir
+		}
+		w.RepoName = LocalRepoName(nameDir)
 	} else {
 		w.RepoName = path.Base(strings.TrimPrefix(w.RepoKey, "git:"))
 	}

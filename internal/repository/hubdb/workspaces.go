@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/gitmeta"
 )
 
 // DeviceRepos returns the persisted pairing scope, never a scope supplied by
@@ -35,6 +36,7 @@ func (s *Store) ListActiveSessions(ctx context.Context) ([]model.Session, error)
 		if err != nil {
 			return nil, err
 		}
+		item = gitmeta.EnsureLocalSessionIdentity(id, item)
 		item.DeviceID = id
 		item.DeviceName = name
 		if role != "local" {

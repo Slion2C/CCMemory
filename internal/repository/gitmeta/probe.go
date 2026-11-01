@@ -99,14 +99,14 @@ func runGitExit(ctx context.Context, cwd string, args ...string) ([]byte, int, e
 
 func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWorkspace {
 	w := model.RepoWorkspace{DeviceID: deviceID, CWD: cwd, Project: ProjectFromCWD(cwd), WorktreeRoot: cwd, LocalOnly: true, UpdatedAt: time.Now().UTC()}
-	w.RepoKey = localKey(deviceID, cwd)
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
+	defer cancel()
+	w.RepoKey = localKey(ctx, deviceID, cwd)
 	w.RepoName = filepath.Base(cwd)
 	if cwd == "" {
 		w.RepoName = "未知工作目录"
 		return w
 	}
-	ctx, cancel := context.WithTimeout(parent, probeTimeout)
-	defer cancel()
 	info, err := readGit(ctx, cwd, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
 	parts := strings.Split(info, "\n")
 	if err != nil || len(parts) != 2 {
@@ -115,7 +115,7 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWork
 	w.IsGit = true
 	w.WorktreeRoot = strings.TrimSpace(parts[0])
 	w.CommonDir = strings.TrimSpace(parts[1])
-	w.RepoKey = localKey(deviceID, w.CommonDir)
+	w.RepoKey = localKey(ctx, deviceID, w.CommonDir)
 	w.RepoName = filepath.Base(w.WorktreeRoot)
 	config, err := readGit(ctx, cwd, "config", "--local", "--no-includes", "--get-regexp", `^remote\..*\.url$`)
 	if err == nil {
@@ -170,7 +170,7 @@ func probeStatus(ctx context.Context, cwd string) (clean, known bool) {
 	if err != nil || (code != 0 && code != 1) {
 		return false, false
 	}
-	if strings.TrimSpace(string(config)) != "" {
+	if unsafeStatusConfig(string(config)) {
 		return false, false
 	}
 	worktreeClean, known := probeWorktreeFiles(ctx, cwd)
@@ -239,12 +239,71 @@ func probeWorktreeFiles(ctx context.Context, cwd string) (clean, known bool) {
 		if !ok || pathName == "" {
 			return false, false
 		}
+		if lineEndingConversionMayApply(ctx, cwd, pathName) {
+			// diff-files detected a stat/content mismatch, but the index stores
+			// normalized text. Without running repository filters, the safe
+			// answer is unknown rather than declaring a clean CRLF worktree dirty.
+			return false, false
+		}
 		got, code, err := runGitExit(ctx, cwd, "hash-object", "--no-filters", "--", pathName)
 		if err != nil || code != 0 || strings.TrimSpace(string(got)) != want {
 			return false, true
 		}
 	}
 	return true, true
+}
+
+func unsafeStatusConfig(config string) bool {
+	for _, line := range strings.Split(config, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if key == "core.fsmonitor" && isFalseGitBool(value) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isFalseGitBool(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "false", "0", "no", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+// lineEndingConversionMayApply checks only built-in Git configuration and
+// attributes. It never asks Git to clean a file, so external filters remain
+// outside the probe's trust boundary.
+func lineEndingConversionMayApply(ctx context.Context, cwd, pathName string) bool {
+	value, code, err := runGitExit(ctx, cwd, "config", "--local", "--no-includes", "--get", "core.autocrlf")
+	if err != nil || (code != 0 && code != 1) {
+		return true
+	}
+	if code == 0 && !isFalseGitBool(string(value)) {
+		return true
+	}
+	attrs, code, err := runGitExit(ctx, cwd, "check-attr", "--all", "--", pathName)
+	if err != nil || code != 0 {
+		return true
+	}
+	for _, line := range strings.Split(string(attrs), "\n") {
+		for _, attr := range []string{"text", "eol"} {
+			marker := ": " + attr + ": "
+			if at := strings.Index(line, marker); at >= 0 {
+				value := strings.TrimSpace(line[at+len(marker):])
+				if value != "unspecified" && value != "unset" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func bytesSplitNUL(data []byte) [][]byte {

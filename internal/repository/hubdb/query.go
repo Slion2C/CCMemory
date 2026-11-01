@@ -144,6 +144,7 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]model.Sess
 		if err != nil {
 			return nil, err
 		}
+		item = gitmeta.EnsureLocalSessionIdentity(deviceID, item)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -166,6 +167,7 @@ func (s *Store) Session(ctx context.Context, deviceID, key string) (model.Sessio
 	if err != nil {
 		return model.Session{}, false, fmt.Errorf("无法读取会话：%w", err)
 	}
+	item = gitmeta.EnsureLocalSessionIdentity(deviceID, item)
 	return item, true, nil
 }
 
