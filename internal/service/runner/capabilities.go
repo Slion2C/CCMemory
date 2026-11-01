@@ -66,7 +66,11 @@ func probeAgent(name, bin string) model.AgentCapability {
 func commandVersion(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
+	bin, argv, err := terminal.Program(path, "--version")
+	if err != nil {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Stdin = nil
 	cmd.WaitDelay = 500 * time.Millisecond
 	var out cappedWriter

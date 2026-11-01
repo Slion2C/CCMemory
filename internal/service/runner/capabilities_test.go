@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const canarySecret = "CANARY-SECRET-9f3a2c"
@@ -43,6 +44,41 @@ func TestProbeReportsVersionWithoutCredentialFiles(t *testing.T) {
 	claude := snap.Capabilities.Agents[1]
 	if claude.Name != "claude" || claude.Available || claude.Version != "" {
 		t.Fatalf("claude = %+v", claude)
+	}
+}
+
+func TestJavaScriptEntryUsesNodeAndKeepsProbeLimits(t *testing.T) {
+	dir := t.TempDir()
+	node := buildFake(t, dir, "node.exe", fakeNodeSource)
+	if filepath.Base(node) != "node.exe" {
+		t.Fatalf("node = %s", node)
+	}
+	script := filepath.Join(dir, "codex.js")
+	if err := os.WriteFile(script, []byte("process.stdout.write('not-executed')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := probeAgent("codex", script)
+	if !got.Available || !strings.Contains(got.Version, "4.5.6") || got.Path != script {
+		t.Fatalf("js probe = %+v", got)
+	}
+	if strings.Contains(got.Version, "not-executed") || utf8.RuneCountInString(got.Version) > 120 {
+		t.Fatalf("version limit failed: %q", got.Version)
+	}
+
+	slowDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(slowDir, "codex.js"), []byte("nope\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = buildFake(t, slowDir, "node.exe", fakeSleepSource)
+	done := make(chan string, 1)
+	go func() { done <- commandVersion(filepath.Join(slowDir, "codex.js")) }()
+	select {
+	case version := <-done:
+		if strings.Contains(version, canarySecret) {
+			t.Fatalf("slow js probe returned %q", version)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("javascript version probe exceeded the 3s deadline")
 	}
 }
 
@@ -110,5 +146,24 @@ import "time"
 
 func main() {
 	time.Sleep(30 * time.Second)
+}
+`
+
+const fakeNodeSource = `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	joined := strings.Join(os.Args[1:], " ")
+	if strings.Contains(joined, ".js") && strings.Contains(joined, "--version") {
+		fmt.Println("codex 4.5.6 " + strings.Repeat("v", 400))
+		return
+	}
+	fmt.Println("direct-js")
+	os.Exit(1)
 }
 `

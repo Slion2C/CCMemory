@@ -453,23 +453,33 @@ func Command(spec Spec) (*exec.Cmd, error) {
 	}
 
 	ext := strings.ToLower(filepath.Ext(spec.Executable))
-	args := append([]string{}, spec.Args...)
-	var cmd *exec.Cmd
-	switch ext {
-	case ".cmd", ".bat", ".ps1":
+	if ext == ".cmd" || ext == ".bat" || ext == ".ps1" {
 		return nil, launchf("%s 是 shell 包装器，不能承载 PTY；请指定真实可执行文件（或 .js 入口）", spec.Executable)
-	case ".js", ".cjs", ".mjs":
-		node, err := nodeRuntime(spec.Executable)
-		if err != nil {
-			return nil, err
-		}
-		cmd = exec.Command(node, append([]string{spec.Executable}, args...)...)
-	default:
-		cmd = exec.Command(spec.Executable, args...)
 	}
+	bin, argv, err := Program(spec.Executable, spec.Args...)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(bin, argv...)
 	cmd.Dir = spec.CWD
 	cmd.Env = environment(spec.Agent, spec.Home, os.Environ())
 	return cmd, nil
+}
+
+// Program is the command line used to start an agent entry. JavaScript
+// entries run under the Node.js binary nodeRuntime finds, which is the same
+// rule a terminal launch uses. The returned args do not include argv[0].
+func Program(executable string, args ...string) (string, []string, error) {
+	switch strings.ToLower(filepath.Ext(executable)) {
+	case ".js", ".cjs", ".mjs":
+		node, err := nodeRuntime(executable)
+		if err != nil {
+			return "", nil, err
+		}
+		return node, append([]string{executable}, args...), nil
+	default:
+		return executable, append([]string{}, args...), nil
+	}
 }
 
 // environment replaces (never duplicates) the Agent's native home variable.
