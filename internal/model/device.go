@@ -49,8 +49,8 @@ type PairingToken struct {
 }
 
 // AuthPrincipal is the browser session or scoped access token currently
-// acting on a request. AllowedRepos is ["*"] or a list of sessions.project
-// values.
+// acting on a request. AllowedRepos matches repoKey, repoName or the original
+// sessions.project value; ["*"] grants the whole directory.
 type AuthPrincipal struct {
 	ID            string   `json:"-"`
 	Label         string   `json:"label,omitempty"`
@@ -74,9 +74,11 @@ type PairRequest struct {
 	Capabilities DeviceCapabilities `json:"capabilities"`
 }
 
-// RunnerFrame is one control-channel message. hello, heartbeat and
-// capabilities share this shape; unused fields stay empty.
+// RunnerFrame is one control-channel message. workspaces carries a complete
+// device snapshot; hello, heartbeat and capabilities omit those fields.
 type RunnerFrame struct {
+	Workspaces   []RepoWorkspace    `json:"workspaces,omitempty"`
+	Sessions     []Session          `json:"sessions,omitempty"`
 	Type         string             `json:"type"`
 	DeviceID     string             `json:"deviceId,omitempty"`
 	RuntimeID    string             `json:"runtimeId,omitempty"`
