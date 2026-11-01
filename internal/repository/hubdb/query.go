@@ -3,12 +3,14 @@ package hubdb
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"time"
 
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/gitmeta"
 )
 
 // Annotations returns every stored management attribute.
@@ -73,7 +75,7 @@ func (s *Store) SetAnnotation(ctx context.Context, key string, a model.Annotatio
 
 // ReplaceDirectory atomically replaces one device's scanned sessions and roots.
 // Annotations are not touched.
-func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []model.Session, roots []model.Root) error {
+func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []model.Session, roots []model.Root, workspaces ...[]model.RepoWorkspace) error {
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -86,14 +88,30 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []m
 	if _, err := tx.ExecContext(ctx, `DELETE FROM scan_roots WHERE device_id = ?`, deviceID); err != nil {
 		return fmt.Errorf("无法更新扫描根：%w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_workspaces WHERE device_id = ?`, deviceID); err != nil {
+		return err
+	}
+	if len(workspaces) > 0 {
+		for _, w := range workspaces[0] {
+			w.DeviceID = deviceID
+			w.RemoteURL = gitmeta.SanitizedRemote(w.RemoteURL)
+			body, err := json.Marshal(w)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO device_workspaces (device_id,cwd,repo_key,observation_json) VALUES (?,?,?,?)`, deviceID, w.CWD, w.RepoKey, string(body)); err != nil {
+				return err
+			}
+		}
+	}
 	for _, item := range items {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO sessions (
 				device_id, session_key, agent, native_id, title, cwd, project,
-				updated_at, size, file_path, home
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				updated_at, size, file_path, home, repo_key, repo_name, local_only
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, deviceID, item.Key, item.Agent, item.ID, item.Title, item.CWD, item.Project,
-			item.Updated.UTC().Format(time.RFC3339Nano), item.Size, item.File, item.Home); err != nil {
+			item.Updated.UTC().Format(time.RFC3339Nano), item.Size, item.File, item.Home, item.RepoKey, item.RepoName, boolInt(item.LocalOnly)); err != nil {
 			return fmt.Errorf("无法写入会话目录：%w", err)
 		}
 	}
@@ -113,7 +131,7 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []m
 // ListSessions returns one device's persisted directory, newest first.
 func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]model.Session, error) {
 	rows, err := s.read.QueryContext(ctx, `
-		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home
+		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home, repo_key, repo_name, local_only
 		FROM sessions WHERE device_id = ?
 	`, deviceID)
 	if err != nil {
@@ -138,7 +156,7 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]model.Sess
 // Session returns one persisted directory entry.
 func (s *Store) Session(ctx context.Context, deviceID, key string) (model.Session, bool, error) {
 	row := s.read.QueryRowContext(ctx, `
-		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home
+		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home, repo_key, repo_name, local_only
 		FROM sessions WHERE device_id = ? AND session_key = ?
 	`, deviceID, key)
 	item, err := scanSession(row)
@@ -223,13 +241,14 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-func scanSession(row scanner) (model.Session, error) {
+func scanSession(row scanner, extra ...any) (model.Session, error) {
 	var item model.Session
 	var updated string
-	if err := row.Scan(
+	dest := []any{
 		&item.Key, &item.Agent, &item.ID, &item.Title, &item.CWD, &item.Project,
-		&updated, &item.Size, &item.File, &item.Home,
-	); err != nil {
+		&updated, &item.Size, &item.File, &item.Home, &item.RepoKey, &item.RepoName, &item.LocalOnly,
+	}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return model.Session{}, err
 	}
 	t, err := time.Parse(time.RFC3339Nano, updated)
