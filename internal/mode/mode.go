@@ -329,7 +329,10 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 	}
 	// Hub control sockets are hijacked. Cancelling this context ends their
 	// reads, and CloseAll drops the TCP connection. Shutdown alone leaves
-	// both the goroutine and the database in use.
+	// both the goroutine and the database in use. Serve returns when the
+	// listener closes, which is before Shutdown waits out in-flight handlers,
+	// so both the signal path and the Serve caller join shutdown before the
+	// caller closes SQLite.
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 	httpServer := &http.Server{
@@ -342,15 +345,23 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 	if cfg.Kind == Hub {
 		httpServer.BaseContext = func(net.Listener) context.Context { return baseCtx }
 	}
+	var once sync.Once
+	shutdown := func() {
+		once.Do(func() {
+			cancelBase()
+			// An accepted connection can enter its handler after the listener
+			// has closed. Refuse registration before Shutdown, then wait for
+			// every non-hijacked handler. Hijacked runners are waited below.
+			app.BeginShutdown()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(shutdownCtx)
+			app.WaitRunners()
+		})
+	}
 	go func() {
 		<-ctx.Done()
-		cancelBase()
-		if app.Devices != nil {
-			app.Devices.CloseAll()
-		}
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdown)
+		shutdown()
 	}()
 
 	addr := listener.Addr().String()
@@ -363,8 +374,9 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 		cfg.Ready(Info{Kind: cfg.Kind, Addr: addr})
 	}
 	err = httpServer.Serve(listener)
-	cancelBase()
-	app.WaitRunners()
+	// Join Shutdown and the runner wait before returning. runLocal and runHub
+	// close SQLite as soon as serve returns.
+	shutdown()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

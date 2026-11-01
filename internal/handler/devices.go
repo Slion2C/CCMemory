@@ -85,7 +85,12 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
-	s.runners.Add(1)
+	// Register before any database read. A handler that loses the race with
+	// shutdown must not call Authenticate after SQLite has been closed.
+	if !s.trackRunner() {
+		fail(w, http.StatusServiceUnavailable, "服务正在关闭")
+		return
+	}
 	defer func() {
 		if s.afterRunner != nil {
 			s.afterRunner()

@@ -45,6 +45,46 @@ func TestShutdownWaitsForRunnerHandler(t *testing.T) {
 	_ = conn.CloseNow()
 }
 
+func TestRunnerHandlerDoesNotRegisterAfterClose(t *testing.T) {
+	srv, conn := silentRunner(t)
+	_ = conn.CloseNow()
+	srv.WaitRunners()
+
+	entered := make(chan struct{})
+	srv.afterRunner = func() { close(entered) }
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/hub/runner/ws", nil)
+	req.Host = "127.0.0.1:7433"
+	finished := make(chan struct{})
+	go func() {
+		srv.runnerSocket(rec, req)
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner handler registered after shutdown and did not return")
+	}
+	select {
+	case <-entered:
+		t.Fatal("runner handler registered after shutdown")
+	default:
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("late runner = %d %s", rec.Code, rec.Body.String())
+	}
+	done := make(chan struct{})
+	go func() {
+		srv.WaitRunners()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("rejected runner was still counted in the shutdown wait")
+	}
+}
+
 func TestRevokeDropsSilentSocketsWithoutHandshake(t *testing.T) {
 	srv, _, _, _, _ := newHubServer(t)
 	ctx := context.Background()

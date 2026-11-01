@@ -417,6 +417,38 @@ func TestHubShutdownClosesRunnersBeforeDatabase(t *testing.T) {
 	}
 }
 
+func TestShutdownJoinsHTTPServerBeforeClosingDatabase(t *testing.T) {
+	data := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	proc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+	})
+	conn, err := net.Dial("tcp", proc.info.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Headers stay incomplete, so the accepted connection remains in flight.
+	// Serve returns as soon as the listener closes; Shutdown must not.
+	if _, err := io.WriteString(conn, "GET /api/auth/status HTTP/1.1\r\nHost: "+proc.info.Addr+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-proc.err:
+		t.Fatalf("Run returned while Shutdown still had an accepted request: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	_ = conn.Close()
+	if err := proc.errWithin(t, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(data); err != nil {
+		t.Fatalf("database still held after shutdown: %v", err)
+	}
+}
+
 func TestRunnerRequiresHubWhenPairing(t *testing.T) {
 	err := Run(context.Background(), Config{
 		Kind: Runner, DataDir: t.TempDir(), PairToken: "arp_example",
