@@ -20,11 +20,11 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "local", "hub", "runner":
+		case "local", "hub", "runner", "verify":
 			kind = mode.Kind(args[0])
 			rest = args[1:]
 		default:
-			return mode.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner）", args[0])
+			return mode.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify）", args[0])
 		}
 	}
 
@@ -42,8 +42,11 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs := flag.NewFlagSet("agentrepo", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner] [参数]\n\n")
+		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|verify] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
+		if kind == mode.Verify {
+			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
+		}
 		fs.PrintDefaults()
 	}
 

@@ -18,6 +18,9 @@ type Device struct {
 	LastSeenAt   *time.Time         `json:"lastSeenAt,omitempty"`
 	RevokedAt    *time.Time         `json:"revokedAt,omitempty"`
 	CreatedAt    time.Time          `json:"createdAt"`
+	// AllowedRepos is the pairing code's repository scope: ["*"] or a list of
+	// session project values.
+	AllowedRepos []string `json:"allowedRepos"`
 	// Online is derived from the live control connection, not from SQLite.
 	Online bool `json:"online"`
 }
@@ -54,6 +57,9 @@ type AuthPrincipal struct {
 	Admin         bool     `json:"admin"`
 	AllowedRepos  []string `json:"allowedRepos"`
 	Authenticated bool     `json:"authenticated"`
+	// DeviceID is set only for a runner device token. Browser sessions leave
+	// it empty.
+	DeviceID string `json:"-"`
 }
 
 // PairRequest is the body a runner sends to redeem a pairing code.

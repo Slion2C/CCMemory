@@ -1,0 +1,912 @@
+package hub
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"agentrepo/internal/atomicfile"
+	"agentrepo/internal/repository/hubdb"
+)
+
+const (
+	// DefaultPartSize is the chunk size a client gets when it does not ask for
+	// one. MaxPartSize bounds a single request body.
+	DefaultPartSize int64 = 8 << 20
+	MaxPartSize     int64 = 64 << 20
+	// MaxObjectSize and MaxParts bound one object. They are admission limits,
+	// not accounting for disk usage.
+	MaxObjectSize int64 = 8 << 30
+	MaxParts            = 10000
+	// UploadTTL is how long an interrupted upload can be resumed.
+	UploadTTL = 24 * time.Hour
+
+	cleanupInterval = 5 * time.Minute
+	maxVerifyIssues = 1000
+)
+
+var (
+	ErrBlobNotFound     = errors.New("对象不存在或无权访问")
+	ErrUploadNotFound   = errors.New("上传任务不存在或已过期")
+	ErrBlobIncomplete   = errors.New("上传分片不完整")
+	ErrPartHashMismatch = errors.New("分片校验失败")
+	ErrPartSizeMismatch = errors.New("分片大小不符")
+	ErrBlobHashMismatch = errors.New("对象哈希校验失败，未发布")
+	ErrBlobTooLarge     = errors.New("对象或分片过大")
+	ErrBlobCorrupt      = errors.New("对象文件缺失或已损坏")
+	ErrBlobBadRequest   = errors.New("内容上传参数无效")
+	// ErrBlobConflict aliases the repository conflict for the HTTP layer.
+	ErrBlobConflict = hubdb.ErrBlobConflict
+)
+
+var (
+	blobHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	blobKindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	uploadIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// ObjectsDir is the content-addressed tree under a data directory.
+func ObjectsDir(dataDir string) string { return filepath.Join(dataDir, "hub", "objects") }
+
+// UploadsDir holds in-progress chunk directories.
+func UploadsDir(dataDir string) string { return filepath.Join(dataDir, "hub", "uploads") }
+
+// BlobCaller is the authenticated scope a blob operation runs under. DeviceID
+// is set for runner device tokens; Admin and Local bypass repository scope.
+type BlobCaller struct {
+	Repos    []string
+	DeviceID string
+	Admin    bool
+	Local    bool
+}
+
+func (c BlobCaller) canProject(project string) bool {
+	return c.Admin || c.Local || CanAccessRepo(c.Repos, project)
+}
+
+// BlobSpec is a client's upload declaration. OwnerDeviceID is ignored: the
+// owner always comes from the authenticated caller.
+type BlobSpec struct {
+	SHA256     string `json:"sha256"`
+	Size       int64  `json:"size"`
+	PartSize   int64  `json:"partSize"`
+	Project    string `json:"project"`
+	SessionKey string `json:"sessionKey"`
+	Kind       string `json:"kind"`
+}
+
+// UploadState is returned by init and status.
+type UploadState struct {
+	UploadID      string    `json:"uploadId,omitempty"`
+	SHA256        string    `json:"sha256"`
+	Size          int64     `json:"size"`
+	PartSize      int64     `json:"partSize"`
+	PartCount     int       `json:"partCount"`
+	UploadedParts []int     `json:"uploadedParts"`
+	CreatedAt     time.Time `json:"createdAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	Deduplicated  bool      `json:"deduplicated"`
+}
+
+// CompleteResult describes a published object and its new reference.
+type CompleteResult struct {
+	Object       hubdb.BlobObject `json:"object"`
+	Ref          hubdb.BlobRef    `json:"ref"`
+	Deduplicated bool             `json:"deduplicated"`
+}
+
+// VerifyObject is one object's physical check result.
+type VerifyObject struct {
+	SHA256       string `json:"sha256"`
+	Size         int64  `json:"size"`
+	OK           bool   `json:"ok"`
+	ExpectedSize int64  `json:"expectedSize"`
+	ActualSize   int64  `json:"actualSize"`
+	Detail       string `json:"detail,omitempty"`
+}
+
+// VerifyIssue is one problem found by a full verification.
+type VerifyIssue struct {
+	Kind         string `json:"kind"`
+	SHA256       string `json:"sha256,omitempty"`
+	Path         string `json:"path,omitempty"`
+	ExpectedSize int64  `json:"expectedSize,omitempty"`
+	ActualSize   int64  `json:"actualSize,omitempty"`
+	Detail       string `json:"detail,omitempty"`
+}
+
+// VerifyReport is the result of checking the database against the object tree.
+type VerifyReport struct {
+	OK      bool `json:"ok"`
+	Objects int  `json:"objects"`
+	Refs    int  `json:"refs"`
+	Missing int  `json:"missing"`
+	Corrupt int  `json:"corrupt"`
+	Orphans int  `json:"orphans"`
+	// BrokenRefs counts blob_refs rows whose object row is gone entirely, so
+	// objects+refs look intact while a session points at nothing.
+	BrokenRefs int           `json:"brokenRefs"`
+	Issues     []VerifyIssue `json:"issues"`
+	CheckedAt  time.Time     `json:"checkedAt"`
+}
+
+// Blobs is the Hub-side content-addressed store. File work never runs inside a
+// SQLite transaction; the physical object is published before its row commits.
+type Blobs struct {
+	objectsDir string
+	uploadsDir string
+	store      *hubdb.Store
+	now        func() time.Time
+
+	uploadLocks [256]sync.Mutex
+	objectLocks [256]sync.Mutex
+
+	cleanupMu   sync.Mutex
+	lastCleanup time.Time
+}
+
+// NewBlobs attaches a CAS to an open store under dataDir.
+func NewBlobs(dataDir string, store *hubdb.Store) *Blobs {
+	return &Blobs{
+		objectsDir: ObjectsDir(dataDir),
+		uploadsDir: UploadsDir(dataDir),
+		store:      store,
+		now:        time.Now,
+	}
+}
+
+// Init admits an upload. It returns deduplicated when the caller already holds
+// a matching reference, or the resumable upload otherwise.
+func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (UploadState, error) {
+	normalized, err := normalizeSpec(spec)
+	if err != nil {
+		return UploadState{}, err
+	}
+	if !caller.canProject(normalized.Project) {
+		return UploadState{}, ErrForbidden
+	}
+	owner := caller.DeviceID
+	b.maybeCleanup(ctx)
+
+	refs, err := b.store.ListBlobRefs(ctx, normalized.SHA256)
+	if err != nil {
+		return UploadState{}, err
+	}
+	for _, ref := range refs {
+		if ref.Project != normalized.Project || ref.SessionKey != normalized.SessionKey ||
+			ref.OwnerDeviceID != owner || ref.Kind != normalized.Kind {
+			continue
+		}
+		object, ok, err := b.store.GetBlobObject(ctx, normalized.SHA256)
+		if err != nil {
+			return UploadState{}, err
+		}
+		if !ok || object.Size != normalized.Size {
+			continue
+		}
+		if info, err := os.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
+			return UploadState{
+				SHA256:        normalized.SHA256,
+				Size:          object.Size,
+				PartSize:      normalized.PartSize,
+				PartCount:     partCount(normalized.Size, normalized.PartSize),
+				UploadedParts: []int{},
+				Deduplicated:  true,
+			}, nil
+		}
+	}
+
+	upload, ok, err := b.store.FindReusableUpload(ctx, normalized.SHA256, owner,
+		normalized.Project, normalized.SessionKey, normalized.Kind, normalized.Size, b.now())
+	if err != nil {
+		return UploadState{}, err
+	}
+	if ok {
+		return b.state(ctx, upload)
+	}
+
+	id, err := newID()
+	if err != nil {
+		return UploadState{}, err
+	}
+	now := b.now()
+	upload = hubdb.BlobUpload{
+		UploadID:      id,
+		SHA256:        normalized.SHA256,
+		Size:          normalized.Size,
+		PartSize:      normalized.PartSize,
+		OwnerDeviceID: owner,
+		Project:       normalized.Project,
+		SessionKey:    normalized.SessionKey,
+		Kind:          normalized.Kind,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(UploadTTL),
+	}
+	if err := b.store.CreateBlobUpload(ctx, upload); err != nil {
+		return UploadState{}, err
+	}
+	if err := os.MkdirAll(b.uploadDir(id), 0o700); err != nil {
+		_ = b.store.DeleteBlobUpload(ctx, id)
+		return UploadState{}, fmt.Errorf("无法创建上传目录：%w", err)
+	}
+	return b.state(ctx, upload)
+}
+
+// Status reports which parts are safely stored and can be skipped.
+func (b *Blobs) Status(ctx context.Context, uploadID string, caller BlobCaller) (UploadState, error) {
+	if !uploadIDPattern.MatchString(uploadID) {
+		return UploadState{}, ErrUploadNotFound
+	}
+	lock := b.uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+	upload, err := b.loadUpload(ctx, uploadID, caller)
+	if err != nil {
+		return UploadState{}, err
+	}
+	return b.state(ctx, upload)
+}
+
+// PutPart verifies one chunk and stores it. The body is streamed; a hash or
+// size mismatch leaves no part file and no database row.
+func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller, partNo int, declaredSHA string, body io.Reader) (hubdb.BlobPart, error) {
+	if !uploadIDPattern.MatchString(uploadID) {
+		return hubdb.BlobPart{}, ErrUploadNotFound
+	}
+	declaredSHA = strings.ToLower(strings.TrimSpace(declaredSHA))
+	if !blobHashPattern.MatchString(declaredSHA) {
+		return hubdb.BlobPart{}, fmt.Errorf("%w：缺少有效的分片哈希", ErrBlobBadRequest)
+	}
+	lock := b.uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+	upload, err := b.loadUpload(ctx, uploadID, caller)
+	if err != nil {
+		return hubdb.BlobPart{}, err
+	}
+	expected, ok := partSize(upload, partNo)
+	if !ok {
+		return hubdb.BlobPart{}, fmt.Errorf("%w：分片序号超出范围", ErrBlobBadRequest)
+	}
+	if err := os.MkdirAll(b.uploadDir(uploadID), 0o700); err != nil {
+		return hubdb.BlobPart{}, fmt.Errorf("无法创建上传目录：%w", err)
+	}
+	tmp, err := os.CreateTemp(b.uploadDir(uploadID), fmt.Sprintf("%d.part-*.tmp", partNo))
+	if err != nil {
+		return hubdb.BlobPart{}, fmt.Errorf("无法写入分片：%w", err)
+	}
+	tmpName := tmp.Name()
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(body, expected+1))
+	if copyErr == nil {
+		copyErr = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		_ = os.Remove(tmpName)
+		return hubdb.BlobPart{}, fmt.Errorf("无法写入分片：%w", copyErr)
+	}
+	if written != expected {
+		_ = os.Remove(tmpName)
+		return hubdb.BlobPart{}, ErrPartSizeMismatch
+	}
+	actual := hex.EncodeToString(hasher.Sum(nil))
+	if actual != declaredSHA {
+		_ = os.Remove(tmpName)
+		return hubdb.BlobPart{}, ErrPartHashMismatch
+	}
+	if err := atomicfile.Replace(tmpName, b.partPath(uploadID, partNo)); err != nil {
+		_ = os.Remove(tmpName)
+		return hubdb.BlobPart{}, fmt.Errorf("无法保存分片：%w", err)
+	}
+	part := hubdb.BlobPart{
+		UploadID: uploadID,
+		PartNo:   partNo,
+		SHA256:   actual,
+		Size:     written,
+	}
+	if err := b.store.PutBlobPart(ctx, part); err != nil {
+		return hubdb.BlobPart{}, err
+	}
+	return part, nil
+}
+
+// Complete merges every part, re-verifies each chunk and the whole object, and
+// only then publishes it. A verification failure consumes the upload so a
+// retry starts clean; an I/O failure keeps it for resume.
+func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller) (CompleteResult, error) {
+	if !uploadIDPattern.MatchString(uploadID) {
+		return CompleteResult{}, ErrUploadNotFound
+	}
+	lock := b.uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+	upload, err := b.loadUpload(ctx, uploadID, caller)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+
+	count := partCount(upload.Size, upload.PartSize)
+	parts, err := b.store.ListBlobParts(ctx, uploadID)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	stored := make(map[int]hubdb.BlobPart, len(parts))
+	for _, part := range parts {
+		stored[part.PartNo] = part
+	}
+	for n := 1; n <= count; n++ {
+		part, ok := stored[n]
+		if !ok {
+			return CompleteResult{}, fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
+		}
+		expected, _ := partSize(upload, n)
+		if part.Size != expected {
+			return CompleteResult{}, fmt.Errorf("%w：第 %d 片", ErrPartSizeMismatch, n)
+		}
+		info, err := os.Stat(b.partPath(uploadID, n))
+		if err != nil || info.Size() != expected {
+			return CompleteResult{}, fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
+		}
+	}
+
+	// Always merge and rehash the uploaded parts, even when the object already
+	// exists. Reusing the object without this check would let any same-scope
+	// caller claim a known digest by uploading arbitrary same-size parts.
+	shardDir := filepath.Join(b.objectsDir, upload.SHA256[:2])
+	if err := os.MkdirAll(shardDir, 0o700); err != nil {
+		return CompleteResult{}, fmt.Errorf("无法创建内容目录：%w", err)
+	}
+	tmp, err := os.CreateTemp(shardDir, ".tmp-*")
+	if err != nil {
+		return CompleteResult{}, fmt.Errorf("无法写入内容对象：%w", err)
+	}
+	tmpName := tmp.Name()
+	whole := sha256.New()
+	merged := int64(0)
+	writeErr := b.mergeParts(upload, stored, count, tmp, whole, &merged)
+	if writeErr == nil && merged != upload.Size {
+		writeErr = ErrPartSizeMismatch
+	}
+	if writeErr == nil {
+		actual := hex.EncodeToString(whole.Sum(nil))
+		if actual != upload.SHA256 {
+			writeErr = ErrBlobHashMismatch
+		}
+	}
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = os.Remove(tmpName)
+		if isVerifyFailure(writeErr) {
+			b.dropUpload(ctx, uploadID)
+		}
+		return CompleteResult{}, writeErr
+	}
+
+	objectLock := b.objectLock(upload.SHA256)
+	objectLock.Lock()
+	deduplicated := false
+	if info, statErr := os.Stat(b.objectPath(upload.SHA256)); statErr == nil {
+		if info.Size() != upload.Size {
+			objectLock.Unlock()
+			_ = os.Remove(tmpName)
+			return CompleteResult{}, fmt.Errorf("%w：物理对象大小不一致", hubdb.ErrBlobConflict)
+		}
+		deduplicated = true
+		_ = os.Remove(tmpName)
+	} else if renameErr := atomicfile.Replace(tmpName, b.objectPath(upload.SHA256)); renameErr != nil {
+		objectLock.Unlock()
+		_ = os.Remove(tmpName)
+		return CompleteResult{}, fmt.Errorf("无法发布内容对象：%w", renameErr)
+	}
+	objectLock.Unlock()
+
+	result, err := b.finish(ctx, upload, deduplicated)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	_ = os.RemoveAll(b.uploadDir(uploadID))
+	return result, nil
+}
+
+// Abort discards an upload. Unknown or unauthorized ids are a no-op so an
+// upload id cannot be probed.
+func (b *Blobs) Abort(ctx context.Context, uploadID string, caller BlobCaller) error {
+	if !uploadIDPattern.MatchString(uploadID) {
+		return nil
+	}
+	lock := b.uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+	if _, err := b.loadUpload(ctx, uploadID, caller); err != nil {
+		if errors.Is(err, ErrUploadNotFound) {
+			return nil
+		}
+		return err
+	}
+	b.dropUpload(ctx, uploadID)
+	return nil
+}
+
+// AuthorizedRef returns the first reference the caller may use for sha256, or
+// ErrBlobNotFound. A caller without an authorized reference cannot tell whether
+// the object exists.
+func (b *Blobs) AuthorizedRef(ctx context.Context, sha256 string, caller BlobCaller) (hubdb.BlobRef, error) {
+	sha256 = strings.ToLower(strings.TrimSpace(sha256))
+	if !blobHashPattern.MatchString(sha256) {
+		return hubdb.BlobRef{}, ErrBlobNotFound
+	}
+	refs, err := b.store.ListBlobRefs(ctx, sha256)
+	if err != nil {
+		return hubdb.BlobRef{}, err
+	}
+	for _, ref := range refs {
+		if allowsRef(caller, ref) {
+			return ref, nil
+		}
+	}
+	return hubdb.BlobRef{}, ErrBlobNotFound
+}
+
+func allowsRef(caller BlobCaller, ref hubdb.BlobRef) bool {
+	if caller.Admin || caller.Local {
+		return true
+	}
+	if !CanAccessRepo(caller.Repos, ref.Project) {
+		return false
+	}
+	if caller.DeviceID != "" {
+		return ref.OwnerDeviceID == caller.DeviceID || ref.OwnerDeviceID == ""
+	}
+	return true
+}
+
+// OpenObject opens a published object for reading after the caller has been
+// authorized. A missing or wrong-sized file is reported as corrupt.
+func (b *Blobs) OpenObject(ctx context.Context, sha256 string) (*os.File, hubdb.BlobObject, error) {
+	sha256 = strings.ToLower(strings.TrimSpace(sha256))
+	if !blobHashPattern.MatchString(sha256) {
+		return nil, hubdb.BlobObject{}, ErrBlobNotFound
+	}
+	object, ok, err := b.store.GetBlobObject(ctx, sha256)
+	if err != nil {
+		return nil, hubdb.BlobObject{}, err
+	}
+	if !ok {
+		return nil, hubdb.BlobObject{}, ErrBlobNotFound
+	}
+	file, err := os.Open(b.objectPath(sha256))
+	if err != nil {
+		return nil, object, ErrBlobCorrupt
+	}
+	info, err := file.Stat()
+	if err != nil || info.Size() != object.Size {
+		_ = file.Close()
+		return nil, object, ErrBlobCorrupt
+	}
+	return file, object, nil
+}
+
+// VerifyObject re-hashes one object.
+func (b *Blobs) VerifyObject(ctx context.Context, sha256 string) (VerifyObject, error) {
+	sha256 = strings.ToLower(strings.TrimSpace(sha256))
+	if !blobHashPattern.MatchString(sha256) {
+		return VerifyObject{}, ErrBlobBadRequest
+	}
+	object, ok, err := b.store.GetBlobObject(ctx, sha256)
+	if err != nil {
+		return VerifyObject{}, err
+	}
+	if !ok {
+		return VerifyObject{SHA256: sha256, OK: false, Detail: "对象记录缺失"}, nil
+	}
+	report := VerifyObject{
+		SHA256:       sha256,
+		Size:         object.Size,
+		ExpectedSize: object.Size,
+	}
+	actual, err := hashFile(b.objectPath(sha256))
+	if errors.Is(err, os.ErrNotExist) {
+		report.Detail = "对象文件缺失"
+		return report, nil
+	}
+	if err != nil {
+		return VerifyObject{}, fmt.Errorf("无法读取内容对象：%w", err)
+	}
+	report.ActualSize = actual.size
+	switch {
+	case actual.size != object.Size:
+		report.Detail = "对象大小不符"
+	case actual.hash != object.SHA256:
+		report.Detail = "对象哈希不符"
+	default:
+		report.OK = true
+		_ = b.store.ReverifyBlobObject(ctx, sha256, b.now())
+	}
+	return report, nil
+}
+
+// VerifyAll checks every database reference against the physical object tree.
+func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
+	objects, err := b.store.ListBlobObjects(ctx)
+	if err != nil {
+		return VerifyReport{}, err
+	}
+	refs, err := b.store.ListAllBlobRefs(ctx)
+	if err != nil {
+		return VerifyReport{}, err
+	}
+	report := VerifyReport{
+		Objects:   len(objects),
+		Refs:      len(refs),
+		Issues:    []VerifyIssue{},
+		CheckedAt: b.now(),
+	}
+	known := make(map[string]struct{}, len(objects))
+	add := func(issue VerifyIssue) {
+		if len(report.Issues) >= maxVerifyIssues {
+			return
+		}
+		report.Issues = append(report.Issues, issue)
+	}
+	for _, object := range objects {
+		known[object.SHA256] = struct{}{}
+		actual, err := hashFile(b.objectPath(object.SHA256))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			report.Missing++
+			add(VerifyIssue{Kind: "object_missing", SHA256: object.SHA256,
+				Path: filepath.Join(object.SHA256[:2], object.SHA256), ExpectedSize: object.Size})
+		case err != nil:
+			report.Corrupt++
+			add(VerifyIssue{Kind: "object_hash_mismatch", SHA256: object.SHA256, Detail: err.Error()})
+		case actual.size != object.Size:
+			report.Corrupt++
+			add(VerifyIssue{Kind: "object_size_mismatch", SHA256: object.SHA256,
+				Path:         filepath.Join(object.SHA256[:2], object.SHA256),
+				ExpectedSize: object.Size, ActualSize: actual.size})
+		case actual.hash != object.SHA256:
+			report.Corrupt++
+			add(VerifyIssue{Kind: "object_hash_mismatch", SHA256: object.SHA256,
+				Path:         filepath.Join(object.SHA256[:2], object.SHA256),
+				ExpectedSize: object.Size, ActualSize: actual.size})
+		}
+	}
+	// A reference with no object row is invisible to the loop above: the
+	// restore lost the object row but kept the refs, or a future delete path
+	// cascaded wrongly. Report it so a session pointing at nothing is not
+	// mistaken for a healthy store.
+	for _, ref := range refs {
+		if _, ok := known[ref.SHA256]; ok {
+			continue
+		}
+		report.BrokenRefs++
+		add(VerifyIssue{Kind: "ref_missing_object", SHA256: ref.SHA256,
+			Detail: fmt.Sprintf("%s / %s / %s", ref.Project, ref.SessionKey, ref.Kind)})
+	}
+
+	entries, err := os.ReadDir(b.objectsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() {
+			if strings.HasPrefix(name, ".tmp-") {
+				add(VerifyIssue{Kind: "temp_file", Path: name})
+			} else {
+				add(VerifyIssue{Kind: "unexpected_entry", Path: name})
+			}
+			continue
+		}
+		if len(name) != 2 || !isHex(name) {
+			add(VerifyIssue{Kind: "unexpected_entry", Path: name})
+			continue
+		}
+		files, readErr := os.ReadDir(filepath.Join(b.objectsDir, name))
+		if readErr != nil {
+			return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", readErr)
+		}
+		for _, file := range files {
+			rel := filepath.Join(name, file.Name())
+			if file.IsDir() {
+				add(VerifyIssue{Kind: "unexpected_entry", Path: rel})
+				continue
+			}
+			if strings.HasPrefix(file.Name(), ".tmp-") {
+				add(VerifyIssue{Kind: "temp_file", Path: rel})
+				continue
+			}
+			if !blobHashPattern.MatchString(file.Name()) {
+				report.Orphans++
+				add(VerifyIssue{Kind: "object_unreferenced", Path: rel})
+				continue
+			}
+			if _, ok := known[file.Name()]; !ok {
+				report.Orphans++
+				add(VerifyIssue{Kind: "object_unreferenced", Path: rel})
+				continue
+			}
+			if file.Name()[:2] != name {
+				add(VerifyIssue{Kind: "unexpected_entry", Path: rel, SHA256: file.Name()})
+			}
+		}
+	}
+	report.OK = report.Missing == 0 && report.Corrupt == 0 && report.BrokenRefs == 0
+	return report, nil
+}
+
+// CleanupExpired removes expired upload rows and their staging directories.
+func (b *Blobs) CleanupExpired(ctx context.Context) (int, error) {
+	ids, err := b.store.ExpiredBlobUploads(ctx, b.now())
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, id := range ids {
+		lock := b.uploadLock(id)
+		lock.Lock()
+		if err := b.store.DeleteBlobUpload(ctx, id); err != nil {
+			lock.Unlock()
+			return removed, err
+		}
+		_ = os.RemoveAll(b.uploadDir(id))
+		lock.Unlock()
+		removed++
+	}
+	return removed, nil
+}
+
+func (b *Blobs) maybeCleanup(ctx context.Context) {
+	now := b.now()
+	b.cleanupMu.Lock()
+	if !b.lastCleanup.IsZero() && now.Sub(b.lastCleanup) < cleanupInterval {
+		b.cleanupMu.Unlock()
+		return
+	}
+	b.lastCleanup = now
+	b.cleanupMu.Unlock()
+	_, _ = b.CleanupExpired(ctx)
+}
+
+func (b *Blobs) mergeParts(upload hubdb.BlobUpload, stored map[int]hubdb.BlobPart, count int, dst io.Writer, whole io.Writer, merged *int64) error {
+	buf := make([]byte, 128<<10)
+	for n := 1; n <= count; n++ {
+		part, err := os.Open(b.partPath(upload.UploadID, n))
+		if err != nil {
+			return fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
+		}
+		partHasher := sha256.New()
+		written, copyErr := io.CopyBuffer(io.MultiWriter(dst, whole, partHasher), part, buf)
+		closeErr := part.Close()
+		if copyErr != nil {
+			return fmt.Errorf("无法读取分片：%w", copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("无法读取分片：%w", closeErr)
+		}
+		expected, _ := partSize(upload, n)
+		if written != expected {
+			return fmt.Errorf("%w：第 %d 片", ErrPartSizeMismatch, n)
+		}
+		if hex.EncodeToString(partHasher.Sum(nil)) != stored[n].SHA256 {
+			return fmt.Errorf("%w：第 %d 片", ErrPartHashMismatch, n)
+		}
+		*merged += written
+	}
+	return nil
+}
+
+func (b *Blobs) finish(ctx context.Context, upload hubdb.BlobUpload, deduplicated bool) (CompleteResult, error) {
+	now := b.now()
+	owner := upload.OwnerDeviceID
+	ref := hubdb.BlobRef{
+		SHA256:        upload.SHA256,
+		Project:       upload.Project,
+		SessionKey:    upload.SessionKey,
+		OwnerDeviceID: owner,
+		Kind:          upload.Kind,
+		CreatedAt:     now,
+	}
+	object := hubdb.BlobObject{
+		SHA256:    upload.SHA256,
+		Size:      upload.Size,
+		CreatedAt: now,
+	}
+	created, err := b.store.FinishBlobUpload(ctx, upload.UploadID, object, ref, now)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	object.VerifiedAt = &now
+	return CompleteResult{
+		Object:       object,
+		Ref:          ref,
+		Deduplicated: deduplicated || !created,
+	}, nil
+}
+
+func (b *Blobs) loadUpload(ctx context.Context, uploadID string, caller BlobCaller) (hubdb.BlobUpload, error) {
+	upload, ok, err := b.store.GetBlobUpload(ctx, uploadID)
+	if err != nil {
+		return hubdb.BlobUpload{}, err
+	}
+	if !ok {
+		return hubdb.BlobUpload{}, ErrUploadNotFound
+	}
+	if caller.DeviceID != "" && upload.OwnerDeviceID != caller.DeviceID {
+		return hubdb.BlobUpload{}, ErrUploadNotFound
+	}
+	if caller.DeviceID == "" && !caller.canProject(upload.Project) {
+		return hubdb.BlobUpload{}, ErrUploadNotFound
+	}
+	if !upload.ExpiresAt.After(b.now()) {
+		b.dropUpload(ctx, uploadID)
+		return hubdb.BlobUpload{}, ErrUploadNotFound
+	}
+	return upload, nil
+}
+
+func (b *Blobs) state(ctx context.Context, upload hubdb.BlobUpload) (UploadState, error) {
+	parts, err := b.store.ListBlobParts(ctx, upload.UploadID)
+	if err != nil {
+		return UploadState{}, err
+	}
+	uploaded := make([]int, 0, len(parts))
+	for _, part := range parts {
+		info, err := os.Stat(b.partPath(upload.UploadID, part.PartNo))
+		if err == nil && info.Size() == part.Size {
+			uploaded = append(uploaded, part.PartNo)
+		}
+	}
+	return UploadState{
+		UploadID:      upload.UploadID,
+		SHA256:        upload.SHA256,
+		Size:          upload.Size,
+		PartSize:      upload.PartSize,
+		PartCount:     partCount(upload.Size, upload.PartSize),
+		UploadedParts: uploaded,
+		CreatedAt:     upload.CreatedAt,
+		ExpiresAt:     upload.ExpiresAt,
+	}, nil
+}
+
+func (b *Blobs) dropUpload(ctx context.Context, uploadID string) {
+	_ = b.store.DeleteBlobUpload(ctx, uploadID)
+	_ = os.RemoveAll(b.uploadDir(uploadID))
+}
+
+func (b *Blobs) objectPath(sha256 string) string {
+	return filepath.Join(b.objectsDir, sha256[:2], sha256)
+}
+
+func (b *Blobs) uploadDir(uploadID string) string {
+	return filepath.Join(b.uploadsDir, uploadID)
+}
+
+func (b *Blobs) partPath(uploadID string, partNo int) string {
+	return filepath.Join(b.uploadDir(uploadID), fmt.Sprintf("%d.part", partNo))
+}
+
+func (b *Blobs) uploadLock(key string) *sync.Mutex {
+	return &b.uploadLocks[lockIndex(key)]
+}
+
+func (b *Blobs) objectLock(key string) *sync.Mutex {
+	return &b.objectLocks[lockIndex(key)]
+}
+
+func lockIndex(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h & 255)
+}
+
+func normalizeSpec(spec BlobSpec) (BlobSpec, error) {
+	spec.SHA256 = strings.ToLower(strings.TrimSpace(spec.SHA256))
+	if !blobHashPattern.MatchString(spec.SHA256) {
+		return BlobSpec{}, fmt.Errorf("%w：sha256 必须是 64 位小写十六进制", ErrBlobBadRequest)
+	}
+	if spec.Size < 0 || spec.Size > MaxObjectSize {
+		return BlobSpec{}, ErrBlobTooLarge
+	}
+	if spec.PartSize == 0 {
+		spec.PartSize = DefaultPartSize
+	}
+	if spec.PartSize < 1 || spec.PartSize > MaxPartSize {
+		return BlobSpec{}, fmt.Errorf("%w：分片大小超出范围", ErrBlobTooLarge)
+	}
+	if partCount(spec.Size, spec.PartSize) > MaxParts {
+		return BlobSpec{}, fmt.Errorf("%w：分片数量超出范围", ErrBlobTooLarge)
+	}
+	spec.Kind = strings.TrimSpace(spec.Kind)
+	if spec.Kind == "" {
+		spec.Kind = "generic"
+	}
+	if !blobKindPattern.MatchString(spec.Kind) {
+		return BlobSpec{}, fmt.Errorf("%w：kind 格式无效", ErrBlobBadRequest)
+	}
+	spec.Project = strings.TrimSpace(spec.Project)
+	if spec.Project == "" || len(spec.Project) > 1024 {
+		return BlobSpec{}, fmt.Errorf("%w：缺少仓库", ErrBlobBadRequest)
+	}
+	spec.SessionKey = strings.TrimSpace(spec.SessionKey)
+	if len(spec.SessionKey) > 512 {
+		return BlobSpec{}, fmt.Errorf("%w：会话标识过长", ErrBlobBadRequest)
+	}
+	return spec, nil
+}
+
+func partCount(size, partSize int64) int {
+	if size == 0 {
+		return 0
+	}
+	return int((size + partSize - 1) / partSize)
+}
+
+func partSize(upload hubdb.BlobUpload, partNo int) (int64, bool) {
+	count := partCount(upload.Size, upload.PartSize)
+	if partNo < 1 || partNo > count {
+		return 0, false
+	}
+	start := int64(partNo-1) * upload.PartSize
+	size := upload.PartSize
+	if partNo == count {
+		size = upload.Size - start
+	}
+	return size, true
+}
+
+func isVerifyFailure(err error) bool {
+	return errors.Is(err, ErrPartHashMismatch) ||
+		errors.Is(err, ErrPartSizeMismatch) ||
+		errors.Is(err, ErrBlobHashMismatch) ||
+		errors.Is(err, ErrBlobIncomplete)
+}
+
+type fileDigest struct {
+	size int64
+	hash string
+}
+
+func hashFile(path string) (fileDigest, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return fileDigest{}, err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	size, err := io.Copy(hasher, file)
+	if err != nil {
+		return fileDigest{}, err
+	}
+	return fileDigest{size: size, hash: hex.EncodeToString(hasher.Sum(nil))}, nil
+}
+
+func isHex(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return value != ""
+}

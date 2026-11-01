@@ -87,6 +87,28 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// OpenReadOnly opens an existing database for inspection without migrations,
+// device seeding, cleanup, or WAL checkpointing. The file must already be at
+// this build's schema and cleanly closed (a stopped hub), which is what the
+// offline content verification expects.
+func OpenReadOnly(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("缺少 SQLite 路径")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	readDSN, err := fileDSN(path, readerQuery())
+	if err != nil {
+		return nil, err
+	}
+	readDB, err := openPool(readDSN, readerConns)
+	if err != nil {
+		return nil, fmt.Errorf("无法以只读方式打开 SQLite：%w", err)
+	}
+	return &Store{path: path, read: readDB}, nil
+}
+
 // Path returns the database file path.
 func (s *Store) Path() string { return s.path }
 

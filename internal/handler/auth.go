@@ -18,6 +18,30 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Runner device tokens are accepted only on the blob transfer routes.
+		// Everywhere else they stay unauthenticated.
+		if isBlobPath(r.URL.Path) {
+			if token, ok := bearerToken(r); ok && strings.HasPrefix(token, "ard_") {
+				if s.Devices == nil {
+					fail(w, http.StatusNotFound, "接口不存在")
+					return
+				}
+				device, err := s.Devices.Authenticate(r.Context(), token)
+				if err != nil {
+					fail(w, http.StatusUnauthorized, "设备令牌无效")
+					return
+				}
+				principal := model.AuthPrincipal{
+					ID:            "device:" + device.ID,
+					Label:         device.Name,
+					AllowedRepos:  device.AllowedRepos,
+					Authenticated: true,
+					DeviceID:      device.ID,
+				}
+				next.ServeHTTP(w, r.WithContext(hub.WithPrincipal(r.Context(), principal)))
+				return
+			}
+		}
 		token, fromBearer := tokenFrom(r)
 		principal, err := s.Auth.Authenticate(r.Context(), token)
 		if err != nil {
@@ -37,6 +61,18 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(hub.WithPrincipal(r.Context(), principal)))
 	})
+}
+
+func isBlobPath(path string) bool {
+	return path == "/api/hub/blobs" || strings.HasPrefix(path, "/api/hub/blobs/") ||
+		path == "/api/hub/blob-uploads" || strings.HasPrefix(path, "/api/hub/blob-uploads/")
+}
+
+// isBlobPartUpload is the one binary request shape the JSON-only guard allows.
+func isBlobPartUpload(r *http.Request) bool {
+	return r.Method == http.MethodPut &&
+		strings.HasPrefix(r.URL.Path, "/api/hub/blob-uploads/") &&
+		strings.Contains(r.URL.Path, "/parts/")
 }
 
 func publicRoute(r *http.Request) bool {
