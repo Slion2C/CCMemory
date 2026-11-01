@@ -71,6 +71,36 @@ func TestHubPasswordAndRunnerPairFlags(t *testing.T) {
 	}
 }
 
+func TestHubPublicOriginFlagAndEnv(t *testing.T) {
+	t.Setenv("AGENTREPO_PUBLIC_ORIGIN", "https://env.example, https://env2.example:8443")
+	t.Setenv("AGENTREPO_ADMIN_PASSWORD", "")
+	fromEnv, err := parseArgsOutput([]string{"hub", "--data-dir", t.TempDir()}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(fromEnv.PublicOrigins, ",") != "https://env.example,https://env2.example:8443" {
+		t.Fatalf("env origins = %#v", fromEnv.PublicOrigins)
+	}
+	fromFlag, err := parseArgsOutput([]string{
+		"hub", "--data-dir", t.TempDir(),
+		"--public-origin", "https://hub.example.com",
+		"--public-origin", "https://a.example,https://b.example:8443",
+	}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(fromFlag.PublicOrigins, ",") != "https://hub.example.com,https://a.example,https://b.example:8443" {
+		t.Fatalf("flag origins = %#v", fromFlag.PublicOrigins)
+	}
+	local, err := parseArgsOutput([]string{"local", "--data-dir", t.TempDir()}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(local.PublicOrigins) != 0 {
+		t.Fatalf("local mode stored origins %#v", local.PublicOrigins)
+	}
+}
+
 func TestUnknownCommandAndFlag(t *testing.T) {
 	if _, err := parseArgsOutput([]string{"sync"}, discard()); err == nil || !strings.Contains(err.Error(), "未知命令") {
 		t.Fatalf("unknown command error = %v", err)

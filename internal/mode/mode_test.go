@@ -276,6 +276,82 @@ func TestShutdownWaitsForInFlightRefresh(t *testing.T) {
 	}
 }
 
+func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data := t.TempDir()
+	proc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+		PublicOrigins: []string{"https://hub.example.com"},
+	})
+	status := requestAs(t, proc.info.Addr, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "")
+	if status != http.StatusOK {
+		t.Fatalf("external origin status = %d", status)
+	}
+	proxied := requestAs(t, proc.info.Addr, http.MethodPost, "/api/auth/login", proc.info.Addr, "https://hub.example.com", `{"password":"nope"}`)
+	if proxied != http.StatusUnauthorized {
+		t.Fatalf("proxied https login = %d", proxied)
+	}
+	rejected := requestAs(t, proc.info.Addr, http.MethodGet, "/api/auth/status", "evil.example", "https://hub.example.com", "")
+	if rejected != http.StatusForbidden {
+		t.Fatalf("untrusted host = %d", rejected)
+	}
+	cancel()
+	proc.wait(t)
+
+	err := Run(context.Background(), Config{
+		Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(),
+		PublicOrigins: []string{"https://hub.example.com/app"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "公开来源") {
+		t.Fatalf("bad origin err = %v", err)
+	}
+
+	localCtx, localCancel := context.WithCancel(context.Background())
+	defer localCancel()
+	localData := t.TempDir()
+	home := t.TempDir()
+	writeCodex(t, home, t.TempDir())
+	localProc := start(t, localCtx, Config{
+		Kind: Local, Port: 0, DataDir: localData, CodexHome: home, Assets: testAssets(),
+		PublicOrigins: []string{"https://hub.example.com"},
+	})
+	if got := requestAs(t, localProc.info.Addr, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", ""); got != http.StatusForbidden {
+		t.Fatalf("local external origin = %d", got)
+	}
+	if got := requestAs(t, localProc.info.Addr, http.MethodGet, "/api/auth/status", localProc.info.Addr, "http://"+localProc.info.Addr, ""); got != http.StatusOK {
+		t.Fatalf("local loopback = %d", got)
+	}
+	localCancel()
+	localProc.wait(t)
+}
+
+func requestAs(t *testing.T, addr, method, path, host, origin, body string) int {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, "http://"+addr+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, res.Body)
+	return res.StatusCode
+}
+
 func TestRunnerRequiresHubWhenPairing(t *testing.T) {
 	err := Run(context.Background(), Config{
 		Kind: Runner, DataDir: t.TempDir(), PairToken: "arp_example",

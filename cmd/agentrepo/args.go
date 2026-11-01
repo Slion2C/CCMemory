@@ -49,6 +49,7 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 
 	var cfg mode.Config
 	cfg.Kind = kind
+	var publicOrigins originList
 	fs.IntVar(&cfg.Port, "port", 7433, "本地 HTTP 端口（仅监听 127.0.0.1；0 表示随机端口）")
 	fs.StringVar(&cfg.DataDir, "data-dir", filepath.Join(home, ".agentrepo"), "管理数据目录")
 	fs.StringVar(&cfg.CodexHome, "codex-home", defaultHome("CODEX_HOME", ".codex"), "Codex 原生会话目录")
@@ -61,6 +62,7 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs.BoolVar(&hidden, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
 	if kind == mode.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
+		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
 	}
 	if kind == mode.Runner {
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
@@ -74,10 +76,41 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	if kind == mode.Hub && cfg.AdminPassword == "" {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
+	if kind == mode.Hub {
+		if len(publicOrigins) == 0 {
+			cfg.PublicOrigins = splitOrigins(os.Getenv("AGENTREPO_PUBLIC_ORIGIN"))
+		} else {
+			cfg.PublicOrigins = append([]string(nil), publicOrigins...)
+		}
+	}
 	if fs.NArg() != 0 {
 		return mode.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
 	}
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
 	return cfg, nil
+}
+
+// originList accepts repeated flags and comma-separated values.
+type originList []string
+
+func (o *originList) String() string { return strings.Join(*o, ",") }
+
+func (o *originList) Set(value string) error {
+	*o = append(*o, splitOrigins(value)...)
+	return nil
+}
+
+func splitOrigins(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

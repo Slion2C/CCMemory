@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -34,8 +33,11 @@ type Server struct {
 	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
-	Auth         *hub.Authenticator
-	Devices      *hub.Devices
+	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
+	// Local mode leaves it nil so the loopback http rule stays unchanged.
+	PublicOrigins map[string]bool
+	Auth          *hub.Authenticator
+	Devices       *hub.Devices
 }
 
 // directory is the one call path for every session read. A server without a
@@ -118,12 +120,9 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusForbidden, "不接受跨站请求")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			u, err := url.Parse(origin)
-			if err != nil || u.Scheme != "http" || !strings.EqualFold(u.Host, r.Host) {
-				fail(w, http.StatusForbidden, "请求来源不匹配")
-				return
-			}
+		if origin := r.Header.Get("Origin"); origin != "" && !s.originAllowed(r.Host, origin) {
+			fail(w, http.StatusForbidden, "请求来源不匹配")
+			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
 			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {

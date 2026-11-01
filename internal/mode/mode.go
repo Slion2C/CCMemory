@@ -66,6 +66,9 @@ type Config struct {
 	// AdminPassword is the hub administrator password. Empty disables password
 	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
 	AdminPassword string
+	// PublicOrigins are trusted browser origins for hub mode behind a TLS
+	// proxy, for example https://hub.example.com. Local mode ignores them.
+	PublicOrigins []string
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
@@ -209,6 +212,9 @@ func runLocal(ctx context.Context, cfg Config) error {
 }
 
 func runHub(ctx context.Context, cfg Config) error {
+	if _, _, err := handler.ParsePublicOrigins(cfg.PublicOrigins); err != nil {
+		return err
+	}
 	// Same server.lock as local mode, taken before the database is opened.
 	lock, err := terminal.AcquireDataLock(cfg.DataDir)
 	if err != nil {
@@ -308,6 +314,15 @@ func serve(ctx context.Context, cfg Config, svc *hub.Service, terminals *termina
 		AllowedHosts: handler.Hosts(port),
 	}
 	if cfg.Kind == Hub {
+		origins, hosts, err := handler.ParsePublicOrigins(cfg.PublicOrigins)
+		if err != nil {
+			_ = listener.Close()
+			return err
+		}
+		for host := range hosts {
+			app.AllowedHosts[host] = true
+		}
+		app.PublicOrigins = origins
 		svc.EnableAuth(cfg.AdminPassword)
 		app.Auth = svc.Authenticator()
 		app.Devices = svc.DeviceHub()
