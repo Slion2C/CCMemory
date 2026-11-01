@@ -73,6 +73,23 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 }
 
 func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, onReady func()) error {
+	if err := c.ensureToken(ctx, id, runtimeID); err != nil {
+		return err
+	}
+	err := c.stream(ctx, *id, runtimeID, onReady)
+	if !errors.Is(err, ErrUnauthorized) || c.PairToken == "" {
+		return err
+	}
+	// The saved token was revoked. A new pairing code may replace it while
+	// the stable device id stays on disk.
+	id.Token = ""
+	if err := c.ensureToken(ctx, id, runtimeID); err != nil {
+		return err
+	}
+	return c.stream(ctx, *id, runtimeID, onReady)
+}
+
+func (c *Client) ensureToken(ctx context.Context, id *Identity, runtimeID string) error {
 	changed := false
 	if c.DeviceName != "" && id.Name != c.DeviceName {
 		id.Name = c.DeviceName
@@ -94,7 +111,7 @@ func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, on
 			return err
 		}
 	}
-	return c.stream(ctx, *id, runtimeID, onReady)
+	return nil
 }
 
 func (c *Client) pair(ctx context.Context, id Identity, runtimeID string) (string, error) {
