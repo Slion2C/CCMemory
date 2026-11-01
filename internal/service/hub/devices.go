@@ -1,0 +1,286 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/hubdb"
+)
+
+const (
+	prefixPairing = "arp_"
+	prefixDevice  = "ard_"
+	pairingTTL    = 15 * time.Minute
+	maxCapability = 8192
+)
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+
+var (
+	// ErrDeviceToken means the runner bearer is missing, unknown, or revoked.
+	ErrDeviceToken = errors.New("设备令牌无效")
+	// ErrPairingRejected is an unknown, expired, or already used pairing code.
+	ErrPairingRejected = hubdb.ErrPairingRejected
+	// ErrDeviceNotFound means the id is not a paired runner.
+	ErrDeviceNotFound = hubdb.ErrDeviceNotFound
+	// ErrLocalDevice means a runner tried to claim the catalog device row.
+	ErrLocalDevice = hubdb.ErrLocalDevice
+)
+
+// RunnerRegistry tracks the live control sockets so a revoke can close them
+// without waiting for the next heartbeat.
+type RunnerRegistry struct {
+	mu    sync.Mutex
+	next  uint64
+	conns map[string]map[uint64]func()
+}
+
+// NewRunnerRegistry returns an empty connection table.
+func NewRunnerRegistry() *RunnerRegistry {
+	return &RunnerRegistry{conns: map[string]map[uint64]func(){}}
+}
+
+// Register adds a live socket. The returned function detaches it. closeFn runs
+// outside the registry lock.
+func (r *RunnerRegistry) Register(id string, closeFn func()) func() {
+	r.mu.Lock()
+	if r.conns[id] == nil {
+		r.conns[id] = map[uint64]func(){}
+	}
+	r.next++
+	token := r.next
+	r.conns[id][token] = closeFn
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		if set := r.conns[id]; set != nil {
+			delete(set, token)
+			if len(set) == 0 {
+				delete(r.conns, id)
+			}
+		}
+		r.mu.Unlock()
+	}
+}
+
+// Kick closes every live socket for id.
+func (r *RunnerRegistry) Kick(id string) {
+	r.mu.Lock()
+	fns := r.conns[id]
+	delete(r.conns, id)
+	copied := make([]func(), 0, len(fns))
+	for _, fn := range fns {
+		copied = append(copied, fn)
+	}
+	r.mu.Unlock()
+	for _, fn := range copied {
+		fn()
+	}
+}
+
+// Online reports whether a control socket is currently registered.
+func (r *RunnerRegistry) Online(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.conns[id]) > 0
+}
+
+// Devices pairs runners and remembers which sockets are connected.
+type Devices struct {
+	store *hubdb.Store
+	live  *RunnerRegistry
+}
+
+// NewDevices binds the device tables to a connection registry. A nil registry
+// is replaced with an empty one.
+func NewDevices(store *hubdb.Store, live *RunnerRegistry) *Devices {
+	if live == nil {
+		live = NewRunnerRegistry()
+	}
+	return &Devices{store: store, live: live}
+}
+
+// CreatePairing issues a one-time code that expires in 15 minutes.
+// A nil repo list means the device is not restricted here; the browser token
+// still decides what a person can read. An empty list is rejected.
+func (d *Devices) CreatePairing(ctx context.Context, name string, repos []string) (model.PairingToken, error) {
+	if repos == nil {
+		repos = []string{"*"}
+	}
+	normalized, err := NormalizeRepos(repos)
+	if err != nil {
+		return model.PairingToken{}, err
+	}
+	name = cleanDeviceName(name)
+	raw, hash, err := newPrefixedToken(prefixPairing)
+	if err != nil {
+		return model.PairingToken{}, err
+	}
+	id, err := newID()
+	if err != nil {
+		return model.PairingToken{}, err
+	}
+	expires := time.Now().Add(pairingTTL)
+	if err := d.store.InsertPairingToken(ctx, id, hash, name, normalized, expires); err != nil {
+		return model.PairingToken{}, err
+	}
+	return model.PairingToken{
+		Token:        raw,
+		DeviceName:   name,
+		AllowedRepos: normalized,
+		ExpiresAt:    expires,
+	}, nil
+}
+
+// Pair redeems a pairing code for a long-lived device token. The raw token is
+// returned once; the database stores only its hash.
+func (d *Devices) Pair(ctx context.Context, req model.PairRequest) (string, error) {
+	if !strings.HasPrefix(req.Token, prefixPairing) || len(req.Token) > 512 {
+		return "", hubdb.ErrPairingRejected
+	}
+	if !idPattern.MatchString(req.DeviceID) || !idPattern.MatchString(req.RuntimeID) {
+		return "", errors.New("设备标识无效")
+	}
+	req.Capabilities.Agents = capAgents(req.Capabilities.Agents)
+	body, err := json.Marshal(req.Capabilities)
+	if err != nil {
+		return "", err
+	}
+	if len(body) > maxCapability {
+		return "", errors.New("能力摘要过长")
+	}
+	raw, hash, err := newPrefixedToken(prefixDevice)
+	if err != nil {
+		return "", err
+	}
+	device := model.Device{
+		ID:           req.DeviceID,
+		Name:         cleanDeviceName(req.Name),
+		RuntimeID:    req.RuntimeID,
+		OS:           trimField(req.OS, 64),
+		Arch:         trimField(req.Arch, 32),
+		Hostname:     trimField(req.Hostname, 128),
+		Capabilities: req.Capabilities,
+	}
+	if err := d.store.RedeemPairingToken(ctx, hubdb.HashToken(req.Token), device, hash); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
+// Authenticate checks a device token and returns the active device.
+func (d *Devices) Authenticate(ctx context.Context, token string) (model.Device, error) {
+	if !strings.HasPrefix(token, prefixDevice) || len(token) > 512 {
+		return model.Device{}, ErrDeviceToken
+	}
+	device, ok, err := d.store.DeviceByToken(ctx, hubdb.HashToken(token))
+	if err != nil {
+		return model.Device{}, err
+	}
+	if !ok || device.Status != "active" {
+		return model.Device{}, ErrDeviceToken
+	}
+	device.Online = true
+	return device, nil
+}
+
+// List returns runners with their live online flag. A revoked device is never
+// reported online, even if a socket has not yet detached.
+func (d *Devices) List(ctx context.Context) ([]model.Device, error) {
+	devices, err := d.store.ListRunnerDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if devices == nil {
+		devices = []model.Device{}
+	}
+	for i := range devices {
+		devices[i].Online = devices[i].Status == "active" && d.live.Online(devices[i].ID)
+	}
+	return devices, nil
+}
+
+// Revoke marks the device revoked and closes its control sockets before returning.
+func (d *Devices) Revoke(ctx context.Context, id string) error {
+	if err := d.store.RevokeDevice(ctx, id); err != nil {
+		return err
+	}
+	d.live.Kick(id)
+	return nil
+}
+
+// Touch applies a hello, heartbeat or capabilities frame. It returns false
+// when the device is no longer active.
+func (d *Devices) Touch(ctx context.Context, id string, frame model.RunnerFrame) (bool, error) {
+	caps := ""
+	if frame.Type == "hello" || frame.Type == "capabilities" {
+		frame.Capabilities.Agents = capAgents(frame.Capabilities.Agents)
+		body, err := json.Marshal(frame.Capabilities)
+		if err != nil {
+			return false, err
+		}
+		if len(body) > maxCapability {
+			return false, errors.New("能力摘要过长")
+		}
+		caps = string(body)
+	}
+	return d.store.TouchDevice(ctx, id,
+		trimField(frame.RuntimeID, 128),
+		trimField(frame.OS, 64),
+		trimField(frame.Arch, 32),
+		trimField(frame.Hostname, 128),
+		caps,
+	)
+}
+
+// Register attaches a live socket. Kick from Revoke runs closeFn.
+func (d *Devices) Register(id string, closeFn func()) func() {
+	return d.live.Register(id, closeFn)
+}
+
+// Online reports the registry flag for tests and the device list.
+func (d *Devices) Online(id string) bool { return d.live.Online(id) }
+
+func cleanDeviceName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "设备"
+	}
+	if utf8.RuneCountInString(name) > 100 {
+		runes := []rune(name)
+		return string(runes[:100])
+	}
+	return name
+}
+
+func trimField(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if utf8.RuneCountInString(value) <= max {
+		return value
+	}
+	return string([]rune(value)[:max])
+}
+
+func capAgents(agents []model.AgentCapability) []model.AgentCapability {
+	if agents == nil {
+		return []model.AgentCapability{}
+	}
+	if len(agents) > 8 {
+		agents = agents[:8]
+	}
+	out := make([]model.AgentCapability, len(agents))
+	for i, agent := range agents {
+		agent.Name = trimField(agent.Name, 32)
+		agent.Path = trimField(agent.Path, 512)
+		agent.Version = trimField(agent.Version, 120)
+		out[i] = agent
+	}
+	return out
+}

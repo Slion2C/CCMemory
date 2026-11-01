@@ -15,6 +15,11 @@ func (errUnavailable) Error() string { return "管理属性存储未就绪" }
 // Directory is the single Hub surface for the session catalog and its
 // management attributes. local mode and hub mode both implement it; the HTTP
 // server does not keep a second copy of that logic.
+//
+// Repository grants are applied with CanAccessRepo, FilterSessions and Decide
+// after a Directory read. The catalog and the SQLite snapshot share that
+// check, so a missing session and an out-of-scope session can return the
+// same denial.
 type Directory interface {
 	List() ([]model.Session, string, error)
 	Refresh() ([]string, []model.WarningDetail, error)
