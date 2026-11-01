@@ -70,17 +70,25 @@ func (r *RunnerRegistry) Register(id string, closeFn func()) func() {
 	}
 }
 
+// drain detaches every close callback for id. The caller runs them outside
+// the registry lock.
+func (r *RunnerRegistry) drain(id string) []func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	set := r.conns[id]
+	delete(r.conns, id)
+	fns := make([]func(), 0, len(set))
+	for _, fn := range set {
+		if fn != nil {
+			fns = append(fns, fn)
+		}
+	}
+	return fns
+}
+
 // Kick closes every live socket for id.
 func (r *RunnerRegistry) Kick(id string) {
-	r.mu.Lock()
-	fns := r.conns[id]
-	delete(r.conns, id)
-	copied := make([]func(), 0, len(fns))
-	for _, fn := range fns {
-		copied = append(copied, fn)
-	}
-	r.mu.Unlock()
-	for _, fn := range copied {
+	for _, fn := range r.drain(id) {
 		fn()
 	}
 }
@@ -96,6 +104,10 @@ func (r *RunnerRegistry) Online(id string) bool {
 type Devices struct {
 	store *hubdb.Store
 	live  *RunnerRegistry
+	// mu keeps token re-check, socket registration and revoke on one lock.
+	// A revoke that lands after Authenticate and before Register used to miss
+	// the socket; both sides now take mu first.
+	mu sync.Mutex
 }
 
 // NewDevices binds the device tables to a connection registry. A nil registry
@@ -208,11 +220,22 @@ func (d *Devices) List(ctx context.Context) ([]model.Device, error) {
 }
 
 // Revoke marks the device revoked and closes its control sockets before returning.
+// The database update and the registry removal share mu with Attach, so a
+// socket cannot be published after the token has been rejected.
 func (d *Devices) Revoke(ctx context.Context, id string) error {
-	if err := d.store.RevokeDevice(ctx, id); err != nil {
+	d.mu.Lock()
+	err := d.store.RevokeDevice(ctx, id)
+	var fns []func()
+	if err == nil {
+		fns = d.live.drain(id)
+	}
+	d.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	d.live.Kick(id)
+	for _, fn := range fns {
+		fn()
+	}
 	return nil
 }
 
@@ -240,7 +263,22 @@ func (d *Devices) Touch(ctx context.Context, id string, frame model.RunnerFrame)
 	)
 }
 
-// Register attaches a live socket. Kick from Revoke runs closeFn.
+// Attach publishes a live socket after checking the token again. Call it only
+// once the connection exists, and pass a closeFn that closes that connection.
+// Revoke takes the same lock, so a revoke that finished before Attach returns
+// cannot leave the socket registered.
+func (d *Devices) Attach(ctx context.Context, token string, closeFn func()) (func(), error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	device, err := d.Authenticate(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	return d.live.Register(device.ID, closeFn), nil
+}
+
+// Register attaches a live socket without checking the token. Tests and Attach
+// use it; the HTTP handler must use Attach so revoke cannot miss the socket.
 func (d *Devices) Register(id string, closeFn func()) func() {
 	return d.live.Register(id, closeFn)
 }

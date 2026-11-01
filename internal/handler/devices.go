@@ -109,9 +109,15 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
-	unregister := s.Devices.Register(device.ID, func() {
+	// Authenticate above can succeed, then Revoke can run, before the socket
+	// is published. Attach checks the token again under the same lock as Revoke.
+	unregister, err := s.Devices.Attach(r.Context(), token, func() {
 		_ = conn.Close(websocket.StatusPolicyViolation, "设备已撤销")
 	})
+	if err != nil {
+		_ = conn.Close(websocket.StatusPolicyViolation, "设备已撤销")
+		return
+	}
 	defer unregister()
 	conn.SetReadLimit(1 << 16)
 	ctx := r.Context()

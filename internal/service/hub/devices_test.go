@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +65,97 @@ func TestRevokeKicksLiveConnection(t *testing.T) {
 	listed, err = devices.List(ctx)
 	if err != nil || len(listed) != 1 || listed[0].Online || listed[0].Status != "revoked" {
 		t.Fatalf("revoked list = %+v %v", listed, err)
+	}
+}
+
+func TestAttachAfterRevokeDoesNotRegister(t *testing.T) {
+	devices := NewDevices(openAuthStore(t), nil)
+	ctx := context.Background()
+	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deviceID = "dev-race0001"
+	token, err := devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: deviceID, RuntimeID: "rt-race0001", Name: "desk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.Authenticate(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	unregister, err := devices.Attach(ctx, token, func() { close(closed) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := devices.Revoke(ctx, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("attached socket was not closed")
+	}
+	unregister()
+	if _, err := devices.Authenticate(ctx, token); err == nil {
+		t.Fatal("authenticate still succeeded after revoke")
+	}
+
+	// The window the handler used to have: authentication has already
+	// succeeded, revoke has finished, and only then is the socket published.
+	published := false
+	if _, err := devices.Attach(ctx, token, func() { published = true }); !errors.Is(err, ErrDeviceToken) || published || devices.Online(deviceID) {
+		t.Fatalf("attach after revoke = %v published=%v online=%v", err, published, devices.Online(deviceID))
+	}
+}
+
+func TestRevokeAndAttachLeaveNoSocket(t *testing.T) {
+	devices := NewDevices(openAuthStore(t), nil)
+	ctx := context.Background()
+	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deviceID = "dev-race0002"
+	token, err := devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: deviceID, RuntimeID: "rt-race0002",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for n := 0; n < 30; n++ {
+				unregister, err := devices.Attach(ctx, token, func() {})
+				if err != nil {
+					continue
+				}
+				unregister()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := devices.Revoke(ctx, deviceID); err != nil {
+			t.Errorf("revoke: %v", err)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	if devices.Online(deviceID) {
+		t.Fatal("a control socket stayed registered after revoke")
+	}
+	if _, err := devices.Attach(ctx, token, func() {}); !errors.Is(err, ErrDeviceToken) {
+		t.Fatalf("attach after concurrent revoke = %v", err)
 	}
 }
 
