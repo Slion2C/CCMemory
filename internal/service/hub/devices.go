@@ -217,7 +217,7 @@ func (d *Devices) Pair(ctx context.Context, req model.PairRequest) (string, erro
 	}
 	device := model.Device{
 		ID:           req.DeviceID,
-		Name:         cleanDeviceName(req.Name),
+		Name:         trimDeviceName(req.Name),
 		RuntimeID:    req.RuntimeID,
 		OS:           trimField(req.OS, 64),
 		Arch:         trimField(req.Arch, 32),
@@ -341,13 +341,19 @@ func (d *Devices) Register(id string, closeFn func()) func() {
 func (d *Devices) Online(id string) bool { return d.live.Online(id) }
 
 func cleanDeviceName(name string) string {
-	name = strings.TrimSpace(name)
+	name = trimDeviceName(name)
 	if name == "" {
 		return "设备"
 	}
+	return name
+}
+
+// trimDeviceName keeps an empty name empty. Pairing redemption then prefers
+// the name stored on the pairing code before applying the default.
+func trimDeviceName(name string) string {
+	name = strings.TrimSpace(name)
 	if utf8.RuneCountInString(name) > 100 {
-		runes := []rune(name)
-		return string(runes[:100])
+		return string([]rune(name)[:100])
 	}
 	return name
 }

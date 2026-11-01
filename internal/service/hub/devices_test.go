@@ -223,6 +223,55 @@ func TestKickDoesNotWaitOnABlockedCallback(t *testing.T) {
 	}
 }
 
+func TestPairingNameWinsWhenRunnerOmitsName(t *testing.T) {
+	devices := NewDevices(openAuthStore(t), nil)
+	ctx := context.Background()
+	pairing, err := devices.CreatePairing(ctx, "书房电脑", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: "dev-name0001", RuntimeID: "rt-name0001", Name: "  ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := devices.Authenticate(ctx, token)
+	if err != nil || device.Name != "书房电脑" {
+		t.Fatalf("pairing name = %+v %v", device, err)
+	}
+
+	explicit, err := devices.CreatePairing(ctx, "配对名", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err = devices.Pair(ctx, model.PairRequest{
+		Token: explicit.Token, DeviceID: "dev-name0002", RuntimeID: "rt-name0002", Name: "笔记本",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err = devices.Authenticate(ctx, token)
+	if err != nil || device.Name != "笔记本" {
+		t.Fatalf("runner name = %+v %v", device, err)
+	}
+
+	blank, err := devices.CreatePairing(ctx, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err = devices.Pair(ctx, model.PairRequest{
+		Token: blank.Token, DeviceID: "dev-name0003", RuntimeID: "rt-name0003",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err = devices.Authenticate(ctx, token)
+	if err != nil || device.Name != "设备" {
+		t.Fatalf("default name = %+v %v", device, err)
+	}
+}
+
 func TestPairRejectsBadIdentity(t *testing.T) {
 	devices := NewDevices(openAuthStore(t), nil)
 	ctx := context.Background()
