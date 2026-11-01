@@ -21,14 +21,6 @@ type Info struct {
 	Excluded bool
 }
 
-// Message is one displayable turn decoded from a native record. History
-// paging and rendering build on this shape.
-type Message struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
-	Time string `json:"time,omitempty"`
-}
-
 // Adapter is the seam between one native transcript format and the catalog.
 //
 // The catalog owns traversal (including the no-symlink guarantee); adapters

@@ -14,7 +14,8 @@ import (
 
 	"github.com/gofrs/flock"
 
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/model"
+	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/terminal"
 )
 
@@ -60,7 +61,7 @@ func TestConcurrentOpenYieldsOneLaunchAndConflictCarriesID(t *testing.T) {
 	codexHome := t.TempDir()
 	cwd := t.TempDir()
 	writeCodexTranscript(t, codexHome, cwd)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	s, manager := testTerminalServer(t, catalog, t.TempDir())
 	var opens int32
@@ -69,7 +70,7 @@ func TestConcurrentOpenYieldsOneLaunchAndConflictCarriesID(t *testing.T) {
 		return nil
 	}
 	handler := s.Handler()
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 
 	const calls = 20
 	codes := make([]int, calls)
@@ -148,12 +149,12 @@ func TestAcknowledgeClearsUnknownAndReopensSession(t *testing.T) {
 	codexHome := t.TempDir()
 	cwd := t.TempDir()
 	writeCodexTranscript(t, codexHome, cwd)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	dataDir := t.TempDir()
 	s, manager := testTerminalServer(t, catalog, dataDir)
 	manager.Open = func(string, string) error { return nil }
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	launch, err := manager.Launch(key, "codex", testID, cwd, codexHome)
 	if err != nil {
 		t.Fatal(err)
@@ -237,12 +238,12 @@ func TestAcknowledgeRefusesLiveWorker(t *testing.T) {
 	codexHome := t.TempDir()
 	cwd := t.TempDir()
 	writeCodexTranscript(t, codexHome, cwd)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	dataDir := t.TempDir()
 	s, manager := testTerminalServer(t, catalog, dataDir)
 	manager.Open = func(string, string) error { return nil }
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	launch, err := manager.Launch(key, "codex", testID, cwd, codexHome)
 	if err != nil {
 		t.Fatal(err)
@@ -290,12 +291,12 @@ func TestAcknowledgeRefusesRecordedExitWhileWorkerRuns(t *testing.T) {
 	codexHome := t.TempDir()
 	cwd := t.TempDir()
 	writeCodexTranscript(t, codexHome, cwd)
-	catalog := sessions.New([]sessions.Root{{Agent: "codex", Home: codexHome}})
+	catalog := local.New([]model.Root{{Agent: "codex", Home: codexHome}})
 	catalog.Refresh()
 	dataDir := t.TempDir()
 	s, manager := testTerminalServer(t, catalog, dataDir)
 	manager.Open = func(string, string) error { return nil }
-	key := sessions.Key("codex", testID)
+	key := local.Key("codex", testID)
 	launch, err := manager.Launch(key, "codex", testID, cwd, codexHome)
 	if err != nil {
 		t.Fatal(err)

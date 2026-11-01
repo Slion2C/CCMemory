@@ -97,31 +97,61 @@ type Manager struct {
 	dataLock *flock.Flock
 }
 
-// New prepares <dir>/launches, claims the data-directory lock and locates this
-// binary, which is also the worker executable. One data directory admits one
-// service: a second New fails with a readable message until the first Manager
-// is closed or its process exits.
-func New(dir string) (*Manager, error) {
+// AcquireDataLock claims <dir>/server.lock. Callers that write the hub
+// database must hold this lock before opening SQLite. Pass the lock to
+// NewAdopted, or Unlock and Close it. A second process receives the same
+// busy error as New.
+func AcquireDataLock(dir string) (*flock.Flock, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("无法创建数据目录：%w", err)
 	}
 	dataLock := flock.New(filepath.Join(dir, "server.lock"))
 	held, err := dataLock.TryLock()
 	if err != nil {
+		_ = dataLock.Close()
 		return nil, fmt.Errorf("无法锁定数据目录 %s：%w", dir, err)
 	}
 	if !held {
+		_ = dataLock.Close()
 		return nil, fmt.Errorf("数据目录 %s 已被另一个 AgentRepo 服务占用；同一数据目录同时只能运行一个服务，请先退出那个实例或改用不同的 --data-dir", dir)
 	}
+	return dataLock, nil
+}
+
+// New prepares <dir>/launches, claims the data-directory lock and locates this
+// binary, which is also the worker executable. One data directory admits one
+// service: a second New fails with a readable message until the first Manager
+// is closed or its process exits.
+func New(dir string) (*Manager, error) {
+	lock, err := AcquireDataLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	manager, err := newManager(dir, lock)
+	if err != nil {
+		_ = lock.Unlock()
+		_ = lock.Close()
+		return nil, err
+	}
+	return manager, nil
+}
+
+// NewAdopted is New for a caller that already holds the data-directory lock.
+// It does not lock again: a second handle on the same file fails on Windows
+// even inside one process.
+func NewAdopted(dir string, lock *flock.Flock) (*Manager, error) {
+	if lock == nil {
+		return nil, errors.New("缺少数据目录锁")
+	}
+	return newManager(dir, lock)
+}
+
+func newManager(dir string, dataLock *flock.Flock) (*Manager, error) {
 	self, err := os.Executable()
 	if err != nil {
-		_ = dataLock.Unlock()
-		_ = dataLock.Close()
 		return nil, fmt.Errorf("无法定位 AgentRepo 可执行文件：%w", err)
 	}
 	if err := os.MkdirAll(launchesDir(dir), 0o700); err != nil {
-		_ = dataLock.Unlock()
-		_ = dataLock.Close()
 		return nil, fmt.Errorf("无法创建终端启动目录：%w", err)
 	}
 	return &Manager{

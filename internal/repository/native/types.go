@@ -8,6 +8,7 @@ import "agentrepo/internal/model"
 type Warning = model.Warning
 type WarningKind = model.WarningKind
 type WarningDetail = model.WarningDetail
+type Message = model.Message
 
 const (
 	Corrupt          = model.Corrupt

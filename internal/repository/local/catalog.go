@@ -1,10 +1,12 @@
-// Package sessions is a read-only view over native Agent transcripts.
+// Package local is the local filesystem implementation of the session
+// directory and transcript reader: it scans native Agent homes and reads
+// their transcripts, nothing else.
 //
 // The catalog only ever opens native files for reading. It never writes,
 // renames or touches the modification time of a transcript, and it never
 // follows symbolic links while scanning. Agent-specific formats live in
 // internal/repository/native; this package only composes the shared session shape.
-package sessions
+package local
 
 import (
 	"crypto/sha256"
@@ -17,14 +19,15 @@ import (
 	"sort"
 	"sync"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/repository/native"
 )
 
 // Catalog is a concurrency-safe, read-only index of native sessions.
 type Catalog struct {
 	mu    sync.RWMutex
-	Roots []Root
-	items map[string]Session
+	Roots []model.Root
+	items map[string]model.Session
 	cache map[string]cachedSession
 	// warningDetails is the machine-readable companion of the last Refresh
 	// warnings, so the API can expose stable kinds without parsing messages.
@@ -34,16 +37,16 @@ type Catalog struct {
 // cachedSession keeps the last inspection of one transcript so a rescan of an
 // unchanged file costs one stat, and its warnings stay stable between scans.
 type cachedSession struct {
-	session  Session
+	session  model.Session
 	warnings []string
 	details  []native.WarningDetail
 }
 
 // New creates an empty catalog. Call Refresh before listing.
-func New(roots []Root) *Catalog {
+func New(roots []model.Root) *Catalog {
 	return &Catalog{
 		Roots: roots,
-		items: map[string]Session{},
+		items: map[string]model.Session{},
 		cache: map[string]cachedSession{},
 	}
 }
@@ -57,11 +60,11 @@ func Key(agent, id string) string {
 // Refresh rescans every configured root and replaces the in-memory index.
 // It returns the new session list and non-fatal warnings for unreadable,
 // corrupt or unsupported records. The scan is strictly read-only.
-func (c *Catalog) Refresh() ([]Session, []string) {
+func (c *Catalog) Refresh() ([]model.Session, []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	next := map[string]Session{}
+	next := map[string]model.Session{}
 	nextCache := map[string]cachedSession{}
 	warnings := []string{}
 	details := []native.WarningDetail{}
@@ -102,7 +105,7 @@ func (c *Catalog) WarningDetails() []native.WarningDetail {
 // which paths are transcripts and how to read them. Warnings are returned as
 // strings for the existing API and as machine-readable details for callers that
 // need the stable kind.
-func (c *Catalog) scanRoot(root Root, adapter native.Adapter, next map[string]Session, nextCache map[string]cachedSession) ([]string, []native.WarningDetail) {
+func (c *Catalog) scanRoot(root model.Root, adapter native.Adapter, next map[string]model.Session, nextCache map[string]cachedSession) ([]string, []native.WarningDetail) {
 	warnings := []string{}
 	details := []native.WarningDetail{}
 	addDetail := func(message string, kind native.WarningKind) {
@@ -201,7 +204,7 @@ func (c *Catalog) scanRoot(root Root, adapter native.Adapter, next map[string]Se
 				return nil
 			}
 			cached = cachedSession{
-				session: Session{
+				session: model.Session{
 					Key:     Key(adapter.Name(), info.ID),
 					ID:      info.ID,
 					Agent:   adapter.Name(),
@@ -247,8 +250,8 @@ func (c *Catalog) scanRoot(root Root, adapter native.Adapter, next map[string]Se
 	return warnings, details
 }
 
-func (c *Catalog) listLocked() []Session {
-	out := make([]Session, 0, len(c.items))
+func (c *Catalog) listLocked() []model.Session {
+	out := make([]model.Session, 0, len(c.items))
 	for _, s := range c.items {
 		out = append(out, s)
 	}
@@ -262,14 +265,14 @@ func (c *Catalog) listLocked() []Session {
 }
 
 // List returns the cached sessions, newest first.
-func (c *Catalog) List() []Session {
+func (c *Catalog) List() []model.Session {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.listLocked()
 }
 
 // Get returns one cached session by platform key.
-func (c *Catalog) Get(key string) (Session, bool) {
+func (c *Catalog) Get(key string) (model.Session, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	s, ok := c.items[key]

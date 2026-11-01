@@ -1,4 +1,4 @@
-package sessions
+package local
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/repository/native"
 )
 
@@ -16,39 +17,23 @@ import (
 const historyWindow int64 = 2 << 20 // 2 MiB
 
 // ErrStaleCursor reports a byte cursor that no longer points inside the native
-// transcript, for example because the file was rewritten or shrank. The web
-// layer maps it to 409 so the UI can fall back to the newest page.
-var ErrStaleCursor = errors.New("历史游标已失效，请重新打开会话")
-
-// History is one page of a native conversation, decoded for the web API.
-//
-// Before is the byte cursor of the first record in this page: requesting the
-// next page with it returns strictly older records. HasMore reports whether an
-// older page exists. Warnings describe records that could not be shown without
-// discarding the rest of the page.
-type History struct {
-	Messages []native.Message `json:"messages"`
-	Before   int64            `json:"before"`
-	HasMore  bool             `json:"hasMore"`
-	Warnings []string         `json:"warnings"`
-	// WarningDetails is the machine-readable companion of Warnings, using the
-	// same taxonomy as the catalog scan. It is additive so existing clients
-	// that only read warnings keep working.
-	WarningDetails []native.WarningDetail `json:"warningDetails"`
-}
+// transcript. The web layer maps it to 409 so the UI can fall back to the
+// newest page. The canonical value lives in model so callers can match it
+// without importing this implementation package.
+var ErrStaleCursor = model.ErrStaleCursor
 
 // ReadHistory returns one page of the transcript, newest page first.
 //
 // before = 0 returns the newest page. Otherwise it must be a cursor from a
-// previous History.Before and returns the records immediately older than that
-// cursor. The native file is only ever opened for reading.
+// previous page's Before cursor and returns the records immediately older than
+// that cursor. The native file is only ever opened for reading.
 //
 // Paging guarantees: consecutive pages never overlap and never skip a readable
 // record, a torn final line (an in-progress native write) is ignored without an
 // error, and a single record larger than the window is skipped with a warning
 // while the cursor still moves strictly backwards.
-func ReadHistory(session Session, before int64) (History, error) {
-	history := History{
+func ReadHistory(session model.Session, before int64) (model.History, error) {
+	history := model.History{
 		Messages:       []native.Message{},
 		Warnings:       []string{},
 		WarningDetails: []native.WarningDetail{},
@@ -153,7 +138,7 @@ func ReadHistory(session Session, before int64) (History, error) {
 		if err != nil {
 			return history, err
 		}
-		history.appendWarnings(native.NewOversizedWarning("2 MiB"))
+		appendWarnings(&history, native.NewOversizedWarning("2 MiB"))
 		history.Before = recordStart
 		history.HasMore = recordStart > 0
 		return history, nil
@@ -167,8 +152,8 @@ func ReadHistory(session Session, before int64) (History, error) {
 	return history, nil
 }
 
-// appendWarnings records a single already-classified warning.
-func (h *History) appendWarnings(warnings ...native.Warning) {
+// appendWarnings records a batch of already-classified warnings on one page.
+func appendWarnings(h *model.History, warnings ...native.Warning) {
 	for _, warning := range warnings {
 		h.Warnings = append(h.Warnings, warning.Detail)
 		h.WarningDetails = append(h.WarningDetails,
@@ -181,7 +166,7 @@ func (h *History) appendWarnings(warnings ...native.Warning) {
 // so it is left out instead of being reported as corrupt. Non-fatal record
 // problems go through the same aggregator the catalog uses, so one broken file
 // yields one summary per kind instead of one warning per line.
-func decodeHistoryLines(adapter native.Adapter, data []byte, history *History) {
+func decodeHistoryLines(adapter native.Adapter, data []byte, history *model.History) {
 	agg := native.NewAggregator()
 	ordinal := 0
 
@@ -203,7 +188,7 @@ func decodeHistoryLines(adapter native.Adapter, data []byte, history *History) {
 		}
 	}
 
-	history.appendWarnings(agg.Summaries(func(record int) string {
+	appendWarnings(history, agg.Summaries(func(record int) string {
 		return fmt.Sprintf("本页第 %d 条记录", record)
 	})...)
 }

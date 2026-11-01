@@ -15,20 +15,31 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/repository/native"
-	"agentrepo/internal/service/sessions"
+	"agentrepo/internal/service/hub"
 	"agentrepo/internal/service/terminal"
 )
 
-// Server wires the read-only session catalog to the local HTTP surface.
+// Server wires the session directory to the local HTTP surface.
 //
-// Metadata holds user-owned display state; Terminal is the launch registry.
+// Hub is the directory, attribute and history implementation used by local and
+// hub mode; the HTTP layer knows no other data source. Terminal is the launch
+// registry.
 type Server struct {
-	Catalog      *sessions.Catalog
-	Metadata     *sessions.Metadata
+	Hub          hub.Directory
 	Terminal     *terminal.Manager
 	Assets       fs.FS
 	AllowedHosts map[string]bool
+}
+
+// directory is the one call path for every session read. A server without a
+// directory (for example a terminal-only test) answers with an empty one.
+func (s *Server) directory() hub.Directory {
+	if s.Hub != nil {
+		return s.Hub
+	}
+	return hub.Legacy{}
 }
 
 // terminalScope states exactly what the launch registry protects.
@@ -110,23 +121,17 @@ func (s *Server) guard(next http.Handler) http.Handler {
 }
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
-	items := s.Catalog.List()
-	metadataError := ""
-	if s.Metadata != nil {
-		// Problem first: it reloads a repaired file, so ApplyAll below sees
-		// the repaired annotations in the same request.
-		problem := s.Metadata.Problem()
-		items = s.Metadata.ApplyAll(items)
-		// The metadata file is independent of the native catalog: a damaged
-		// file must never hide the catalog. The UI shows metadataError as a
-		// warning banner and keeps management actions disabled.
-		if problem != nil {
-			metadataError = problem.Error()
-		}
+	items, metadataError, err := s.directory().List()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+err.Error())
+		return
 	}
+	// The metadata file is independent of the native catalog: a damaged file
+	// must never hide the catalog. The UI shows metadataError as a warning
+	// banner and keeps management actions disabled.
 	items = searchSessions(items, r.URL.Query().Get("q"))
 	if items == nil {
-		items = []sessions.Session{}
+		items = []model.Session{}
 	}
 	payload := map[string]any{"sessions": items}
 	if metadataError != "" {
@@ -142,12 +147,12 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 // Hidden sessions are included on purpose: the API never hides rows and the
 // web UI decides which view may show a match, so a query that only matches
 // hidden sessions stays an explicit UI decision instead of a silent miss.
-func searchSessions(items []sessions.Session, raw string) []sessions.Session {
+func searchSessions(items []model.Session, raw string) []model.Session {
 	query := strings.ToLower(strings.TrimSpace(raw))
 	if query == "" {
 		return items
 	}
-	matches := make([]sessions.Session, 0, len(items))
+	matches := make([]model.Session, 0, len(items))
 	for _, item := range items {
 		if strings.Contains(strings.ToLower(item.Title), query) ||
 			strings.Contains(strings.ToLower(item.CWD), query) ||
@@ -161,15 +166,22 @@ func searchSessions(items []sessions.Session, raw string) []sessions.Session {
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	// The request body is optional JSON; only the Content-Type guard matters
 	// for this write endpoint.
-	_, warnings := s.Catalog.Refresh()
+	warnings, details, err := s.directory().Refresh()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法刷新目录："+err.Error())
+		return
+	}
 	if warnings == nil {
 		warnings = []string{}
+	}
+	if details == nil {
+		details = []model.WarningDetail{}
 	}
 	// warningDetails carries the same information as a stable machine-readable
 	// kind, so clients do not have to parse Chinese messages.
 	response(w, map[string]any{
 		"warnings":       warnings,
-		"warningDetails": s.Catalog.WarningDetails(),
+		"warningDetails": details,
 	})
 }
 
@@ -181,7 +193,11 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "终端功能未启用")
 		return
 	}
-	session, ok := s.Catalog.Get(r.PathValue("key"))
+	session, ok, err := s.directory().Get(r.PathValue("key"))
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusConflict, "会话不存在或已从目录移除，请刷新后重试")
 		return
@@ -302,7 +318,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	// unconfigured Agent cannot be launched without guessing where it would
 	// write its transcript, so it is a request error, not a launch failure.
 	home := ""
-	for _, root := range s.Catalog.Roots {
+	for _, root := range s.directory().Roots() {
 		if root.Agent == agent {
 			home = root.Home
 			break
@@ -329,7 +345,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 // worker-written error text the UI displays.
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	roots := []map[string]string{}
-	for _, root := range s.Catalog.Roots {
+	for _, root := range s.directory().Roots() {
 		roots = append(roots, map[string]string{"agent": root.Agent, "home": root.Home})
 	}
 	launches := []terminal.Launch{}
@@ -347,11 +363,6 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 // history serves one page of a session, newest first. before is the byte
 // cursor of the previous page; omitting it starts at the newest page.
 func (s *Server) history(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.Catalog.Get(r.PathValue("key"))
-	if !ok {
-		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
-		return
-	}
 	before := int64(0)
 	if query := r.URL.Query().Get("before"); query != "" {
 		value, err := strconv.ParseInt(query, 10, 64)
@@ -362,11 +373,13 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		before = value
 	}
 
-	history, err := sessions.ReadHistory(session, before)
+	history, found, err := s.directory().History(r.PathValue("key"), before)
 	switch {
+	case err == nil && !found:
+		fail(w, http.StatusNotFound, "找不到会话，请刷新目录")
 	case err == nil:
 		response(w, history)
-	case errors.Is(err, sessions.ErrStaleCursor):
+	case errors.Is(err, model.ErrStaleCursor):
 		fail(w, http.StatusConflict, "历史游标已失效，请重新打开会话")
 	case errors.Is(err, os.ErrNotExist):
 		fail(w, http.StatusConflict, "会话文件已不存在，请刷新目录")
@@ -380,13 +393,23 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 // returns the native title.
 func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	current, ok := s.Catalog.Get(key)
+	dir := s.directory()
+	current, ok, err := dir.Get(key)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusNotFound, "会话不存在")
 		return
 	}
-	if s.Metadata == nil {
+	annotation, err := dir.Annotation(key)
+	if errors.Is(err, hub.ErrUnavailable) {
 		fail(w, http.StatusServiceUnavailable, "管理属性存储未就绪")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "无法读取管理属性："+err.Error())
 		return
 	}
 
@@ -399,7 +422,6 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	annotation := s.Metadata.Get(key)
 	if body.Title != nil {
 		title := strings.TrimSpace(*body.Title)
 		if utf8.RuneCountInString(title) > 200 {
@@ -415,15 +437,24 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		annotation.Hidden = *body.Hidden
 	}
 
-	if err := s.Metadata.Set(key, annotation); err != nil {
-		if errors.Is(err, sessions.ErrMetadataCorrupt) {
+	if err := dir.SetAnnotation(key, annotation); err != nil {
+		if errors.Is(err, model.ErrMetadataCorrupt) {
 			fail(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, hub.ErrUnavailable) {
+			fail(w, http.StatusServiceUnavailable, "管理属性存储未就绪")
 			return
 		}
 		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
 		return
 	}
-	response(w, s.Metadata.Apply(current))
+	updated, err := dir.Apply(current)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
+		return
+	}
+	response(w, updated)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
