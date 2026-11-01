@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,13 @@ type Server struct {
 	PublicOrigins map[string]bool
 	Auth          *hub.Authenticator
 	Devices       *hub.Devices
+	// runners counts control-channel handlers. Shutdown waits for them after
+	// the sockets are closed; http.Server.Shutdown does not track hijacked
+	// connections, and their request context is not cancelled.
+	runners sync.WaitGroup
+	// afterRunner, when set, runs at the end of a control handler before the
+	// handler is marked finished. Tests hold it open to prove shutdown waits.
+	afterRunner func()
 }
 
 // directory is the one call path for every session read. A server without a
@@ -51,6 +59,18 @@ func (s *Server) directory() hub.Directory {
 
 // terminalScope states exactly what the launch registry protects.
 const terminalScope = "仅管理 AgentRepo 打开的原生终端；不接管外部已启动的终端"
+
+// WaitRunners closes every control socket and blocks until those handlers
+// return. Hub shutdown calls it before closing SQLite.
+func (s *Server) WaitRunners() {
+	if s == nil {
+		return
+	}
+	if s.Devices != nil {
+		s.Devices.CloseAll()
+	}
+	s.runners.Wait()
+}
 
 // Hosts builds the loopback Host allow-list for the port actually bound.
 func Hosts(port string) map[string]bool {

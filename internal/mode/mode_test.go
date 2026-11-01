@@ -17,6 +17,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
 	"agentrepo/internal/service/hub"
@@ -350,6 +352,69 @@ func requestAs(t *testing.T, addr, method, path, host, origin, body string) int 
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, res.Body)
 	return res.StatusCode
+}
+
+func TestHubShutdownClosesRunnersBeforeDatabase(t *testing.T) {
+	data := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	proc := start(t, ctx, Config{
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+	})
+	addr := proc.info.Addr
+	cookie := loginAdmin(t, addr)
+	code, raw := hubJSON(t, addr, http.MethodPost, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"desk"}`)
+	var pairing struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &pairing); err != nil || code != http.StatusOK {
+		t.Fatalf("pairing = %d %v", code, err)
+	}
+	const (
+		deviceID  = "dev_shutdown0000000000000000001"
+		runtimeID = "rt_shutdown00000000000000000001"
+	)
+	pairBody := `{"token":"` + pairing.Token + `","deviceId":"` + deviceID + `","runtimeId":"` + runtimeID + `","name":"desk","os":"test","arch":"amd64","hostname":"h","capabilities":{"agents":[]}}`
+	pairedCode, pairedRaw := hubJSON(t, addr, http.MethodPost, "/api/hub/devices/pair", "", pairBody)
+	var paired struct {
+		DeviceToken string `json:"deviceToken"`
+	}
+	if err := json.Unmarshal(pairedRaw, &paired); err != nil || pairedCode != http.StatusOK || paired.DeviceToken == "" {
+		t.Fatalf("pair = %d %s", pairedCode, pairedRaw)
+	}
+	conn, _, err := websocket.Dial(ctx, "ws://"+addr+"/api/hub/runner/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + paired.DeviceToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+	hello, err := json.Marshal(map[string]string{"type": "hello", "runtimeId": runtimeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
+		t.Fatal(err)
+	}
+	ackCtx, ackCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, _, err = conn.Read(ackCtx)
+	ackCancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cancel()
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer readCancel()
+	_, _, err = conn.Read(readCtx)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("silent runner socket stayed open after shutdown: %v", err)
+	}
+	if err := proc.errWithin(t, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(data); err != nil {
+		t.Fatalf("database still held after shutdown: %v", err)
+	}
 }
 
 func TestRunnerRequiresHubWhenPairing(t *testing.T) {

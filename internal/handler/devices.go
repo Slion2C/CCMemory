@@ -85,6 +85,13 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
+	s.runners.Add(1)
+	defer func() {
+		if s.afterRunner != nil {
+			s.afterRunner()
+		}
+		s.runners.Done()
+	}()
 	if s.Devices == nil {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return

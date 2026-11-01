@@ -13,6 +13,38 @@ import (
 	"agentrepo/internal/model"
 )
 
+func TestShutdownWaitsForRunnerHandler(t *testing.T) {
+	srv, conn := silentRunner(t)
+	hold := make(chan struct{})
+	entered := make(chan struct{})
+	srv.afterRunner = func() {
+		close(entered)
+		<-hold
+	}
+	finished := make(chan struct{})
+	go func() {
+		srv.WaitRunners()
+		close(finished)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner handler did not exit the read loop")
+	}
+	select {
+	case <-finished:
+		t.Fatal("shutdown finished while the runner handler was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(hold)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not observe the runner handler exiting")
+	}
+	_ = conn.CloseNow()
+}
+
 func TestRevokeDropsSilentSocketsWithoutHandshake(t *testing.T) {
 	srv, _, _, _, _ := newHubServer(t)
 	ctx := context.Background()
@@ -27,24 +59,8 @@ func TestRevokeDropsSilentSocketsWithoutHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpSrv := httptest.NewServer(srv.Handler())
-	t.Cleanup(httpSrv.Close)
-	host := strings.TrimPrefix(httpSrv.URL, "http://")
-	srv.AllowedHosts[strings.ToLower(host)] = true
-
-	dial := func() *websocket.Conn {
-		t.Helper()
-		conn, _, err := websocket.Dial(ctx, "ws://"+host+"/api/hub/runner/ws", &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.CloseNow() })
-		return conn
-	}
-	first := dial()
-	second := dial()
+	first := dialRunner(t, srv, token)
+	second := dialRunner(t, srv, token)
 	// Neither peer reads, so a graceful close handshake cannot finish.
 
 	admin := loginAdmin(t, srv)
@@ -64,4 +80,37 @@ func TestRevokeDropsSilentSocketsWithoutHandshake(t *testing.T) {
 			t.Fatal("silent socket stayed open after revoke")
 		}
 	}
+}
+
+func silentRunner(t *testing.T) (*Server, *websocket.Conn) {
+	t.Helper()
+	srv, _, _, _, _ := newHubServer(t)
+	ctx := context.Background()
+	pairing, err := srv.Devices.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := srv.Devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: "dev-silent02", RuntimeID: "rt-silent02", Name: "desk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, dialRunner(t, srv, token)
+}
+
+func dialRunner(t *testing.T, srv *Server, token string) *websocket.Conn {
+	t.Helper()
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+	host := strings.TrimPrefix(httpSrv.URL, "http://")
+	srv.AllowedHosts[strings.ToLower(host)] = true
+	conn, _, err := websocket.Dial(context.Background(), "ws://"+host+"/api/hub/runner/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return conn
 }

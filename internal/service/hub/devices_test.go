@@ -159,6 +159,38 @@ func TestRevokeAndAttachLeaveNoSocket(t *testing.T) {
 	}
 }
 
+func TestCloseAllDropsSocketsAndRejectsAttach(t *testing.T) {
+	devices := NewDevices(openAuthStore(t), nil)
+	ctx := context.Background()
+	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deviceID = "dev-closeall1"
+	token, err := devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: deviceID, RuntimeID: "rt-closeall1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	if _, err := devices.Attach(ctx, token, func() { close(closed) }); err != nil {
+		t.Fatal(err)
+	}
+	devices.CloseAll()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("CloseAll did not drop the socket")
+	}
+	if devices.Online(deviceID) {
+		t.Fatal("socket still registered after CloseAll")
+	}
+	if _, err := devices.Attach(ctx, token, func() {}); !errors.Is(err, ErrDeviceToken) {
+		t.Fatalf("attach after CloseAll = %v", err)
+	}
+}
+
 func TestKickDoesNotWaitOnABlockedCallback(t *testing.T) {
 	reg := NewRunnerRegistry()
 	release := make(chan struct{})

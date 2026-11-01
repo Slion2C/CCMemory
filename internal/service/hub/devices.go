@@ -78,6 +78,21 @@ func (r *RunnerRegistry) Register(id string, closeFn func()) func() {
 func (r *RunnerRegistry) drain(id string) []func() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.takeLocked(id)
+}
+
+// drainAll detaches every control socket. Shutdown uses it before SQLite closes.
+func (r *RunnerRegistry) drainAll() []func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var fns []func()
+	for id := range r.conns {
+		fns = append(fns, r.takeLocked(id)...)
+	}
+	return fns
+}
+
+func (r *RunnerRegistry) takeLocked(id string) []func() {
 	set := r.conns[id]
 	delete(r.conns, id)
 	fns := make([]func(), 0, len(set))
@@ -134,7 +149,8 @@ type Devices struct {
 	// mu keeps token re-check, socket registration and revoke on one lock.
 	// A revoke that lands after Authenticate and before Register used to miss
 	// the socket; both sides now take mu first.
-	mu sync.Mutex
+	mu      sync.Mutex
+	stopped bool
 }
 
 // NewDevices binds the device tables to a connection registry. A nil registry
@@ -295,11 +311,24 @@ func (d *Devices) Touch(ctx context.Context, id string, frame model.RunnerFrame)
 func (d *Devices) Attach(ctx context.Context, token string, closeFn func()) (func(), error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stopped {
+		return nil, ErrDeviceToken
+	}
 	device, err := d.Authenticate(ctx, token)
 	if err != nil {
 		return nil, err
 	}
 	return d.live.Register(device.ID, closeFn), nil
+}
+
+// CloseAll drops every control socket and refuses later registrations.
+// Shutdown calls it before the handlers are waited on and before SQLite closes.
+func (d *Devices) CloseAll() {
+	d.mu.Lock()
+	d.stopped = true
+	fns := d.live.drainAll()
+	d.mu.Unlock()
+	finishClosers(fns)
 }
 
 // Register attaches a live socket without checking the token. Tests and Attach
