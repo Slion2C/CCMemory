@@ -57,8 +57,9 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 		return err
 	}
 	backoff := 200 * time.Millisecond
+	syncer := newWorkspaceSync(c, id.DeviceID)
 	for {
-		err := c.session(ctx, &id, runtimeID, ready)
+		err := c.session(ctx, &id, runtimeID, ready, syncer)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -78,21 +79,22 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 	}
 }
 
-func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, onReady func()) error {
+func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, onReady func(), syncer *workspaceSync) error {
 	if err := c.ensureToken(ctx, id, runtimeID); err != nil {
 		return err
 	}
-	err := c.stream(ctx, *id, runtimeID, onReady)
+	err := c.stream(ctx, *id, runtimeID, onReady, syncer)
 	if !errors.Is(err, ErrUnauthorized) || c.PairToken == "" {
 		return err
 	}
 	// The saved token was revoked. A new pairing code may replace it while
 	// the stable device id stays on disk.
+	syncer.resetHistory()
 	id.Token = ""
 	if err := c.ensureToken(ctx, id, runtimeID); err != nil {
 		return err
 	}
-	return c.stream(ctx, *id, runtimeID, onReady)
+	return c.stream(ctx, *id, runtimeID, onReady, syncer)
 }
 
 func (c *Client) ensureToken(ctx context.Context, id *Identity, runtimeID string) error {
@@ -168,7 +170,7 @@ func (c *Client) pair(ctx context.Context, id Identity, runtimeID string) (strin
 	return out.DeviceToken, nil
 }
 
-func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onReady func()) error {
+func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onReady func(), syncer *workspaceSync) error {
 	endpoint, err := wsURL(c.HubURL)
 	if err != nil {
 		return err
@@ -219,7 +221,6 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		}
 		return err
 	}
-	syncer := newWorkspaceSync(c, id.DeviceID)
 	if err := syncer.send(ctx, conn, true); err != nil {
 		return err
 	}
@@ -227,6 +228,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 
 	errCh := make(chan error, 1)
 	refreshCh := make(chan struct{}, 1)
+	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
 	defer stopRead()
 	go func() {
@@ -237,14 +239,25 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return
 			}
 			var frame model.RunnerFrame
-			if json.Unmarshal(data, &frame) == nil && frame.Type == "refresh" {
-				select {
-				case refreshCh <- struct{}{}:
-				default:
+			if json.Unmarshal(data, &frame) == nil {
+				switch frame.Type {
+				case "refresh":
+					select {
+					case refreshCh <- struct{}{}:
+					default:
+					}
+				case "history_ack":
+					select {
+					case historyAckCh <- historyAck{sessionKey: frame.SessionKey, offset: frame.CommittedOffset, records: frame.SyncedRecords}:
+					default:
+					}
 				}
 			}
 		}
 	}()
+	if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(c.Heartbeat)
 	defer ticker.Stop()
 	scanTicker := time.NewTicker(c.RefreshInterval)
@@ -262,8 +275,14 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			if err := syncer.send(ctx, conn, false); err != nil {
 				return err
 			}
+			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+				return err
+			}
 		case <-refreshCh:
 			if err := syncer.send(ctx, conn, true); err != nil {
+				return err
+			}
+			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
 				return err
 			}
 		case <-ticker.C:

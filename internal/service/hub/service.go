@@ -44,6 +44,7 @@ type Service struct {
 	auth    *Authenticator
 	devices *Devices
 	blobs   *Blobs
+	events  *EventBroker
 }
 
 // SetBeforePersist installs a hook that runs after a native scan and before
@@ -92,6 +93,7 @@ func OpenHubReadOnly(dataDir string) (*Service, error) {
 		legacy:   filepath.Join(dataDir, "metadata.json"),
 	}
 	svc.blobs = NewBlobs(dataDir, st)
+	svc.events = NewEventBroker()
 	return svc, nil
 }
 
@@ -110,6 +112,7 @@ func open(dataDir string) (*Service, error) {
 		legacy:   filepath.Join(dataDir, "metadata.json"),
 	}
 	svc.blobs = NewBlobs(dataDir, st)
+	svc.events = NewEventBroker()
 	// Expired staging directories are transient; drop them without delaying
 	// startup if the filesystem is slow or read-only.
 	_, _ = svc.blobs.CleanupExpired(context.Background())
@@ -133,6 +136,39 @@ func (s *Service) DeviceHub() *Devices { return s.devices }
 
 // Blobs is the content-addressed store attached to this service.
 func (s *Service) Blobs() *Blobs { return s.blobs }
+
+// SubscribeEvents returns the live event stream used by SSE clients.
+func (s *Service) SubscribeEvents() (<-chan model.HubEvent, func()) {
+	if s.events == nil {
+		s.events = NewEventBroker()
+	}
+	return s.events.Subscribe()
+}
+
+// PublishEvent notifies live SSE subscribers after the database transaction
+// has committed.
+func (s *Service) PublishEvent(event model.HubEvent) {
+	if s.events == nil {
+		s.events = NewEventBroker()
+	}
+	s.events.Publish(event)
+}
+
+// EventRepoKey resolves the persisted repository identity for an event. It is
+// presentation data only; authorization still runs through the complete
+// session collection in AuthorizeEvent.
+func (s *Service) EventRepoKey(deviceID, sessionKey string) string {
+	items, _, err := s.List()
+	if err != nil {
+		return ""
+	}
+	for _, item := range items {
+		if item.DeviceID == deviceID && (item.SyncKey == sessionKey || (item.SyncKey == "" && item.Key == sessionKey)) {
+			return item.RepoKey
+		}
+	}
+	return ""
+}
 
 // DeviceSnapshotProvided distinguishes a runner that has not sent its first
 // complete snapshot from one that sent an empty snapshot.
@@ -288,7 +324,21 @@ func (s *Service) History(key string, before int64) (model.History, bool, error)
 		return model.History{}, ok, err
 	}
 	if !s.IsLocalSession(item) {
-		return model.History{}, true, errors.New("远程设备的会话历史尚不支持读取")
+		storageKey := item.SyncKey
+		if storageKey == "" {
+			storageKey = key
+		}
+		history, found, err := s.store.ReadPersistedHistory(context.Background(), item.DeviceID, storageKey, before)
+		if err != nil || !found {
+			return history, found, err
+		}
+		boundary, err := s.store.SyncBoundary(context.Background(), item.DeviceID, storageKey, s.devices != nil && s.devices.Online(item.DeviceID))
+		if err != nil {
+			return history, true, err
+		}
+		history.SyncState = &boundary
+		history.SyncBoundary = &boundary
+		return history, true, nil
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err

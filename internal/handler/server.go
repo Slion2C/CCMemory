@@ -133,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
+	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)

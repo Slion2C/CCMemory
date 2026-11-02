@@ -172,6 +172,26 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			if err := s.Devices.ApplyWorkspacesForGeneration(ctx, device.ID, generation, frame); err != nil {
 				return
 			}
+		case "history_batch":
+			boundary, seq, err := s.Devices.ApplyHistoryBatchForGeneration(ctx, device.ID, generation, frame)
+			if err != nil {
+				return
+			}
+			if svc, ok := s.Hub.(*hub.Service); ok && seq > 0 {
+				svc.PublishEvent(model.HubEvent{Seq: seq, EventType: "history_appended", DeviceID: device.ID, SessionKey: frame.SessionKey, RepoKey: svc.EventRepoKey(device.ID, frame.SessionKey), CommittedOffset: boundary.CommittedOffset, SyncedRecords: boundary.SyncedRecords, CreatedAt: boundary.SyncedAt})
+			}
+			alive, err := s.Devices.Touch(ctx, device.ID, frame)
+			if err != nil || !alive {
+				return
+			}
+			ack, err := json.Marshal(map[string]any{"type": "history_ack", "sessionKey": frame.SessionKey, "committedOffset": boundary.CommittedOffset, "syncedRecords": boundary.SyncedRecords, "eventSeq": seq})
+			if err != nil {
+				return
+			}
+			if err := conn.Write(ctx, websocket.MessageText, ack); err != nil {
+				return
+			}
+			continue
 		default:
 			continue
 		}
