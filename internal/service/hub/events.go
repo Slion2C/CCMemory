@@ -107,7 +107,7 @@ func eventVisible(items []model.Session, event model.HubEvent) bool {
 		return false
 	}
 	for _, item := range items {
-		if item.DeviceID == event.DeviceID && (item.SyncKey == event.SessionKey || (item.SyncKey == "" && item.Key == event.SessionKey)) {
+		if item.DeviceID == event.DeviceID && item.RepoKey == event.RepoKey && (item.SyncKey == event.SessionKey || (item.SyncKey == "" && item.Key == event.SessionKey)) {
 			return true
 		}
 	}

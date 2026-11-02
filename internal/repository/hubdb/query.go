@@ -82,6 +82,46 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []m
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// History is keyed by device/session, while repository ownership lives on
+	// the session snapshot. Clear history and its cursor for removed or
+	// rebound sessions in this same transaction, so a restricted reader cannot
+	// observe a new repository row with an old repository's history.
+	oldRepos := map[string]string{}
+	rows, err := tx.QueryContext(ctx, `SELECT session_key, repo_key FROM sessions WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return fmt.Errorf("无法读取旧会话归属：%w", err)
+	}
+	for rows.Next() {
+		var key, repoKey string
+		if err := rows.Scan(&key, &repoKey); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("无法读取旧会话归属：%w", err)
+		}
+		oldRepos[key] = repoKey
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("无法读取旧会话归属：%w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("无法读取旧会话归属：%w", err)
+	}
+	newRepos := make(map[string]string, len(items))
+	for _, item := range items {
+		newRepos[item.Key] = item.RepoKey
+	}
+	for key, oldRepo := range oldRepos {
+		newRepo, stillPresent := newRepos[key]
+		if stillPresent && oldRepo == newRepo {
+			continue
+		}
+		for _, table := range []string{"session_messages", "session_sync_cursors"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE device_id = ? AND session_key = ?", deviceID, key); err != nil {
+				return fmt.Errorf("无法清理会话历史：%w", err)
+			}
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE device_id = ?`, deviceID); err != nil {
 		return fmt.Errorf("无法更新会话目录：%w", err)
 	}

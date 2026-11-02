@@ -1,12 +1,62 @@
 package hubdb
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"agentrepo/internal/model"
 )
+
+func TestReplaceDirectoryClearsHistoryWhenRepositoryChanges(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	device := s.DeviceID()
+	base := model.Session{Key: "rebound", ID: "id", Agent: "codex", Title: "title", CWD: "/repo", Project: "/repo", RepoKey: "git:host/old", RepoName: "old"}
+	if err := s.ReplaceDirectory(ctx, device, []model.Session{base}, nil); err != nil {
+		t.Fatal(err)
+	}
+	batch := model.RunnerFrame{SessionKey: base.Key, FileHeadHash: "head", EndOffset: 10, SyncedRecords: 1, Messages: []model.SyncedMessage{{LineOffset: 0, LineEndOffset: 10, MsgIndex: 0, Role: "user", Kind: "message", Text: "old"}}}
+	if _, _, err := s.AppendHistoryBatch(ctx, device, batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceDirectory(ctx, device, []model.Session{{Key: base.Key, ID: base.ID, Agent: base.Agent, Title: base.Title, CWD: base.CWD, Project: base.Project, RepoKey: "git:host/new", RepoName: "new"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var messages, cursors int
+	if err := s.read.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE device_id=? AND session_key=?`, device, base.Key).Scan(&messages); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.read.QueryRow(`SELECT COUNT(*) FROM session_sync_cursors WHERE device_id=? AND session_key=?`, device, base.Key).Scan(&cursors); err != nil {
+		t.Fatal(err)
+	}
+	if messages != 0 || cursors != 0 {
+		t.Fatalf("rebound history was retained: messages=%d cursors=%d", messages, cursors)
+	}
+}
+
+func TestReadPersistedHistoryRequiresCurrentRepository(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	device := s.DeviceID()
+	item := model.Session{Key: "stale", ID: "id", Agent: "codex", Title: "title", CWD: "/repo", Project: "/repo", RepoKey: "git:host/new", RepoName: "new"}
+	if err := s.ReplaceDirectory(ctx, device, []model.Session{item}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.write.Exec(`INSERT INTO session_messages (device_id,session_key,repo_key,line_offset,line_end_offset,msg_index,msg_seq,role,kind,text,timestamp,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, device, item.Key, "git:host/old", 0, 1, 0, 1, "user", "message", "old", "", now()); err != nil {
+		t.Fatal(err)
+	}
+	history, found, err := s.ReadPersistedHistory(ctx, device, item.Key, 0)
+	if err != nil || !found {
+		t.Fatalf("history found=%v err=%v", found, err)
+	}
+	if len(history.Messages) != 0 {
+		t.Fatalf("stale repository history leaked: %+v", history.Messages)
+	}
+}
 
 func TestAppendHistoryBatchIdempotentAndAtomic(t *testing.T) {
 	s := openTestStore(t)
@@ -71,5 +121,66 @@ func TestBackupAndRestoreVerification(t *testing.T) {
 	}
 	if report.Sessions != 1 {
 		t.Fatalf("report=%+v", report)
+	}
+}
+
+func TestRestoreRejectsIncompleteBackupWithoutReplacingTarget(t *testing.T) {
+	root := t.TempDir()
+	targetStore := openAt(t, filepath.Join(root, "data", "hub", "agentrepo.db"))
+	if err := targetStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "data", "hub", "agentrepo.db")
+	before, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(root, "incomplete.db")
+	raw, err := sql.Open("sqlite", mustDSN(t, backup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE sessions (id INTEGER)`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreAndVerify(context.Background(), backup, filepath.Join(root, "data")); err == nil {
+		t.Fatal("incomplete backup must be rejected")
+	}
+	after, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("failed restore replaced the existing database")
+	}
+}
+
+func TestVerifyBackupRejectsUnknownMigrationVersion(t *testing.T) {
+	root := t.TempDir()
+	s := openAt(t, filepath.Join(root, "source", "hub", "agentrepo.db"))
+	backup := filepath.Join(root, "backup.db")
+	if err := s.BackupTo(context.Background(), backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", mustDSN(t, backup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO schema_migrations (version,name,checksum,applied_at) VALUES (99,'future.sql','future','now')`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyBackup(context.Background(), backup); err == nil {
+		t.Fatal("unknown migration version must be rejected")
 	}
 }

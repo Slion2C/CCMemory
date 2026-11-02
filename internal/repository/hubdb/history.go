@@ -35,6 +35,20 @@ func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch m
 		}
 		return model.SyncBoundary{}, 0, err
 	}
+	// A database created before repository binding was enforced may retain
+	// rows under a different repo. Reset them before line-offset deduplication
+	// so the new binding can upload its transcript normally.
+	var stale int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM session_messages WHERE device_id=? AND session_key=? AND repo_key<>? LIMIT 1`, deviceID, batch.SessionKey, repoKey).Scan(&stale); err == nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM session_messages WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey); err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey); err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return model.SyncBoundary{}, 0, err
+	}
 	var oldHead string
 	var committed, synced int64
 	err = tx.QueryRowContext(ctx, `SELECT file_head_hash, committed_offset, synced_records FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey).Scan(&oldHead, &committed, &synced)
@@ -111,8 +125,8 @@ func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch m
 // oldest returned msg_seq for the next strictly older page.
 func (s *Store) ReadPersistedHistory(ctx context.Context, deviceID, sessionKey string, before int64) (model.History, bool, error) {
 	history := model.History{Messages: []model.Message{}, Warnings: []string{}, WarningDetails: []model.WarningDetail{}}
-	var exists int
-	if err := s.read.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&exists); err != nil {
+	var repoKey string
+	if err := s.read.QueryRowContext(ctx, `SELECT repo_key FROM sessions WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&repoKey); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return history, false, nil
 		}
@@ -127,9 +141,11 @@ func (s *Store) ReadPersistedHistory(ctx context.Context, deviceID, sessionKey s
 				history.Warnings = append(history.Warnings, detail.Message)
 			}
 		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return history, true, err
 	}
-	query := `SELECT msg_seq,role,text,timestamp FROM session_messages WHERE device_id=? AND session_key=?`
-	args := []any{deviceID, sessionKey}
+	query := `SELECT msg_seq,role,text,timestamp FROM session_messages WHERE device_id=? AND session_key=? AND repo_key=?`
+	args := []any{deviceID, sessionKey, repoKey}
 	if before > 0 {
 		query += ` AND msg_seq < ?`
 		args = append(args, before)
@@ -287,6 +303,9 @@ func verifyDB(ctx context.Context, path string) (BackupReport, error) {
 		return BackupReport{}, err
 	}
 	defer db.Close()
+	if err := validateSchema(ctx, db); err != nil {
+		return BackupReport{}, err
+	}
 	var integrity string
 	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
 		return BackupReport{}, err
@@ -301,13 +320,118 @@ func verifyDB(ctx context.Context, path string) (BackupReport, error) {
 	if rows.Next() {
 		fk = "failed"
 	}
+	if err := rows.Err(); err != nil {
+		return BackupReport{}, err
+	}
+	if err := validateMigrations(ctx, db); err != nil {
+		return BackupReport{}, err
+	}
 	var repos, sessions, messages int
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT repo_key) FROM sessions WHERE repo_key<>''").Scan(&repos)
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&sessions)
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_messages").Scan(&messages)
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT repo_key) FROM sessions WHERE repo_key<>''").Scan(&repos); err != nil {
+		return BackupReport{}, err
+	}
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&sessions); err != nil {
+		return BackupReport{}, err
+	}
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_messages").Scan(&messages); err != nil {
+		return BackupReport{}, err
+	}
 	var maxOffset sql.NullInt64
-	_ = db.QueryRowContext(ctx, "SELECT MAX(committed_offset) FROM session_sync_cursors").Scan(&maxOffset)
+	if err := db.QueryRowContext(ctx, "SELECT MAX(committed_offset) FROM session_sync_cursors").Scan(&maxOffset); err != nil {
+		return BackupReport{}, err
+	}
 	return BackupReport{Database: path, Repositories: repos, Sessions: sessions, Messages: messages, MaxCommittedOffset: maxOffset.Int64, Integrity: integrity, ForeignKeys: fk}, nil
+}
+
+var requiredBackupTables = []string{
+	"devices", "sessions", "annotations", "scan_roots", "legacy_metadata_imports",
+	"pairing_tokens", "auth_sessions", "blob_objects", "blob_refs", "blob_uploads",
+	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
+	"session_messages", "hub_events", "schema_migrations",
+}
+
+func validateSchema(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
+	if err != nil {
+		return fmt.Errorf("无法读取 SQLite 表结构：%w", err)
+	}
+	defer rows.Close()
+	present := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("无法读取 SQLite 表结构：%w", err)
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("无法读取 SQLite 表结构：%w", err)
+	}
+	missing := make([]string, 0)
+	for _, name := range requiredBackupTables {
+		if !present[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("备份缺少必需表：%s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func validateMigrations(ctx context.Context, db *sql.DB) error {
+	migrations, err := EmbeddedMigrations()
+	if err != nil {
+		return err
+	}
+	known := make(map[int]Migration, len(migrations))
+	for _, migration := range migrations {
+		known[migration.Version] = migration
+	}
+	if len(migrations) == 0 {
+		return errors.New("程序未嵌入任何数据库迁移")
+	}
+	rows, err := db.QueryContext(ctx, `SELECT version, name, checksum FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		return fmt.Errorf("无法读取备份迁移记录：%w", err)
+	}
+	defer rows.Close()
+	seen := map[int]bool{}
+	maxApplied := 0
+	latest := migrations[len(migrations)-1].Version
+	for rows.Next() {
+		var version int
+		var name, checksum string
+		if err := rows.Scan(&version, &name, &checksum); err != nil {
+			return fmt.Errorf("无法读取备份迁移记录：%w", err)
+		}
+		migration, ok := known[version]
+		if !ok || version > latest {
+			return fmt.Errorf("备份迁移版本 %d 超出当前程序支持范围", version)
+		}
+		if name != migration.Name || checksum != migration.Checksum {
+			return fmt.Errorf("备份迁移 %d 校验和或名称不匹配", version)
+		}
+		if seen[version] {
+			return fmt.Errorf("备份迁移版本重复：%d", version)
+		}
+		seen[version] = true
+		if version > maxApplied {
+			maxApplied = version
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("无法读取备份迁移记录：%w", err)
+	}
+	if maxApplied != latest {
+		return fmt.Errorf("备份迁移版本不完整：当前 %d，要求 %d", maxApplied, latest)
+	}
+	for version := 1; version <= latest; version++ {
+		if !seen[version] {
+			return fmt.Errorf("备份迁移版本不连续，缺少 %d", version)
+		}
+	}
+	return nil
 }
 
 // RestoreAndVerify atomically installs a backup into dataDir after checking it.
@@ -331,6 +455,18 @@ func RestoreAndVerify(ctx context.Context, backup, dataDir string) (BackupReport
 	if err := copyFile(backup, tmp); err != nil {
 		return BackupReport{}, err
 	}
+	// Verify the copied file before moving it into place. This closes the gap
+	// between validating the source and installing a truncated or concurrently
+	// changed copy.
+	tmpReport, err := verifyDB(ctx, tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return BackupReport{}, err
+	}
+	if tmpReport.Integrity != "ok" || tmpReport.ForeignKeys != "ok" {
+		_ = os.Remove(tmp)
+		return tmpReport, errors.New("备份完整性校验失败")
+	}
 	_ = os.Remove(target + "-wal")
 	_ = os.Remove(target + "-shm")
 	old := target + ".restore.old"
@@ -350,8 +486,19 @@ func RestoreAndVerify(ctx context.Context, backup, dataDir string) (BackupReport
 		return BackupReport{}, err
 	}
 	_ = os.Chmod(target, 0o600)
+	finalReport, finalErr := verifyDB(ctx, target)
+	if finalErr != nil || finalReport.Integrity != "ok" || finalReport.ForeignKeys != "ok" {
+		_ = os.Remove(target)
+		if hadTarget {
+			_ = os.Rename(old, target)
+		}
+		if finalErr != nil {
+			return finalReport, finalErr
+		}
+		return finalReport, errors.New("恢复后的数据库完整性校验失败")
+	}
 	_ = os.Remove(old)
-	return verifyDB(ctx, target)
+	return finalReport, nil
 }
 
 // VerifyBackup checks a standalone backup without changing any data directory.
