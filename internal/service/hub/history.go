@@ -35,3 +35,12 @@ func (d *Devices) ApplyHistoryBatch(ctx context.Context, id string, batch model.
 	}
 	return d.store.AppendHistoryBatch(ctx, id, batch)
 }
+
+func (d *Devices) SyncCursors(ctx context.Context, id string) (map[string]int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped {
+		return nil, ErrDeviceToken
+	}
+	return d.store.SyncCursors(ctx, id)
+}

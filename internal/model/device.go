@@ -89,15 +89,16 @@ type RunnerFrame struct {
 	// History batch fields are populated only for Type == "history_batch".
 	// RepoKey is retained for wire compatibility but is never an authorization
 	// source; the Hub resolves the persisted session row by device and key.
-	SessionKey      string          `json:"sessionKey,omitempty"`
-	RepoKey         string          `json:"repoKey,omitempty"`
-	FileHeadHash    string          `json:"fileHeadHash,omitempty"`
-	StartOffset     int64           `json:"startOffset,omitempty"`
-	EndOffset       int64           `json:"endOffset,omitempty"`
-	SyncedRecords   int64           `json:"syncedRecords,omitempty"`
-	Reset           bool            `json:"reset,omitempty"`
-	Messages        []SyncedMessage `json:"messages,omitempty"`
-	Warnings        []WarningDetail `json:"warnings,omitempty"`
-	CommittedOffset int64           `json:"committedOffset,omitempty"`
-	EventSeq        int64           `json:"eventSeq,omitempty"`
+	SessionKey      string           `json:"sessionKey,omitempty"`
+	RepoKey         string           `json:"repoKey,omitempty"`
+	FileHeadHash    string           `json:"fileHeadHash,omitempty"`
+	StartOffset     int64            `json:"startOffset,omitempty"`
+	EndOffset       int64            `json:"endOffset,omitempty"`
+	SyncedRecords   int64            `json:"syncedRecords,omitempty"`
+	Reset           bool             `json:"reset,omitempty"`
+	Messages        []SyncedMessage  `json:"messages,omitempty"`
+	Warnings        []WarningDetail  `json:"warnings,omitempty"`
+	CommittedOffset int64            `json:"committedOffset,omitempty"`
+	EventSeq        int64            `json:"eventSeq,omitempty"`
+	HistoryCursors  map[string]int64 `json:"historyCursors,omitempty"`
 }

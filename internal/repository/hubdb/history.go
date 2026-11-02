@@ -188,6 +188,25 @@ func (s *Store) SyncBoundary(ctx context.Context, deviceID, sessionKey string, o
 	return b, nil
 }
 
+// SyncCursors returns durable per-session offsets for hello_ack resume.
+func (s *Store) SyncCursors(ctx context.Context, deviceID string) (map[string]int64, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT session_key, committed_offset FROM session_sync_cursors WHERE device_id=?`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var key string
+		var offset int64
+		if err := rows.Scan(&key, &offset); err != nil {
+			return nil, err
+		}
+		out[key] = offset
+	}
+	return out, rows.Err()
+}
+
 // ListEventsAfter returns events in sequence order. Authorization is applied
 // by the Hub service after mapping each event to the current session row.
 func (s *Store) ListEventsAfter(ctx context.Context, seq int64) ([]model.HubEvent, error) {

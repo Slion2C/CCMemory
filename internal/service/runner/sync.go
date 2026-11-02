@@ -40,6 +40,18 @@ func (s *workspaceSync) resetHistory() {
 	s.mu.Unlock()
 }
 
+func (s *workspaceSync) seedHistory(cursors map[string]int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, offset := range cursors {
+		current := s.cursors[key]
+		if offset > current.offset {
+			current.offset = offset
+			s.cursors[key] = current
+		}
+	}
+}
+
 func newWorkspaceSync(c *Client, deviceID string) *workspaceSync {
 	roots := []model.Root{}
 	if c.CodexHome != "" {

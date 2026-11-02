@@ -199,7 +199,14 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		if err != nil || !alive {
 			return
 		}
-		ack, err := json.Marshal(map[string]string{"type": frame.Type})
+		ackPayload := map[string]any{"type": frame.Type}
+		if frame.Type == "hello" {
+			if cursors, err := s.Devices.SyncCursors(ctx, device.ID); err == nil {
+				ackPayload["type"] = "hello_ack"
+				ackPayload["historyCursors"] = cursors
+			}
+		}
+		ack, err := json.Marshal(ackPayload)
 		if err != nil {
 			return
 		}

@@ -213,13 +213,17 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		return err
 	}
 	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	_, _, err = conn.Read(ackCtx)
+	_, ackData, err := conn.Read(ackCtx)
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
+	}
+	var helloAck model.RunnerFrame
+	if json.Unmarshal(ackData, &helloAck) == nil && helloAck.Type == "hello_ack" {
+		syncer.seedHistory(helloAck.HistoryCursors)
 	}
 	if err := syncer.send(ctx, conn, true); err != nil {
 		return err
