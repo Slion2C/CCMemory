@@ -161,16 +161,21 @@ func EnsureLocalSessionIdentity(deviceID string, item model.Session) model.Sessi
 // flight and a global semaphore bounds the total number of late syscalls;
 // the result channel is buffered so a late completion cannot block.
 func localKey(ctx context.Context, deviceID, directory string) string {
+	p := resolveLocalPath(ctx, directory)
+	return LocalRepoKey(deviceID, p)
+}
+
+func resolveLocalPath(ctx context.Context, directory string) string {
 	p := filepath.Clean(directory)
 	select {
 	case <-ctx.Done():
-		return LocalRepoKey(deviceID, p)
+		return p
 	default:
 	}
 	localResolve.Lock()
 	if _, ok := localResolve.inFlight[p]; ok {
 		localResolve.Unlock()
-		return LocalRepoKey(deviceID, p)
+		return p
 	}
 	select {
 	case localResolve.sem <- struct{}{}:
@@ -178,7 +183,7 @@ func localKey(ctx context.Context, deviceID, directory string) string {
 		localResolve.Unlock()
 	default:
 		localResolve.Unlock()
-		return LocalRepoKey(deviceID, p)
+		return p
 	}
 	resolved := make(chan string, 1)
 	go func() {
@@ -198,7 +203,7 @@ func localKey(ctx context.Context, deviceID, directory string) string {
 	case p = <-resolved:
 	case <-ctx.Done():
 	}
-	return LocalRepoKey(deviceID, p)
+	return p
 }
 
 // ScopeWorkspace treats a runner observation as untrusted. The authenticated

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -20,6 +21,11 @@ import (
 const probeTimeout = 2 * time.Second
 
 var commitPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+var (
+	errNoGitRepository = errors.New("not a Git repository")
+	errGitIsolation    = errors.New("Git metadata isolation failed")
+)
 
 // gitEnvironment ignores inherited Git overrides and global/system config.
 // Probes must never fetch missing objects or consult credentials. Every
@@ -65,78 +71,151 @@ func readGit(ctx context.Context, cwd string, args ...string) (string, error) {
 	return strings.TrimSpace(string(data)), err
 }
 
-func runGit(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+type gitSnapshot struct {
+	cleanup func()
+	gitDir  string
+	root    string
+}
+
+func newGitSnapshot(ctx context.Context, cwd string) (*gitSnapshot, error) {
+	cleanup, gitDir, root, err := isolatedGitDir(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	return &gitSnapshot{cleanup: cleanup, gitDir: gitDir, root: root}, nil
+}
+
+func (s *gitSnapshot) close() {
+	if s != nil && s.cleanup != nil {
+		s.cleanup()
+	}
+}
+
+func (s *gitSnapshot) run(ctx context.Context, args ...string) ([]byte, error) {
+	if s == nil {
+		return nil, errGitIsolation
+	}
 	cmdArgs := append([]string{
 		"--no-optional-locks",
 		"-c", "credential.helper=",
 		"-c", "protocol.allow=never",
 		"-c", "core.fsmonitor=false",
 	}, args...)
-	cleanup, gitDir, ok := isolatedGitDir(cwd)
-	if ok {
-		defer cleanup()
-		cmdDir := cwd
-		cmdArgs = append([]string{"--git-dir", gitDir, "--work-tree", cwd}, cmdArgs...)
-		cmd := exec.CommandContext(ctx, "git", cmdArgs...)
-		cmd.Dir = cmdDir
-		cmd.Env = gitEnvironment()
-		cmd.WaitDelay = 100 * time.Millisecond
-		var out boundedOutput
-		cmd.Stdout = &out
-		return out.data, cmd.Run()
-	} else {
-		cmdArgs = append([]string{"-C", cwd}, cmdArgs...)
-	}
+	cmdArgs = append([]string{"--git-dir", s.gitDir, "--work-tree", s.root}, cmdArgs...)
 	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd.Dir = s.root
 	cmd.Env = gitEnvironment()
 	cmd.WaitDelay = 100 * time.Millisecond
 	var out boundedOutput
 	cmd.Stdout = &out
-	// Stderr is discarded: config errors can contain a credential-bearing URL.
-	err := cmd.Run()
-	return out.data, err
+	return out.data, cmd.Run()
+}
+
+func runGit(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+	snapshot, err := newGitSnapshot(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.close()
+	return snapshot.run(ctx, args...)
 }
 
 // isolatedGitDir gives every Git subprocess a tiny metadata directory whose
 // config contains no include directives. Objects are read through alternates,
 // while the repository's original config is parsed by this package below.
 // This keeps Git from ever opening a repository-local include target.
-func isolatedGitDir(cwd string) (func(), string, bool) {
-	gitDir, commonDir, _, ok := discoverGit(cwd)
+func isolatedGitDir(ctx context.Context, cwd string) (func(), string, string, error) {
+	gitDir, commonDir, root, ok := discoverGitContext(ctx, cwd)
 	if !ok {
-		return func() {}, "", false
+		if ctx.Err() != nil {
+			return func() {}, "", "", ctx.Err()
+		}
+		return func() {}, "", "", errNoGitRepository
 	}
 	tmp, err := os.MkdirTemp("", "agentrepo-git-")
 	if err != nil {
-		return func() {}, "", false
+		return func() {}, "", "", fmt.Errorf("%w: create temp dir: %v", errGitIsolation, err)
 	}
 	cleanup := func() { _ = os.RemoveAll(tmp) }
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return func() {}, "", "", err
+	}
 	for _, name := range []string{"HEAD", "index", "packed-refs"} {
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return func() {}, "", "", err
+		}
 		src := filepath.Join(gitDir, name)
 		if name == "packed-refs" {
 			src = filepath.Join(commonDir, name)
 		}
-		if data, readErr := os.ReadFile(src); readErr == nil {
-			_ = os.WriteFile(filepath.Join(tmp, name), data, 0o600)
+		data, readErr := os.ReadFile(src)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				continue
+			}
+			cleanup()
+			return func() {}, "", "", fmt.Errorf("%w: read %s: %v", errGitIsolation, name, readErr)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, name), data, 0o600); err != nil {
+			cleanup()
+			return func() {}, "", "", fmt.Errorf("%w: copy %s: %v", errGitIsolation, name, err)
 		}
 	}
-	_ = copyGitRefs(filepath.Join(commonDir, "refs"), filepath.Join(tmp, "refs"))
+	if err := copyGitRefs(ctx, filepath.Join(commonDir, "refs"), filepath.Join(tmp, "refs")); err != nil {
+		cleanup()
+		return func() {}, "", "", fmt.Errorf("%w: copy refs: %v", errGitIsolation, err)
+	}
 	if err := os.MkdirAll(filepath.Join(tmp, "objects", "info"), 0o700); err != nil {
 		cleanup()
-		return func() {}, "", false
+		return func() {}, "", "", fmt.Errorf("%w: create objects: %v", errGitIsolation, err)
 	}
 	objects := filepath.Join(commonDir, "objects")
-	_ = os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600)
-	config := "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+	if err := os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
+		cleanup()
+		return func() {}, "", "", fmt.Errorf("%w: write alternates: %v", errGitIsolation, err)
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return func() {}, "", "", err
+	}
+	configData, err := os.ReadFile(filepath.Join(commonDir, "config"))
+	if err != nil {
+		cleanup()
+		return func() {}, "", "", fmt.Errorf("%w: read config: %v", errGitIsolation, err)
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return func() {}, "", "", err
+	}
+	local := parseLocalConfig(configData)
+	formatVersion := "0"
+	if values := local.values["core.repositoryformatversion"]; len(values) > 0 && values[len(values)-1] != "" {
+		formatVersion = values[len(values)-1]
+	}
+	config := "[core]\n\trepositoryformatversion = " + formatVersion + "\n\tbare = false\n"
+	if values := local.values["extensions.objectformat"]; len(values) > 0 && values[len(values)-1] != "" {
+		config += "[extensions]\n\tobjectformat = " + values[len(values)-1] + "\n"
+	}
 	if err := os.WriteFile(filepath.Join(tmp, "config"), []byte(config), 0o600); err != nil {
 		cleanup()
-		return func() {}, "", false
+		return func() {}, "", "", fmt.Errorf("%w: write config: %v", errGitIsolation, err)
 	}
-	return cleanup, tmp, true
+	return cleanup, tmp, root, nil
 }
 
-func copyGitRefs(src, dst string) error {
+func copyGitRefs(ctx context.Context, src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
 	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return err
 		}
@@ -163,6 +242,20 @@ func copyGitRefs(src, dst string) error {
 // result (for example, diff --quiet means the worktree is dirty).
 func runGitExit(ctx context.Context, cwd string, args ...string) ([]byte, int, error) {
 	data, err := runGit(ctx, cwd, args...)
+	return gitExitResult(data, err)
+}
+
+func readGitSnapshot(ctx context.Context, snapshot *gitSnapshot, args ...string) (string, error) {
+	data, err := snapshot.run(ctx, args...)
+	return strings.TrimSpace(string(data)), err
+}
+
+func runGitExitSnapshot(ctx context.Context, snapshot *gitSnapshot, args ...string) ([]byte, int, error) {
+	data, err := snapshot.run(ctx, args...)
+	return gitExitResult(data, err)
+}
+
+func gitExitResult(data []byte, err error) ([]byte, int, error) {
 	if err == nil {
 		return data, 0, nil
 	}
@@ -176,11 +269,18 @@ func runGitExit(ctx context.Context, cwd string, args ...string) ([]byte, int, e
 // discoverGit follows only the .git pointer and commondir files. It never
 // invokes Git, so a repository config include cannot influence discovery.
 func discoverGit(cwd string) (gitDir, commonDir, root string, ok bool) {
+	return discoverGitContext(context.Background(), cwd)
+}
+
+func discoverGitContext(ctx context.Context, cwd string) (gitDir, commonDir, root string, ok bool) {
 	p, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", "", "", false
 	}
 	for {
+		if ctx.Err() != nil {
+			return "", "", "", false
+		}
 		candidate := filepath.Join(p, ".git")
 		info, statErr := os.Stat(candidate)
 		if statErr == nil {
@@ -231,6 +331,10 @@ func readLocalConfig(cwd string) localConfig {
 	if err != nil {
 		return localConfig{values: map[string][]string{}}
 	}
+	return parseLocalConfig(data)
+}
+
+func parseLocalConfig(data []byte) localConfig {
 	result := localConfig{values: map[string][]string{}}
 	section := ""
 	for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
@@ -250,10 +354,10 @@ func readLocalConfig(cwd string) localConfig {
 			continue
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
-		value = strings.TrimSpace(value)
 		if strings.HasPrefix(strings.ToLower(section), "include") {
 			continue
 		}
+		value = parseConfigValue(value)
 		full := key
 		if section != "" {
 			full = section + "." + key
@@ -261,6 +365,45 @@ func readLocalConfig(cwd string) localConfig {
 		result.values[full] = append(result.values[full], value)
 	}
 	return result
+}
+
+// parseConfigValue implements the small part of Git's config value grammar
+// needed for metadata. It removes quotes, decodes common quoted escapes and
+// stops at an unquoted trailing # or ; comment.
+func parseConfigValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	var out strings.Builder
+	quoted, escaped := false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			switch c {
+			case 'n':
+				out.WriteByte('\n')
+			case 't':
+				out.WriteByte('\t')
+			case 'b':
+				out.WriteByte('\b')
+			default:
+				out.WriteByte(c)
+			}
+			escaped = false
+			continue
+		}
+		if quoted && c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			quoted = !quoted
+			continue
+		}
+		if !quoted && (c == '#' || c == ';') && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
+			break
+		}
+		out.WriteByte(c)
+	}
+	return strings.TrimSpace(out.String())
 }
 
 func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWorkspace {
@@ -273,20 +416,25 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWork
 		w.RepoName = "未知工作目录"
 		return w
 	}
-	_, commonDir, root, discovered := discoverGit(cwd)
-	info, err := readGit(ctx, cwd, "rev-parse", "--show-toplevel")
-	if err != nil || !discovered || info == "" {
+	_, commonDir, root, discovered := discoverGitContext(ctx, cwd)
+	if !discovered || root == "" {
+		return w
+	}
+	snapshot, err := newGitSnapshot(ctx, root)
+	if err != nil {
+		return w
+	}
+	defer snapshot.close()
+	info, err := readGitSnapshot(ctx, snapshot, "rev-parse", "--show-toplevel")
+	if err != nil || info == "" {
 		return w
 	}
 	w.IsGit = true
-	w.WorktreeRoot = strings.TrimSpace(info)
-	if root != "" {
-		w.WorktreeRoot = root
-	}
-	w.CommonDir = commonDir
-	w.RepoKey = localKey(ctx, deviceID, w.CommonDir)
+	w.WorktreeRoot = root
+	w.CommonDir = resolveLocalPath(ctx, commonDir)
+	w.RepoKey = LocalRepoKey(deviceID, w.CommonDir)
 	w.RepoName = filepath.Base(w.WorktreeRoot)
-	config := readLocalConfig(cwd)
+	config := readLocalConfig(w.WorktreeRoot)
 	{
 		type remote struct{ name, raw string }
 		var remotes []remote
@@ -314,12 +462,12 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWork
 			}
 		}
 	}
-	head, headErr := readGit(ctx, cwd, "rev-parse", "--verify", "HEAD^{commit}")
+	head, headErr := readGitSnapshot(ctx, snapshot, "rev-parse", "--verify", "HEAD^{commit}")
 	headKnown := headErr == nil && commitPattern.MatchString(head)
 	if headKnown {
 		w.HeadSHA = head
 	}
-	w.Clean, w.StatusKnown = probeStatus(ctx, cwd)
+	w.Clean, w.StatusKnown = probeStatus(ctx, snapshot, w.WorktreeRoot)
 	if !headKnown {
 		// A repository without a resolvable commit may be empty or may be
 		// missing an object. Both cases are insufficient evidence for a clean
@@ -336,25 +484,28 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) model.RepoWork
 // helpers. The diff/ls-files primitives below are read-only and are run with
 // external diff/text conversion disabled. If any configured external helper is
 // present, the safe answer is unknown rather than executing it.
-func probeStatus(ctx context.Context, cwd string) (clean, known bool) {
+func probeStatus(ctx context.Context, snapshot *gitSnapshot, cwd string) (clean, known bool) {
 	if unsafeStatusConfig(readLocalConfigLines(cwd)) {
 		return false, false
 	}
-	worktreeClean, known := probeWorktreeFiles(ctx, cwd)
+	if initialized, known := hasInitializedSubmodule(ctx, snapshot, cwd); !known || initialized {
+		return false, false
+	}
+	worktreeClean, known := probeWorktreeFiles(ctx, snapshot, cwd)
 	if !known {
 		return false, false
 	}
 	if !worktreeClean {
 		return false, true
 	}
-	_, code, err := runGitExit(ctx, cwd, "diff", "--cached", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	_, code, err := runGitExitSnapshot(ctx, snapshot, "diff", "--cached", "--quiet", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--")
 	if err != nil || (code != 0 && code != 1) {
 		return false, false
 	}
 	if code == 1 {
 		return false, true
 	}
-	untracked, code, err := runGitExit(ctx, cwd, "ls-files", "--others", "--exclude-standard", "--")
+	untracked, code, err := runGitExitSnapshot(ctx, snapshot, "ls-files", "--others", "--exclude-standard", "--")
 	if err != nil || code != 0 {
 		return false, false
 	}
@@ -365,69 +516,37 @@ func probeStatus(ctx context.Context, cwd string) (clean, known bool) {
 // index. Git's diff-files may report a file as modified solely because an
 // earlier probe observed a different mtime; hashing only those paths gives the
 // same content answer while keeping the index untouched.
-func probeWorktreeFiles(ctx context.Context, cwd string) (clean, known bool) {
-	_, code, err := runGitExit(ctx, cwd, "diff-files", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+func probeWorktreeFiles(ctx context.Context, snapshot *gitSnapshot, cwd string) (clean, known bool) {
+	_, code, err := runGitExitSnapshot(ctx, snapshot, "diff-files", "--quiet", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--")
 	if err != nil || (code != 0 && code != 1) {
 		return false, false
 	}
 	if code == 0 {
-		// Git may trust a stale stat entry when a same-size file changes within
-		// the filesystem timestamp resolution. Hash indexed paths to keep the
-		// answer deterministic without invoking any configured filters.
-		return verifyIndexedContent(ctx, cwd)
+		// A complete byte-for-byte check would need one Git process per path and
+		// can itself conflict with Git's line-ending conversion. Trust Git's
+		// read-only result unless built-in conversion makes that result unsafe.
+		if contentConversionMayApply(cwd) {
+			return false, false
+		}
+		return true, true
 	}
-	summary, code, err := runGitExit(ctx, cwd, "diff-files", "--summary", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
+	changed, code, err := runGitExitSnapshot(ctx, snapshot, "diff-files", "--name-only", "-z", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--")
 	if err != nil || code != 0 {
 		return false, false
 	}
-	if strings.TrimSpace(string(summary)) != "" {
-		return false, true
-	}
-	changed, code, err := runGitExit(ctx, cwd, "diff-files", "--name-only", "-z", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--")
-	if err != nil || code != 0 {
+	paths := bytesSplitNUL(changed)
+	if len(paths) == 0 {
 		return false, false
 	}
-	index, code, err := runGitExit(ctx, cwd, "ls-files", "--stage", "-z")
+	return verifyChangedContent(ctx, snapshot, cwd, paths)
+}
+
+func verifyChangedContent(ctx context.Context, snapshot *gitSnapshot, cwd string, paths [][]byte) (clean, known bool) {
+	index, code, err := runGitExitSnapshot(ctx, snapshot, "ls-files", "--stage", "-z")
 	if err != nil || code != 0 {
 		return false, false
 	}
 	indexObjects := map[string]string{}
-	for _, record := range bytesSplitNUL(index) {
-		metaEnd := strings.IndexByte(string(record), '\t')
-		if metaEnd < 0 {
-			return false, false
-		}
-		fields := strings.Fields(string(record[:metaEnd]))
-		if len(fields) < 2 {
-			return false, false
-		}
-		indexObjects[string(record[metaEnd+1:])] = fields[1]
-	}
-	for _, rawPath := range bytesSplitNUL(changed) {
-		pathName := string(rawPath)
-		want, ok := indexObjects[pathName]
-		if !ok || pathName == "" {
-			return false, false
-		}
-		if lineEndingConversionMayApply(ctx, cwd, pathName) {
-			// diff-files detected a stat/content mismatch, but the index stores
-			// normalized text. Without running repository filters, the safe
-			// answer is unknown rather than declaring a clean CRLF worktree dirty.
-			return false, false
-		}
-		got, code, err := runGitExit(ctx, cwd, "hash-object", "--no-filters", "--", pathName)
-		if err != nil || code != 0 || strings.TrimSpace(string(got)) != want {
-			return false, true
-		}
-	}
-	return true, true
-}
-
-func verifyIndexedContent(ctx context.Context, cwd string) (bool, bool) {
-	index, code, err := runGitExit(ctx, cwd, "ls-files", "--stage", "-z")
-	if err != nil || code != 0 {
-		return false, false
-	}
 	for _, record := range bytesSplitNUL(index) {
 		metaEnd := bytes.IndexByte(record, '\t')
 		if metaEnd < 0 {
@@ -437,16 +556,80 @@ func verifyIndexedContent(ctx context.Context, cwd string) (bool, bool) {
 		if len(fields) < 2 {
 			return false, false
 		}
-		pathName := string(record[metaEnd+1:])
-		got, code, err := runGitExit(ctx, cwd, "hash-object", "--no-filters", "--", pathName)
-		if err != nil || code != 0 {
+		indexObjects[string(record[metaEnd+1:])] = fields[1]
+	}
+	hashArgs := []string{"hash-object", "--no-filters", "--"}
+	wants := make([]string, 0, len(paths))
+	for _, rawPath := range paths {
+		pathName := string(rawPath)
+		if pathName == "" {
 			return false, false
 		}
-		if strings.TrimSpace(string(got)) != fields[1] {
+		if lineEndingConversionMayApply(ctx, snapshot, cwd, pathName) {
+			// diff-files detected a stat/content mismatch, but the index stores
+			// normalized text. Without running repository filters, the safe
+			// answer is unknown rather than declaring a clean CRLF worktree dirty.
+			return false, false
+		}
+		want, ok := indexObjects[pathName]
+		if !ok {
+			return false, false
+		}
+		hashArgs = append(hashArgs, pathName)
+		wants = append(wants, want)
+	}
+	got, code, err := runGitExitSnapshot(ctx, snapshot, hashArgs...)
+	if err != nil || code != 0 {
+		return false, false
+	}
+	hashes := strings.Fields(string(got))
+	if len(hashes) != len(wants) {
+		return false, false
+	}
+	for i := range wants {
+		if hashes[i] != wants[i] {
 			return false, true
 		}
 	}
 	return true, true
+}
+
+func hasInitializedSubmodule(ctx context.Context, snapshot *gitSnapshot, cwd string) (initialized, known bool) {
+	data, code, err := runGitExitSnapshot(ctx, snapshot, "ls-files", "--stage", "-z")
+	if err != nil || code != 0 {
+		return false, false
+	}
+	for _, record := range bytesSplitNUL(data) {
+		metaEnd := bytes.IndexByte(record, '\t')
+		if metaEnd < 0 {
+			return false, false
+		}
+		fields := strings.Fields(string(record[:metaEnd]))
+		if len(fields) < 1 || fields[0] != "160000" {
+			continue
+		}
+		pathName := string(record[metaEnd+1:])
+		if pathName == "" {
+			return false, false
+		}
+		submodule := filepath.Join(cwd, filepath.FromSlash(pathName))
+		if _, err := os.Stat(filepath.Join(submodule, ".git")); err == nil {
+			return true, true
+		} else if !os.IsNotExist(err) {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func contentConversionMayApply(cwd string) bool {
+	config := readLocalConfig(cwd)
+	values := config.values["core.autocrlf"]
+	if len(values) > 0 && !isFalseGitBool(values[len(values)-1]) {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(cwd, ".gitattributes"))
+	return err == nil
 }
 
 func unsafeStatusConfig(config string) bool {
@@ -479,12 +662,12 @@ func isFalseGitBool(value string) bool {
 // lineEndingConversionMayApply checks only built-in Git configuration and
 // attributes. It never asks Git to clean a file, so external filters remain
 // outside the probe's trust boundary.
-func lineEndingConversionMayApply(ctx context.Context, cwd, pathName string) bool {
+func lineEndingConversionMayApply(ctx context.Context, snapshot *gitSnapshot, cwd, pathName string) bool {
 	values := readLocalConfig(cwd).values["core.autocrlf"]
 	if len(values) > 0 && !isFalseGitBool(values[len(values)-1]) {
 		return true
 	}
-	attrs, code, err := runGitExit(ctx, cwd, "check-attr", "--all", "--", pathName)
+	attrs, code, err := runGitExitSnapshot(ctx, snapshot, "check-attr", "--all", "--", pathName)
 	if err != nil || code != 0 {
 		return true
 	}

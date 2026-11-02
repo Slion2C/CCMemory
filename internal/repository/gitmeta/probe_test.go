@@ -3,6 +3,7 @@ package gitmeta
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -470,6 +471,129 @@ func TestProbeStatusDoesNotMisreportBuiltInLineEndingConversion(t *testing.T) {
 				t.Fatalf("line ending conversion was misreported as known: %+v", w)
 			}
 		})
+	}
+}
+
+func TestProbeInitializedSubmoduleReturnsUnknownWithoutRecursing(t *testing.T) {
+	dir := committedRepo(t)
+	child := committedRepo(t)
+	childHead := fixtureGit(t, child, "rev-parse", "HEAD")
+	marker := filepath.Join(dir, "submodule-filter-ran")
+	fixtureGit(t, child, "config", "filter.sideeffect.clean", fmt.Sprintf("printf touched >> %s && cat", shellQuote(marker)))
+	fixtureGit(t, child, "config", "filter.sideeffect.required", "true")
+	if err := os.WriteFile(filepath.Join(child, "tracked.txt"), []byte("changed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	submodule := filepath.Join(dir, "submodule")
+	if err := os.Rename(child, submodule); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+childHead+",submodule")
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.StatusKnown || w.Clean {
+		t.Fatalf("initialized submodule was reported as known: %+v", w)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("submodule clean filter ran during probe: %v", err)
+	}
+}
+
+func TestProbeIsolationFailureDoesNotFallbackToRepositoryGit(t *testing.T) {
+	dir := committedRepo(t)
+	invalidTemp := filepath.Join(t.TempDir(), "missing", "temp")
+	for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(key, invalidTemp)
+	}
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.IsGit || w.StatusKnown || w.Clean {
+		t.Fatalf("failed isolation claimed a repository status: %+v", w)
+	}
+}
+
+func TestIsolatedGitDirHonorsCancellationBeforeMetadataCopy(t *testing.T) {
+	dir := committedRepo(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cleanup, _, _, err := isolatedGitDir(ctx, dir)
+	cleanup()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("isolated metadata copy error = %v, want cancellation", err)
+	}
+}
+
+func TestProbeParsesQuotedRemoteComments(t *testing.T) {
+	dir := committedRepo(t)
+	configPath := filepath.Join(dir, ".git", "config")
+	config, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config = append(config, []byte("\n[remote \"origin\"]\n\turl = \"https://host/org/quoted.git\" # trailing comment\n")...)
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.RepoKey != "git:host/org/quoted" || w.RemoteURL != "https://host/org/quoted.git" {
+		t.Fatalf("quoted remote was not parsed: %+v", w)
+	}
+}
+
+func TestProbeUsesDiscoveredWorktreeRootForSubdirectories(t *testing.T) {
+	dir := committedRepo(t)
+	subdir := filepath.Join(dir, "nested")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := ProbeDirectory(context.Background(), "device", subdir)
+	if w.WorktreeRoot != dir || !w.StatusKnown || !w.Clean {
+		t.Fatalf("subdirectory probe did not use repository root: %+v", w)
+	}
+}
+
+func TestProbeReportsResolvedCommonDir(t *testing.T) {
+	dir := committedRepo(t)
+	_, commonDir, _, ok := discoverGit(dir)
+	if !ok {
+		t.Fatal("fixture is not a Git repository")
+	}
+	resolved := filepath.Join(t.TempDir(), "canonical", ".git")
+	original := evalSymlinks
+	t.Cleanup(func() { evalSymlinks = original })
+	evalSymlinks = func(path string) (string, error) {
+		if filepath.Clean(path) == filepath.Clean(commonDir) {
+			return resolved, nil
+		}
+		return path, nil
+	}
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.CommonDir != resolved || w.RepoKey != LocalRepoKey("device", resolved) {
+		t.Fatalf("resolved common directory was not reported: %+v", w)
+	}
+}
+
+func TestProbePreservesSHA256ObjectFormat(t *testing.T) {
+	dir := t.TempDir()
+	fixtureGit(t, dir, "init", "--object-format=sha256")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("initial\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, dir, "add", "tracked.txt")
+	fixtureGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if len(w.HeadSHA) != 64 || !w.StatusKnown || !w.Clean {
+		t.Fatalf("SHA-256 repository was not probed safely: %+v", w)
+	}
+}
+
+func TestParseConfigValue(t *testing.T) {
+	for raw, want := range map[string]string{
+		`"https://host/org/repo.git" # comment`: "https://host/org/repo.git",
+		`https://host/org/repo.git ; comment`:   "https://host/org/repo.git",
+		`"https://host/org/repo.git?x=1#frag"`:  "https://host/org/repo.git?x=1#frag",
+	} {
+		if got := parseConfigValue(raw); got != want {
+			t.Errorf("parseConfigValue(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 
