@@ -1,0 +1,358 @@
+package hubdb
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"agentrepo/internal/model"
+)
+
+const historyPageSize = 100
+
+// AppendHistoryBatch atomically deduplicates messages, advances the durable
+// cursor and appends one event. Repo identity is read from sessions and the
+// Runner's RepoKey is deliberately ignored.
+func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch model.RunnerFrame) (model.SyncBoundary, int64, error) {
+	if deviceID == "" || batch.SessionKey == "" {
+		return model.SyncBoundary{}, 0, errors.New("历史批次缺少设备或会话")
+	}
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return model.SyncBoundary{}, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var repoKey string
+	if err := tx.QueryRowContext(ctx, `SELECT repo_key FROM sessions WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey).Scan(&repoKey); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.SyncBoundary{}, 0, fmt.Errorf("会话尚未进入当前设备快照")
+		}
+		return model.SyncBoundary{}, 0, err
+	}
+	var oldHead string
+	var committed, synced int64
+	err = tx.QueryRowContext(ctx, `SELECT file_head_hash, committed_offset, synced_records FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey).Scan(&oldHead, &committed, &synced)
+	if errors.Is(err, sql.ErrNoRows) {
+		oldHead = batch.FileHeadHash
+		committed, synced = 0, 0
+		err = nil
+	}
+	if err != nil {
+		return model.SyncBoundary{}, 0, err
+	}
+	reset := batch.Reset || (oldHead != "" && batch.FileHeadHash != "" && oldHead != batch.FileHeadHash) || batch.EndOffset < committed
+	if reset {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM session_messages WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey); err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+		committed, synced = 0, 0
+		oldHead = batch.FileHeadHash
+	}
+	inserted := 0
+	for _, msg := range batch.Messages {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM session_messages WHERE device_id=? AND session_key=? AND line_offset=? AND msg_index=?`, deviceID, batch.SessionKey, msg.LineOffset, msg.MsgIndex).Scan(&exists)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return model.SyncBoundary{}, 0, err
+		}
+		var nextSeq int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(msg_seq),0)+1 FROM session_messages WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey).Scan(&nextSeq); err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO session_messages (device_id,session_key,repo_key,line_offset,line_end_offset,msg_index,msg_seq,role,kind,text,timestamp,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, deviceID, batch.SessionKey, repoKey, msg.LineOffset, msg.LineEndOffset, msg.MsgIndex, nextSeq, msg.Role, msg.Kind, msg.Text, msg.Timestamp, now()); err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+		inserted++
+	}
+	advanced := batch.EndOffset > committed
+	if advanced {
+		committed = batch.EndOffset
+	}
+	if batch.SyncedRecords > synced {
+		synced = batch.SyncedRecords
+	}
+	if batch.SyncedRecords == 0 && inserted > 0 {
+		synced += int64(inserted)
+	}
+	if oldHead == "" {
+		oldHead = batch.FileHeadHash
+	}
+	warnings, _ := json.Marshal(batch.Warnings)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO session_sync_cursors (device_id,session_key,file_head_hash,committed_offset,synced_records,warnings_json,synced_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,session_key) DO UPDATE SET file_head_hash=excluded.file_head_hash,committed_offset=excluded.committed_offset,synced_records=excluded.synced_records,warnings_json=excluded.warnings_json,synced_at=excluded.synced_at`, deviceID, batch.SessionKey, oldHead, committed, synced, string(warnings), now()); err != nil {
+		return model.SyncBoundary{}, 0, err
+	}
+	seq := int64(0)
+	if inserted > 0 || reset || advanced {
+		res, err := tx.ExecContext(ctx, `INSERT INTO hub_events (event_type,device_id,session_key,repo_key,committed_offset,synced_records,created_at) VALUES ('history_appended',?,?,?,?,?,?)`, deviceID, batch.SessionKey, repoKey, committed, synced, now())
+		if err != nil {
+			return model.SyncBoundary{}, 0, err
+		}
+		seq, _ = res.LastInsertId()
+		// Bound the append-only replay window while retaining the newest
+		// sequence numbers for Last-Event-ID clients.
+		_, _ = tx.ExecContext(ctx, `DELETE FROM hub_events WHERE seq <= (SELECT COALESCE(MAX(seq),0)-10000 FROM hub_events)`)
+	}
+	if err := tx.Commit(); err != nil {
+		return model.SyncBoundary{}, 0, err
+	}
+	return model.SyncBoundary{DeviceID: deviceID, CommittedOffset: committed, SyncedRecords: synced, SyncedAt: now()}, seq, nil
+}
+
+// ReadPersistedHistory returns messages newest-first, while Before is the
+// oldest returned msg_seq for the next strictly older page.
+func (s *Store) ReadPersistedHistory(ctx context.Context, deviceID, sessionKey string, before int64) (model.History, bool, error) {
+	history := model.History{Messages: []model.Message{}, Warnings: []string{}, WarningDetails: []model.WarningDetail{}}
+	var exists int
+	if err := s.read.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return history, false, nil
+		}
+		return history, false, err
+	}
+	var warningJSON string
+	if err := s.read.QueryRowContext(ctx, `SELECT warnings_json FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&warningJSON); err == nil && warningJSON != "" {
+		var details []model.WarningDetail
+		if json.Unmarshal([]byte(warningJSON), &details) == nil {
+			history.WarningDetails = details
+			for _, detail := range details {
+				history.Warnings = append(history.Warnings, detail.Message)
+			}
+		}
+	}
+	query := `SELECT msg_seq,role,text,timestamp FROM session_messages WHERE device_id=? AND session_key=?`
+	args := []any{deviceID, sessionKey}
+	if before > 0 {
+		query += ` AND msg_seq < ?`
+		args = append(args, before)
+	}
+	query += ` ORDER BY msg_seq DESC LIMIT ?`
+	args = append(args, historyPageSize+1)
+	rows, err := s.read.QueryContext(ctx, query, args...)
+	if err != nil {
+		return history, true, err
+	}
+	defer rows.Close()
+	type row struct {
+		seq     int64
+		message model.Message
+	}
+	var values []row
+	for rows.Next() {
+		var v row
+		if err := rows.Scan(&v.seq, &v.message.Role, &v.message.Text, &v.message.Time); err != nil {
+			return history, true, err
+		}
+		values = append(values, v)
+	}
+	if err := rows.Err(); err != nil {
+		return history, true, err
+	}
+	history.HasMore = len(values) > historyPageSize
+	if history.HasMore {
+		values = values[:historyPageSize]
+	}
+	for i := len(values) - 1; i >= 0; i-- {
+		history.Messages = append(history.Messages, values[i].message)
+	}
+	if len(values) > 0 {
+		history.Before = values[len(values)-1].seq
+	}
+	return history, true, nil
+}
+
+// SyncBoundary reads the last durable cursor and current device presence.
+func (s *Store) SyncBoundary(ctx context.Context, deviceID, sessionKey string, online bool) (model.SyncBoundary, error) {
+	b := model.SyncBoundary{DeviceID: deviceID, DeviceOnline: online}
+	var name string
+	_ = s.read.QueryRowContext(ctx, `SELECT name FROM devices WHERE id=?`, deviceID).Scan(&name)
+	b.DeviceName = name
+	var offset, records int64
+	var at string
+	err := s.read.QueryRowContext(ctx, `SELECT committed_offset,synced_records,synced_at FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&offset, &records, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, nil
+	}
+	if err != nil {
+		return b, err
+	}
+	b.CommittedOffset, b.SyncedRecords, b.SyncedAt = offset, records, at
+	return b, nil
+}
+
+// ListEventsAfter returns events in sequence order. Authorization is applied
+// by the Hub service after mapping each event to the current session row.
+func (s *Store) ListEventsAfter(ctx context.Context, seq int64) ([]model.HubEvent, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT seq,event_type,device_id,session_key,repo_key,committed_offset,synced_records,created_at FROM hub_events WHERE seq>? ORDER BY seq ASC`, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.HubEvent{}
+	for rows.Next() {
+		var e model.HubEvent
+		if err := rows.Scan(&e.Seq, &e.EventType, &e.DeviceID, &e.SessionKey, &e.RepoKey, &e.CommittedOffset, &e.SyncedRecords, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ResetDeviceSync removes history and cursors from an old pairing generation.
+func (s *Store) ResetDeviceSync(ctx context.Context, deviceID string) error {
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, table := range []string{"session_messages", "session_sync_cursors", "hub_events"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE device_id=?", deviceID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// BackupReport is emitted by backup/restore verification.
+type BackupReport struct {
+	Database           string `json:"database"`
+	Repositories       int    `json:"repositories"`
+	Sessions           int    `json:"sessions"`
+	Messages           int    `json:"messages"`
+	MaxCommittedOffset int64  `json:"maxCommittedOffset"`
+	Integrity          string `json:"integrityCheck"`
+	ForeignKeys        string `json:"foreignKeyCheck"`
+}
+
+// BackupTo creates an online consistent SQLite snapshot using VACUUM INTO.
+func (s *Store) BackupTo(ctx context.Context, out string) error {
+	if strings.TrimSpace(out) == "" {
+		return errors.New("缺少备份路径")
+	}
+	if abs, err := filepath.Abs(out); err == nil {
+		if db, dbErr := filepath.Abs(s.path); dbErr == nil && strings.EqualFold(abs, db) {
+			return errors.New("备份路径不能覆盖当前数据库")
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(out)
+	quoted := "'" + strings.ReplaceAll(filepath.Clean(out), "'", "''") + "'"
+	if _, err := s.write.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
+		return fmt.Errorf("无法生成 SQLite 备份：%w", err)
+	}
+	_ = os.Chmod(out, 0o600)
+	return nil
+}
+
+func verifyDB(ctx context.Context, path string) (BackupReport, error) {
+	dsn, err := fileDSN(path, readerQuery())
+	if err != nil {
+		return BackupReport{}, err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return BackupReport{}, err
+	}
+	defer db.Close()
+	var integrity string
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		return BackupReport{}, err
+	}
+	var fk string
+	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return BackupReport{}, err
+	}
+	defer rows.Close()
+	fk = "ok"
+	if rows.Next() {
+		fk = "failed"
+	}
+	var repos, sessions, messages int
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT repo_key) FROM sessions WHERE repo_key<>''").Scan(&repos)
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&sessions)
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_messages").Scan(&messages)
+	var maxOffset sql.NullInt64
+	_ = db.QueryRowContext(ctx, "SELECT MAX(committed_offset) FROM session_sync_cursors").Scan(&maxOffset)
+	return BackupReport{Database: path, Repositories: repos, Sessions: sessions, Messages: messages, MaxCommittedOffset: maxOffset.Int64, Integrity: integrity, ForeignKeys: fk}, nil
+}
+
+// RestoreAndVerify atomically installs a backup into dataDir after checking it.
+func RestoreAndVerify(ctx context.Context, backup, dataDir string) (BackupReport, error) {
+	if _, err := os.Stat(backup); err != nil {
+		return BackupReport{}, err
+	}
+	report, err := verifyDB(ctx, backup)
+	if err != nil {
+		return BackupReport{}, err
+	}
+	if report.Integrity != "ok" || report.ForeignKeys != "ok" {
+		return report, errors.New("备份完整性校验失败")
+	}
+	target := filepath.Join(dataDir, "hub", "agentrepo.db")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return BackupReport{}, err
+	}
+	tmp := target + ".restore.tmp"
+	_ = os.Remove(tmp)
+	if err := copyFile(backup, tmp); err != nil {
+		return BackupReport{}, err
+	}
+	_ = os.Remove(target + "-wal")
+	_ = os.Remove(target + "-shm")
+	old := target + ".restore.old"
+	_ = os.Remove(old)
+	hadTarget := false
+	if _, err := os.Stat(target); err == nil {
+		if err := os.Rename(target, old); err != nil {
+			_ = os.Remove(tmp)
+			return BackupReport{}, err
+		}
+		hadTarget = true
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		if hadTarget {
+			_ = os.Rename(old, target)
+		}
+		return BackupReport{}, err
+	}
+	_ = os.Chmod(target, 0o600)
+	_ = os.Remove(old)
+	return verifyDB(ctx, target)
+}
+
+// VerifyBackup checks a standalone backup without changing any data directory.
+func VerifyBackup(ctx context.Context, backup string) (BackupReport, error) {
+	return verifyDB(ctx, backup)
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}

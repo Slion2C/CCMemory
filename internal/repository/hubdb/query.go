@@ -151,6 +151,7 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]model.Sess
 			return nil, err
 		}
 		item = gitmeta.EnsureLocalSessionIdentity(deviceID, item)
+		item.SyncKey = item.Key
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {

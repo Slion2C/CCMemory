@@ -39,6 +39,7 @@ func (s *Store) ListActiveSessions(ctx context.Context) ([]model.Session, error)
 		item = gitmeta.EnsureLocalSessionIdentity(id, item)
 		item.DeviceID = id
 		item.DeviceName = name
+		item.SyncKey = item.Key
 		if role != "local" {
 			item.Key = "device:" + id + ":" + item.Key
 		}
