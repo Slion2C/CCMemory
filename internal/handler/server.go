@@ -220,16 +220,16 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 	repos, limited := s.scope(r)
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
 	var (
+		allItems      []model.Session
 		items         []model.Session
 		metadataError string
 		err           error
 	)
-	if svc, ok := s.Hub.(*hub.Service); ok && limited {
-		items, metadataError, err = svc.SessionsFor(repos)
-	} else {
-		items, metadataError, err = s.directory().List()
-		if err == nil && limited {
-			items = hub.FilterSessions(items, repos)
+	allItems, metadataError, err = s.directory().List()
+	if err == nil {
+		items = allItems
+		if limited {
+			items = hub.FilterSessions(allItems, repos)
 		}
 	}
 	if err != nil {
@@ -237,8 +237,16 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 		return
 	}
 	if repo != "" {
-		matched := hub.FilterByRepo(items, repo)
-		items = matched
+		matched := hub.FilterByRepo(allItems, repo)
+		if !limited || hub.FullAccess(repos) {
+			items = matched
+		} else {
+			items = intersectSessions(items, matched)
+		}
+		if limited && !hub.FullAccess(repos) && len(matched) == 0 {
+			denyRepo(w)
+			return
+		}
 		if limited && !hub.FullAccess(repos) && len(items) == 0 {
 			denyRepo(w)
 			return
@@ -270,6 +278,20 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 		delete(payload, "metadataError")
 	}
 	response(w, payload)
+}
+
+func intersectSessions(left, right []model.Session) []model.Session {
+	allowed := make(map[string]bool, len(right))
+	for _, item := range right {
+		allowed[item.DeviceID+"\x00"+item.Key] = true
+	}
+	out := make([]model.Session, 0, len(left))
+	for _, item := range left {
+		if allowed[item.DeviceID+"\x00"+item.Key] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // searchSessions keeps the rows matching a search query. The query is trimmed
@@ -573,13 +595,7 @@ func (s *Server) allowTerminal(w http.ResponseWriter, r *http.Request) bool {
 		denyRepo(w)
 		return false
 	}
-	var err error
-	if svc, ok := s.Hub.(*hub.Service); ok {
-		_, _, err = svc.Authorize(repos, launch.Key)
-	} else {
-		item, ok, getErr := s.directory().Get(launch.Key)
-		_, _, err = hub.Decide(repos, item, ok, getErr)
-	}
+	_, _, err := s.lookupSession(r, launch.Key)
 	if errors.Is(err, hub.ErrForbidden) {
 		denyRepo(w)
 		return false

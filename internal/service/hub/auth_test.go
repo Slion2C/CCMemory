@@ -77,7 +77,7 @@ func TestCanAccessRepoAndDecideHideMissing(t *testing.T) {
 	if ok || !errors.Is(err, ErrForbidden) {
 		t.Fatalf("foreign scoped = ok %v err %v", ok, err)
 	}
-	item, ok, err := Decide(scoped, model.Session{Project: "alpha", Key: "a"}, true, nil)
+	item, ok, err := Decide(scoped, model.Session{Project: "alpha", Key: "a"}, true, nil, items)
 	if err != nil || !ok || item.Key != "a" {
 		t.Fatalf("allowed = %+v %v %v", item, ok, err)
 	}
@@ -109,6 +109,17 @@ func TestLegacyRepositoryAliasesRejectAmbiguousIdentities(t *testing.T) {
 	}
 	if got := FilterSessions(items, []string{"git:host/org/one"}); len(got) != 1 || got[0].Key != "one" {
 		t.Fatalf("stable key did not authorize exactly one identity: %+v", got)
+	}
+	for _, item := range items {
+		if _, ok, err := Decide([]string{"demo"}, item, true, nil, items); ok || !errors.Is(err, ErrForbidden) {
+			t.Fatalf("ambiguous session was authorized: item=%+v ok=%v err=%v", item, ok, err)
+		}
+	}
+	if _, ok, err := Decide([]string{"git:host/org/one"}, items[0], true, nil, items); err != nil || !ok {
+		t.Fatalf("stable key session was not authorized: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := Decide([]string{"demo"}, items[0], true, nil, items[:1]); err != nil || !ok {
+		t.Fatalf("unique short name was not authorized: ok=%v err=%v", ok, err)
 	}
 }
 

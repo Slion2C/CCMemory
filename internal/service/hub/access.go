@@ -12,8 +12,9 @@ func FullAccess(repos []string) bool {
 	return false
 }
 
-// CanAccessRepo matches stable keys, short names and legacy project values.
-// Callers resolve aliases against visible sessions before accepting a query.
+// CanAccessRepo matches exact identities. Legacy aliases must be resolved with
+// FilterByRepo against the complete session collection before this helper is
+// used for an authorization decision.
 func CanAccessRepo(repos []string, identities ...string) bool {
 	if FullAccess(repos) {
 		return true
@@ -105,17 +106,41 @@ func FilterSessions(items []model.Session, repos []string) []model.Session {
 	return out
 }
 
+func sameSession(a, b model.Session) bool {
+	return a.Key == b.Key && a.DeviceID == b.DeviceID
+}
+
+func authorizedSession(items []model.Session, repos []string, item model.Session) bool {
+	for _, candidate := range FilterSessions(items, repos) {
+		if sameSession(candidate, item) {
+			return true
+		}
+	}
+	return false
+}
+
 // Decide is the repository boundary for one session. A caller who is not fully
 // granted receives ErrForbidden both when the session is outside the grant and
-// when it does not exist, so the two outcomes stay indistinguishable.
-func Decide(repos []string, item model.Session, ok bool, err error) (model.Session, bool, error) {
+// when it does not exist, so the two outcomes stay indistinguishable. The
+// optional visible collection is required when a restricted caller uses a
+// legacy short name or project path; production callers always provide it.
+func Decide(repos []string, item model.Session, ok bool, err error, visible ...[]model.Session) (model.Session, bool, error) {
 	if err != nil {
 		return model.Session{}, false, err
 	}
 	if FullAccess(repos) {
 		return item, ok, nil
 	}
-	if !ok || !CanAccessRepo(repos, item.RepoKey, item.RepoName, item.Project) {
+	if !ok {
+		return model.Session{}, false, ErrForbidden
+	}
+	if len(visible) > 0 {
+		if !authorizedSession(visible[0], repos, item) {
+			return model.Session{}, false, ErrForbidden
+		}
+	} else if !CanAccessRepo(repos, item.RepoKey) {
+		// A single session cannot prove that a legacy alias is unique. Stable
+		// repo keys are safe to match without the collection; aliases are not.
 		return model.Session{}, false, ErrForbidden
 	}
 	return item, true, nil

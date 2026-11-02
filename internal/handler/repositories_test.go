@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -107,6 +108,10 @@ func TestRestrictedTokenRejectsAmbiguousLegacyShortName(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	items, _, err := svc.List()
+	if err != nil || len(items) != 2 {
+		t.Fatalf("ambiguous sessions = %+v %v", items, err)
+	}
 	token, _, _, err := srv.Auth.IssueToken(ctx, "ambiguous", []string{"demo"})
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +123,35 @@ func TestRestrictedTokenRejectsAmbiguousLegacyShortName(t *testing.T) {
 	got = hubCall(t, srv, http.MethodGet, "/api/sessions?repo=demo", token, "", "", nil)
 	if got.Code != http.StatusForbidden {
 		t.Fatalf("ambiguous alias query status = %d %s", got.Code, got.Body.String())
+	}
+	for _, item := range items {
+		path := "/api/sessions/" + url.PathEscape(item.Key) + "/history"
+		got := hubCall(t, srv, http.MethodGet, path, token, "", "", nil)
+		if got.Code != http.StatusForbidden {
+			t.Fatalf("ambiguous session %q status = %d %s", item.Key, got.Code, got.Body.String())
+		}
+	}
+
+	keyToken, _, _, err := srv.Auth.IssueToken(ctx, "stable", []string{items[0].RepoKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, item := range items {
+		if _, ok, err := svc.Authorize([]string{items[0].RepoKey}, item.Key); i == 0 {
+			if err != nil || !ok {
+				t.Fatalf("stable key did not authorize %q: ok=%v err=%v", item.Key, ok, err)
+			}
+		} else if ok || !errors.Is(err, hub.ErrForbidden) {
+			t.Fatalf("stable key leaked %q: ok=%v err=%v", item.Key, ok, err)
+		}
+	}
+	allowed := hubCall(t, srv, http.MethodGet, "/api/sessions/"+url.PathEscape(items[0].Key)+"/history", keyToken, "", "", nil)
+	if allowed.Code == http.StatusForbidden {
+		t.Fatalf("stable key was denied: %d %s", allowed.Code, allowed.Body.String())
+	}
+	denied := hubCall(t, srv, http.MethodGet, "/api/sessions/"+url.PathEscape(items[1].Key)+"/history", keyToken, "", "", nil)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("other stable key status = %d %s", denied.Code, denied.Body.String())
 	}
 }
 

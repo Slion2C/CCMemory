@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"agentrepo/internal/atomicfile"
+	"agentrepo/internal/model"
 	"agentrepo/internal/repository/hubdb"
 )
 
@@ -67,10 +68,27 @@ type BlobCaller struct {
 	DeviceID string
 	Admin    bool
 	Local    bool
+	// Sessions is the complete directory snapshot used to resolve legacy
+	// project/name grants. It is optional for callers that only have an exact
+	// project identity (for example, low-level store tests).
+	Sessions []model.Session
 }
 
 func (c BlobCaller) canProject(project string) bool {
-	return c.Admin || c.Local || CanAccessRepo(c.Repos, project)
+	if c.Admin || c.Local || FullAccess(c.Repos) {
+		return true
+	}
+	if len(c.Sessions) == 0 {
+		return CanAccessRepo(c.Repos, project)
+	}
+	for _, grant := range c.Repos {
+		for _, item := range FilterByRepo(c.Sessions, grant) {
+			if item.Project == project {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // BlobSpec is a client's upload declaration. OwnerDeviceID is ignored: the
@@ -468,7 +486,7 @@ func allowsRef(caller BlobCaller, ref hubdb.BlobRef) bool {
 	if caller.Admin || caller.Local {
 		return true
 	}
-	if !CanAccessRepo(caller.Repos, ref.Project) {
+	if !caller.canProject(ref.Project) {
 		return false
 	}
 	if caller.DeviceID != "" {

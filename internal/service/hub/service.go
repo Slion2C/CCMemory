@@ -161,12 +161,7 @@ func (s *Service) Authorize(repos []string, key string) (model.Session, bool, er
 	if err != nil {
 		return model.Session{}, false, err
 	}
-	for _, candidate := range FilterSessions(items, repos) {
-		if candidate.Key == key {
-			return item, ok, nil
-		}
-	}
-	return model.Session{}, false, ErrForbidden
+	return Decide(repos, item, ok, nil, items)
 }
 
 // Close releases the database file. On Windows this must happen before the
