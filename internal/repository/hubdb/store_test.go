@@ -106,7 +106,7 @@ func TestMigrationsApplyOnceAndRejectChecksumDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(embedded) != 3 || embedded[0].Version != 1 || embedded[1].Version != 2 || embedded[2].Version != 3 {
+	if len(embedded) != 4 || embedded[0].Version != 1 || embedded[1].Version != 2 || embedded[2].Version != 3 || embedded[3].Version != 4 {
 		t.Fatalf("embedded migrations = %+v", embedded)
 	}
 	rows, err := s.write.QueryContext(ctx, `SELECT version, name, checksum FROM schema_migrations ORDER BY version`)
