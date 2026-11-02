@@ -27,7 +27,7 @@ AgentRepo/
 internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
 │
-├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警
+├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
@@ -60,7 +60,8 @@ internal/
 │
 ├── platform/
 │   ├── atomicfile/       原子写文件
-│   └── datalock/         数据目录进程锁（server.lock）
+│   ├── datalock/         数据目录进程锁（server.lock）
+│   └── processjob/       Windows 受管进程树创建、终止与活跃进程归零核验
 │
 ├── architecture/         只有测试：检查包依赖规则与循环依赖
 └── testsupport/          测试夹具；生产代码不得引用
@@ -114,7 +115,7 @@ docs/
 
 ## 运行时数据目录
 
-`--data-dir` 默认为 `~/.agentrepo`，各模式按需使用以下布局。`local`、`hub`、`verify` 先获取 `server.lock` 再打开 SQLite，退出前先结束接入与后台任务，再关闭数据库、释放锁；Runner 只保存设备身份，当前不获取该锁。
+`--data-dir` 默认为 `~/.agentrepo`，各模式按需使用以下布局。`local`、`hub`、`verify` 先获取 `server.lock` 再打开 SQLite，退出前先结束接入与后台任务，再关闭数据库、释放锁；Runner 同样获取该锁，保存设备身份与持久启动凭据，不打开 SQLite。
 
 ```text
 <data-dir>/
@@ -131,6 +132,7 @@ docs/
 │   └── <session-key>.lock     Worker 持有的会话锁
 ├── logs/<id>.log           Worker 日志
 ├── runner/device.json      Runner 的设备身份与令牌
+├── runner/runs/<sha256(run_id)>.json   消费过的启动许可与最终停止证据；重启不重放启动
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 

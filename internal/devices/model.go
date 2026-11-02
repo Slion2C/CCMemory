@@ -64,6 +64,7 @@ type PairInput struct {
 }
 
 type Presence struct {
+	RunClaim        *sessions.RunClaim
 	Workspaces      []sessions.RepoWorkspace
 	Sessions        []sessions.Session
 	Type            string

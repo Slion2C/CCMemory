@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agentrepo/internal/agentstate"
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
 	terminal "agentrepo/internal/terminal"
@@ -28,6 +29,8 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
+	Executions   *sessions.Executions
+	StateEngine  *agentstate.Engine
 	Sessions     SessionDirectory
 	Blobs        ContentService
 	Terminal     TerminalService
@@ -154,6 +157,8 @@ func Hosts(port string) map[string]bool {
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
+	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)

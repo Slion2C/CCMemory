@@ -73,6 +73,7 @@ func (c *bridgeClient) write(ctx context.Context, f frame) error {
 type Bridge struct {
 	mu       sync.Mutex
 	inputMu  sync.Mutex
+	paused   bool // protected by inputMu; irreversible for this worker
 	pty      pty.Pty
 	ring     []byte
 	total    int64
@@ -171,6 +172,9 @@ func (b *Bridge) enqueueControlLocked(client *bridgeClient, data []byte) {
 func (b *Bridge) WriteInput(p []byte) (int, error) {
 	b.inputMu.Lock()
 	defer b.inputMu.Unlock()
+	if b.paused {
+		return 0, fmt.Errorf("执行正在停止，输入已关闭")
+	}
 	return b.pty.Write(p)
 }
 
@@ -189,6 +193,10 @@ func (b *Bridge) resize(cols, rows int) {
 	// Serialize with PTY writes so the new size is in effect before the next
 	// input frame reaches the console.
 	b.inputMu.Lock()
+	if b.paused {
+		b.inputMu.Unlock()
+		return
+	}
 	err := b.pty.Resize(cols, rows)
 	b.inputMu.Unlock()
 	if err != nil {
@@ -452,6 +460,19 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 	}
 
 	handler := http.NewServeMux()
+	handler.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		b.inputMu.Lock()
+		b.paused = true
+		b.inputMu.Unlock()
+		b.mu.Lock()
+		b.setWritableLocked(false, nil)
+		b.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	handler.HandleFunc("/terminal", func(w http.ResponseWriter, r *http.Request) {
 		// The service is the only legitimate client: random bearer token, no
 		// browser Origin. A page can never reach the worker directly.

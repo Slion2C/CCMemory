@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 )
 
 type workspaceSync struct {
+	runClaim          func(string) (*sessions.RunClaim, bool)
 	source            WorkspaceSource
 	deviceID          string
 	digest            [32]byte
@@ -34,6 +36,46 @@ type historyAck struct {
 	sessionKey      string
 	offset, records int64
 	err             error
+}
+
+func (s *workspaceSync) flush(ctx context.Context, conn Control, acks <-chan historyAck, key string) (sessions.HistoryCursor, error) {
+	items, _, err := s.source.Snapshot(ctx, s.deviceID)
+	if err != nil {
+		return sessions.HistoryCursor{}, err
+	}
+	var file string
+	for _, item := range items {
+		if item.Key == key {
+			file = item.File
+		}
+	}
+	if file == "" {
+		return sessions.HistoryCursor{}, fmt.Errorf("缺少最终历史文件")
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return sessions.HistoryCursor{}, err
+		}
+		s.mu.Lock()
+		before := s.cursors[key].offset
+		s.mu.Unlock()
+		if err := s.sendHistory(ctx, conn, acks); err != nil {
+			return sessions.HistoryCursor{}, err
+		}
+		s.mu.Lock()
+		cursor := s.cursors[key]
+		s.mu.Unlock()
+		info, err := os.Stat(file)
+		if err != nil {
+			return sessions.HistoryCursor{}, err
+		}
+		if cursor.offset == info.Size() && cursor.head != "" {
+			return sessions.HistoryCursor{Offset: cursor.offset, FileHeadHash: cursor.head, SyncedRecords: cursor.records}, nil
+		}
+		if cursor.offset <= before {
+			return sessions.HistoryCursor{}, fmt.Errorf("最终历史未完全落盘或末行未闭合")
+		}
+	}
 }
 
 type IncrementalLine struct {
@@ -67,7 +109,11 @@ func (s *workspaceSync) seedHistory(cursors map[string]sessions.HistoryCursor) {
 }
 
 func newWorkspaceSync(c *Client, deviceID string) *workspaceSync {
-	return &workspaceSync{source: c.Source, deviceID: deviceID, adapters: c.HistoryAdapters, readIncremental: c.ReadIncremental, decodeIncremental: c.DecodeIncremental, redactText: c.RedactText, cursors: map[string]historyCursor{}}
+	s := &workspaceSync{source: c.Source, deviceID: deviceID, adapters: c.HistoryAdapters, readIncremental: c.ReadIncremental, decodeIncremental: c.DecodeIncremental, redactText: c.RedactText, cursors: map[string]historyCursor{}}
+	if c.Executor != nil {
+		s.runClaim = c.Executor.Claim
+	}
+	return s
 }
 
 // sendHistory tails complete JSONL records, redacts decoded copies and waits
@@ -81,6 +127,12 @@ func (s *workspaceSync) sendHistory(ctx context.Context, conn Control, acks <-ch
 		return err
 	}
 	for _, item := range items {
+		if s.runClaim != nil {
+			claim, bound := s.runClaim(item.Key)
+			if bound && claim == nil {
+				continue
+			}
+		}
 		adapter, ok := s.adapters[item.Agent]
 		if !ok || item.File == "" {
 			continue
@@ -145,6 +197,9 @@ func (s *workspaceSync) sendHistoryLines(ctx context.Context, conn Control, acks
 			FileHeadHash: read.FileHeadHash, StartOffset: cursor.offset,
 			EndOffset: endOffset, SyncedRecords: syncedRecords, Reset: frameReset,
 			Messages: payloadMessages, Warnings: payloadWarnings,
+		}
+		if s.runClaim != nil {
+			frame.RunClaim, _ = s.runClaim(item.Key)
 		}
 		if _, err := json.Marshal(frame); err != nil {
 			return err

@@ -135,6 +135,9 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unregister()
+	if s.Executions != nil {
+		defer func() { _ = s.Executions.Recover(context.Background(), device.ID, "") }()
+	}
 	conn.SetReadLimit(4 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
 	refresh, detachRefresh := s.Devices.SubscribeRefresh()
@@ -169,6 +172,11 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		switch frame.Type {
 		case "hello", "heartbeat", "capabilities":
+			if s.Executions != nil && frame.Type == "hello" {
+				if err := s.Executions.Recover(ctx, device.ID, frame.RuntimeID); err != nil {
+					return
+				}
+			}
 		case "workspaces":
 			if err := s.Devices.ApplyWorkspacesForGeneration(ctx, device.ID, generation, devices.Presence(frame)); err != nil {
 				return
@@ -184,11 +192,15 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			publisher := s.Events
-			if publisher == nil { if fallback, ok := s.Sessions.(EventService); ok { publisher = fallback } }
+			if publisher == nil {
+				if fallback, ok := s.Sessions.(EventService); ok {
+					publisher = fallback
+				}
+			}
 			if publisher != nil && seq > 0 {
 				publisher.PublishEvent(sessions.HubEvent{Seq: seq, EventType: "history_appended", DeviceID: device.ID, SessionKey: frame.SessionKey, RepoKey: publisher.EventRepoKey(device.ID, frame.SessionKey), CommittedOffset: boundary.CommittedOffset, SyncedRecords: boundary.SyncedRecords, CreatedAt: boundary.SyncedAt})
 			}
-		alive, err := s.Devices.Touch(ctx, device.ID, devices.Presence(frame))
+			alive, err := s.Devices.Touch(ctx, device.ID, devices.Presence(frame))
 			if err != nil || !alive {
 				return
 			}
@@ -229,6 +241,9 @@ func writeRunnerError(ctx context.Context, conn *websocket.Conn, sessionKey stri
 		return
 	}
 	payload, marshalErr := json.Marshal(map[string]any{"type": "error", "sessionKey": sessionKey, "error": err.Error()})
+	if errors.Is(err, sessions.ErrExecutionFenced) {
+		payload, marshalErr = json.Marshal(map[string]any{"type": "fenced", "sessionKey": sessionKey, "error": err.Error()})
+	}
 	if marshalErr != nil {
 		return
 	}

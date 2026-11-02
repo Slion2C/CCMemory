@@ -20,6 +20,7 @@ type PairRequest struct {
 // RunnerFrame is one control-channel message. hello, heartbeat and
 // capabilities share this shape; unused fields stay empty.
 type RunnerFrame struct {
+	RunClaim        *sessions.RunClaim                `json:"runClaim,omitempty"`
 	Workspaces      []sessions.RepoWorkspace          `json:"workspaces,omitempty"`
 	Sessions        []sessions.Session                `json:"sessions,omitempty"`
 	Type            string                            `json:"type"`

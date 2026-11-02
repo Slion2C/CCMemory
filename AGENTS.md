@@ -13,7 +13,9 @@ Repository-centric manager for Codex / Claude Code sessions across devices: one 
 - **runner**: connects to a hub with a one-time `arp_` code or a saved device token.
 - **verify**: checks a stopped hub's SQLite references against its CAS files.
 
-`local`, `hub` and `verify` take the data-directory lock (`internal/platform/datalock`) before opening SQLite and close the database before releasing the lock. `runner` stores its identity in `runner/device.json`; it opens no SQLite database and currently takes no data-directory lock.
+`local`, `hub` and `verify` take the data-directory lock (`internal/platform/datalock`) before opening SQLite and close the database before releasing the lock. `runner` also holds that lock, stores its identity in `runner/device.json` and start receipts in `runner/runs/`, and opens no SQLite database.
+
+For execution ownership, stop evidence, restart fencing or the #25 handoff integration, read `docs/m1.1/execution-ownership.md`.
 
 Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): one worker per launch drives one PTY and one Agent process, holds the session lock, and logs to `<data-dir>/logs/<id>.log`. The browser terminal, and the optional `--native-terminal` console, share that PTY. Closing the browser does not stop the Agent. Platform code lives in `*_windows.go` / `*_other.go` pairs.
 

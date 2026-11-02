@@ -17,6 +17,7 @@ var ErrUnauthorized = errors.New("Hub 拒绝了设备凭据")
 
 // Client pairs once and then keeps a control websocket open.
 type Client struct {
+	Executor          *Executor
 	Source            WorkspaceSource
 	RefreshInterval   time.Duration
 	Transport         Transport
@@ -56,6 +57,10 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 	id, runtimeID, err := LoadOrCreate(c.DataDir)
 	if err != nil {
 		return err
+	}
+	if c.Executor != nil {
+		c.Executor.Bind(id.DeviceID, runtimeID)
+		defer c.Executor.Close()
 	}
 	backoff := 200 * time.Millisecond
 	syncer := newWorkspaceSync(c, id.DeviceID)
@@ -174,6 +179,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
 	defer stopRead()
+	fencedCh := make(chan string, 8)
 	go func() {
 		for {
 			frame, err := conn.Receive(readCtx)
@@ -182,6 +188,17 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return
 			}
 			switch frame.Type {
+			case "fenced":
+				select {
+				case fencedCh <- frame.SessionKey:
+				case <-readCtx.Done():
+					return
+				}
+				select {
+				case historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: sessions.ErrExecutionFenced}:
+				case <-readCtx.Done():
+					return
+				}
 			case "refresh":
 				select {
 				case refreshCh <- struct{}{}:
@@ -200,7 +217,25 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			}
 		}
 	}()
+	step := func() error {
+		if c.Executor == nil {
+			return nil
+		}
+		return c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
+			return syncer.flush(ctx, conn, historyAckCh, key)
+		})
+	}
+	if err := step(); err != nil {
+		return err
+	}
 	if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+		if errors.Is(err, sessions.ErrExecutionFenced) && c.Executor != nil {
+			select {
+			case key := <-fencedCh:
+				_ = c.Executor.Fence(ctx, key)
+			default:
+			}
+		}
 		return err
 	}
 	ticker := time.NewTicker(c.Heartbeat)
@@ -216,7 +251,16 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return nil
 			}
 			return err
+		case key := <-fencedCh:
+			if c.Executor != nil {
+				if err := c.Executor.Fence(ctx, key); err != nil {
+					return err
+				}
+			}
 		case <-scanTicker.C:
+			if err := step(); err != nil {
+				return err
+			}
 			if err := syncer.send(ctx, conn, false); err != nil {
 				return err
 			}

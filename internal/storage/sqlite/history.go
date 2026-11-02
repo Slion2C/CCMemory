@@ -29,6 +29,9 @@ func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch d
 		return sessions.SyncBoundary{}, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := fenceHistory(ctx, tx, deviceID, batch.SessionKey, batch.RunClaim); err != nil {
+		return sessions.SyncBoundary{}, 0, err
+	}
 	var repoKey string
 	if err := tx.QueryRowContext(ctx, `SELECT repo_key FROM sessions WHERE device_id=? AND session_key=?`, deviceID, batch.SessionKey).Scan(&repoKey); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -349,6 +352,7 @@ var requiredBackupTables = []string{
 	"pairing_tokens", "auth_sessions", "blob_objects", "blob_refs", "blob_uploads",
 	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
 	"session_messages", "hub_events", "schema_migrations",
+	"executions", "execution_bindings", "execution_ids",
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {
