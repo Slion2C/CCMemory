@@ -373,6 +373,34 @@ func TestProbeDoesNotOpenRepositoryIncludeTarget(t *testing.T) {
 	}
 }
 
+func TestProbeRejectsConfigValueThatInjectsInclude(t *testing.T) {
+	dir := committedRepo(t)
+	target := filepath.Join(t.TempDir(), "include-canary.config")
+	if err := os.WriteFile(target, []byte("[user]\nname = INCLUDE_CANARY\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf("[core]\nrepositoryformatversion = \"0\\n[include]\\npath = %s\\n[core]\\nbare = false\"\n", filepath.ToSlash(target))
+	if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before validation, the decoded value was copied into the isolated config
+	// and Git read this canary include. The malformed value must be rejected
+	// before that config is written or any isolated Git command is run.
+	if snapshot, err := newGitSnapshot(context.Background(), dir); err == nil {
+		canary, readErr := readGitSnapshot(context.Background(), snapshot, "config", "--get", "user.name")
+		snapshot.close()
+		if readErr == nil && canary == "INCLUDE_CANARY" {
+			t.Fatal("malformed repositoryformatversion let Git read the include canary")
+		}
+		t.Fatal("malformed repositoryformatversion was accepted and isolated config was written")
+	}
+	w := ProbeDirectory(context.Background(), "device", dir)
+	if w.IsGit || w.StatusKnown || w.Clean {
+		t.Fatalf("invalid repositoryformatversion claimed usable status: %+v", w)
+	}
+}
+
 func TestProbeFallsBackFromInvalidOriginToSortedValidRemote(t *testing.T) {
 	dir := committedRepo(t)
 	fixtureGit(t, dir, "config", "remote.origin.url", filepath.Join(dir, "local-remote"))

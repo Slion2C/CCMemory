@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"agentrepo/internal/model"
 )
@@ -191,11 +192,19 @@ func isolatedGitDir(ctx context.Context, cwd string) (func(), string, string, er
 	}
 	local := parseLocalConfig(configData)
 	formatVersion := "0"
-	if values := local.values["core.repositoryformatversion"]; len(values) > 0 && values[len(values)-1] != "" {
+	if values, present := local.values["core.repositoryformatversion"]; present {
+		if !validIsolatedConfigValues(values, "0", "1") {
+			cleanup()
+			return func() {}, "", "", fmt.Errorf("%w: invalid core.repositoryformatversion", errGitIsolation)
+		}
 		formatVersion = values[len(values)-1]
 	}
 	config := "[core]\n\trepositoryformatversion = " + formatVersion + "\n\tbare = false\n"
-	if values := local.values["extensions.objectformat"]; len(values) > 0 && values[len(values)-1] != "" {
+	if values, present := local.values["extensions.objectformat"]; present {
+		if !validIsolatedConfigValues(values, "sha1", "sha256") {
+			cleanup()
+			return func() {}, "", "", fmt.Errorf("%w: invalid extensions.objectFormat", errGitIsolation)
+		}
 		config += "[extensions]\n\tobjectformat = " + values[len(values)-1] + "\n"
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "config"), []byte(config), 0o600); err != nil {
@@ -203,6 +212,25 @@ func isolatedGitDir(ctx context.Context, cwd string) (func(), string, string, er
 		return func() {}, "", "", fmt.Errorf("%w: write config: %v", errGitIsolation, err)
 	}
 	return cleanup, tmp, root, nil
+}
+
+func validIsolatedConfigValues(values []string, allowed ...string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	valid := make(map[string]struct{}, len(allowed))
+	for _, value := range allowed {
+		valid[value] = struct{}{}
+	}
+	for _, value := range values {
+		if value == "" || strings.ContainsAny(value, "\r\n[]") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			return false
+		}
+		if _, ok := valid[value]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func copyGitRefs(ctx context.Context, src, dst string) error {
