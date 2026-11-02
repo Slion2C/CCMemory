@@ -46,7 +46,10 @@ type Server struct {
 	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
 	// does not track hijacked connections, and their request context is not
 	// cancelled.
-	runners sync.WaitGroup
+	runners                 sync.WaitGroup
+	executionMu             sync.Mutex
+	nextExecutionConnection uint64
+	executionConnections    map[string]uint64
 	// requests includes ordinary HTTP handlers and hijacked terminal proxies.
 	// It is joined even if http.Server.Shutdown reaches its timeout.
 	requests sync.WaitGroup

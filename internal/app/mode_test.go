@@ -464,6 +464,7 @@ func TestRunnerPairRestartAndRevoke(t *testing.T) {
 	hubProc := start(t, ctx, Config{
 		Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword,
 	})
+	defer func() { cancel(); hubProc.wait(t) }()
 	addr := hubProc.info.Addr
 	cookie := loginAdmin(t, addr)
 

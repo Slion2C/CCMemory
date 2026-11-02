@@ -24,6 +24,7 @@ type AuthService interface {
 
 // DeviceService is the capability surface consumed by HTTP handlers.
 type DeviceService interface {
+	WithGeneration(string, uint64, func() error) error
 	AttachWithGeneration(context.Context, string, func()) (uint64, func(), error)
 	SubscribeRefresh() (chan struct{}, func())
 	ApplyWorkspacesForGeneration(context.Context, string, uint64, devices.Presence) error

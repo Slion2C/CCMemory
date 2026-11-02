@@ -15,6 +15,17 @@ const (
 	MaxHistoryWarningBytes  = sessions.MaxHistoryWarningBytes
 )
 
+// WithGeneration serializes execution lifecycle notifications against socket
+// replacement/re-pairing. action must not call back into Devices.
+func (d *Devices) WithGeneration(id string, generation uint64, action func() error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if generation == 0 || generation != d.generation[id] {
+		return ErrDeviceToken
+	}
+	return action()
+}
+
 func ValidateHistoryBatch(batch Presence) error {
 	if len(batch.Messages) > MaxHistoryBatchMessages {
 		return fmt.Errorf("历史批次消息数超过 %d 条", MaxHistoryBatchMessages)

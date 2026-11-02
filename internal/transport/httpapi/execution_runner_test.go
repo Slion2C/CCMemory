@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,51 @@ type simulatedProcess struct{}
 func (*simulatedProcess) Pause(context.Context) error { return nil }
 func (*simulatedProcess) Stop(context.Context) error  { return nil }
 func (*simulatedProcess) Close() error                { return nil }
+
+type fencedProcess struct{ stopped bool }
+
+func (p *fencedProcess) Pause(context.Context) error { return nil }
+func (p *fencedProcess) Stop(context.Context) error  { p.stopped = true; return nil }
+func (p *fencedProcess) Close() error                { p.stopped = true; return nil }
+
+func TestHTTPFenceStopsProcessBeforeAnyReconnect(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	token := pairBlobDevice(t, srv, "dev_fenced01", []string{"*"})
+	conn := dialRunner(t, srv, token)
+	defer conn.CloseNow()
+	handler := srv.Handler()
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			posts++
+			if posts == 2 {
+				w.Header().Set("X-AgentRepo-Fenced", "stop")
+				http.Error(w, "fenced", 409)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	srv.AllowedHosts[strings.TrimPrefix(server.URL, "http://")] = true
+	run := sessions.Run{ID: "fenced-run", DeviceID: "dev_fenced01", RuntimeID: "rt-dev_fenced01", NativeKey: "native"}
+	if _, err := srv.Executions.Apply(context.Background(), "fenced-session", sessions.ExecutionRequest{Action: "start", Run: run}); err != nil {
+		t.Fatal(err)
+	}
+	process := &fencedProcess{}
+	x := &runner.Executor{Dir: t.TempDir(), Transport: &hubclient.ControlClient{HubURL: server.URL}, Start: func(context.Context, sessions.Run) (runner.ManagedProcess, error) { return process, nil }}
+	x.Bind(run.DeviceID, run.RuntimeID)
+	defer x.Close()
+	err := x.Step(context.Background(), token, nil)
+	if !errors.Is(err, sessions.ErrExecutionFenced) {
+		t.Fatalf("fence error: %v", err)
+	}
+	if !process.stopped {
+		t.Fatal("HTTP-fenced process survived until next connection")
+	}
+}
 
 func TestRunnerRetriesLostStartAcknowledgementWithoutAnotherProcess(t *testing.T) {
 	srv, st, cleanup := newHistoryServer(t, t.TempDir())

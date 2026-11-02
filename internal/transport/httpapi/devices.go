@@ -135,8 +135,25 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unregister()
+	s.executionMu.Lock()
+	s.nextExecutionConnection++
+	executionConnection := s.nextExecutionConnection
+	s.executionMu.Unlock()
+	helloReceived := false
 	if s.Executions != nil {
-		defer func() { _ = s.Executions.Recover(context.Background(), device.ID, "") }()
+		defer func() {
+			if !helloReceived {
+				return
+			}
+			_ = s.Devices.WithGeneration(device.ID, generation, func() error {
+				s.executionMu.Lock()
+				defer s.executionMu.Unlock()
+				if s.executionConnections[device.ID] != executionConnection {
+					return nil
+				}
+				return s.Executions.Recover(context.Background(), device.ID, "")
+			})
+		}()
 	}
 	conn.SetReadLimit(4 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
@@ -173,7 +190,19 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		switch frame.Type {
 		case "hello", "heartbeat", "capabilities":
 			if s.Executions != nil && frame.Type == "hello" {
-				if err := s.Executions.Recover(ctx, device.ID, frame.RuntimeID); err != nil {
+				if err := s.Devices.WithGeneration(device.ID, generation, func() error {
+					s.executionMu.Lock()
+					defer s.executionMu.Unlock()
+					if s.executionConnections == nil {
+						s.executionConnections = map[string]uint64{}
+					}
+					if s.executionConnections[device.ID] > executionConnection {
+						return sessions.ErrExecutionFenced
+					}
+					s.executionConnections[device.ID] = executionConnection
+					helloReceived = true
+					return s.Executions.Recover(ctx, device.ID, frame.RuntimeID)
+				}); err != nil {
 					return
 				}
 			}

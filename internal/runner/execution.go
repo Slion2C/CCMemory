@@ -119,10 +119,7 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 		for id, p := range x.processes {
 			receipt := x.receipts[id]
 			if receipt.Claim.SessionKey == e.Key && receipt.Claim != r.Claim(e.Key) {
-				if err := p.Pause(ctx); err != nil {
-					return err
-				}
-				if err := p.Stop(ctx); err != nil {
+				if err := stopManaged(ctx, p); err != nil {
 					return err
 				}
 				p.Close()
@@ -143,10 +140,7 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 					return err
 				}
 			} else if p := x.processes[r.ID]; p != nil {
-				if err = p.Pause(ctx); err != nil {
-					return err
-				}
-				if err = p.Stop(ctx); err != nil {
+				if err = stopManaged(ctx, p); err != nil {
 					return err
 				}
 			}
@@ -194,6 +188,9 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 		}
 	}
 	_, err := x.Transport.UpdateExecution(ctx, token, e.Key, sessions.ExecutionRequest{Action: "running", Claim: claim})
+	if errors.Is(err, sessions.ErrExecutionFenced) {
+		return errors.Join(err, x.fenceLocked(ctx, r.NativeKey))
+	}
 	return err
 }
 
@@ -207,10 +204,7 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.Execution,
 		if p == nil {
 			return sessions.ErrExecutionConflict
 		}
-		if err := p.Pause(ctx); err != nil {
-			return err
-		}
-		if err := p.Stop(ctx); err != nil {
+		if err := stopManaged(ctx, p); err != nil {
 			return err
 		}
 		cursor, err := flush(ctx, r.NativeKey)
@@ -236,20 +230,27 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.Execution,
 func (x *Executor) Fence(ctx context.Context, native string) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	return x.fenceLocked(ctx, native)
+}
+
+func stopManaged(ctx context.Context, p ManagedProcess) error {
+	pauseErr := p.Pause(ctx)
+	stopErr := p.Stop(ctx)
+	return errors.Join(pauseErr, stopErr)
+}
+
+func (x *Executor) fenceLocked(ctx context.Context, native string) error {
+	var result error
 	for id, p := range x.processes {
 		if x.receipts[id].NativeKey == native {
-			if err := p.Pause(ctx); err != nil {
-				return err
-			}
-			if err := p.Stop(ctx); err != nil {
-				return err
-			}
+			result = errors.Join(result, stopManaged(ctx, p), p.Close())
+			delete(x.processes, id)
 		}
 	}
 	x.claimMu.Lock()
 	x.claims[native] = nil
 	x.claimMu.Unlock()
-	return nil
+	return result
 }
 func (x *Executor) Close() {
 	x.mu.Lock()

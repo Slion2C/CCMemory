@@ -7,8 +7,10 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"agentrepo/internal/sessions"
+	"github.com/coder/websocket"
 )
 
 func TestExecutionOwnershipIsIndependentFromInputAndBlocksUnprovenHandoff(t *testing.T) {
@@ -53,6 +55,58 @@ func TestExecutionOwnershipIsIndependentFromInputAndBlocksUnprovenHandoff(t *tes
 	call(sessions.ExecutionRequest{Action: "activate", HandoffID: "handoff-1"}, 409)
 	// Reusing an id with different parameters is a conflict, not a second command.
 	call(sessions.ExecutionRequest{Action: "handoff", HandoffID: "handoff-1", Run: source}, 409)
+}
+
+func TestObsoleteSocketDisconnectCannotInvalidateCurrentRun(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	ended := make(chan struct{}, 4)
+	srv.afterRunner = func() { ended <- struct{}{} }
+	token := pairBlobDevice(t, srv, "dev_sockets01", []string{"*"})
+	old := dialRunner(t, srv, token)
+	current := dialRunner(t, srv, token)
+	defer current.CloseNow()
+	for _, conn := range []*websocket.Conn{old, current} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","runtimeId":"rt-dev_sockets01"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+	}
+	ctx := context.Background()
+	run := sessions.Run{ID: "socket-run", DeviceID: "dev_sockets01", RuntimeID: "rt-dev_sockets01", NativeKey: "native"}
+	e, err := srv.Executions.Apply(ctx, "socket-session", sessions.ExecutionRequest{Action: "start", Run: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = srv.Executions.Apply(ctx, e.Key, sessions.ExecutionRequest{Action: "running", Claim: e.Runs[run.ID].Claim(e.Key)}); err != nil {
+		t.Fatal(err)
+	}
+	old.CloseNow()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old handler did not finish")
+	}
+	e, err = srv.Executions.Get(ctx, e.Key)
+	if err != nil || e.Runs[run.ID].State != sessions.RunRunning {
+		t.Fatalf("old socket invalidated replacement: %+v %v", e, err)
+	}
+	observer := dialRunner(t, srv, token)
+	observer.CloseNow()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observer handler did not finish")
+	}
+	e, err = srv.Executions.Get(ctx, e.Key)
+	if err != nil || e.Runs[run.ID].State != sessions.RunRunning {
+		t.Fatalf("non-hello socket invalidated execution: %+v %v", e, err)
+	}
 }
 
 func TestManagedHistoryRequiresCurrentOwnerAndRestartDoesNotReleaseIt(t *testing.T) {
