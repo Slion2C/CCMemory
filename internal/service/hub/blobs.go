@@ -75,10 +75,20 @@ type BlobCaller struct {
 	// SessionsProvided distinguishes an absent directory snapshot from a
 	// complete snapshot that currently contains no sessions.
 	SessionsProvided bool
+	// SnapshotProvidedByDevice records which owner devices have submitted a
+	// complete snapshot in their current pairing generation.
+	SnapshotProvidedByDevice map[string]bool
 }
 
 func (c BlobCaller) snapshotProvided() bool {
 	return c.SessionsProvided || c.Sessions != nil
+}
+
+func (c BlobCaller) snapshotProvidedFor(deviceID string) bool {
+	if c.SnapshotProvidedByDevice != nil {
+		return c.SnapshotProvidedByDevice[deviceID]
+	}
+	return c.snapshotProvided()
 }
 
 func (c BlobCaller) canProject(project string) bool {
@@ -123,25 +133,29 @@ func (c BlobCaller) canBlobSpec(spec BlobSpec) bool {
 }
 
 // canBlobRef authorizes the persisted repository identity and then applies the
-// same device/project/session boundaries as FilterSessions. A missing repo key
-// is legacy data and is never authorized once a complete snapshot is present.
+// same device/project/session boundaries as FilterSessions. A runner's device
+// boundary is checked before a wildcard grant is honored. Restricted callers
+// must also prove that the owner device has submitted a snapshot in its
+// current pairing generation; a missing repo key is legacy data and is never
+// authorized for them.
 func (c BlobCaller) canBlobRef(ref hubdb.BlobRef) bool {
 	if c.Admin || c.Local {
 		return true
 	}
+	if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID {
+		return false
+	}
 	if FullAccess(c.Repos) {
 		return true
 	}
-	if !c.snapshotProvided() {
-		if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID && ref.OwnerDeviceID != "" {
-			return false
-		}
-		return c.canProject(ref.Project)
+	if !c.snapshotProvidedFor(ref.OwnerDeviceID) {
+		// A runner may finish an upload before its first workspace frame is
+		// delivered. Keep that device's own in-flight/legacy lifecycle usable;
+		// browser and other restricted callers still require the owner's current
+		// snapshot and therefore cannot use this path.
+		return c.DeviceID != "" && ref.OwnerDeviceID == c.DeviceID && c.canProject(ref.Project)
 	}
-	if ref.RepoKey == "" {
-		return false
-	}
-	if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID && ref.OwnerDeviceID != "" {
+	if ref.RepoKey == "" || ref.OwnerDeviceID == "" {
 		return false
 	}
 	for _, item := range FilterSessions(c.Sessions, c.Repos) {

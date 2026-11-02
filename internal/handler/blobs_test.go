@@ -311,6 +311,65 @@ func TestBlobHTTPAuthorizationBindsRepositoryIdentity(t *testing.T) {
 	}
 }
 
+func TestBlobHTTPWildcardRunnerStaysOnOwnDevice(t *testing.T) {
+	srv, _ := newBlobServer(t)
+	owner := pairBlobDevice(t, srv, "dev-wild-owner", []string{"*"})
+	other := pairBlobDevice(t, srv, "dev-wild-other", []string{"*"})
+	data := []byte("wildcard-owner-blob")
+	sha := blobSHAOf(data)
+	uploadOverHTTP(t, srv, owner, "/work/wild", data, 4)
+	if rec := blobDownloadReq(srv, other, sha, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("wildcard runner downloaded another device blob = %d %s", rec.Code, rec.Body.String())
+	}
+
+	pending := []byte("wildcard-owner-upload")
+	state := blobInit(t, srv, owner, map[string]any{
+		"sha256": blobSHAOf(pending), "size": len(pending), "partSize": 4, "project": "/work/wild",
+	})
+	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blob-uploads/"+state.UploadID, other, "", "", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("wildcard runner inspected another device upload = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := hubCall(t, srv, http.MethodDelete, "/api/hub/blob-uploads/"+state.UploadID, other, "{}", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("wildcard runner abort response = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blob-uploads/"+state.UploadID, owner, "", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner upload disappeared after cross-device abort = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBlobHTTPPathGrantWaitsForRepairedDeviceSnapshot(t *testing.T) {
+	srv, _ := newBlobServer(t)
+	ctx := context.Background()
+	const deviceID = "dev-repair-blob"
+	const project = "/work/repaired"
+	runner := pairBlobDevice(t, srv, deviceID, []string{project})
+	data := []byte("private-before-repair")
+	sha := blobSHAOf(data)
+	uploadOverHTTP(t, srv, runner, project, data, 4)
+	browser, _, _, err := srv.Auth.IssueToken(ctx, "path-reader", []string{project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := blobDownloadReq(srv, browser, sha, nil); rec.Code != http.StatusOK {
+		t.Fatalf("path grant before repair = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Re-pairing clears the old sessions and snapshot marker. Until the new
+	// runner reports its first snapshot, the old private reference is hidden.
+	pairing, err := srv.Devices.CreatePairing(ctx, "desk", []string{project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: deviceID, RuntimeID: "rt-repaired-blob", Name: "desk",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := blobDownloadReq(srv, browser, sha, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("path grant before repaired snapshot = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestBlobHTTPRejectsCompleteEmptyDeviceSnapshot(t *testing.T) {
 	srv, _ := newBlobServer(t)
 	ctx := context.Background()

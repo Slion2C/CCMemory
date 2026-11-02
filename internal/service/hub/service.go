@@ -143,6 +143,12 @@ func (s *Service) DeviceSnapshotProvided(deviceID string) (bool, error) {
 	return s.store.DeviceSnapshotProvided(context.Background(), deviceID)
 }
 
+// DeviceSnapshotStates returns the current-generation snapshot markers used
+// by restricted blob callers to validate each persisted owner device.
+func (s *Service) DeviceSnapshotStates() (map[string]bool, error) {
+	return s.store.DeviceSnapshotStates(context.Background())
+}
+
 // VerifyContent cross-checks every blob reference against its physical file.
 func (s *Service) VerifyContent(ctx context.Context) (VerifyReport, error) {
 	return s.blobs.VerifyAll(ctx)

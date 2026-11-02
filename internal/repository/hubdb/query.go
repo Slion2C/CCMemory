@@ -174,6 +174,29 @@ func (s *Store) DeviceSnapshotProvided(ctx context.Context, deviceID string) (bo
 	return one == 1, nil
 }
 
+// DeviceSnapshotStates returns the devices that have submitted a complete
+// snapshot in their current pairing generation. Pairing removes the marker,
+// so an absent id means the new generation has not reported yet.
+func (s *Store) DeviceSnapshotStates(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT device_id FROM device_snapshots`)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取设备快照状态：%w", err)
+	}
+	defer rows.Close()
+	states := map[string]bool{}
+	for rows.Next() {
+		var deviceID string
+		if err := rows.Scan(&deviceID); err != nil {
+			return nil, err
+		}
+		states[deviceID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
 // Session returns one persisted directory entry.
 func (s *Store) Session(ctx context.Context, deviceID, key string) (model.Session, bool, error) {
 	row := s.read.QueryRowContext(ctx, `

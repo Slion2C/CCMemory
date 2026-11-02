@@ -411,6 +411,53 @@ func TestRestrictedBlobCallerRejectsEmptySnapshotAndLegacyReference(t *testing.T
 	}
 }
 
+func TestRestrictedBlobCallerRequiresCurrentDeviceSnapshot(t *testing.T) {
+	svc := openService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	const project = "/work/repaired"
+	const owner = "dev-repaired01"
+	item := model.Session{Key: "session-repaired", DeviceID: owner, RepoKey: "git:host/org/repaired", Project: project}
+	ownerCaller := BlobCaller{
+		Repos:            []string{item.RepoKey},
+		DeviceID:         owner,
+		Sessions:         []model.Session{item},
+		SessionsProvided: true,
+	}
+	data := []byte("private-before-repair")
+	result := uploadBlob(t, b, BlobSpec{SHA256: blobSHA(data), Size: int64(len(data)), PartSize: 4,
+		Project: project, SessionKey: item.Key}, ownerCaller, data)
+
+	// A path or short-name grant must not fall back to the old project-only
+	// rule while the owner device has been re-paired and has not sent its first
+	// snapshot in the new generation. This also covers legacy references whose
+	// persisted repo_key is empty.
+	withoutSnapshot := BlobCaller{Repos: []string{project}}
+	if _, err := b.AuthorizedRef(ctx, result.Ref.SHA256, withoutSnapshot); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("old private ref authorized before new snapshot: %v", err)
+	}
+	legacyData := []byte("legacy-before-repair")
+	legacy := uploadBlob(t, b, BlobSpec{SHA256: blobSHA(legacyData), Size: int64(len(legacyData)), PartSize: 4,
+		Project: project}, BlobCaller{Admin: true}, legacyData)
+	if legacy.Ref.RepoKey != "" {
+		t.Fatalf("test legacy ref unexpectedly has repo key: %+v", legacy.Ref)
+	}
+	if _, err := b.AuthorizedRef(ctx, legacy.Ref.SHA256, withoutSnapshot); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("legacy ref authorized before new snapshot: %v", err)
+	}
+
+	// Once the current-generation snapshot contains the exact owner, repo and
+	// session tuple, the same restricted grant is allowed again.
+	current := BlobCaller{
+		Repos:                    []string{item.RepoKey},
+		Sessions:                 []model.Session{item},
+		SnapshotProvidedByDevice: map[string]bool{owner: true},
+	}
+	if _, err := b.AuthorizedRef(ctx, result.Ref.SHA256, current); err != nil {
+		t.Fatalf("current snapshot did not authorize ref: %v", err)
+	}
+}
+
 // A verification failure while merging must never publish bytes or disturb an
 // object row that already exists.
 func TestFailedVerifyNeverTouchesExistingObject(t *testing.T) {

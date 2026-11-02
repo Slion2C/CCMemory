@@ -44,11 +44,12 @@ func (s *Server) blobCaller(r *http.Request) (hub.BlobCaller, bool, error) {
 			return hub.BlobCaller{}, false, err
 		}
 		caller.Sessions = append([]model.Session(nil), items...)
-		provided, err := svc.DeviceSnapshotProvided(principal.DeviceID)
+		provided, err := svc.DeviceSnapshotStates()
 		if err != nil {
 			return hub.BlobCaller{}, false, err
 		}
-		caller.SessionsProvided = provided
+		caller.SnapshotProvidedByDevice = provided
+		caller.SessionsProvided = provided[principal.DeviceID]
 	} else if !caller.Admin && !hub.FullAccess(caller.Repos) {
 		return hub.BlobCaller{}, false, errors.New("无法读取会话目录")
 	}
