@@ -58,6 +58,8 @@ func TestValidateHistoryBatchLimits(t *testing.T) {
 		{name: "message count", batch: model.RunnerFrame{Messages: make([]model.SyncedMessage, MaxHistoryBatchMessages+1)}},
 		{name: "single message", batch: model.RunnerFrame{Messages: []model.SyncedMessage{{Text: strings.Repeat("x", MaxHistoryMessageBytes+1)}}}},
 		{name: "batch text", batch: model.RunnerFrame{Messages: []model.SyncedMessage{{Text: strings.Repeat("x", MaxHistoryBatchBytes)}, {Text: "y"}}}},
+		{name: "warning count", batch: model.RunnerFrame{Warnings: make([]model.WarningDetail, MaxHistoryWarningCount+1)}},
+		{name: "warning bytes", batch: model.RunnerFrame{Warnings: []model.WarningDetail{{Kind: "oversized", Message: strings.Repeat("x", MaxHistoryWarningBytes+1)}}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

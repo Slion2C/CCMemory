@@ -16,10 +16,7 @@ import (
 )
 
 const (
-	maxHistoryBatchBytes = 512 << 10
-	maxHistoryLineBytes  = 2 << 20
-	headHashBytes        = 512
-	maxHistoryBatchLines = 200
+	headHashBytes = 512
 )
 
 // IncrementalLine is one complete JSONL line, with half-open byte offsets.
@@ -78,7 +75,7 @@ func ReadIncrementalLines(path string, offset int64) (IncrementalRead, error) {
 	reader := bufio.NewReaderSize(file, 64<<10)
 	position := offset
 	lines := 0
-	for lines < maxHistoryBatchLines {
+	for lines < model.MaxHistoryBatchMessages {
 		lineStart := position
 		var line []byte
 		over := false
@@ -86,7 +83,7 @@ func ReadIncrementalLines(path string, offset int64) (IncrementalRead, error) {
 		for {
 			part, readErr := reader.ReadSlice('\n')
 			position += int64(len(part))
-			if len(line)+len(part) > maxHistoryLineBytes {
+			if len(line)+len(part) > model.MaxHistoryBodyBytes {
 				over = true
 			} else if !over {
 				line = append(line, part...)
@@ -113,7 +110,7 @@ func ReadIncrementalLines(path string, offset int64) (IncrementalRead, error) {
 		}
 		if over {
 			lines++
-			result.Warnings = append(result.Warnings, model.WarningDetail{Kind: string(native.Oversized), Message: "单条历史记录超过 2 MiB，正文已省略"})
+			result.Warnings = append(result.Warnings, model.WarningDetail{Kind: string(native.Oversized), Message: fmt.Sprintf("单条历史记录超过 %d KiB，正文已省略", model.MaxHistoryBodyBytes>>10)})
 			result.Lines = append(result.Lines, IncrementalLine{Offset: lineStart, EndOffset: lineEnd, Data: []byte(`{"oversized":true}`)})
 			continue
 		}
@@ -121,7 +118,7 @@ func ReadIncrementalLines(path string, offset int64) (IncrementalRead, error) {
 			continue
 		}
 		lines++
-		if len(result.Lines) > 0 && totalLineBytes(result.Lines)+len(line) > maxHistoryBatchBytes {
+		if len(result.Lines) > 0 && totalLineBytes(result.Lines)+len(line) > model.MaxHistoryBodyBytes {
 			// The cursor has already consumed the line. Return it as the next
 			// batch boundary by restoring the offset; the next call rereads it.
 			result.NextOffset = lineStart

@@ -8,19 +8,20 @@ import (
 )
 
 const (
-	// These limits mirror the runner's incremental history protocol: at most
-	// 200 source lines per batch, a 2 MiB single-line window, and a 512 KiB
-	// aggregate batch window. The Hub receives decoded messages, so the byte
-	// checks apply to UTF-8 message text rather than the JSON envelope.
-	MaxHistoryBatchMessages = 200
-	MaxHistoryMessageBytes  = 2 << 20
-	MaxHistoryBatchBytes    = 512 << 10
+	// Keep these aliases for callers and tests that used the Hub package names;
+	// the values themselves are owned by model so both ends of the protocol
+	// share exactly the same limits.
+	MaxHistoryBatchMessages = model.MaxHistoryBatchMessages
+	MaxHistoryMessageBytes  = model.MaxHistoryBodyBytes
+	MaxHistoryBatchBytes    = model.MaxHistoryBodyBytes
+	MaxHistoryWarningCount  = model.MaxHistoryWarningCount
+	MaxHistoryWarningBytes  = model.MaxHistoryWarningBytes
 )
 
 // ValidateHistoryBatch enforces the protocol limits before a frame reaches
-// SQLite. The runner replaces a line larger than the 2 MiB window with the
-// small "超大记录已省略" placeholder, so normal placeholder messages remain
-// well below these limits.
+// SQLite. The runner replaces a line larger than the shared body window with
+// the small "超大记录已省略" placeholder and splits batches at the same
+// boundary.
 func ValidateHistoryBatch(batch model.RunnerFrame) error {
 	if len(batch.Messages) > MaxHistoryBatchMessages {
 		return fmt.Errorf("历史批次消息数超过 %d 条", MaxHistoryBatchMessages)
@@ -29,12 +30,23 @@ func ValidateHistoryBatch(batch model.RunnerFrame) error {
 	for _, message := range batch.Messages {
 		size := len(message.Text)
 		if size > MaxHistoryMessageBytes {
-			return fmt.Errorf("单条历史正文超过 %d MiB", MaxHistoryMessageBytes>>20)
+			return fmt.Errorf("单条历史正文超过 %d KiB", MaxHistoryMessageBytes>>10)
 		}
 		if total > MaxHistoryBatchBytes-size {
 			return fmt.Errorf("历史批次正文超过 %d KiB", MaxHistoryBatchBytes>>10)
 		}
 		total += size
+	}
+	if len(batch.Warnings) > MaxHistoryWarningCount {
+		return fmt.Errorf("历史批次警告数超过 %d 条", MaxHistoryWarningCount)
+	}
+	var warningBytes int
+	for _, warning := range batch.Warnings {
+		size := len(warning.Kind) + len(warning.Message)
+		if size > MaxHistoryWarningBytes || warningBytes > MaxHistoryWarningBytes-size {
+			return fmt.Errorf("历史批次警告总长度超过 %d KiB", MaxHistoryWarningBytes>>10)
+		}
+		warningBytes += size
 	}
 	return nil
 }

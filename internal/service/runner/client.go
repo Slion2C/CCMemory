@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -66,6 +67,7 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 		if errors.Is(err, ErrUnauthorized) || err == nil {
 			return err
 		}
+		log.Printf("Runner 连接失败：%v；%s 后重试", err, backoff)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -255,6 +257,12 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 					case historyAckCh <- historyAck{sessionKey: frame.SessionKey, offset: frame.CommittedOffset, records: frame.SyncedRecords}:
 					default:
 					}
+				case "error":
+					if frame.Error == "" {
+						frame.Error = "Hub 拒绝了历史批次"
+					}
+					log.Printf("历史同步错误（会话 %s）：%s", frame.SessionKey, frame.Error)
+					historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: fmt.Errorf("Hub 拒绝历史批次：%s", frame.Error)}
 				}
 			}
 		}

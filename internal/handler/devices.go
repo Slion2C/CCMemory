@@ -174,12 +174,12 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		case "history_batch":
 			if err := hub.ValidateHistoryBatch(frame); err != nil {
-				writeRunnerError(ctx, conn, err)
+				writeRunnerError(ctx, conn, frame.SessionKey, err)
 				return
 			}
 			boundary, seq, err := s.Devices.ApplyHistoryBatchForGeneration(ctx, device.ID, generation, frame)
 			if err != nil {
-				writeRunnerError(ctx, conn, err)
+				writeRunnerError(ctx, conn, frame.SessionKey, err)
 				return
 			}
 			if svc, ok := s.Hub.(*hub.Service); ok && seq > 0 {
@@ -221,11 +221,11 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeRunnerError(ctx context.Context, conn *websocket.Conn, err error) {
+func writeRunnerError(ctx context.Context, conn *websocket.Conn, sessionKey string, err error) {
 	if err == nil {
 		return
 	}
-	payload, marshalErr := json.Marshal(map[string]any{"type": "error", "error": err.Error()})
+	payload, marshalErr := json.Marshal(map[string]any{"type": "error", "sessionKey": sessionKey, "error": err.Error()})
 	if marshalErr != nil {
 		return
 	}

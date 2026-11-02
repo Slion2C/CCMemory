@@ -101,6 +101,7 @@ type RunnerFrame struct {
 	Reset           bool                     `json:"reset,omitempty"`
 	Messages        []SyncedMessage          `json:"messages,omitempty"`
 	Warnings        []WarningDetail          `json:"warnings,omitempty"`
+	Error           string                   `json:"error,omitempty"`
 	CommittedOffset int64                    `json:"committedOffset,omitempty"`
 	EventSeq        int64                    `json:"eventSeq,omitempty"`
 	HistoryCursors  map[string]HistoryCursor `json:"historyCursors,omitempty"`

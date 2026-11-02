@@ -1,5 +1,16 @@
 package model
 
+// History sync protocol limits are shared by the Runner and Hub. The body
+// limit applies both to one decoded message and to the sum of all message
+// texts in one batch, so a Runner can never produce a batch the Hub must
+// reject solely because of its body size.
+const (
+	MaxHistoryBatchMessages = 200
+	MaxHistoryBodyBytes     = 512 << 10
+	MaxHistoryWarningCount  = 200
+	MaxHistoryWarningBytes  = 64 << 10
+)
+
 // Message is one displayable turn decoded from a native record. History
 // paging and rendering build on this shape.
 type Message struct {

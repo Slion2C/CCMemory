@@ -15,6 +15,7 @@ import (
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
+	"agentrepo/internal/service/hub"
 )
 
 const syncTestSessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -99,6 +100,44 @@ func TestSendHistoryResetsWhenHubFileHeadDiffers(t *testing.T) {
 	}
 	if len(frame.Messages) != 1 || frame.Messages[0].Text != "从头恢复" {
 		t.Fatalf("reset batch did not include the prefix: %+v", frame.Messages)
+	}
+}
+
+func TestSendHistoryOversizedLineUsesPlaceholderAndAdvances(t *testing.T) {
+	home := t.TempDir()
+	path := writeSyncTestSession(t, home,
+		map[string]any{"type": "session_meta", "payload": map[string]any{"id": syncTestSessionID, "cwd": t.TempDir()}},
+		map[string]any{
+			"type": "response_item",
+			"payload": map[string]any{
+				"type": "message", "role": "user",
+				"content": []any{map[string]string{"type": "input_text", "text": strings.Repeat("x", 1<<20)}},
+			},
+		},
+	)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := newWorkspaceSync(&Client{CodexHome: home}, "device-sync-test")
+	frame := sendOneHistoryBatchForTest(t, syncer)
+	if err := hub.ValidateHistoryBatch(frame); err != nil {
+		t.Fatalf("Hub rejected Runner placeholder batch: %v", err)
+	}
+	if len(frame.Messages) != 1 || frame.Messages[0].Text != "[超大记录已省略]" {
+		t.Fatalf("oversized line was not replaced: %+v", frame.Messages)
+	}
+	if len(frame.Warnings) != 1 || frame.Warnings[0].Kind != "oversized" {
+		t.Fatalf("oversized line warning = %+v", frame.Warnings)
+	}
+	if frame.EndOffset != info.Size() || frame.SyncedRecords != 2 {
+		t.Fatalf("oversized line did not advance cursor: end=%d size=%d records=%d", frame.EndOffset, info.Size(), frame.SyncedRecords)
+	}
+	syncer.mu.Lock()
+	cursor := syncer.cursors[local.Key("codex", syncTestSessionID)]
+	syncer.mu.Unlock()
+	if cursor.offset != info.Size() {
+		t.Fatalf("local cursor = %+v", cursor)
 	}
 }
 
