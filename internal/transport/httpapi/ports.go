@@ -1,0 +1,69 @@
+package httpapi
+
+import (
+	"context"
+	"io"
+	"os"
+	"time"
+
+	"agentrepo/internal/auth"
+	"agentrepo/internal/content"
+	"agentrepo/internal/devices"
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/terminal"
+)
+
+// AuthService is the capability surface consumed by HTTP handlers.
+type AuthService interface {
+	LoginPassword(ctx context.Context, password string) (string, auth.AuthPrincipal, error)
+	LoginToken(ctx context.Context, token string) (string, auth.AuthPrincipal, error)
+	Authenticate(ctx context.Context, token string) (auth.AuthPrincipal, error)
+	Logout(ctx context.Context, token string) error
+	IssueToken(ctx context.Context, label string, repos []string) (string, time.Time, []string, error)
+}
+
+// DeviceService is the capability surface consumed by HTTP handlers.
+type DeviceService interface {
+	CreatePairing(ctx context.Context, name string, repos []string) (devices.PairingToken, error)
+	Pair(ctx context.Context, req devices.PairInput) (string, error)
+	Authenticate(ctx context.Context, token string) (devices.Device, error)
+	List(ctx context.Context) ([]devices.Device, error)
+	Revoke(ctx context.Context, id string) error
+	Touch(ctx context.Context, id string, frame devices.Presence) (bool, error)
+	Attach(ctx context.Context, token string, closeFn func()) (func(), error)
+	CloseAll()
+}
+
+// ContentService is the capability surface consumed by HTTP handlers.
+type ContentService interface {
+	Init(ctx context.Context, spec content.BlobSpec, caller content.BlobCaller) (content.UploadState, error)
+	Status(ctx context.Context, uploadID string, caller content.BlobCaller) (content.UploadState, error)
+	PutPart(ctx context.Context, uploadID string, caller content.BlobCaller, partNo int, declaredSHA string, body io.Reader) (content.BlobPart, error)
+	Complete(ctx context.Context, uploadID string, caller content.BlobCaller) (content.CompleteResult, error)
+	Abort(ctx context.Context, uploadID string, caller content.BlobCaller) error
+	AuthorizedRef(ctx context.Context, sha256 string, caller content.BlobCaller) (content.BlobRef, error)
+	OpenObject(ctx context.Context, sha256 string) (*os.File, content.BlobObject, error)
+	VerifyObject(ctx context.Context, sha256 string) (content.VerifyObject, error)
+	VerifyAll(ctx context.Context) (content.VerifyReport, error)
+}
+
+// TerminalService is the capability surface consumed by HTTP handlers.
+type TerminalService interface {
+	Launch(key, agent, id, cwd, home string) (terminal.Launch, error)
+	States() []terminal.Launch
+	Acknowledge(id string) error
+	Supports(agent string) bool
+	Endpoint(id string) (terminal.WorkerEndpoint, error)
+}
+
+// SessionDirectory is the catalog capability consumed by HTTP handlers.
+type SessionDirectory interface {
+	List() ([]sessions.Session, string, error)
+	Refresh() ([]string, []sessions.WarningDetail, error)
+	Get(key string) (sessions.Session, bool, error)
+	History(key string, before int64) (sessions.History, bool, error)
+	Roots() []sessions.Root
+	Annotation(key string) (sessions.Annotation, error)
+	SetAnnotation(key string, a sessions.Annotation) error
+	Apply(s sessions.Session) (sessions.Session, error)
+}

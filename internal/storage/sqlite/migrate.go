@@ -1,0 +1,208 @@
+package sqlite
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"fmt"
+	"io/fs"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// Migration is one embedded, forward-only schema change.
+type Migration struct {
+	Version  int
+	Name     string
+	Checksum string
+	SQL      string
+}
+
+// EmbeddedMigrations returns the migrations compiled into the binary, in
+// version order. Checksums are SHA-256 of the file bytes.
+func EmbeddedMigrations() ([]Migration, error) {
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("无法读取内嵌迁移：%w", err)
+	}
+	out := make([]Migration, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		body, err := migrationFS.ReadFile(path.Join("migrations", entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("无法读取迁移 %s：%w", entry.Name(), err)
+		}
+		m, err := parseMigration(entry.Name(), body)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })
+	for i, m := range out {
+		if m.Version != i+1 {
+			return nil, fmt.Errorf("内嵌迁移版本不连续：期望 %d，实际 %d（%s）", i+1, m.Version, m.Name)
+		}
+	}
+	return out, nil
+}
+
+func parseMigration(name string, body []byte) (Migration, error) {
+	stem := strings.TrimSuffix(name, ".sql")
+	prefix, _, ok := strings.Cut(stem, "_")
+	if !ok {
+		return Migration{}, fmt.Errorf("迁移文件名需要 NNNN_name.sql 形式：%s", name)
+	}
+	version, err := strconv.Atoi(prefix)
+	if err != nil || version < 1 {
+		return Migration{}, fmt.Errorf("迁移版本无效：%s", name)
+	}
+	sum := sha256.Sum256(body)
+	return Migration{
+		Version:  version,
+		Name:     name,
+		Checksum: hex.EncodeToString(sum[:]),
+		SQL:      string(body),
+	}, nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	migrations, err := EmbeddedMigrations()
+	if err != nil {
+		return err
+	}
+	if _, err := s.write.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			checksum TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("无法初始化迁移记录表：%w", err)
+	}
+
+	applied, err := s.appliedMigrations(ctx)
+	if err != nil {
+		return err
+	}
+	maxEmbedded := 0
+	byVersion := make(map[int]Migration, len(migrations))
+	for _, m := range migrations {
+		byVersion[m.Version] = m
+		if m.Version > maxEmbedded {
+			maxEmbedded = m.Version
+		}
+	}
+	maxApplied := 0
+	for version := range applied {
+		if version > maxApplied {
+			maxApplied = version
+		}
+	}
+	for version := 1; version <= maxApplied; version++ {
+		checksum, ok := applied[version]
+		if !ok {
+			return fmt.Errorf("数据库迁移版本不连续，缺少 %d", version)
+		}
+		m, ok := byVersion[version]
+		if !ok {
+			return fmt.Errorf("数据库版本 %d 高于本程序支持的 %d，拒绝降级", version, maxEmbedded)
+		}
+		if checksum != m.Checksum {
+			return fmt.Errorf("迁移 %d（%s）校验和不匹配：数据库记录 %s，程序内嵌 %s", version, m.Name, checksum, m.Checksum)
+		}
+	}
+
+	for _, m := range migrations {
+		if _, done := applied[m.Version]; done {
+			continue
+		}
+		if err := s.applyOne(ctx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) appliedMigrations(ctx context.Context) (map[int]string, error) {
+	rows, err := s.write.QueryContext(ctx, `SELECT version, checksum FROM schema_migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取迁移记录：%w", err)
+	}
+	defer rows.Close()
+	out := map[int]string{}
+	for rows.Next() {
+		var version int
+		var checksum string
+		if err := rows.Scan(&version, &checksum); err != nil {
+			return nil, err
+		}
+		out[version] = checksum
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) applyOne(ctx context.Context, m Migration) error {
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, stmt := range splitSQL(m.SQL) {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("执行迁移 %s 失败：%w", m.Name, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO schema_migrations (version, name, checksum, applied_at)
+		VALUES (?, ?, ?, ?)
+	`, m.Version, m.Name, m.Checksum, now()); err != nil {
+		return fmt.Errorf("记录迁移 %s 失败：%w", m.Name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交迁移 %s 失败：%w", m.Name, err)
+	}
+	return nil
+}
+
+// splitSQL breaks a migration file into statements. Line comments are removed
+// first so a semicolon inside a comment is not a separator. Embedded migrations
+// do not contain semicolons inside string literals; the driver prepares one
+// statement at a time.
+func splitSQL(sqlText string) []string {
+	var cleaned strings.Builder
+	for _, line := range strings.Split(sqlText, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		cleaned.WriteString(line)
+		cleaned.WriteByte('\n')
+	}
+	parts := strings.Split(cleaned.String(), ";")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		stmt := strings.TrimSpace(part)
+		if stmt == "" {
+			continue
+		}
+		out = append(out, stmt)
+	}
+	return out
+}
+
+// migrationCount is used by tests to assert a re-open does not re-apply.
+func (s *Store) migrationCount(ctx context.Context) (int, error) {
+	var n int
+	err := s.write.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n)
+	return n, err
+}

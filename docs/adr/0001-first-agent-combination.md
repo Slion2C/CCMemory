@@ -48,6 +48,6 @@ M1.1 只验证一个确定的 Agent 组合，而不是同时支持 Claude Code �
 
 1. 在源设备与目标设备确认 `claude --version`、`claude auth status` 的输出结构未变。
 2. 用 `docs/m1.1/state-package-probe.md` 在 Windows → Linux（WSL）各跑一次真实探针，确认恢复出的原生会话可以 `--resume`。
-3. 更新 `internal/service/agentstate/agentstate.go` 中的 `MinCLIVersion` / `MaxCLIVersion`，以及本 ADR 与探针记录。
-4. 运行 `go test ./internal/service/agentstate ./internal/service/runner` 与真实探针测试。
+3. 更新 `internal/agents/claude/state.go` 中的 `MinCLIVersion` / `MaxCLIVersion`，以及本 ADR 与探针记录。
+4. 运行 `go test ./internal/agents ./internal/transport/hubclient ./internal/runner` 与真实探针测试。
 5. 若新增平台或 Agent，先写新的 ADR，不要直接放宽现有区间。
