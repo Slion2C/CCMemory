@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,6 +145,17 @@ func (s *Server) trackRequests(next http.Handler) http.Handler {
 		s.requests.Add(1)
 		s.closeMu.Unlock()
 		defer s.requests.Done()
+		if isExecutionPath(r.URL.Path) {
+			if r.Context().Err() != nil {
+				fail(w, http.StatusRequestTimeout, "请求已取消")
+				return
+			}
+			// Finish admitted execution requests, including token/scope queries.
+			// The pinned SQLite driver's SELECT cancellation race can leak a
+			// statement; shutdown joins this handler before closing the database.
+			// Mutations are idempotent if the caller loses its response.
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -178,9 +178,26 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	refreshCh := make(chan struct{}, 1)
 	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
-	defer stopRead()
 	fencedCh := make(chan string, 8)
+	readDone := make(chan struct{})
+	defer func() {
+		stopRead()
+		<-readDone
+		// EOF may win the main select after a fenced frame was already read.
+		// Consume that definitive rejection before the outer loop reconnects.
+		for {
+			select {
+			case key := <-fencedCh:
+				if c.Executor != nil {
+					_ = c.Executor.Fence(ctx, key)
+				}
+			default:
+				return
+			}
+		}
+	}()
 	go func() {
+		defer close(readDone)
 		for {
 			frame, err := conn.Receive(readCtx)
 			if err != nil {
@@ -213,7 +230,11 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				if frame.Error == "" {
 					frame.Error = "Hub 拒绝了历史批次"
 				}
-				historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: fmt.Errorf("Hub 拒绝历史批次：%s", frame.Error)}
+				select {
+				case historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: fmt.Errorf("Hub 拒绝历史批次：%s", frame.Error)}:
+				case <-readCtx.Done():
+					return
+				}
 			}
 		}
 	}()

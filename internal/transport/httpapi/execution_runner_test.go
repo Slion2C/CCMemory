@@ -106,6 +106,14 @@ func TestRunnerRetriesLostStartAcknowledgementWithoutAnotherProcess(t *testing.T
 	if err := x.Step(ctx, token, flush); err == nil {
 		t.Fatal("lost report must be observed")
 	}
+	// Even an accidentally reused runtime id cannot replay a consumed permit
+	// after reconstructing the Runner without its OS supervision handles.
+	restarted := &runner.Executor{Dir: x.Dir, Transport: transport, Start: x.Start}
+	restarted.Bind(run.DeviceID, run.RuntimeID)
+	if err := restarted.Step(ctx, token, flush); !errors.Is(err, sessions.ErrExecutionConflict) {
+		t.Fatalf("reconstructed runner replayed consumed permit: %v", err)
+	}
+	restarted.Close()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)

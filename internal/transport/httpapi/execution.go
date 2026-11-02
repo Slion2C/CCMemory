@@ -29,6 +29,18 @@ func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "无权访问")
 			return
 		}
+		scope, err := s.executionScope(principal)
+		if err != nil {
+			executionError(w, err)
+			return
+		}
+		if scope != nil {
+			e, err := s.Executions.Get(r.Context(), r.PathValue("key"))
+			if err != nil || !executionVisible(e, principal, scope) {
+				denyRepo(w)
+				return
+			}
+		}
 		devices, err := s.Devices.List(r.Context())
 		if err != nil {
 			executionError(w, err)
@@ -98,20 +110,57 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 		executionError(w, err)
 		return
 	}
+	scope, err := s.executionScope(p)
+	if err != nil {
+		executionError(w, err)
+		return
+	}
 	out := []sessions.Execution{}
 	for _, e := range all {
-		allowed := p.Admin
-		for _, run := range e.Runs {
-			allowed = allowed || run.DeviceID == p.DeviceID
-		}
-		for _, h := range e.Handoffs {
-			allowed = allowed || h.Target.DeviceID == p.DeviceID
-		}
-		if allowed {
+		if executionVisible(e, p, scope) {
 			out = append(out, e)
 		}
 	}
 	response(w, out)
+}
+
+func (s *Server) executionScope(p auth.AuthPrincipal) (map[string]bool, error) {
+	if p.Admin || auth.FullAccess(p.AllowedRepos) {
+		return nil, nil
+	}
+	items, _, err := s.directory().List()
+	if err != nil {
+		return nil, err
+	}
+	scope := map[string]bool{}
+	for _, item := range sessions.FilterSessions(items, p.AllowedRepos) {
+		if item.DeviceID == p.DeviceID {
+			key := item.SyncKey
+			if key == "" {
+				key = strings.TrimPrefix(item.Key, "device:"+p.DeviceID+":")
+			}
+			scope[key] = true
+		}
+	}
+	return scope, nil
+}
+
+func executionVisible(e sessions.Execution, p auth.AuthPrincipal, scope map[string]bool) bool {
+	if p.Admin {
+		return true
+	}
+	allowed := func(r sessions.Run) bool { return r.DeviceID == p.DeviceID && (scope == nil || scope[r.NativeKey]) }
+	for _, r := range e.Runs {
+		if allowed(r) {
+			return true
+		}
+	}
+	for _, h := range e.Handoffs {
+		if allowed(h.Target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) verifyStop(r *http.Request, q sessions.ExecutionRequest) error {

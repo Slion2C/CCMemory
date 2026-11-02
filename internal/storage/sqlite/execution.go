@@ -32,6 +32,10 @@ func fenceHistory(ctx context.Context, tx *sql.Tx, device, native string, claim 
 }
 
 func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.Execution, error) {
+	if err := ctx.Err(); err != nil {
+		return sessions.Execution{}, err
+	}
+	ctx = context.WithoutCancel(ctx)
 	var raw string
 	err := s.read.QueryRowContext(ctx, `SELECT state_json FROM executions WHERE session_key=?`, key).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -45,6 +49,14 @@ func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.Executi
 }
 
 func (s *Store) ListExecutions(ctx context.Context) ([]sessions.Execution, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// modernc v1.39 can discard an allocated driver.Rows when cancellation
+	// races SELECT completion, leaving its statement/file open after DB.Close.
+	// Finish these short local operations once admitted. The DB busy timeout
+	// bounds lock waits, and Hub shutdown joins handlers before closing SQLite.
+	ctx = context.WithoutCancel(ctx)
 	rows, err := s.read.QueryContext(ctx, `SELECT state_json FROM executions ORDER BY session_key`)
 	if err != nil {
 		return nil, err
@@ -66,6 +78,10 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.Execution, error
 }
 
 func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*sessions.Execution) error) (sessions.Execution, error) {
+	if err := ctx.Err(); err != nil {
+		return sessions.Execution{}, err
+	}
+	ctx = context.WithoutCancel(ctx)
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return sessions.Execution{}, err

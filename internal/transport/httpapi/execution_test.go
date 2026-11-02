@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,6 +110,86 @@ func TestObsoleteSocketDisconnectCannotInvalidateCurrentRun(t *testing.T) {
 	e, err = srv.Executions.Get(ctx, e.Key)
 	if err != nil || e.Runs[run.ID].State != sessions.RunRunning {
 		t.Fatalf("non-hello socket invalidated execution: %+v %v", e, err)
+	}
+}
+
+func TestRepairingDeviceWithNarrowerScopeCannotReadOrUpdateOldExecution(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	_ = pairBlobDevice(t, srv, "dev_scope001", []string{"*"})
+	run := sessions.Run{ID: "scope-run", DeviceID: "dev_scope001", RuntimeID: "rt-dev_scope001", NativeKey: "private-native"}
+	e, err := srv.Executions.Apply(context.Background(), "private-platform", sessions.ExecutionRequest{Action: "start", Run: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := pairBlobDevice(t, srv, "dev_scope001", []string{"git:example/other"})
+	conn := dialRunner(t, srv, token)
+	defer conn.CloseNow()
+	listed := hubCall(t, srv, "GET", "/api/hub/executions", token, "", "", nil)
+	if listed.Code != 200 || strings.Contains(listed.Body.String(), "private-platform") {
+		t.Fatalf("repaired device leaked old scope: %d %s", listed.Code, listed.Body.String())
+	}
+	got := hubCall(t, srv, "POST", "/api/hub/executions/private-platform", token, mustJSON(t, sessions.ExecutionRequest{Action: "running", Claim: e.Runs[run.ID].Claim(e.Key)}), "", nil)
+	if got.Code != 403 {
+		t.Fatalf("old execution writable: %d %s", got.Code, got.Body.String())
+	}
+}
+
+func TestHubReopenRetainsOwnerAndBlocksNewRuntime(t *testing.T) {
+	dir := t.TempDir()
+	srv, st, cleanup := newHistoryServer(t, dir)
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	ctx := context.Background()
+	run := sessions.Run{ID: "persisted-run", DeviceID: "dev_persist01", RuntimeID: "old-runtime", NativeKey: "native"}
+	e, err := srv.Executions.Apply(ctx, "persisted-platform", sessions.ExecutionRequest{Action: "start", Run: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := e.Runs[run.ID].Claim(e.Key)
+	if _, err = srv.Executions.Apply(ctx, e.Key, sessions.ExecutionRequest{Action: "running", Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	reopened, store, closeReopened := newHistoryServer(t, dir)
+	defer closeReopened()
+	reopened.Executions = sessions.NewExecutions(store)
+	if err = reopened.Executions.Recover(ctx, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	e, err = reopened.Executions.Get(ctx, e.Key)
+	if err != nil || e.OwnerVersion != 1 || e.Runs[run.ID].State != sessions.RunUnknown {
+		t.Fatalf("reopened ownership: %+v %v", e, err)
+	}
+	newRun := run
+	newRun.ID = "replacement-run"
+	newRun.RuntimeID = "new-runtime"
+	result := hubCall(t, reopened, "POST", "/api/hub/executions/"+e.Key, "", mustJSON(t, sessions.ExecutionRequest{Action: "start", Run: newRun}), "http://127.0.0.1:7433", headerCookie(loginAdmin(t, reopened)))
+	if result.Code != 409 {
+		t.Fatalf("restart granted replacement: %d %s", result.Code, result.Body.String())
+	}
+}
+
+func TestCancelledExecutionPollAlsoReleasesAuthenticationQuery(t *testing.T) {
+	dir := t.TempDir()
+	srv, st, cleanup := newHistoryServer(t, dir)
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	token := pairBlobDevice(t, srv, "dev_cancel01", []string{"*"})
+	handler := srv.Handler()
+	for i := 0; i < 1000; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); time.Sleep(time.Microsecond); cancel() }()
+		req := httptest.NewRequest("GET", "http://127.0.0.1:7433/api/hub/executions", nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+token)
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		<-done
+	}
+	cleanup()
+	if err := os.Remove(filepath.Join(dir, "hub", "agentrepo.db")); err != nil {
+		t.Fatalf("cancelled execution route retained auth query: %v", err)
 	}
 }
 
