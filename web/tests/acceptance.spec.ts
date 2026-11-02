@@ -427,9 +427,12 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     await expect(mainCard(page).locator(".session-agent")).toHaveText("Codex");
     await expect(claudeCard(page).locator(".session-agent")).toHaveText("Claude Code");
 
-    // Grouping is local path grouping, not a cross-device repository identity.
-    await expect(page.getByTestId("grouping-note")).toContainText("本机原生工作路径");
-    await expect(page.getByTestId("grouping-note")).toContainText("不代表跨设备");
+    // These non-Git fixtures remain separate, device-scoped local repositories.
+    for (const group of await groups.all()) {
+      await expect(group.getByText("仅限本机", { exact: true })).toBeVisible();
+    }
+    await expect(page.getByTestId("grouping-note")).toContainText("Git 远程身份");
+    await expect(page.getByTestId("grouping-note")).toContainText("仅限本机");
 
     expect(hash(mainTranscript)).toBe(mainHash);
   });

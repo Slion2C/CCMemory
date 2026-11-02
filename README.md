@@ -2,11 +2,11 @@
 
 以仓库为中心，统一管理多设备上的代码工作区、Agent 和会话，让开发工作能够跨设备、跨 Agent 持续推进。
 
-**当前状态：M1.0 本地会话管理已实现并可运行。** 当前分支包含本地目录浏览、历史分页、共享终端（默认嵌入网页右侧面板）、互斥与未知状态处理；跨设备、Runner 与会话交接仍为设计草案。设计与验收文档见下方导航。
-
-界面采用「左侧会话管理 + 右侧工作区」：按项目折叠会话，支持搜索、收藏、隐藏和会话选项；右侧切换终端与历史。侧栏可收起，窄屏使用导航抽屉。产品边界见 [PRODUCT.md](PRODUCT.md)，界面约定见 [DESIGN.md](DESIGN.md)。
+当前可运行的是本地会话管理：读取本机 Codex / Claude Code 会话，在网页中搜索、查看历史，并继续或新建会话（网页终端与 Agent 共享同一个 PTY）。Hub / Runner 多设备连接、内容存储与原生状态导出恢复已有实现，完整跨设备交接仍在推进。产品边界见 [PRODUCT.md](PRODUCT.md)，界面约定见 [DESIGN.md](DESIGN.md)。
 
 ## 产品模型
+
+以下为目标产品模型；当前已实现本机执行互斥，跨设备运行权与交接协调仍在规划和实现中。
 
 会话属于仓库，机器和 Agent 是可以更换的执行者。用户关注任务进展与下一位执行者，平台负责恢复对应代码和上下文。
 
@@ -23,51 +23,67 @@
 
 同一会话可以被多个客户端查看，但同一时间只有一个有效执行者。更换 Agent 时延续平台会话，分别建立各 Agent 的原生会话。
 
-## 快速开始（M1.0 本地会话管理）
+## 架构
 
-构建并启动本地服务（只监听 `127.0.0.1`）：
+单个 Go 二进制，内嵌 React 前端，按子命令运行：
 
-```powershell
-go build -o bin\agentrepo.exe .\cmd\agentrepo
-
-.\bin\agentrepo.exe --port 7433 `
-  --data-dir "$env:USERPROFILE\.agentrepo" `
-  --codex-home "$env:USERPROFILE\.codex" `
-  --claude-home "$env:USERPROFILE\.claude"
-```
-
-启动后打开终端打印的地址（如 `http://127.0.0.1:7433`）。`--port 0` 随机端口；`--data-dir` 默认 `~/.agentrepo`，保存管理属性、启动登记与 Worker 日志（`<data-dir>/logs/<id>.log`）。PATH 中的 `codex` / `claude` 若是 npm 的 `.cmd` / `.ps1` 包装器，需用 `--codex-bin` / `--claude-bin` 指定可执行入口（路径以本机安装位置为准）：
-
-```powershell
-.\bin\agentrepo.exe --port 7433 `
-  --data-dir "$env:USERPROFILE\.agentrepo" `
-  --codex-home "$env:USERPROFILE\.codex" --claude-home "$env:USERPROFILE\.claude" `
-  --codex-bin "D:\InstallPath\nodejs\node_modules\@openai\codex\bin\codex.js" `
-  --claude-bin "D:\InstallPath\nodejs\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
-```
-
-**终端默认嵌入网页右侧面板**，继续或新建会话不会弹出原生窗口，网页与原生共享同一个 PTY。需要可见窗口时（如首次登录）加 `--native-terminal`；`--hidden-terminal` 已弃用。
-
-**安全边界**：服务无登录认证，仅供本机单用户使用，**不得通过反向代理或任何方式暴露到网络**——能连上该端口的人即可读取本机会话历史、启动 Agent 并操作终端。M1.0 不支持远程访问。
-
-修改 `web/src` 后重新构建前端（`web/dist` 已随仓库提交）：
-
-```powershell
-cd web && npm install --prefer-offline --no-audit --no-fund && npm run build && cd ..
-```
-
-测试与验收：
-
-```powershell
-go test ./... && go vet ./... && go build ./...
-cd web && npx playwright test && cd ..
-```
-
-## 文档导航
-
-| 文档 | 阅读目的 |
+| 模式 | 职责 |
 | --- | --- |
-| [产品需求](docs/requirements.md) | 目标、领域对象、功能范围、约束与验收场景 |
-| [总体架构](docs/architecture.md) | 控制层、设备执行层、持久化及交接流程 |
-| [技术栈选择](docs/technology-stack.md) | 推荐组件、替代方案、版本边界和实施前验证门槛 |
-| [M1.0 文档目录](docs/m1.0/README.md) | 本地会话管理的使用说明、终端协议、告警分类与验收包索引 |
+| `local`（默认） | 扫描本机原生会话目录，提供网页、HTTP API 与网页终端；只监听 `127.0.0.1` |
+| `hub` | 多设备控制服务：管理员登录、设备配对、仓库身份、内容寻址存储 |
+| `runner` | 设备端，主动连接 Hub，上报会话与工作区 |
+| `verify` | 离线校验已停止 Hub 的数据库引用与内容文件 |
+
+每次启动会话由独立 Worker 进程驱动一个 PTY 和一个 Agent 进程，关闭网页不会结束 Agent。当前包职责与文件布局见[目录结构](docs/directory-structure.md)，目标架构（交接协调、协作、知识记忆等）见[总体架构](docs/architecture.md)。
+
+## 快速开始
+
+需安装 Go、Node.js/npm 和 GNU Make；Windows 下 Makefile 还需 Bash 环境（如 Git Bash）。首次构建先安装依赖：
+
+```powershell
+make deps                      # 安装 Go 与前端依赖
+make build                     # 构建前端与 bin/agentrepo.exe
+.\bin\agentrepo.exe --port 7433
+make check                     # go vet + go test + Playwright（默认使用本机 Chrome）
+```
+
+`local` 模式没有登录认证，**不得通过反向代理或任何方式暴露到网络**。PATH 中的 `codex` / `claude` 是 npm 包装器时，用 `--codex-bin` / `--claude-bin` 指定可执行入口；完整参数见 `agentrepo --help`。
+
+## 计划历程
+
+| 里程碑 | 用户获得的能力 | 进展 |
+| --- | --- | --- |
+| M1.0 本地会话管理 | 一个入口查找本机会话，网页与原生终端操作同一进程 | 已实现，自动化验收通过；真实 Agent 验收待执行 |
+| M1.1 多设备统一管理 | 查看不同设备的会话，停止源执行后换设备继续 | 进行中：Hub 认证与设备配对、仓库身份、内容存储、Claude 原生状态导出恢复已实现；运行权与跨设备接力未完成 |
+| M1.2 第二种 Agent | Codex、Claude 分别完成同 Agent 跨设备接力 | 进行中：Codex 原生状态适配已实现，跨设备验收待完成 |
+| M2 工作区一致 | 携带代码和上下文换设备，知道最后同步到哪里 | 规划 |
+| M3 跨 Agent 交接 | 同一任务切换 Agent，并能回查交接依据 | 规划 |
+| M4a 任务协作 | 分派、跟踪、验收多个会话的工作 | 规划 |
+| M4b 知识记忆 | 新会话中查到有来源的项目知识和已确认结论 | 规划 |
+
+发布切片（R01–R13）、依赖与顺序见[里程碑](docs/milestones.md)，任务与验收说明见[需求待办](docs/requirements.md)。
+
+## 文档目录
+
+```text
+docs/
+├── requirements.md          需求待办：领域对象、切片任务、约束与验收
+├── milestones.md            里程碑与发布切片：总览、依赖与交付顺序
+├── architecture.md          总体架构：控制层、设备执行层、持久化与交接流程
+├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛
+├── directory-structure.md   目录结构：仓库目录、Go 包职责与运行时数据目录
+├── adr/                     架构决策记录
+│   ├── 0001-first-agent-combination.md   首个 Agent 组合（Claude Code）与认证就绪探针
+│   └── 0002-codex-native-state.md        Codex 原生会话与历史基底链恢复
+├── m1.1/
+│   └── repository-identity.md            跨设备仓库身份（#20）
+├── research/                外部方案调研
+│   ├── agent-integration.md              Agent 接入技术核对
+│   ├── hapi-implementation.md            HAPI 实现方式核对
+│   ├── happier-implementation.md         Happier 实现参考
+│   └── open-source-reference.md          开源实现参考与 Go 落地建议
+└── agents/                  供 AI Agent 使用的协作约定
+    ├── issue-tracker.md                  Issue 跟踪（GitHub）
+    ├── triage-labels.md                  分诊标签
+    └── domain.md                         领域文档使用方式
+```

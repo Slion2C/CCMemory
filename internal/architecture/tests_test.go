@@ -1,0 +1,124 @@
+package architecture
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Parse source rather than go list so Windows/Unix build tags are both checked.
+// Integration tests may import adapters; production code may not import test fixtures.
+func TestProductionDependencies(t *testing.T) {
+	_, here, _, _ := runtime.Caller(0)
+	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
+	graph := map[string]map[string]bool{}
+	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true}
+	legacy := map[string]bool{"service": true, "repository": true, "handler": true, "mode": true, "model": true, "atomicfile": true, "adapters": true}
+	peripheral := func(pkg string) bool {
+		return strings.HasPrefix(pkg, "internal/transport/") || strings.HasPrefix(pkg, "internal/storage/")
+	}
+	for _, base := range []string{"internal", "cmd", "web"} {
+		err := filepath.WalkDir(filepath.Join(root, base), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				if entry.Name() == "node_modules" || entry.Name() == "dist" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			pkg := filepath.ToSlash(filepath.Dir(rel))
+			if strings.HasPrefix(pkg, "internal/testsupport") {
+				return nil
+			}
+			parts := strings.Split(pkg, "/")
+			if len(parts) > 1 && parts[0] == "internal" && legacy[parts[1]] {
+				t.Errorf("obsolete package: %s", pkg)
+			}
+			business := len(parts) > 1 && parts[0] == "internal" && core[parts[1]] && !strings.HasPrefix(pkg, "internal/terminal/worker")
+			file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+			if err != nil {
+				return err
+			}
+			if graph[pkg] == nil {
+				graph[pkg] = map[string]bool{}
+			}
+			for _, spec := range file.Imports {
+				imp, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					return err
+				}
+				dep := strings.TrimPrefix(imp, "agentrepo/")
+				if strings.HasPrefix(imp, "agentrepo/") {
+					graph[pkg][dep] = true
+				}
+				bad := strings.HasPrefix(dep, "internal/testsupport")
+				dp := strings.Split(dep, "/")
+				if len(dp) > 1 && dp[0] == "internal" {
+					bad = bad || legacy[dp[1]]
+				}
+				if business {
+					bad = bad || dep == "internal/app" || peripheral(dep) || strings.HasPrefix(dep, "internal/terminal/worker")
+					bad = bad || (strings.HasPrefix(dep, "internal/agents") && dep != "internal/agents/command")
+					bad = bad || imp == "database/sql" || strings.HasPrefix(imp, "net/http") || strings.Contains(imp, "websocket") || strings.Contains(imp, "sqlite")
+				}
+				// Wire types and low-level file/lock helpers cannot assemble services.
+				if strings.HasPrefix(pkg, "internal/protocol/") || strings.HasPrefix(pkg, "internal/platform/") {
+					bad = bad || dep == "internal/app" || peripheral(dep)
+				}
+				if peripheral(pkg) || strings.HasPrefix(pkg, "internal/agents/") {
+					bad = bad || dep == "internal/app"
+				}
+				// Network handlers/clients receive capabilities from app, rather than
+				// opening stores. Storage does not call the network or select Agents.
+				if strings.HasPrefix(pkg, "internal/transport/") {
+					bad = bad || strings.HasPrefix(dep, "internal/storage/")
+				}
+				if strings.HasPrefix(pkg, "internal/storage/") {
+					bad = bad || strings.HasPrefix(dep, "internal/transport/") || strings.HasPrefix(dep, "internal/agents/") || dep == "internal/agents"
+				}
+				if bad {
+					t.Errorf("forbidden production dependency: %s -> %s", rel, imp)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Check the union of platform-specific dependencies, not only the host build.
+	state := map[string]int{}
+	var visit func(string)
+	visit = func(pkg string) {
+		if state[pkg] == 1 {
+			t.Errorf("production dependency cycle at %s", pkg)
+			return
+		}
+		if state[pkg] == 2 {
+			return
+		}
+		state[pkg] = 1
+		for dep := range graph[pkg] {
+			visit(dep)
+		}
+		state[pkg] = 2
+	}
+	for pkg := range graph {
+		visit(pkg)
+	}
+}

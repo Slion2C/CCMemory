@@ -1,0 +1,283 @@
+package terminal
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	command "agentrepo/internal/agents/command"
+	sessions "agentrepo/internal/sessions"
+	records "agentrepo/internal/terminal/internal/records"
+)
+
+// Launch states. opening/running/exited/failed are produced here; unknown is
+// reserved for ticket #12 (a worker that disappeared without exit evidence).
+const (
+	StatusOpening = "opening"
+	StatusRunning = "running"
+	StatusExited  = "exited"
+	StatusFailed  = "failed"
+	StatusUnknown = "unknown"
+)
+
+// UserMessage reports whether err is a user-facing launch error.
+func UserMessage(err error) (string, bool) {
+	var target *LaunchError
+	if errors.As(err, &target) {
+		return target.Message, true
+	}
+	return "", false
+}
+
+// ConflictDetails reports the launch that blocked a request, if any. The server
+// copies these fields into the 409 body so the UI can link to that terminal.
+func ConflictDetails(err error) (launchID, status string, ok bool) {
+	var target *LaunchError
+	if errors.As(err, &target) && (target.LaunchID != "" || target.Status != "") {
+		return target.LaunchID, target.Status, true
+	}
+	return "", "", false
+}
+
+// IsNotFound reports whether err names a missing launch record.
+func IsNotFound(err error) bool {
+	var target *LaunchError
+	return errors.As(err, &target) && target.NotFound
+}
+
+func Launchf(format string, args ...any) error {
+	return &LaunchError{Message: fmt.Sprintf(format, args...)}
+}
+
+// conflictFor describes an existing launch that blocks a new open.
+func conflictFor(launch Launch, message string) error {
+	return &LaunchError{Message: message, LaunchID: launch.ID, Status: launch.Status}
+}
+
+// CommandAdapter supplies Agent-specific resume arguments.
+type CommandAdapter interface {
+	Name() string
+	ResumeArgs(string) []string
+}
+
+// Manager owns the launch registry under one data directory.
+type Manager struct {
+	adapters    []CommandAdapter
+	mu          sync.Mutex
+	Dir         string
+	Self        string
+	Executables map[string]string
+	// Open starts the worker. The default (OpenHidden) creates no console
+	// window; --native-terminal injects OpenNative instead. Injectable so tests
+	// never open a real window.
+	Open func(self, specPath string) error
+}
+
+// New prepares the launch registry. App must hold the data-directory lease
+// before constructing a Manager and release it only after the server stops.
+func New(dir string, adapters ...CommandAdapter) (*Manager, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("无法定位 AgentRepo 可执行文件：%w", err)
+	}
+	if err := os.MkdirAll(records.LaunchesDir(dir), 0o700); err != nil {
+		return nil, fmt.Errorf("无法创建终端启动目录：%w", err)
+	}
+	return &Manager{
+		Dir:         dir,
+		adapters:    adapters,
+		Self:        self,
+		Executables: map[string]string{},
+		// Hidden is the default: a launch must never pop a native console. The
+		// service switches to OpenNative only when --native-terminal is passed.
+		Open: OpenHidden,
+	}, nil
+}
+
+// Launch validates the session, atomically reserves its key, writes the spec
+// and opens the native worker. It returns the launch immediately in the opening
+// state; progress is read from States / the worker-written state file.
+//
+// Concurrent calls for one key are serialised by m.mu here and by the O_EXCL
+// reservation across processes; the data-directory lock already excludes a
+// second service. Only the first caller starts a worker; the others get a
+// LaunchError carrying the existing launch ID.
+func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	spec, err := Build(agent, id, cwd, home, m.Executables[agent], m.adapters...)
+	if err != nil {
+		return Launch{}, err
+	}
+	spec.Key = key
+	if id == "" {
+		// A new session has no native session ID yet, so its stable identity
+		// for this launch's lifetime is (agent, normalized cwd). Deriving it
+		// here keeps every new-session caller on the same key, including a
+		// retry with a trailing separator or another path spelling.
+		spec.Key = newSessionKey(agent, spec.CWD)
+	}
+	spec.ID = randomHex(16)
+	spec.Created = time.Now().UTC()
+	if spec.ID == "" {
+		return Launch{}, errors.New("无法生成终端启动凭据")
+	}
+
+	if err := m.claimSession(spec); err != nil {
+		return Launch{}, err
+	}
+	// From here on, every failure must release the reservation; otherwise the
+	// session would stay blocked by a launch that never existed.
+	claimed := true
+	defer func() {
+		if claimed {
+			m.releaseReservation(spec.Key, spec.ID)
+		}
+	}()
+
+	path := filepath.Join(records.LaunchesDir(m.Dir), spec.ID+".json")
+	if err := records.Write(path, spec); err != nil {
+		return Launch{}, fmt.Errorf("无法写入终端启动登记：%w", err)
+	}
+	if m.Open == nil {
+		m.Open = OpenHidden
+	}
+	if err := m.Open(m.Self, path); err != nil {
+		_ = os.Remove(path)
+		return Launch{}, fmt.Errorf("无法启动终端 Worker：%w", err)
+	}
+	claimed = false
+	return launchFromSpec(spec, State{}), nil
+}
+
+// States lists launches and overlays the worker-written status plus the
+// unknown-state judgement: a recorded opening/running launch whose worker lock
+// is free is unknown until the user acknowledges it. The result is ordered
+// oldest first so the UI's "last match is newest" rule keeps working. History
+// is bounded by maxListedLaunches, but live records (opening/running/unknown)
+// are never dropped: losing one would hide its terminal and make a 409
+// launchId unresolvable.
+func (m *Manager) States() []Launch {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	records := m.launchRecords()
+	out := make([]Launch, 0, len(records))
+	for _, record := range records {
+		out = append(out, record.launch)
+	}
+	return capLaunchHistory(out)
+}
+
+// normalizeRecordedStatus maps a worker-written status to one of the five
+// protocol states. Any unrecognized or empty value is unknown, never opening:
+// a status this build cannot interpret must stay acknowledgeable instead of
+// blocking the session forever.
+func normalizeRecordedStatus(status string) string {
+	switch status {
+	case StatusOpening, StatusRunning, StatusExited, StatusFailed, StatusUnknown:
+		return status
+	default:
+		return StatusUnknown
+	}
+}
+
+func launchFromSpec(spec Spec, state State) Launch {
+	launch := Launch{
+		ID:      spec.ID,
+		Key:     spec.Key,
+		Agent:   spec.Agent,
+		CWD:     spec.CWD,
+		Status:  StatusOpening,
+		Created: spec.Created,
+	}
+	if state.Status != "" {
+		launch.Status = normalizeRecordedStatus(state.Status)
+	}
+	launch.Error = state.Error
+	if !state.Created.IsZero() {
+		launch.Created = state.Created
+	}
+	return launch
+}
+
+// Build derives the resume command for one session. It is the only place that
+// knows an Agent needs resume arguments; those come from Adapter.ResumeArgs so
+// the catalog and terminal share one format decision.
+func Build(agent, id, cwd, home, executable string, adapters ...CommandAdapter) (Spec, error) {
+	spec := Spec{Agent: agent, SessionID: id, CWD: cwd, Home: home}
+	var adapter CommandAdapter
+	for _, a := range adapters {
+		if a.Name() == agent {
+			adapter = a
+			break
+		}
+	}
+	ok := adapter != nil
+	if !ok {
+		return spec, Launchf("不支持的 Agent：%s", agent)
+	}
+	cwd, err := PrepareCWD(cwd)
+	if err != nil {
+		return spec, Launchf("%s", err)
+	}
+	spec.CWD = cwd
+	if id != "" && !sessions.ValidSessionID(id) {
+		return spec, Launchf("原生会话 ID 不是有效的 UUID，无法恢复：%s", id)
+	}
+	resolved, err := command.Resolve(agent, executable)
+	if err != nil {
+		return spec, Launchf("%s", err)
+	}
+	spec.Executable = resolved
+	spec.Args = append([]string{}, adapter.ResumeArgs(id)...)
+	return spec, nil
+}
+
+// randomHex returns n random bytes as lowercase hex, or "" on entropy failure.
+func randomHex(size int) string {
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+// newSessionKey is the stable identity of a new session before the Agent has
+// written a native transcript: (agent, normalized cwd). Windows paths are
+// case-insensitive, so the hash ignores case there while the displayed cwd
+// keeps the user's spelling.
+func newSessionKey(agent, cwd string) string {
+	if runtime.GOOS == "windows" {
+		cwd = strings.ToLower(cwd)
+	}
+	return "new-" + agent + "-" + hashPath(cwd)
+}
+
+// hashPath derives a deterministic key for ticket #11's new-session launches
+// without putting a path into a file name.
+func hashPath(path string) string {
+	var hash uint64 = 14695981039346656037
+	for _, b := range []byte(path) {
+		hash ^= uint64(b)
+		hash *= 1099511628211
+	}
+	return fmt.Sprintf("%016x", hash)
+}
+
+func (m *Manager) Supports(agent string) bool {
+	for _, a := range m.adapters {
+		if a.Name() == agent {
+			return true
+		}
+	}
+	return false
+}

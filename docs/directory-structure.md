@@ -1,0 +1,136 @@
+# 目录结构
+
+说明仓库各目录和 Go 包的职责，以及运行时数据目录的布局。包之间允许和禁止的依赖由 `internal/architecture/tests_test.go` 强制检查，新增 import 前先看该测试。
+
+## 顶层
+
+```text
+AgentRepo/
+├── cmd/agentrepo/      程序入口：解析子命令与参数，或进入内部终端 Worker
+├── internal/           全部后端代码（见下文）
+├── web/                React 前端；构建产物 web/dist 随仓库提交并嵌入二进制
+├── docs/               产品、架构、ADR 与调研文档
+├── scripts/            开发脚本（ensure-tests-entry.sh：补齐或检查 tests_test.go）
+├── Makefile            构建、测试、格式化入口，`make` 列出全部目标
+├── AGENTS.md           AI Agent 工作约定（CLAUDE.md 引用它）
+├── PRODUCT.md          当前产品边界
+├── DESIGN.md           界面设计规则与色彩、字体、间距
+├── bin/                本地构建产物（不提交）
+└── work/               测试与探针的临时产物，如 e2e 二进制、Playwright 结果（不提交）
+```
+
+## 后端 `internal/`
+
+按分层组织。核心业务层只定义接口和规则，不接触数据库、网络或具体 Agent；外层实现这些接口，由 `app` 统一组装。
+
+```text
+internal/
+├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
+│
+├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警
+├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
+├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
+├── content/              内容寻址对象：分片上传、哈希校验、发布与引用
+├── agentstate/           原生状态引擎：导出 → 计划 → 暂存 → 应用，清单与版本、认证探针
+├── terminal/             启动登记、会话互斥锁、启动状态；按平台打开 Worker
+│   ├── worker/           内部 Worker 进程：单一 PTY、输出回放与输入权裁决；网页代理在 httpapi
+│   └── internal/records/ Manager / Worker 共用的落盘记录、原子占位与会话锁
+├── runner/               设备端客户端：配对、控制连接、能力上报、工作区同步
+│
+├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
+│   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
+│   ├── codex/            Codex rollout 解析、history_base 链、状态导出与偏移重写
+│   ├── command/          定位 Agent 真实可执行入口（处理 Windows 上的 npm 包装器）
+│   └── internal/transcript/ 两个适配器共用的 JSONL 扫描与文本提取
+│
+├── storage/
+│   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用；migrations/ 内嵌且只向前
+│   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
+│   ├── contentfs/        数据目录下的对象、上传分片与临时文件
+│   └── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│
+├── transport/
+│   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口
+│   └── hubclient/        Runner 调用 Hub 的 HTTP / WebSocket 客户端
+│
+├── protocol/
+│   ├── hub/              Hub 与 Runner 之间的控制帧和配对消息
+│   └── terminal/         网页终端 WebSocket 帧协议（前端 web/src/protocol.ts 与之对应）
+│
+├── platform/
+│   ├── atomicfile/       原子写文件
+│   └── datalock/         数据目录进程锁（server.lock）
+│
+├── architecture/         只有测试：检查包依赖规则与循环依赖
+└── testsupport/          测试夹具；生产代码不得引用
+    └── legacyjson/       旧版 metadata.json 格式，用于兼容性测试
+```
+
+依赖规则要点：
+
+- 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
+- `storage` 不引用 `transport` 和 `agents`；`transport` 不引用 `storage`，所需能力由 `app` 注入。
+- `protocol`、`platform` 只放通信格式和底层工具，不引用 `app`、`transport`、`storage`。
+- 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。
+- 每个含测试的包都保留 `tests_test.go`，用 `make tests-entry` 补齐，`make tests-entry-check` 检查是否存在。脚本生成的是 `package` 骨架；`architecture/tests_test.go` 同时承载依赖检查。
+
+## 前端 `web/`
+
+```text
+web/
+├── src/
+│   ├── App.tsx            两栏布局：左侧会话管理，右侧工作区
+│   ├── SessionList.tsx    按仓库身份分组，展示设备工作区；无身份数据时回退到项目路径
+│   ├── SearchBox.tsx      会话搜索；SessionActions.tsx 为会话选项
+│   ├── SessionPanel.tsx   右侧工作区，切换终端与历史
+│   ├── LiveTerminal.tsx   xterm.js 网页终端，默认只读，显式开启输入
+│   ├── HistoryView.tsx    分页历史阅读
+│   ├── *Dialog.tsx        登录、新建会话等对话框；DeviceDrawer 为设备管理
+│   ├── api.ts             HTTP 客户端
+│   ├── protocol.ts        终端帧协议（对应 internal/protocol/terminal）
+│   └── authView.ts 等     与组件无关的状态逻辑
+├── tests/                 Playwright 端到端测试；helpers.ts 负责编译、隔离工作区与启动服务
+├── dist/                  构建产物，随仓库提交，由 embed.go 嵌入二进制
+└── embed.go               Go 包 agentrepo/web
+```
+
+e2e 测试使用合成的原生记录和 PTY 回显程序，不调用真实 Agent 或模型。
+
+## 文档 `docs/`
+
+```text
+docs/
+├── requirements.md         需求待办：领域对象、切片任务、约束与验收
+├── milestones.md           里程碑与发布切片：总览、依赖与交付顺序
+├── architecture.md         总体目标架构（含尚未实现的部分）
+├── technology-stack.md     技术栈选择与验证门槛
+├── directory-structure.md  本文档
+├── adr/                    架构决策记录
+├── m1.1/                   M1.1 切片的实现说明，如跨设备仓库身份
+├── research/               外部方案调研
+└── agents/                 供 AI Agent 使用的协作约定（Issue、分诊标签、领域文档）
+```
+
+## 运行时数据目录
+
+`--data-dir` 默认为 `~/.agentrepo`，各模式按需使用以下布局。`local`、`hub`、`verify` 先获取 `server.lock` 再打开 SQLite，退出前先结束接入与后台任务，再关闭数据库、释放锁；Runner 只保存设备身份，当前不获取该锁。
+
+```text
+<data-dir>/
+├── server.lock             local / hub / verify 共用的数据目录进程锁
+├── hub/
+│   ├── agentrepo.db        SQLite 元数据（local 模式也使用）
+│   ├── objects/<sha256 前两位>/<sha256>   内容寻址对象
+│   └── uploads/            进行中的分片上传
+├── launches/
+│   ├── <id>.json           启动登记与 Worker 启动参数
+│   ├── <id>.state          Worker 写入的运行状态
+│   ├── <id>.endpoint       Worker 的本机通信端点
+│   ├── <session-key>.reserve  Manager 的原子启动占位
+│   └── <session-key>.lock     Worker 持有的会话锁
+├── logs/<id>.log           Worker 日志
+├── runner/device.json      Runner 的设备身份与令牌
+└── metadata.json           旧版管理属性文件，只读导入，不会被改写
+```
+
+原生会话留在 `--codex-home` / `--claude-home` 指定的目录；恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。它们不属于上述固定数据目录布局。

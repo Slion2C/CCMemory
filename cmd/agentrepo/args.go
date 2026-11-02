@@ -8,29 +8,29 @@ import (
 	"path/filepath"
 	"strings"
 
-	"agentrepo/internal/mode"
+	app "agentrepo/internal/app"
 )
 
-func parseArgs(args []string) (mode.Config, error) {
+func parseArgs(args []string) (app.Config, error) {
 	return parseArgsOutput(args, os.Stderr)
 }
 
-func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
-	kind := mode.Local
+func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
+	kind := app.Local
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "local", "hub", "runner", "verify":
-			kind = mode.Kind(args[0])
+			kind = app.Kind(args[0])
 			rest = args[1:]
 		default:
-			return mode.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify）", args[0])
+			return app.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify）", args[0])
 		}
 	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return mode.Config{}, err
+		return app.Config{}, err
 	}
 	defaultHome := func(env, fallback string) string {
 		if value := os.Getenv(env); value != "" {
@@ -44,13 +44,13 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|verify] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
-		if kind == mode.Verify {
+		if kind == app.Verify {
 			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
 		}
 		fs.PrintDefaults()
 	}
 
-	var cfg mode.Config
+	var cfg app.Config
 	cfg.Kind = kind
 	var publicOrigins originList
 	fs.IntVar(&cfg.Port, "port", 7433, "本地 HTTP 端口（仅监听 127.0.0.1；0 表示随机端口）")
@@ -63,23 +63,23 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs.BoolVar(&cfg.NativeTerminal, "native-terminal", false, "为每次启动打开可见的原生控制台窗口；默认不打开，只使用网页终端")
 	var hidden bool
 	fs.BoolVar(&hidden, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
-	if kind == mode.Hub {
+	if kind == app.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
 	}
-	if kind == mode.Runner {
+	if kind == app.Runner {
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
 	}
 	if err := fs.Parse(rest); err != nil {
-		return mode.Config{}, err
+		return app.Config{}, err
 	}
-	if kind == mode.Hub && cfg.AdminPassword == "" {
+	if kind == app.Hub && cfg.AdminPassword == "" {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
-	if kind == mode.Hub {
+	if kind == app.Hub {
 		if len(publicOrigins) == 0 {
 			cfg.PublicOrigins = splitOrigins(os.Getenv("AGENTREPO_PUBLIC_ORIGIN"))
 		} else {
@@ -87,7 +87,7 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 		}
 	}
 	if fs.NArg() != 0 {
-		return mode.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
+		return app.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
 	}
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
