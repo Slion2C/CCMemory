@@ -1,5 +1,43 @@
 # AgentRepo
 
+Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/adr/`.
+
+## Architecture
+
+### Process modes
+
+`cmd/agentrepo` parses `local` (default), `hub`, `runner` or `verify`; `internal/app/mode.go` wires each mode.
+
+- **local**: scans native Codex/Claude homes, persists a session snapshot, serves HTTP API, WebSocket terminal and UI.
+- **hub**: multi-device server with admin password, device pairing, `PublicOrigins`, and a CAS under `<data-dir>/hub/` (`agentrepo.db`, `objects/<sha256[:2]>/<sha256>`).
+- **runner**: connects to a hub with a one-time `arp_` code or a saved device token.
+- **verify**: checks a stopped hub's SQLite references against its CAS files.
+
+`local`, `hub` and `verify` take the data-directory lock (`internal/platform/datalock`) before opening SQLite and close the database before releasing the lock. `runner` stores its identity in `runner/device.json`; it opens no SQLite database and currently takes no data-directory lock.
+
+Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): one worker per launch drives one PTY and one Agent process, holds the session lock, and logs to `<data-dir>/logs/<id>.log`. The browser terminal, and the optional `--native-terminal` console, share that PTY. Closing the browser does not stop the Agent. Platform code lives in `*_windows.go` / `*_other.go` pairs.
+
+### Package layers
+
+`internal/architecture/tests_test.go` fails on forbidden imports and cycles across all build tags. Check it before adding an import.
+
+- **Core** (`sessions`, `auth`, `devices`, `content`, `agentstate`, `terminal`, `runner`): business logic and interfaces (e.g. `sessions.TranscriptAdapter`). Must not import `app`, `transport/*`, `storage/*`, `terminal/worker`, `agents/*` (except `agents/command`), `database/sql`, `net/http`, websocket or sqlite.
+- **Agents** (`internal/agents/{claude,codex}`): native formats, layout, state export, cwd rewriting. Factory helpers in `internal/agents/adapters.go` supply explicit adapter instances; there is no global registry.
+- **Storage** (`storage/{sqlite,sessionfs,contentfs,gitmeta}`): must not import transport or agents.
+- Repository identity and alias rules live in `sessions`; `storage/gitmeta` performs read-only Git probes. `app` injects the probe into local and Runner scans.
+- **Transport** (`transport/httpapi`, `transport/hubclient`): gets capabilities from `app`, never opens stores.
+- **Protocol** / **platform**: wire types and low-level helpers only.
+- **`internal/app`**: the only composition root. **`internal/testsupport`**: test-only.
+- Legacy package names (`service`, `repository`, `handler`, `mode`, `model`, `adapters`) are rejected under `internal/`.
+
+### Native state engine
+
+`internal/agentstate` exports/restores native session files as a manifest plus CAS objects (export → plan → stage → apply). Restores rewrite only cwd fields (plus Codex `history_base` offsets) and keep all other bytes. Codex chains write base files to `archived_sessions/` first and the main rollout to `sessions/` last. Formats and blocking rules: ADR-0001 (Claude), ADR-0002 (Codex).
+
+### Frontend
+
+`web/src`: React 19 + TypeScript + xterm.js + Lucide. `api.ts` is the HTTP client, `protocol.ts` mirrors `internal/protocol/terminal`, `LiveTerminal.tsx` owns the WebSocket PTY view (read-only until input is enabled). Follow `DESIGN.md` for UI.
+
 ## Agent skills
 
 ### Issue tracker

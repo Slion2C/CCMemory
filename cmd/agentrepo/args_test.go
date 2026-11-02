@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/mode"
+	app "agentrepo/internal/app"
 )
 
 func TestLegacyFlagsSelectLocalMode(t *testing.T) {
@@ -12,16 +12,16 @@ func TestLegacyFlagsSelectLocalMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Kind != mode.Local || cfg.Port != 0 {
+	if cfg.Kind != app.Local || cfg.Port != 0 {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 }
 
 func TestExplicitModes(t *testing.T) {
 	t.Setenv("AGENTREPO_ADMIN_PASSWORD", "")
-	for _, kind := range []mode.Kind{mode.Local, mode.Hub, mode.Runner} {
+	for _, kind := range []app.Kind{app.Local, app.Hub, app.Runner} {
 		args := []string{string(kind), "--data-dir", t.TempDir(), "--port", "0"}
-		if kind == mode.Runner {
+		if kind == app.Runner {
 			args = append(args, "--hub", "http://127.0.0.1:9")
 		}
 		cfg, err := parseArgsOutput(args, discard())
@@ -31,7 +31,7 @@ func TestExplicitModes(t *testing.T) {
 		if cfg.Kind != kind {
 			t.Fatalf("kind = %s", cfg.Kind)
 		}
-		if kind == mode.Runner && cfg.HubURL != "http://127.0.0.1:9" {
+		if kind == app.Runner && cfg.HubURL != "http://127.0.0.1:9" {
 			t.Fatalf("hub url = %s", cfg.HubURL)
 		}
 	}
@@ -107,7 +107,7 @@ func TestVerifyCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Kind != mode.Verify || cfg.DataDir != dir {
+	if cfg.Kind != app.Verify || cfg.DataDir != dir {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	if _, err := parseArgsOutput([]string{"verify", "--data-dir"}, discard()); err == nil {
@@ -118,11 +118,11 @@ func TestVerifyCommand(t *testing.T) {
 func TestBackupRestoreCommands(t *testing.T) {
 	dir := t.TempDir()
 	backup, err := parseArgsOutput([]string{"backup", "--data-dir", dir, "--out", "snapshot.db"}, discard())
-	if err != nil || backup.Kind != mode.Backup || backup.BackupPath != "snapshot.db" {
+	if err != nil || backup.Kind != app.Backup || backup.BackupPath != "snapshot.db" {
 		t.Fatalf("backup = %+v err=%v", backup, err)
 	}
 	restore, err := parseArgsOutput([]string{"restore", "--data-dir", dir, "--backup", "snapshot.db"}, discard())
-	if err != nil || restore.Kind != mode.Restore || restore.RestorePath != "snapshot.db" {
+	if err != nil || restore.Kind != app.Restore || restore.RestorePath != "snapshot.db" {
 		t.Fatalf("restore = %+v err=%v", restore, err)
 	}
 }

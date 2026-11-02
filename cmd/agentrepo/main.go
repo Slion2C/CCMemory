@@ -8,8 +8,8 @@ import (
 	"log"
 	"os"
 
-	"agentrepo/internal/mode"
-	"agentrepo/internal/service/terminal"
+	app "agentrepo/internal/app"
+	worker "agentrepo/internal/terminal/worker"
 )
 
 func main() {
@@ -20,7 +20,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "内部终端 Worker 参数错误")
 			os.Exit(1)
 		}
-		if err := terminal.Run(os.Args[2]); err != nil {
+		if err := worker.Run(os.Args[2]); err != nil {
 			log.Print(err)
 			os.Exit(1)
 		}
@@ -34,9 +34,9 @@ func main() {
 		}
 		log.Fatal(err)
 	}
-	ctx, stop := mode.NotifyContext(context.Background())
+	ctx, stop := app.NotifyContext(context.Background())
 	defer stop()
-	if err := mode.Run(ctx, cfg); err != nil {
+	if err := app.Run(ctx, cfg); err != nil {
 		log.Fatal(err)
 	}
 }
