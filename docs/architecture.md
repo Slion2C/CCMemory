@@ -225,6 +225,10 @@ sequenceDiagram
 - **路径迁移**：逐字节替换每条记录**顶层** `cwd` 的字符串值，其余字节（键序、空白、BOM、CRLF）原样保留；子代理 JSONL 同样处理，`.meta.json` 与 tool-results 不重写。历史记录中的嵌套绝对路径保持原样，是否为恢复所需由真实探针判定。
 - **写入顺序**：伴随文件先写、主记录最后写；每个文件都经过“目标目录内临时文件 → 边写边哈希 → 原子替换”。中途失败或目标被并发修改时，不会留下看似可恢复的会话。
 - **不启动进程**：`ApplyRestore` 返回 `nil` 仅表示“原生状态已就位”。启动许可、停止确认、跨设备下载授权与目标预检属于 #24/#25。
+- **Agent 适配点**：引擎负责清单、内容寻址、两阶段计划与原子写入；每个 Agent 的原生布局、文件采集、记录识别、路径重写、探针参数与独有状态由 `Adapter` 实现（[adapter.go](../internal/service/agentstate/adapter.go)）。新增 Agent 时注册一个适配器，不在引擎里按 Agent 分支。
+- **Agent 独有数据**：清单的 `agentData` 是适配器版本化的 JSON（上限 1 MiB，序列化前压缩），参与 `ManifestSHA256`。`claude` 适配器不使用该字段，清单中出现 `agentData` 会被判无效。
+
+Codex 通过同一适配接口支持独立 rollout 与 `history_base` 基底链；上面的 `projects/` 逻辑路径和顶层 `cwd` 规则属于 Claude。Codex 按物理 rollout ID 采集完整依赖文件，保留未被继承的尾部；只修改两类记录的 `payload.cwd` 与迁移所需的基底字节偏移。清单记录版本化依赖闭包，恢复先验证全部对象，再按依赖顺序重算偏移，基底写入原生归档目录、主记录最后进入活动目录。不复制配置、认证或 SQLite 索引；缺失/循环/损坏/冲突均阻断，子代理与本地附件仍明确拒绝。兼容范围与实测证据见 [ADR-0002](adr/0002-codex-native-state.md)，复现步骤见 [Codex 原生解码探针](m1.2/codex-state-package-probe.md)。
 
 ### 异常与离线分支
 

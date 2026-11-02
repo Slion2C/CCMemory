@@ -32,6 +32,13 @@ func ApplyRestore(ctx context.Context, plan Plan) error {
 	if len(plan.Files) == 0 {
 		return fmt.Errorf("%w：计划没有文件", ErrInvalidManifest)
 	}
+	adapter, ok := For(plan.Manifest.Agent)
+	if !ok {
+		return fmt.Errorf("%w：%s", ErrUnsupportedAgent, plan.Manifest.Agent)
+	}
+	if err := adapter.ValidateTarget(plan.Manifest, plan.Target); err != nil {
+		return err
+	}
 	for _, dir := range plan.CreateDirs {
 		if !withinDir(plan.Target.Home, dir) {
 			return fmt.Errorf("%w：目录越界：%s", ErrUnsafePath, dir)
@@ -69,14 +76,14 @@ func ApplyRestore(ctx context.Context, plan Plan) error {
 			}
 			continue
 		}
-		if err := applyFile(ctx, plan, file); err != nil {
+		if err := applyFile(ctx, plan, adapter, file); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func applyFile(ctx context.Context, plan Plan, file PlannedFile) error {
+func applyFile(ctx context.Context, plan Plan, adapter Adapter, file PlannedFile) error {
 	source, err := os.Open(file.Source)
 	if err != nil {
 		return fmt.Errorf("无法读取暂存文件 %s：%w", file.Logical, err)
@@ -97,19 +104,25 @@ func applyFile(ctx context.Context, plan Plan, file PlannedFile) error {
 	reader := io.TeeReader(source, sourceHasher)
 	writer := io.MultiWriter(temp, targetHasher, counter)
 
-	if isTranscriptKind(file.Kind) {
-		stats, err := rewriteTranscript(ctx, reader, writer, RewriteOptions{
-			SourceCWD: plan.Manifest.SourceCWD,
-			SourceOS:  plan.Manifest.SourceOS,
-			TargetCWD: plan.Target.CWD,
-		})
+	if adapter.Transforms(file.Kind) {
+		opts := RewriteOptions{
+			SessionID:  plan.Manifest.NativeSessionID,
+			CLIVersion: plan.Manifest.CLIVersion,
+			SourceCWD:  plan.Manifest.SourceCWD,
+			SourceOS:   plan.Manifest.SourceOS,
+			TargetCWD:  plan.Target.CWD,
+		}
+		if file.RewriteOptions != nil {
+			opts = *file.RewriteOptions
+		}
+		stats, err := adapter.Rewrite(ctx, writer, reader, opts)
 		if err != nil {
 			_ = temp.Close()
 			return fmt.Errorf("%s：%w", file.Logical, err)
 		}
-		if file.Kind == KindTranscript && !stats.HasCWD() {
+		if file.Kind == adapter.MainKind() && !stats.HasCWD() {
 			_ = temp.Close()
-			return fmt.Errorf("%w：主记录没有任何顶层 cwd", ErrSessionMismatch)
+			return fmt.Errorf("%w：主记录没有可迁移的 cwd", ErrSessionMismatch)
 		}
 	} else {
 		if _, err := io.Copy(writer, reader); err != nil {

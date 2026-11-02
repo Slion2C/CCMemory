@@ -1,6 +1,7 @@
 package agentstate
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -43,16 +44,20 @@ type File struct {
 // Manifest is the explicit inventory of a native session package. It carries
 // no credentials and no path outside the session's own project subtree.
 type Manifest struct {
-	Format           string    `json:"format"`
-	Agent            string    `json:"agent"`
-	CLIVersion       string    `json:"cliVersion"`
-	NativeSessionID  string    `json:"nativeSessionId"`
-	SessionKey       string    `json:"sessionKey"`
-	SourceOS         string    `json:"sourceOs"`
-	SourceCWD        string    `json:"sourceCwd"`
-	SourceProjectDir string    `json:"sourceProjectDir"`
-	Files            []File    `json:"files"`
-	CreatedAt        time.Time `json:"createdAt"`
+	Format           string `json:"format"`
+	Agent            string `json:"agent"`
+	CLIVersion       string `json:"cliVersion"`
+	NativeSessionID  string `json:"nativeSessionId"`
+	SessionKey       string `json:"sessionKey"`
+	SourceOS         string `json:"sourceOs"`
+	SourceCWD        string `json:"sourceCwd"`
+	SourceProjectDir string `json:"sourceProjectDir"`
+	// AgentData is the Agent adapter's own payload: state the engine does not
+	// interpret, such as Codex model settings. It is versioned by the adapter,
+	// capped at maxAgentDataBytes and compacted before hashing.
+	AgentData json.RawMessage `json:"agentData,omitempty"`
+	Files     []File          `json:"files"`
+	CreatedAt time.Time       `json:"createdAt"`
 }
 
 // ValidateManifest checks every invariant a restore relies on. It must run on
@@ -62,13 +67,14 @@ func ValidateManifest(m Manifest) error {
 	if m.Format != ManifestFormat {
 		return manifestError("不支持的清单格式 %q", m.Format)
 	}
-	if m.Agent != Agent {
+	adapter, ok := For(m.Agent)
+	if !ok {
 		return fmt.Errorf("%w：Agent 为 %q", ErrUnsupportedAgent, m.Agent)
 	}
 	if !native.ValidSessionID(m.NativeSessionID) {
 		return manifestError("原生会话 ID 不是有效的 UUID：%s", m.NativeSessionID)
 	}
-	if m.SessionKey != local.Key(Agent, m.NativeSessionID) {
+	if m.SessionKey != local.Key(m.Agent, m.NativeSessionID) {
 		return manifestError("会话键与原生会话 ID 不匹配")
 	}
 	if !supportedOS[m.SourceOS] {
@@ -77,35 +83,38 @@ func ValidateManifest(m Manifest) error {
 	if m.SourceCWD == "" {
 		return manifestError("缺少源工作目录")
 	}
-	encoded := EncodeProjectDir(m.SourceCWD)
-	if m.SourceProjectDir == "" {
-		return manifestError("缺少源项目目录")
-	}
-	if m.SourceOS == "windows" {
-		if !strings.EqualFold(m.SourceProjectDir, encoded) {
-			return manifestError("源项目目录 %q 与工作目录编码 %q 不一致", m.SourceProjectDir, encoded)
-		}
-	} else if m.SourceProjectDir != encoded {
-		return manifestError("源项目目录 %q 与工作目录编码 %q 不一致", m.SourceProjectDir, encoded)
+	if err := adapter.ValidateManifest(m); err != nil {
+		return err
 	}
 	version, ok := ParseVersion(m.CLIVersion)
 	if !ok {
 		return manifestError("无法解析 CLI 版本 %q", m.CLIVersion)
 	}
-	if !SupportedVersion(version) {
+	if !versionInRange(adapter, version) {
 		return fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, m.CLIVersion)
+	}
+	if len(m.AgentData) > maxAgentDataBytes {
+		return manifestError("agentData 超过 %d 字节上限", maxAgentDataBytes)
+	}
+	if len(m.AgentData) > 0 && !json.Valid(m.AgentData) {
+		return manifestError("agentData 不是合法 JSON")
+	}
+	if err := adapter.ValidateData(m.AgentData); err != nil {
+		return err
 	}
 	if len(m.Files) == 0 {
 		return manifestError("清单没有任何文件")
 	}
 
+	kinds := adapter.FileKinds()
+	mainKind := adapter.MainKind()
 	seen := make(map[string]bool, len(m.Files))
-	transcripts := 0
+	mainFiles := 0
 	for _, f := range m.Files {
 		if err := validateLogicalPath(f.Path); err != nil {
 			return err
 		}
-		if !fileKinds[f.Kind] {
+		if !kinds[f.Kind] {
 			return manifestError("未知的文件类型 %q", f.Kind)
 		}
 		if !validSHA256(f.SHA256) {
@@ -115,24 +124,15 @@ func ValidateManifest(m Manifest) error {
 			return manifestError("重复的文件路径 %s", f.Path)
 		}
 		seen[f.Path] = true
-
-		rest, ok := cutProjectPrefix(f.Path, m.SourceProjectDir, m.SourceOS)
-		if !ok {
-			return manifestError("文件 %s 不在源项目目录下", f.Path)
+		if err := adapter.ValidateFile(m, f); err != nil {
+			return err
 		}
-		if f.Kind == KindTranscript {
-			transcripts++
-			if rest != m.NativeSessionID+".jsonl" {
-				return manifestError("主记录路径应为 %s，实际 %s", "projects/"+m.SourceProjectDir+"/"+m.NativeSessionID+".jsonl", f.Path)
-			}
-			continue
-		}
-		if !strings.HasPrefix(rest, m.NativeSessionID+"/") {
-			return manifestError("伴随文件 %s 不在会话目录下", f.Path)
+		if f.Kind == mainKind {
+			mainFiles++
 		}
 	}
-	if transcripts != 1 {
-		return manifestError("清单必须恰好包含一个主记录，实际 %d 个", transcripts)
+	if mainFiles != 1 {
+		return manifestError("清单必须恰好包含一个主记录，实际 %d 个", mainFiles)
 	}
 	return nil
 }
@@ -187,6 +187,13 @@ func MarshalManifest(m Manifest) ([]byte, error) {
 	}
 	sorted := m
 	sorted.Files = append([]File(nil), m.Files...)
+	if len(sorted.AgentData) > 0 {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, sorted.AgentData); err != nil {
+			return nil, manifestError("agentData 不是合法 JSON")
+		}
+		sorted.AgentData = compact.Bytes()
+	}
 	sort.Slice(sorted.Files, func(i, j int) bool { return sorted.Files[i].Path < sorted.Files[j].Path })
 	data, err := json.MarshalIndent(sorted, "", "  ")
 	if err != nil {

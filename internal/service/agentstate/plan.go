@@ -17,14 +17,15 @@ import (
 // PlannedFile is one verified source-to-target mapping. TargetSHA is the hash
 // of the exact bytes that must land at Dst.
 type PlannedFile struct {
-	Logical   string
-	Source    string
-	Dst       string
-	Kind      string
-	SourceSHA string
-	TargetSHA string
-	Size      int64
-	Skip      bool
+	Logical        string
+	Source         string
+	Dst            string
+	Kind           string
+	SourceSHA      string
+	TargetSHA      string
+	Size           int64
+	Skip           bool
+	RewriteOptions *RewriteOptions
 }
 
 // Plan is the complete, verified restore intent. PlanRestore produces it
@@ -63,14 +64,18 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 	if err := ValidateManifest(manifest); err != nil {
 		return plan, err
 	}
+	adapter, ok := For(manifest.Agent)
+	if !ok {
+		return plan, fmt.Errorf("%w：%s", ErrUnsupportedAgent, manifest.Agent)
+	}
 	if err := checkTargetOS(target.OS); err != nil {
 		return plan, err
 	}
-	version, ok := ParseVersion(target.AgentVersion)
+	version, ok := adapter.ParseVersion(target.AgentVersion)
 	if !ok {
 		return plan, fmt.Errorf("%w：目标版本 %q 无法解析", ErrCLIVersionIncompatible, target.AgentVersion)
 	}
-	if !SupportedVersion(version) {
+	if !versionInRange(adapter, version) {
 		return plan, fmt.Errorf("%w：%s", ErrCLIVersionIncompatible, version)
 	}
 	var warnings []string
@@ -78,7 +83,7 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 		warnings = append(warnings, fmt.Sprintf("目标 CLI %s 低于记录写入版本 %s，恢复可能不完整", version, sourceVersion))
 	}
 	if target.Home == "" {
-		return plan, fmt.Errorf("%w：未配置 Claude 配置目录", ErrTargetHomeMissing)
+		return plan, fmt.Errorf("%w：未配置 %s 配置目录", ErrTargetHomeMissing, manifest.Agent)
 	}
 	homeInfo, err := os.Lstat(target.Home)
 	if err != nil {
@@ -97,7 +102,7 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 	if !target.AuthReady {
 		detail := target.AuthDetail
 		if detail == "" {
-			detail = "请先运行 claude auth login"
+			detail = "请先在目标设备完成 " + manifest.Agent + " 原生登录"
 		}
 		return plan, fmt.Errorf("%w：%s", ErrAuthNotReady, detail)
 	}
@@ -110,31 +115,48 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 		return plan, fmt.Errorf("%w：%v", ErrTargetCWDMissing, err)
 	}
 	target.CWD = resolvedCWD
+	if err := adapter.ValidateTarget(manifest, target); err != nil {
+		return plan, err
+	}
 
 	if staged.Root == "" {
 		return plan, errors.New("暂存目录为空")
 	}
-	projectDir := filepath.Join(target.Home, "projects", EncodeProjectDir(resolvedCWD))
+	projectDir, err := adapter.TargetRoot(target.Home, resolvedCWD)
+	if err != nil {
+		return plan, err
+	}
+	if projectDir == target.Home || !withinDir(target.Home, projectDir) {
+		return plan, fmt.Errorf("%w：目标根目录越界：%s", ErrUnsafePath, projectDir)
+	}
+	var preparation RestorePreparation
+	if restorer, ok := adapter.(PackageRestorer); ok {
+		if err := verifyStagedFiles(manifest, staged); err != nil {
+			return plan, err
+		}
+		preparation, err = restorer.PrepareRestore(manifest, staged, target)
+		if err != nil {
+			return plan, err
+		}
+	}
+	for _, root := range preparation.TargetRoots {
+		if root == target.Home || !withinDir(target.Home, root) {
+			return plan, fmt.Errorf("%w：附加目标根目录越界", ErrUnsafePath)
+		}
+	}
 
 	planned := make([]PlannedFile, 0, len(manifest.Files))
 	for _, mf := range manifest.Files {
-		rest, ok := cutProjectPrefix(mf.Path, manifest.SourceProjectDir, manifest.SourceOS)
-		if !ok || rest == "" {
-			return plan, manifestError("文件 %s 不在项目目录下", mf.Path)
+		rel, err := adapter.TargetRel(manifest, mf.Path, resolvedCWD)
+		if err != nil {
+			return plan, err
 		}
-		var dst string
-		if mf.Kind == KindTranscript {
-			if rest != manifest.NativeSessionID+".jsonl" {
-				return plan, manifestError("主记录路径 %s 与会话 ID 不一致", mf.Path)
-			}
-			dst = filepath.Join(projectDir, rest)
-		} else {
-			if !strings.HasPrefix(rest, manifest.NativeSessionID+"/") {
-				return plan, manifestError("伴随文件 %s 不在会话目录下", mf.Path)
-			}
-			dst = filepath.Join(projectDir, filepath.FromSlash(rest))
+		dst := filepath.Join(target.Home, filepath.FromSlash(rel))
+		contained := withinDir(projectDir, dst)
+		for _, root := range preparation.TargetRoots {
+			contained = contained || withinDir(root, dst)
 		}
-		if !withinDir(projectDir, dst) {
+		if !contained {
 			return plan, fmt.Errorf("%w：目标路径越界：%s", ErrUnsafePath, dst)
 		}
 
@@ -167,13 +189,18 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 			Kind:      mf.Kind,
 			SourceSHA: mf.SHA256,
 		}
-		if isTranscriptKind(mf.Kind) {
-			targetSHA, size, stats, err := targetRewrite(source, manifest, resolvedCWD)
+		if adapter.Transforms(mf.Kind) {
+			opts := RewriteOptions{SessionID: manifest.NativeSessionID, CLIVersion: manifest.CLIVersion, SourceCWD: manifest.SourceCWD, SourceOS: manifest.SourceOS, TargetCWD: resolvedCWD}
+			if specific, ok := preparation.Options[mf.Path]; ok {
+				opts = specific
+			}
+			pf.RewriteOptions = &opts
+			targetSHA, size, stats, err := targetRewriteOptions(source, adapter, opts)
 			if err != nil {
 				return plan, fmt.Errorf("%s：%w", mf.Path, err)
 			}
-			if mf.Kind == KindTranscript && !stats.HasCWD() {
-				return plan, fmt.Errorf("%w：主记录没有任何顶层 cwd", ErrSessionMismatch)
+			if mf.Kind == adapter.MainKind() && !stats.HasCWD() {
+				return plan, fmt.Errorf("%w：主记录没有可迁移的 cwd", ErrSessionMismatch)
 			}
 			pf.TargetSHA = targetSHA
 			pf.Size = size
@@ -189,30 +216,50 @@ func PlanRestore(manifest Manifest, staged Staged, target Target) (Plan, error) 
 		planned = append(planned, pf)
 	}
 
-	// Companions first and the main transcript last: an interrupted apply is
-	// never mistaken for a resumable session.
+	// Companions first and the main record last: an interrupted apply is never
+	// mistaken for a resumable session.
 	sort.SliceStable(planned, func(i, j int) bool {
-		iMain := planned[i].Kind == KindTranscript
-		jMain := planned[j].Kind == KindTranscript
+		iMain := planned[i].Kind == adapter.MainKind()
+		jMain := planned[j].Kind == adapter.MainKind()
 		if iMain != jMain {
 			return !iMain
 		}
 		return planned[i].Logical < planned[j].Logical
 	})
-
-	dirs := map[string]bool{}
-	for _, f := range planned {
-		for dir := filepath.Dir(f.Dst); dir != target.Home; dir = filepath.Dir(dir) {
-			dirs[dir] = true
-			if dir == projectDir {
-				break
+	if len(preparation.Order) != 0 {
+		if len(preparation.Order) != len(planned) {
+			return plan, manifestError("原生依赖写入顺序不完整")
+		}
+		positions := map[string]int{}
+		for i, logical := range preparation.Order {
+			if _, exists := positions[logical]; exists {
+				return plan, manifestError("原生依赖写入顺序重复")
+			}
+			positions[logical] = i
+		}
+		for _, f := range planned {
+			if _, ok := positions[f.Logical]; !ok {
+				return plan, manifestError("原生依赖写入顺序缺少文件")
 			}
 		}
+		sort.SliceStable(planned, func(i, j int) bool { return positions[planned[i].Logical] < positions[planned[j].Logical] })
+		if planned[len(planned)-1].Kind != adapter.MainKind() {
+			return plan, manifestError("主记录必须最后写入")
+		}
 	}
-	dirs[projectDir] = true
-	// Include the projects root so a symlink swapped in for it is rejected
-	// before MkdirAll follows it.
-	dirs[filepath.Join(target.Home, "projects")] = true
+
+	dirs := map[string]bool{}
+	// Every directory from the adapter's target root up to (not including) the
+	// home is checked, so a symlink swapped in for an intermediate root such as
+	// projects/ is rejected before MkdirAll follows it.
+	for dir := projectDir; dir != target.Home && withinDir(target.Home, dir); dir = filepath.Dir(dir) {
+		dirs[dir] = true
+	}
+	for _, f := range planned {
+		for dir := filepath.Dir(f.Dst); !dirs[dir] && dir != target.Home && withinDir(target.Home, dir); dir = filepath.Dir(dir) {
+			dirs[dir] = true
+		}
+	}
 	dirList := make([]string, 0, len(dirs))
 	for dir := range dirs {
 		dirList = append(dirList, dir)
@@ -277,7 +324,11 @@ func checkDestination(dst, targetSHA string) (bool, error) {
 	return false, fmt.Errorf("%w：%s", ErrTargetCollision, dst)
 }
 
-func targetRewrite(source string, manifest Manifest, targetCWD string) (string, int64, RewriteStats, error) {
+func targetRewrite(source string, manifest Manifest, targetCWD string, adapter Adapter) (string, int64, RewriteStats, error) {
+	return targetRewriteOptions(source, adapter, RewriteOptions{SessionID: manifest.NativeSessionID, CLIVersion: manifest.CLIVersion, SourceCWD: manifest.SourceCWD, SourceOS: manifest.SourceOS, TargetCWD: targetCWD})
+}
+
+func targetRewriteOptions(source string, adapter Adapter, opts RewriteOptions) (string, int64, RewriteStats, error) {
 	file, err := os.Open(source)
 	if err != nil {
 		return "", 0, RewriteStats{}, err
@@ -285,15 +336,38 @@ func targetRewrite(source string, manifest Manifest, targetCWD string) (string, 
 	defer file.Close()
 	hasher := sha256.New()
 	counter := &countWriter{}
-	stats, err := rewriteTranscript(context.Background(), file, io.MultiWriter(hasher, counter), RewriteOptions{
-		SourceCWD: manifest.SourceCWD,
-		SourceOS:  manifest.SourceOS,
-		TargetCWD: targetCWD,
-	})
+	stats, err := adapter.Rewrite(context.Background(), io.MultiWriter(hasher, counter), file, opts)
 	if err != nil {
 		return "", 0, stats, err
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), counter.n, stats, nil
+}
+
+func verifyStagedFiles(m Manifest, staged Staged) error {
+	for _, f := range m.Files {
+		path, ok := staged.Files[f.Path]
+		if !ok {
+			return manifestError("清单文件未暂存：%s", f.Path)
+		}
+		if !withinDir(staged.Root, path) {
+			return fmt.Errorf("%w：暂存路径越界", ErrUnsafePath)
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w：暂存文件不是普通文件", ErrUnsafePath)
+		}
+		digest, err := hashFile(path)
+		if err != nil {
+			return err
+		}
+		if digest != f.SHA256 {
+			return fmt.Errorf("%w：%s", ErrDigestMismatch, f.Path)
+		}
+	}
+	return nil
 }
 
 type countWriter struct{ n int64 }

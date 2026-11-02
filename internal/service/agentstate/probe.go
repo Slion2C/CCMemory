@@ -3,11 +3,9 @@ package agentstate
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -29,73 +27,68 @@ type Target struct {
 	AuthDetail   string
 }
 
-// ProbeTarget runs the two bounded, read-only readiness commands. It never
-// starts a session, opens a PTY or reads a credential file.
+// ProbeTarget runs the bounded, read-only readiness commands for Claude Code.
+func ProbeTarget(ctx context.Context, bin, home string) (Target, error) {
+	return ProbeTargetFor(ctx, Agent, bin, home)
+}
+
+// ProbeTargetFor runs the two bounded, read-only readiness commands of one
+// Agent. It never starts a session, opens a PTY or reads a credential file.
 //
 // A missing or out-of-range CLI is reported through Target.AgentVersion and
 // AuthDetail rather than an error, so PlanRestore can name the blocked
 // condition. Only an unreadable version is a hard probe failure.
-func ProbeTarget(ctx context.Context, bin, home string) (Target, error) {
+func ProbeTargetFor(ctx context.Context, agent, bin, home string) (Target, error) {
 	target := Target{OS: runtime.GOOS}
-	if home == "" {
-		home = os.Getenv("CLAUDE_CONFIG_DIR")
-		if home == "" {
-			userHome, err := os.UserHomeDir()
-			if err != nil {
-				return target, fmt.Errorf("%w：无法确定用户目录：%v", ErrProbeFailed, err)
-			}
-			home = filepath.Join(userHome, ".claude")
-		}
+	adapter, ok := For(agent)
+	if !ok {
+		return target, fmt.Errorf("%w：%s", ErrUnsupportedAgent, agent)
 	}
-	target.Home = home
+	resolvedHome, err := adapter.ResolveHome(home)
+	if err != nil {
+		return target, err
+	}
+	target.Home = resolvedHome
 
-	executable, err := terminal.Resolve(Agent, bin)
+	executable, err := terminal.Resolve(agent, bin)
 	if err != nil {
 		return target, fmt.Errorf("%w：%v", ErrCLIUnavailable, err)
 	}
-	versionText, err := runProbe(ctx, executable, home, "--version")
+	versionText, err := runProbe(ctx, executable, resolvedHome, adapter.ProbeEnv, adapter.VersionArgs()...)
 	if err != nil {
 		return target, fmt.Errorf("%w：%v", ErrProbeFailed, err)
 	}
-	version, ok := ParseVersion(versionText)
+	version, ok := adapter.ParseVersion(versionText)
 	if !ok {
 		return target, fmt.Errorf("%w：无法从 %q 解析版本", ErrProbeFailed, sanitizeProbeText(versionText))
 	}
 	target.AgentVersion = version.String()
-	if !SupportedVersion(version) {
+	if !versionInRange(adapter, version) {
+		minVersion, maxVersion := adapter.VersionRange()
 		target.AuthDetail = fmt.Sprintf("CLI 版本 %s 不在支持范围 %s ≤ 版本 < %s，未检查登录状态",
-			version, MinCLIVersion, MaxCLIVersion)
+			version, minVersion, maxVersion)
 		return target, nil
 	}
 
-	authText, err := runProbe(ctx, executable, home, "auth", "status")
+	authText, err := runProbe(ctx, executable, resolvedHome, adapter.ProbeEnv, adapter.AuthArgs()...)
 	if err != nil {
 		target.AuthDetail = fmt.Sprintf("无法读取登录状态：%v", err)
 		return target, nil
 	}
-	var status struct {
-		LoggedIn   *bool  `json:"loggedIn"`
-		AuthMethod string `json:"authMethod"`
-	}
-	if err := json.Unmarshal([]byte(authText), &status); err != nil {
-		target.AuthDetail = "登录状态输出不是合法 JSON"
+	status, err := adapter.ParseAuth(authText)
+	if err != nil {
+		target.AuthDetail = err.Error()
 		return target, nil
 	}
-	switch {
-	case status.LoggedIn == nil:
-		target.AuthDetail = "登录状态缺少 loggedIn 字段"
-	case !*status.LoggedIn:
-		target.AuthDetail = "Claude Code 未登录，请先运行 claude auth login"
-	default:
-		target.AuthReady = true
-		target.AuthMethod = status.AuthMethod
-	}
+	target.AuthReady = status.Ready
+	target.AuthMethod = status.Method
+	target.AuthDetail = status.Detail
 	return target, nil
 }
 
 // runProbe executes one readiness command. Both stdout and stderr share a
 // 512-byte cap so a noisy wrapper cannot fill a pipe or the report.
-func runProbe(ctx context.Context, executable, home string, args ...string) (string, error) {
+func runProbe(ctx context.Context, executable, home string, probeEnv func([]string, string) []string, args ...string) (string, error) {
 	bin, argv, err := terminal.Program(executable, args...)
 	if err != nil {
 		return "", err
@@ -105,7 +98,7 @@ func runProbe(ctx context.Context, executable, home string, args ...string) (str
 	cmd := exec.CommandContext(probeCtx, bin, argv...)
 	cmd.Stdin = nil
 	cmd.WaitDelay = 500 * time.Millisecond
-	cmd.Env = withClaudeConfigDir(os.Environ(), home)
+	cmd.Env = probeEnv(os.Environ(), home)
 	var out probeWriter
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -113,7 +106,7 @@ func runProbe(ctx context.Context, executable, home string, args ...string) (str
 	text := strings.TrimSpace(out.String())
 	if runErr != nil {
 		if probeCtx.Err() != nil {
-			return text, fmt.Errorf("claude %s 超时", strings.Join(args, " "))
+			return text, fmt.Errorf("探测命令 %s 超时", strings.Join(args, " "))
 		}
 		return text, runErr
 	}

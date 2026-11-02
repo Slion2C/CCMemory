@@ -201,7 +201,8 @@ func TestApplyRestoreRejectsSymlinkedSkippedDestination(t *testing.T) {
 func TestApplyRestoreRejectsDestinationOutsideHome(t *testing.T) {
 	home := t.TempDir()
 	plan := Plan{
-		Target: Target{OS: runtime.GOOS, Home: home},
+		Manifest: Manifest{Agent: Agent},
+		Target:   Target{OS: runtime.GOOS, Home: home},
 		Files: []PlannedFile{{
 			Logical:   "projects/x/s/s.jsonl",
 			Dst:       filepath.Join(t.TempDir(), "outside.jsonl"),

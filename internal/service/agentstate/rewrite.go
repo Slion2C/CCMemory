@@ -13,9 +13,12 @@ import (
 
 // RewriteOptions describes the one path relocation a restore performs.
 type RewriteOptions struct {
-	SourceCWD string
-	SourceOS  string // "windows" compares cwd case-insensitively and across separators
-	TargetCWD string
+	SessionID  string // expected native identity, when supplied by a restore plan
+	CLIVersion string // expected source writer version
+	SourceCWD  string
+	SourceOS   string // "windows" compares cwd case-insensitively and across separators
+	TargetCWD  string
+	AgentData  json.RawMessage // adapter-specific, verified rewrite parameters
 }
 
 // RewriteStats reports what one transcript pass changed.

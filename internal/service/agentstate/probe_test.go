@@ -68,6 +68,10 @@ func main() {
 `
 
 func buildFakeClaude(t *testing.T) string {
+	return buildProbeCLI(t, fakeClaudeSource)
+}
+
+func buildProbeCLI(t *testing.T, source string) string {
 	t.Helper()
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")
@@ -77,7 +81,7 @@ func buildFakeClaude(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module fakeclaude\n\ngo 1.25.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(fakeClaudeSource), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	goBin, err := exec.LookPath("go")

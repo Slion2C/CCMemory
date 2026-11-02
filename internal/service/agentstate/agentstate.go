@@ -3,7 +3,7 @@
 // another machine.
 //
 // It never launches an Agent session. The only native commands it runs are the
-// bounded readiness probes `<bin> --version` and `<bin> auth status`, with a
+// bounded readiness probes (version and agent-specific login status), with a
 // closed stdin, no PTY, a three-second deadline and a 512-byte output cap.
 package agentstate
 
@@ -13,10 +13,11 @@ import (
 	"time"
 )
 
-// The first supported Agent combination. Bump these only after the real
+// The first supported Agent combination; Codex has separate bounds in codex.go.
+// Bump these only after the real
 // cross-machine probe in docs/m1.1/state-package-probe.md passes again.
 const (
-	// Agent is the one Agent whose native state this package handles.
+	// Agent is the original default Agent, retained for existing callers.
 	Agent = "claude"
 	// ManifestFormat versions the canonical package manifest.
 	ManifestFormat = "agentrepo.native-state/1"
@@ -30,6 +31,9 @@ const (
 	maxLineBytes  = 16 << 20
 	maxProbeBytes = 512
 	probeTimeout  = 3 * time.Second
+	// maxAgentDataBytes bounds the adapter-owned manifest extension. It is
+	// settings, not session content, so a small cap keeps the manifest atomic.
+	maxAgentDataBytes = 1 << 20
 )
 
 // Sentinel errors classify every blocked export or restore. Callers must fail
@@ -41,18 +45,18 @@ var (
 	ErrUnsafePath             = errors.New("路径不安全，已拒绝")
 	ErrIncompleteTranscript   = errors.New("原生记录不完整，可能仍在写入")
 	ErrSessionMismatch        = errors.New("原生记录的会话身份或工作目录不一致")
-	ErrCLIVersionUnsupported  = errors.New("原生记录由不受支持的 Claude Code 版本写入")
-	ErrCLIVersionIncompatible = errors.New("目标 Claude Code 版本不在兼容范围内")
-	ErrAuthNotReady           = errors.New("目标设备未登录 Claude Code")
+	ErrCLIVersionUnsupported  = errors.New("原生记录由不受支持的 Agent CLI 版本写入")
+	ErrCLIVersionIncompatible = errors.New("目标 Agent CLI 版本不在兼容范围内")
+	ErrAuthNotReady           = errors.New("目标设备 Agent 认证未就绪")
 	ErrTargetOSMismatch       = errors.New("恢复计划必须在目标操作系统上计算")
-	ErrTargetHomeMissing      = errors.New("目标 Claude 配置目录不可用")
+	ErrTargetHomeMissing      = errors.New("目标 Agent 配置目录不可用")
 	ErrTargetCWDMissing       = errors.New("目标工作目录不可用")
 	ErrTargetCollision        = errors.New("目标位置已有不同的会话内容")
 	ErrPlanChanged            = errors.New("恢复计划生成后文件或目标发生变化")
 	ErrDigestMismatch         = errors.New("内容哈希不一致")
 	ErrSourceChanged          = errors.New("导出期间原生记录发生变化")
-	ErrCLIUnavailable         = errors.New("找不到 Claude Code 可执行文件")
-	ErrProbeFailed            = errors.New("无法读取 Claude Code 状态")
+	ErrCLIUnavailable         = errors.New("找不到 Agent CLI 可执行文件")
+	ErrProbeFailed            = errors.New("无法读取 Agent CLI 状态")
 	ErrOversizedRecord        = errors.New("单条原生记录过大，已拒绝")
 )
 
@@ -143,9 +147,16 @@ func (v Version) String() string {
 	return strconv.Itoa(v.Major) + "." + strconv.Itoa(v.Minor) + "." + strconv.Itoa(v.Patch)
 }
 
-// SupportedVersion reports whether v falls in the locked, probe-verified range.
+// supportedVersion reports whether v falls in an adapter's locked,
+// probe-verified range.
+func versionInRange(adapter Adapter, v Version) bool {
+	minVersion, maxVersion := adapter.VersionRange()
+	return v.Compare(minVersion) >= 0 && v.Compare(maxVersion) < 0
+}
+
+// SupportedVersion reports whether v falls in the locked Claude Code range.
 func SupportedVersion(v Version) bool {
-	return v.Compare(minCLIVersion) >= 0 && v.Compare(maxCLIVersion) < 0
+	return versionInRange(claudeAdapter{}, v)
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }

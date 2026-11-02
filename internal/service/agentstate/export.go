@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +21,6 @@ import (
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
-	"agentrepo/internal/repository/native"
 )
 
 // UploadFunc stores one native file and returns its whole-file SHA-256. The
@@ -39,161 +37,132 @@ type ExportResult struct {
 	Warnings       []string
 }
 
-type sourceFile struct {
-	nativePath string
-	logical    string
-	kind       string
-	size       int64
-	modTime    time.Time
-}
-
-type transcriptScan struct {
-	cwdCounts    map[string]int
-	version      Version
-	haveVersion  bool
-	records      int
-	malformed    int
-	unterminated bool
-}
-
-// Export reads one Claude session without modifying it and uploads every
-// native file plus the manifest. Only the session's own project subtree is
-// packaged; credentials and the rest of the Claude home are never opened.
+// Export reads one Agent session without modifying it and uploads every native
+// file plus the manifest. Only explicitly selected session files and native
+// dependencies are packaged; credentials are never opened. Every native
+// detail comes from the Agent's adapter.
 func Export(ctx context.Context, session model.Session, upload UploadFunc) (ExportResult, error) {
 	var result ExportResult
 	if upload == nil {
 		return result, errors.New("未提供上传函数")
 	}
-	if session.Agent != Agent {
+	adapter, ok := For(session.Agent)
+	if !ok {
 		return result, fmt.Errorf("%w：%s", ErrUnsupportedAgent, session.Agent)
 	}
-	if !native.ValidSessionID(session.ID) {
-		return result, manifestError("原生会话 ID 不是有效的 UUID：%s", session.ID)
-	}
-	if session.Home == "" || session.File == "" {
-		return result, manifestError("会话缺少原生 home 或文件路径")
-	}
-	adapter, ok := native.For(Agent)
-	if !ok {
-		return result, fmt.Errorf("%w：%s", ErrUnsupportedAgent, Agent)
-	}
-	rel, err := filepath.Rel(adapter.RootDir(session.Home), session.File)
-	if err != nil {
-		return result, fmt.Errorf("%w：主记录不在 Claude 项目根目录下", ErrUnsafePath)
-	}
-	rel = filepath.ToSlash(rel)
-	parts := strings.Split(rel, "/")
-	if !adapter.Match(rel) || len(parts) != 2 || parts[1] != session.ID+".jsonl" {
-		return result, fmt.Errorf("%w：主记录路径 %s 不是 <项目目录>/<%s>.jsonl", ErrUnsafePath, rel, session.ID)
-	}
-	projectDir := parts[0]
-
-	info, err := os.Lstat(session.File)
-	if err != nil {
-		return result, fmt.Errorf("无法读取主记录：%w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return result, fmt.Errorf("%w：主记录不是普通文件：%s", ErrUnsafePath, session.File)
-	}
-
-	files := []sourceFile{{
-		nativePath: session.File,
-		logical:    "projects/" + projectDir + "/" + session.ID + ".jsonl",
-		kind:       KindTranscript,
-		size:       info.Size(),
-		modTime:    info.ModTime(),
-	}}
-	sessionDir := filepath.Join(filepath.Dir(session.File), session.ID)
-	companions, skipped, err := collectCompanions(sessionDir, projectDir, session.ID)
+	layout, err := adapter.Layout(session)
 	if err != nil {
 		return result, err
 	}
-	files = append(files, companions...)
+	files, skipped, err := adapter.Collect(layout)
+	if err != nil {
+		return result, err
+	}
 
 	var warnings []string
 	for _, name := range skipped {
 		warnings = append(warnings, fmt.Sprintf("已排除疑似凭据文件 %s", name))
 	}
-	scans := map[string]transcriptScan{}
+	scans := map[string]Scan{}
+	var mainScan Scan
+	haveMain := false
 	for _, f := range files {
-		if f.kind != KindTranscript && f.kind != KindSubagentTranscript {
-			if f.kind == KindSubagentMeta {
-				data, err := os.ReadFile(f.nativePath)
-				if err != nil {
-					return result, fmt.Errorf("无法读取伴随元数据 %s：%w", filepath.Base(f.nativePath), err)
-				}
-				if !json.Valid(data) {
-					return result, fmt.Errorf("伴随元数据 %s 不是合法 JSON", filepath.Base(f.nativePath))
-				}
-			}
+		if !adapter.Transforms(f.Kind) {
 			continue
 		}
-		scan, err := scanTranscript(f.nativePath, session.ID)
+		fileSessionID := f.SessionID
+		if fileSessionID == "" {
+			fileSessionID = layout.SessionID
+		}
+		scan, err := scanTranscript(f.NativePath, fileSessionID, adapter)
 		if err != nil {
 			return result, err
 		}
-		scans[f.logical] = scan
-		if scan.malformed > 0 {
-			warnings = append(warnings, fmt.Sprintf("%s 有 %d 行无法解析，已跳过", filepath.Base(f.nativePath), scan.malformed))
+		scans[f.Logical] = scan
+		if f.Kind == adapter.MainKind() {
+			mainScan = scan
+			haveMain = true
 		}
-		if scan.unterminated {
-			warnings = append(warnings, fmt.Sprintf("%s 的最后一条记录没有换行符，按已结束处理", filepath.Base(f.nativePath)))
+		if scan.Malformed > 0 {
+			warnings = append(warnings, fmt.Sprintf("%s 有 %d 行无法解析，已跳过", filepath.Base(f.NativePath), scan.Malformed))
+		}
+		if scan.Unterminated {
+			warnings = append(warnings, fmt.Sprintf("%s 的最后一条记录没有换行符，按已结束处理", filepath.Base(f.NativePath)))
 		}
 	}
 
-	mainScan := scans[files[0].logical]
-	if mainScan.records == 0 {
+	if !haveMain || mainScan.Records == 0 {
 		return result, fmt.Errorf("%w：主记录没有可解析的记录", ErrIncompleteTranscript)
 	}
 	version, ok := highestVersion(scans)
 	if !ok {
 		return result, fmt.Errorf("%w：记录中没有版本信息", ErrCLIVersionUnsupported)
 	}
-	if !SupportedVersion(version) {
+	if !versionInRange(adapter, version) {
 		return result, fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, version)
 	}
-	sourceCWD, err := chooseSourceCWD(scans, projectDir, runtime.GOOS)
+	sourceCWD, err := adapter.SourceCWD(scans, layout, runtime.GOOS)
 	if err != nil {
 		return result, err
 	}
 
-	sort.Slice(files, func(i, j int) bool { return files[i].logical < files[j].logical })
+	sort.Slice(files, func(i, j int) bool { return files[i].Logical < files[j].Logical })
 	manifestFiles := make([]File, 0, len(files))
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		localDigest, err := hashFile(f.nativePath)
+		localDigest, err := hashFile(f.NativePath)
 		if err != nil {
-			return result, fmt.Errorf("无法计算 %s 的哈希：%w", filepath.Base(f.nativePath), err)
+			return result, fmt.Errorf("无法计算 %s 的哈希：%w", filepath.Base(f.NativePath), err)
 		}
-		digest, err := upload(ctx, f.nativePath, f.kind)
+		digest, err := upload(ctx, f.NativePath, f.Kind)
 		if err != nil {
-			return result, fmt.Errorf("无法上传 %s：%w", filepath.Base(f.nativePath), err)
+			return result, fmt.Errorf("无法上传 %s：%w", filepath.Base(f.NativePath), err)
 		}
 		if !validSHA256(digest) || digest != localDigest {
 			return result, fmt.Errorf("上传 %s 返回的哈希 %q 与本地 %q 不一致",
-				filepath.Base(f.nativePath), digest, localDigest)
+				filepath.Base(f.NativePath), digest, localDigest)
 		}
-		after, err := os.Lstat(f.nativePath)
+		after, err := os.Lstat(f.NativePath)
 		if err != nil {
-			return result, fmt.Errorf("无法复查 %s：%w", filepath.Base(f.nativePath), err)
+			return result, fmt.Errorf("无法复查 %s：%w", filepath.Base(f.NativePath), err)
 		}
-		if after.Size() != f.size || !after.ModTime().Equal(f.modTime) {
-			return result, fmt.Errorf("%w：%s", ErrSourceChanged, f.nativePath)
+		if after.Size() != f.Size || !after.ModTime().Equal(f.ModTime) {
+			return result, fmt.Errorf("%w：%s", ErrSourceChanged, f.NativePath)
 		}
-		manifestFiles = append(manifestFiles, File{Path: f.logical, Kind: f.kind, SHA256: digest})
+		manifestFiles = append(manifestFiles, File{Path: f.Logical, Kind: f.Kind, SHA256: digest})
 	}
 
+	agentData, err := adapter.EncodeData(ctx, session, layout, files)
+	if err != nil {
+		return result, err
+	}
+	// Recheck the entire closure after the final upload: an ancestor may have
+	// changed while later files were being read. Never publish a mixed snapshot.
+	for i, f := range files {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		info, err := os.Lstat(f.NativePath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != f.Size || !info.ModTime().Equal(f.ModTime) {
+			return result, fmt.Errorf("%w：%s", ErrSourceChanged, f.Logical)
+		}
+		digest, err := hashFile(f.NativePath)
+		if err != nil || digest != manifestFiles[i].SHA256 {
+			return result, fmt.Errorf("%w：%s", ErrSourceChanged, f.Logical)
+		}
+	}
 	manifest := Manifest{
 		Format:           ManifestFormat,
-		Agent:            Agent,
+		Agent:            session.Agent,
 		CLIVersion:       version.String(),
 		NativeSessionID:  session.ID,
-		SessionKey:       local.Key(Agent, session.ID),
+		SessionKey:       local.Key(session.Agent, session.ID),
 		SourceOS:         runtime.GOOS,
 		SourceCWD:        sourceCWD,
-		SourceProjectDir: projectDir,
+		SourceProjectDir: layout.ProjectDir,
+		AgentData:        agentData,
 		Files:            manifestFiles,
 		CreatedAt:        time.Now().UTC(),
 	}
@@ -217,7 +186,7 @@ func Export(ctx context.Context, session model.Session, upload UploadFunc) (Expo
 // collectCompanions returns the session's companion files and the names of
 // credential-shaped files it left out. The documented layout never puts login
 // material there, but a stray file must not reach the upload path.
-func collectCompanions(sessionDir, projectDir, sessionID string) ([]sourceFile, []string, error) {
+func collectCompanions(sessionDir, projectDir, sessionID string) ([]SourceFile, []string, error) {
 	info, err := os.Lstat(sessionDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
@@ -228,7 +197,7 @@ func collectCompanions(sessionDir, projectDir, sessionID string) ([]sourceFile, 
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil, nil, fmt.Errorf("%w：%s 不是普通目录", ErrUnsafePath, sessionDir)
 	}
-	var out []sourceFile
+	var out []SourceFile
 	var skipped []string
 	err = filepath.WalkDir(sessionDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -259,12 +228,12 @@ func collectCompanions(sessionDir, projectDir, sessionID string) ([]sourceFile, 
 			return err
 		}
 		logicalRel := filepath.ToSlash(rel)
-		out = append(out, sourceFile{
-			nativePath: path,
-			logical:    "projects/" + projectDir + "/" + sessionID + "/" + logicalRel,
-			kind:       classifyCompanion(logicalRel),
-			size:       info.Size(),
-			modTime:    info.ModTime(),
+		out = append(out, SourceFile{
+			NativePath: path,
+			Logical:    "projects/" + projectDir + "/" + sessionID + "/" + logicalRel,
+			Kind:       classifyCompanion(logicalRel),
+			Size:       info.Size(),
+			ModTime:    info.ModTime(),
 		})
 		return nil
 	})
@@ -307,8 +276,8 @@ func classifyCompanion(rel string) string {
 	return KindCompanion
 }
 
-func scanTranscript(path, sessionID string) (transcriptScan, error) {
-	scan := transcriptScan{cwdCounts: map[string]int{}}
+func scanTranscript(path, sessionID string, adapter Adapter) (Scan, error) {
+	scan := Scan{CWDs: map[string]int{}}
 	file, err := os.Open(path)
 	if err != nil {
 		return scan, fmt.Errorf("无法读取原生记录：%w", err)
@@ -328,32 +297,28 @@ func scanTranscript(path, sessionID string) (transcriptScan, error) {
 		if len(bytes.TrimSpace(payload)) == 0 {
 			continue
 		}
-		var record struct {
-			SessionID string `json:"sessionId"`
-			CWD       string `json:"cwd"`
-			Version   string `json:"version"`
-		}
-		if err := json.Unmarshal(payload, &record); err != nil {
+		record, err := adapter.RecordInfo(payload)
+		if err != nil {
 			if len(line) == 0 || line[len(line)-1] != '\n' {
 				return scan, fmt.Errorf("%w：%s 的最后一条记录无法解析", ErrIncompleteTranscript, filepath.Base(path))
 			}
-			scan.malformed++
+			scan.Malformed++
 			continue
 		}
-		scan.records++
+		scan.Records++
 		if !hasNewline(line) {
-			scan.unterminated = true
+			scan.Unterminated = true
 		}
 		if record.SessionID != "" && record.SessionID != sessionID {
 			return scan, fmt.Errorf("%w：%s 含有其他会话 %s", ErrSessionMismatch, filepath.Base(path), record.SessionID)
 		}
 		if record.CWD != "" {
-			scan.cwdCounts[record.CWD]++
+			scan.CWDs[record.CWD]++
 		}
-		if v, ok := ParseVersion(record.Version); ok {
-			if !scan.haveVersion || v.Compare(scan.version) > 0 {
-				scan.version = v
-				scan.haveVersion = true
+		if v, ok := adapter.ParseVersion(record.Version); ok {
+			if !scan.HaveVersion || v.Compare(scan.Version) > 0 {
+				scan.Version = v
+				scan.HaveVersion = true
 			}
 		}
 	}
@@ -361,25 +326,25 @@ func scanTranscript(path, sessionID string) (transcriptScan, error) {
 
 func hasNewline(line []byte) bool { return len(line) > 0 && line[len(line)-1] == '\n' }
 
-func highestVersion(scans map[string]transcriptScan) (Version, bool) {
+func highestVersion(scans map[string]Scan) (Version, bool) {
 	var best Version
 	found := false
 	for _, scan := range scans {
-		if !scan.haveVersion {
+		if !scan.HaveVersion {
 			continue
 		}
-		if !found || scan.version.Compare(best) > 0 {
-			best = scan.version
+		if !found || scan.Version.Compare(best) > 0 {
+			best = scan.Version
 			found = true
 		}
 	}
 	return best, found
 }
 
-func chooseSourceCWD(scans map[string]transcriptScan, projectDir, sourceOS string) (string, error) {
+func chooseSourceCWD(scans map[string]Scan, projectDir, sourceOS string) (string, error) {
 	counts := map[string]int{}
 	for _, scan := range scans {
-		for cwd, n := range scan.cwdCounts {
+		for cwd, n := range scan.CWDs {
 			counts[cwd] += n
 		}
 	}
