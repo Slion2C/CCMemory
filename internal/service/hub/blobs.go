@@ -91,6 +91,88 @@ func (c BlobCaller) canProject(project string) bool {
 	return false
 }
 
+// canBlobSpec checks the identity that a new reference will carry. When the
+// directory snapshot is available, a project path alone is insufficient: the
+// session and owner must resolve to exactly one stable repository key that is
+// in the caller's already-resolved grant set. The no-snapshot branch is kept
+// for low-level store callers that intentionally provide only an exact project
+// scope; HTTP callers always attach the complete snapshot.
+func (c BlobCaller) canBlobSpec(spec BlobSpec) bool {
+	if c.Admin || c.Local || FullAccess(c.Repos) {
+		return true
+	}
+	if len(c.Sessions) == 0 {
+		return c.canProject(spec.Project)
+	}
+	return c.canBlobRef(hubdb.BlobRef{
+		Project:       spec.Project,
+		SessionKey:    spec.SessionKey,
+		OwnerDeviceID: c.DeviceID,
+	})
+}
+
+// canBlobRef binds a blob reference to a stable repository identity before
+// applying the caller's grant. A reference with no unique session mapping is
+// treated like a missing object/upload, so old ambiguous rows cannot become a
+// path-based authorization bypass.
+func (c BlobCaller) canBlobRef(ref hubdb.BlobRef) bool {
+	if c.Admin || c.Local {
+		return true
+	}
+	if len(c.Sessions) == 0 {
+		if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID && ref.OwnerDeviceID != "" {
+			return false
+		}
+		return c.canProject(ref.Project)
+	}
+	if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID && ref.OwnerDeviceID != "" {
+		return false
+	}
+	repoKey, ok := blobRefRepoKey(c.Sessions, ref)
+	if !ok {
+		return false
+	}
+	for _, item := range FilterSessions(c.Sessions, c.Repos) {
+		if item.RepoKey == repoKey {
+			return true
+		}
+	}
+	return false
+}
+
+func blobRefRepoKey(sessions []model.Session, ref hubdb.BlobRef) (string, bool) {
+	keys := map[string]struct{}{}
+	for _, item := range sessions {
+		if item.RepoKey == "" || item.Project != ref.Project {
+			continue
+		}
+		if ref.OwnerDeviceID != "" && item.DeviceID != ref.OwnerDeviceID {
+			continue
+		}
+		if ref.SessionKey != "" && !blobRefSessionMatches(item, ref.SessionKey) {
+			continue
+		}
+		keys[item.RepoKey] = struct{}{}
+	}
+	if len(keys) != 1 {
+		return "", false
+	}
+	for key := range keys {
+		return key, true
+	}
+	return "", false
+}
+
+func blobRefSessionMatches(item model.Session, key string) bool {
+	if item.Key == key {
+		return true
+	}
+	// Hub directory keys namespace remote sessions while blob declarations keep
+	// the runner's native session key. Accept that one representation pair only.
+	prefix := "device:" + item.DeviceID + ":"
+	return strings.HasPrefix(item.Key, prefix) && strings.TrimPrefix(item.Key, prefix) == key
+}
+
 // BlobSpec is a client's upload declaration. OwnerDeviceID is ignored: the
 // owner always comes from the authenticated caller.
 type BlobSpec struct {
@@ -189,7 +271,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 	if err != nil {
 		return UploadState{}, err
 	}
-	if !caller.canProject(normalized.Project) {
+	if !caller.canBlobSpec(normalized) {
 		return UploadState{}, ErrForbidden
 	}
 	owner := caller.DeviceID
@@ -200,6 +282,9 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 		return UploadState{}, err
 	}
 	for _, ref := range refs {
+		if !allowsRef(caller, ref) {
+			continue
+		}
 		if ref.Project != normalized.Project || ref.SessionKey != normalized.SessionKey ||
 			ref.OwnerDeviceID != owner || ref.Kind != normalized.Kind {
 			continue
@@ -483,16 +568,7 @@ func (b *Blobs) AuthorizedRef(ctx context.Context, sha256 string, caller BlobCal
 }
 
 func allowsRef(caller BlobCaller, ref hubdb.BlobRef) bool {
-	if caller.Admin || caller.Local {
-		return true
-	}
-	if !caller.canProject(ref.Project) {
-		return false
-	}
-	if caller.DeviceID != "" {
-		return ref.OwnerDeviceID == caller.DeviceID || ref.OwnerDeviceID == ""
-	}
-	return true
+	return caller.canBlobRef(ref)
 }
 
 // OpenObject opens a published object for reading after the caller has been
@@ -767,10 +843,11 @@ func (b *Blobs) loadUpload(ctx context.Context, uploadID string, caller BlobCall
 	if !ok {
 		return hubdb.BlobUpload{}, ErrUploadNotFound
 	}
-	if caller.DeviceID != "" && upload.OwnerDeviceID != caller.DeviceID {
-		return hubdb.BlobUpload{}, ErrUploadNotFound
-	}
-	if caller.DeviceID == "" && !caller.canProject(upload.Project) {
+	if !caller.canBlobRef(hubdb.BlobRef{
+		Project:       upload.Project,
+		SessionKey:    upload.SessionKey,
+		OwnerDeviceID: upload.OwnerDeviceID,
+	}) {
 		return hubdb.BlobUpload{}, ErrUploadNotFound
 	}
 	if !upload.ExpiresAt.After(b.now()) {

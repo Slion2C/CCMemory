@@ -277,6 +277,44 @@ func TestBlobRepositoryAliasesUseCompleteSessionCollection(t *testing.T) {
 	}
 }
 
+func TestBlobAuthorizationBindsOwnerSessionToRepository(t *testing.T) {
+	svc := openService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	items := []model.Session{
+		{Key: "session-a", DeviceID: "device-a", RepoKey: "git:host/org/a", RepoName: "demo", CWD: "/work/demo", Project: "/work/demo"},
+		{Key: "session-b", DeviceID: "device-b", RepoKey: "git:host/org/b", RepoName: "demo", CWD: "/work/demo", Project: "/work/demo"},
+	}
+	callerA := BlobCaller{Repos: []string{items[0].RepoKey}, DeviceID: items[0].DeviceID, Sessions: items}
+	callerB := BlobCaller{Repos: []string{items[1].RepoKey}, DeviceID: items[1].DeviceID, Sessions: items}
+
+	dataA := []byte("repository-a")
+	shaA := blobSHA(dataA)
+	uploadBlob(t, b, BlobSpec{SHA256: shaA, Size: int64(len(dataA)), PartSize: 4,
+		Project: items[0].Project, SessionKey: items[0].Key}, callerA, dataA)
+	if _, err := b.AuthorizedRef(ctx, shaA, callerB); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("repo B read repo A blob = %v", err)
+	}
+
+	dataB := []byte("repository-b")
+	shaB := blobSHA(dataB)
+	uploadBlob(t, b, BlobSpec{SHA256: shaB, Size: int64(len(dataB)), PartSize: 4,
+		Project: items[1].Project, SessionKey: items[1].Key}, callerB, dataB)
+	if ref, err := b.AuthorizedRef(ctx, shaB, callerB); err != nil || ref.OwnerDeviceID != items[1].DeviceID {
+		t.Fatalf("repo B read its blob = %+v %v", ref, err)
+	}
+
+	// An old reference without owner/session metadata is ambiguous when the
+	// same project path belongs to two stable repositories, so it stays hidden.
+	dataOld := []byte("legacy-ambiguous")
+	shaOld := blobSHA(dataOld)
+	uploadBlob(t, b, BlobSpec{SHA256: shaOld, Size: int64(len(dataOld)), PartSize: 4,
+		Project: items[0].Project}, BlobCaller{Admin: true}, dataOld)
+	if _, err := b.AuthorizedRef(ctx, shaOld, callerA); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("ambiguous legacy ref was authorized = %v", err)
+	}
+}
+
 // A verification failure while merging must never publish bytes or disturb an
 // object row that already exists.
 func TestFailedVerifyNeverTouchesExistingObject(t *testing.T) {

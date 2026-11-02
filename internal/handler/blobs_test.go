@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
@@ -238,6 +239,50 @@ func TestBlobHTTPAuthorizationBoundaries(t *testing.T) {
 	}
 	if rec := blobDownloadReq(srv, owner, sha, nil); rec.Code != http.StatusGone {
 		t.Fatalf("corrupt download = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBlobHTTPAuthorizationBindsRepositoryIdentity(t *testing.T) {
+	srv, _ := newBlobServer(t)
+	ctx := context.Background()
+	tokenA := pairBlobDevice(t, srv, "dev-blob-repo-a", []string{"*"})
+	tokenB := pairBlobDevice(t, srv, "dev-blob-repo-b", []string{"*"})
+	const cwd = "/work/demo"
+	if err := srv.Devices.ApplyWorkspaces(ctx, "dev-blob-repo-a", model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{CWD: cwd, WorktreeRoot: cwd, RemoteURL: "https://host/org/a.git", IsGit: true}},
+		Sessions:   []model.Session{{Key: "session-a", ID: "id-a", CWD: cwd, Updated: time.Now().UTC()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Devices.ApplyWorkspaces(ctx, "dev-blob-repo-b", model.RunnerFrame{
+		Workspaces: []model.RepoWorkspace{{CWD: cwd, WorktreeRoot: cwd, RemoteURL: "https://host/org/b.git", IsGit: true}},
+		Sessions:   []model.Session{{Key: "session-b", ID: "id-b", CWD: cwd, Updated: time.Now().UTC()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	browserB, _, _, err := srv.Auth.IssueToken(ctx, "repo-b", []string{"git:host/org/b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataA := []byte("blob-from-repository-a")
+	shaA := blobSHAOf(dataA)
+	uploadOverHTTP(t, srv, tokenA, cwd, dataA, 4)
+	if rec := blobDownloadReq(srv, browserB, shaA, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("repo B downloaded repo A blob = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blobs/"+shaA+"/verify", browserB, "", "", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("repo B verified repo A blob = %d %s", rec.Code, rec.Body.String())
+	}
+
+	dataB := []byte("blob-from-repository-b")
+	shaB := blobSHAOf(dataB)
+	uploadOverHTTP(t, srv, tokenB, cwd, dataB, 4)
+	if rec := blobDownloadReq(srv, browserB, shaB, nil); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), dataB) {
+		t.Fatalf("repo B download = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blobs/"+shaB+"/verify", browserB, "", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("repo B verify = %d %s", rec.Code, rec.Body.String())
 	}
 }
 

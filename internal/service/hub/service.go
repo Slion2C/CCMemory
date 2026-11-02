@@ -150,18 +150,23 @@ func (s *Service) SessionsFor(repos []string) ([]model.Session, string, error) {
 
 // Authorize applies the repository boundary to one session key.
 func (s *Service) Authorize(repos []string, key string) (model.Session, bool, error) {
-	item, ok, err := s.Get(key)
-	if err != nil {
-		return model.Session{}, false, err
-	}
-	if FullAccess(repos) {
-		return item, ok, nil
-	}
 	items, _, err := s.List()
 	if err != nil {
 		return model.Session{}, false, err
 	}
-	return Decide(repos, item, ok, nil, items)
+	for _, item := range items {
+		if item.Key != key {
+			continue
+		}
+		// Decide against this exact snapshot and return the same row that was
+		// checked. A concurrent re-pair or refresh cannot authorize one row and
+		// then return a different version from a second read.
+		return Decide(repos, item, true, nil, items)
+	}
+	if FullAccess(repos) {
+		return model.Session{}, false, nil
+	}
+	return Decide(repos, model.Session{}, false, nil, items)
 }
 
 // Close releases the database file. On Windows this must happen before the

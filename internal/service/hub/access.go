@@ -29,6 +29,84 @@ func CanAccessRepo(repos []string, identities ...string) bool {
 	return false
 }
 
+// repoGrantMatcher is the result of resolving one grant against one complete
+// directory snapshot. Resolving the grant once keeps restricted filtering
+// linear in the number of sessions instead of repeatedly scanning the whole
+// snapshot for every session.
+type repoGrantMatcher struct {
+	grant     string
+	exactKey  string
+	nameKey   string
+	projectID string
+}
+
+func repoItemIdentity(item model.Session) string {
+	if item.RepoKey != "" {
+		return item.RepoKey
+	}
+	return item.DeviceID + "\x00" + item.Project
+}
+
+func projectIdentity(item model.Session) string {
+	return item.DeviceID + "\x00" + item.RepoKey
+}
+
+func resolveRepoGrant(items []model.Session, grant string) repoGrantMatcher {
+	matcher := repoGrantMatcher{grant: grant}
+	// A stable key has priority over every legacy alias, even if a repository
+	// happens to have the same display name or project path.
+	for _, item := range items {
+		if item.RepoKey == grant {
+			matcher.exactKey = grant
+			return matcher
+		}
+	}
+
+	nameKeys := map[string]struct{}{}
+	for _, item := range items {
+		if item.RepoName == grant {
+			nameKeys[repoItemIdentity(item)] = struct{}{}
+		}
+	}
+	if len(nameKeys) == 1 {
+		for key := range nameKeys {
+			matcher.nameKey = key
+		}
+		return matcher
+	}
+	// A name with multiple identities is ambiguous and deliberately produces
+	// no matcher. Only a unique project identity may use the legacy path form.
+	if len(nameKeys) > 1 {
+		return matcher
+	}
+
+	projectIDs := map[string]struct{}{}
+	for _, item := range items {
+		if item.Project == grant {
+			projectIDs[projectIdentity(item)] = struct{}{}
+		}
+	}
+	if len(projectIDs) == 1 {
+		for id := range projectIDs {
+			matcher.projectID = id
+		}
+	}
+	return matcher
+}
+
+func (m repoGrantMatcher) matches(item model.Session) bool {
+	switch {
+	case m.exactKey != "":
+		return item.RepoKey == m.exactKey
+	case m.nameKey != "":
+		return item.RepoName == m.grant && repoItemIdentity(item) == m.nameKey
+	case m.projectID != "":
+		return item.Project == m.grant && projectIdentity(item) == m.projectID
+	default:
+		return false
+	}
+}
+
 // FilterByRepo resolves legacy aliases against the complete visible set. A
 // stable repoKey is always exact; a short name must identify one repoKey and a
 // project path must identify one device-scoped identity. This prevents a
@@ -37,39 +115,10 @@ func FilterByRepo(items []model.Session, grant string) []model.Session {
 	if FullAccess([]string{grant}) {
 		return append([]model.Session(nil), items...)
 	}
-	keys := map[string]bool{}
-	projectIDs := map[string]bool{}
-	for _, item := range items {
-		if item.RepoKey == grant {
-			keys[item.RepoKey] = true
-		}
-	}
-	if len(keys) == 0 {
-		for _, item := range items {
-			if item.RepoName == grant {
-				key := item.RepoKey
-				if key == "" {
-					key = item.DeviceID + "\x00" + item.Project
-				}
-				keys[key] = true
-			}
-		}
-	}
-	if len(keys) == 0 {
-		for _, item := range items {
-			if item.Project == grant {
-				projectIDs[item.DeviceID+"\x00"+item.RepoKey] = true
-			}
-		}
-	}
+	matcher := resolveRepoGrant(items, grant)
 	out := make([]model.Session, 0)
 	for _, item := range items {
-		key := item.RepoKey
-		if key == "" {
-			key = item.DeviceID + "\x00" + item.Project
-		}
-		if item.RepoKey == grant || (len(keys) == 1 && keys[key] && item.RepoName == grant) ||
-			(len(projectIDs) == 1 && projectIDs[item.DeviceID+"\x00"+item.RepoKey] && item.Project == grant) {
+		if matcher.matches(item) {
 			out = append(out, item)
 		}
 	}
@@ -85,20 +134,15 @@ func FilterSessions(items []model.Session, repos []string) []model.Session {
 		}
 		return items
 	}
+	matchers := make([]repoGrantMatcher, 0, len(repos))
+	for _, repo := range repos {
+		matchers = append(matchers, resolveRepoGrant(items, repo))
+	}
 	out := make([]model.Session, 0)
-	visible := append([]model.Session(nil), items...)
 	for _, item := range items {
-		matchedItem := false
-		for _, repo := range repos {
-			matched := FilterByRepo(visible, repo)
-			for _, candidate := range matched {
-				if candidate.Key == item.Key && candidate.DeviceID == item.DeviceID {
-					out = append(out, item)
-					matchedItem = true
-					break
-				}
-			}
-			if matchedItem {
+		for _, matcher := range matchers {
+			if matcher.matches(item) {
+				out = append(out, item)
 				break
 			}
 		}
