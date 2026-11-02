@@ -5,6 +5,7 @@ package redact
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"agentrepo/internal/model"
 )
@@ -13,7 +14,7 @@ var (
 	privateKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	tokenRE      = regexp.MustCompile(`(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|arp_[A-Za-z0-9_-]{20,}|ard_[A-Za-z0-9_-]{20,})`)
 	authRE       = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;]+`)
-	assignmentRE = regexp.MustCompile(`(?i)\b([A-Za-z_][A-Za-z0-9_-]*)(\s*[:=]\s*["']?)([^\s"',;]+)`)
+	assignmentRE = regexp.MustCompile(`(?i)((?:\b|["'])[A-Za-z_][A-Za-z0-9_-]*["']?)(\s*[:=]\s*["']?)([^\s"',;]+)`)
 )
 
 // Text replaces private-key blocks, common service tokens, authorization
@@ -33,8 +34,7 @@ func Text(value string) string {
 }
 
 func sensitiveKeyName(key string) bool {
-	key = strings.ToUpper(key)
-	parts := strings.FieldsFunc(key, func(r rune) bool { return r == '_' || r == '-' })
+	parts := sensitiveKeyParts(key)
 	if len(parts) == 0 {
 		return false
 	}
@@ -49,6 +49,43 @@ func sensitiveKeyName(key string) bool {
 		return true
 	}
 	return parts[len(parts)-1] == "TOKEN"
+}
+
+// sensitiveKeyParts splits key names at separators, camel-case boundaries and
+// letter/digit boundaries before the sensitive words are checked. Keeping the
+// split words intact prevents similar names such as SECRETARY from matching.
+func sensitiveKeyParts(key string) []string {
+	key = strings.Trim(key, "\"'")
+	var parts []string
+	runes := []rune(key)
+	start := -1
+	var previous rune
+
+	flush := func(end int) {
+		if start >= 0 {
+			parts = append(parts, strings.ToUpper(string(runes[start:end])))
+			start = -1
+		}
+	}
+
+	for i, current := range runes {
+		if current == '_' || current == '-' {
+			flush(i)
+			previous = 0
+			continue
+		}
+		if start < 0 {
+			start = i
+		} else if (unicode.IsLower(previous) && unicode.IsUpper(current)) ||
+			(unicode.IsLetter(previous) && unicode.IsDigit(current)) ||
+			(unicode.IsDigit(previous) && unicode.IsLetter(current)) {
+			flush(i)
+			start = i
+		}
+		previous = current
+	}
+	flush(len(runes))
+	return parts
 }
 
 // Redact is the concise public alias used by callers that redact one text

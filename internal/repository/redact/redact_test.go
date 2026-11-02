@@ -35,10 +35,49 @@ func TestTextRedactsPrefixedSensitiveEnvironmentKeys(t *testing.T) {
 	}
 }
 
-func TestTextDoesNotOverRedactSimilarKeyNames(t *testing.T) {
-	input := "TOKEN_COUNT=12345678 SECRETARY=abcdefgh API_KEY_NAME=public-value MONKEY=abcdefgh"
+func TestTextRedactsCamelCaseSensitiveKeyNames(t *testing.T) {
+	input := "apiKey=api-secret accessToken=access-token clientSecret=client-secret refreshToken=refresh-token privateKey=private-key dbPassword=db-password"
 	got := Text(input)
-	for _, want := range []string{"TOKEN_COUNT=12345678", "SECRETARY=abcdefgh", "API_KEY_NAME=public-value", "MONKEY=abcdefgh"} {
+	for _, secret := range []string{"api-secret", "access-token", "client-secret", "refresh-token", "private-key", "db-password"} {
+		if contains(got, secret) {
+			t.Fatalf("secret remained (%s): %q", secret, got)
+		}
+	}
+	if count := stringsCount(got, "[REDACTED:SECRET]"); count != 6 {
+		t.Fatalf("redacted assignment count = %d, got %q", count, got)
+	}
+}
+
+func TestTextRedactsJSONCamelCaseSensitiveKeyNames(t *testing.T) {
+	input := `{"apiKey": "json-api-secret", "accessToken": "json-access-token", "clientSecret": "json-client-secret", "ordinaryKey": "public-value"}`
+	got := Text(input)
+	for _, secret := range []string{"json-api-secret", "json-access-token", "json-client-secret"} {
+		if contains(got, secret) {
+			t.Fatalf("secret remained (%s): %q", secret, got)
+		}
+	}
+	if !contains(got, `"ordinaryKey": "public-value"`) {
+		t.Fatalf("ordinary JSON key changed: %q", got)
+	}
+}
+
+func TestTextRedactsYAMLCamelCaseSensitiveKeyNames(t *testing.T) {
+	input := "apiKey: yaml-api-secret\naccessToken: yaml-access-token\nclientSecret: yaml-client-secret\nordinaryKey: public-value\n"
+	got := Text(input)
+	for _, secret := range []string{"yaml-api-secret", "yaml-access-token", "yaml-client-secret"} {
+		if contains(got, secret) {
+			t.Fatalf("secret remained (%s): %q", secret, got)
+		}
+	}
+	if !contains(got, "ordinaryKey: public-value") {
+		t.Fatalf("ordinary YAML key changed: %q", got)
+	}
+}
+
+func TestTextDoesNotOverRedactSimilarKeyNames(t *testing.T) {
+	input := "TOKEN_COUNT=12345678 SECRETARY=abcdefgh API_KEY_NAME=public-value MONKEY=abcdefgh tokenCount=12345678 secretary=abcdefgh apiKeyName=public-value monkey=abcdefgh"
+	got := Text(input)
+	for _, want := range []string{"TOKEN_COUNT=12345678", "SECRETARY=abcdefgh", "API_KEY_NAME=public-value", "MONKEY=abcdefgh", "tokenCount=12345678", "secretary=abcdefgh", "apiKeyName=public-value", "monkey=abcdefgh"} {
 		if !contains(got, want) {
 			t.Fatalf("similar key changed (%s): %q", want, got)
 		}
