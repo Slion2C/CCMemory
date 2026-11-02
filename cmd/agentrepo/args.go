@@ -20,11 +20,11 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "local", "hub", "runner", "verify":
+		case "local", "hub", "runner", "verify", "backup", "restore":
 			kind = mode.Kind(args[0])
 			rest = args[1:]
 		default:
-			return mode.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify）", args[0])
+			return mode.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify、backup、restore）", args[0])
 		}
 	}
 
@@ -42,7 +42,7 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 	fs := flag.NewFlagSet("agentrepo", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|verify] [参数]\n\n")
+		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|verify|backup|restore] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
 		if kind == mode.Verify {
 			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
@@ -72,6 +72,12 @@ func parseArgsOutput(args []string, output io.Writer) (mode.Config, error) {
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
+	}
+	if kind == mode.Backup {
+		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")
+	}
+	if kind == mode.Restore {
+		fs.StringVar(&cfg.RestorePath, "backup", "", "待恢复的备份文件")
 	}
 	if err := fs.Parse(rest); err != nil {
 		return mode.Config{}, err

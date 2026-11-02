@@ -115,6 +115,18 @@ func TestVerifyCommand(t *testing.T) {
 	}
 }
 
+func TestBackupRestoreCommands(t *testing.T) {
+	dir := t.TempDir()
+	backup, err := parseArgsOutput([]string{"backup", "--data-dir", dir, "--out", "snapshot.db"}, discard())
+	if err != nil || backup.Kind != mode.Backup || backup.BackupPath != "snapshot.db" {
+		t.Fatalf("backup = %+v err=%v", backup, err)
+	}
+	restore, err := parseArgsOutput([]string{"restore", "--data-dir", dir, "--backup", "snapshot.db"}, discard())
+	if err != nil || restore.Kind != mode.Restore || restore.RestorePath != "snapshot.db" {
+		t.Fatalf("restore = %+v err=%v", restore, err)
+	}
+}
+
 func TestUnknownCommandAndFlag(t *testing.T) {
 	if _, err := parseArgsOutput([]string{"sync"}, discard()); err == nil || !strings.Contains(err.Error(), "未知命令") {
 		t.Fatalf("unknown command error = %v", err)

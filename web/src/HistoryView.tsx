@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, api, type History, type Message, type Session } from "./api";
+import { ApiError, api, type History, type Message, type Session, type SyncState } from "./api";
 
 const roleNames: Record<Message["role"], string> = {
   user: "你",
@@ -46,6 +46,7 @@ export default function HistoryView({ session }: Props) {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [syncState, setSyncState] = useState<SyncState>();
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const keepScroll = useRef<{ height: number; top: number } | null>(null);
@@ -64,6 +65,7 @@ export default function HistoryView({ session }: Props) {
     setLoadingOlder(false);
     setError("");
     setNotice("");
+    setSyncState(undefined);
     scrollToEnd.current = true;
     try {
       const page = await api<History>(`/sessions/${session.key}/history`);
@@ -72,6 +74,7 @@ export default function HistoryView({ session }: Props) {
       setWarnings(page.warnings);
       setCursor(page.before);
       setHasMore(page.hasMore);
+      setSyncState(page.syncState ?? page.syncBoundary);
     } catch (cause) {
       if (request.current !== id) return;
       setError("无法读取对话历史：" + reason(cause));
@@ -82,6 +85,12 @@ export default function HistoryView({ session }: Props) {
 
   useEffect(() => {
     void loadLatest();
+  }, [loadLatest]);
+
+  useEffect(() => {
+    const reload = () => void loadLatest();
+    window.addEventListener("agentrepo-history-event", reload);
+    return () => window.removeEventListener("agentrepo-history-event", reload);
   }, [loadLatest]);
 
   useLayoutEffect(() => {
@@ -157,6 +166,12 @@ export default function HistoryView({ session }: Props) {
             <p key={index}>{warning}</p>
           ))}
         </details>
+      )}
+      {syncState && (
+        <div className="sync-boundary" data-testid="sync-boundary" role="status">
+          {syncState.deviceOnline ? "源设备在线" : "源设备已离线"} · 已同步至第 {syncState.syncedRecords} 条记录
+          {syncState.syncedAt ? ` · ${formatStamp(syncState.syncedAt)}` : ""}
+        </div>
       )}
 
       <div className="history-body" data-testid="history-body" ref={bodyRef}>

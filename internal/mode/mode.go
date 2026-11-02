@@ -29,6 +29,7 @@ import (
 
 	"agentrepo/internal/handler"
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/hubdb"
 	"agentrepo/internal/service/hub"
 	"agentrepo/internal/service/runner"
 	"agentrepo/internal/service/terminal"
@@ -44,7 +45,9 @@ const (
 	Runner Kind = "runner"
 	// Verify checks a stopped hub's SQLite references against its CAS files.
 	// It opens the database, so it takes the same data-directory lock.
-	Verify Kind = "verify"
+	Verify  Kind = "verify"
+	Backup  Kind = "backup"
+	Restore Kind = "restore"
 )
 
 // Info is reported once the process is ready to serve, or ready to wait.
@@ -88,7 +91,9 @@ type Config struct {
 	// open across shutdown.
 	BeforePersist func([]model.Session)
 	// Output receives the verify report. Nil means stdout.
-	Output io.Writer
+	Output      io.Writer
+	BackupPath  string
+	RestorePath string
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -99,14 +104,14 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, Verify:
+	case Local, Hub, Runner, Verify, Backup, Restore:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return fmt.Errorf("无效端口：%d", cfg.Port)
 	}
-	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome} {
+	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome, &cfg.BackupPath, &cfg.RestorePath} {
 		if *dir == "" {
 			continue
 		}
@@ -126,6 +131,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return runHub(ctx, cfg)
 	case Verify:
 		return runVerify(ctx, cfg)
+	case Backup:
+		return runBackup(ctx, cfg)
+	case Restore:
+		return runRestore(ctx, cfg)
 	default:
 		return runRunner(ctx, cfg)
 	}
@@ -292,6 +301,53 @@ func runVerify(ctx context.Context, cfg Config) error {
 			report.Missing, report.Corrupt, report.BrokenRefs)
 	}
 	return nil
+}
+
+func runBackup(ctx context.Context, cfg Config) error {
+	if cfg.BackupPath == "" {
+		return errors.New("backup 缺少 --out")
+	}
+	st, err := hubdb.Open(hub.DatabasePath(cfg.DataDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.BackupTo(ctx, cfg.BackupPath); err != nil {
+		return err
+	}
+	report, err := hubdb.VerifyBackup(ctx, cfg.BackupPath)
+	if err != nil {
+		return err
+	}
+	return writeReport(cfg.Output, report)
+}
+
+func runRestore(ctx context.Context, cfg Config) error {
+	if cfg.RestorePath == "" {
+		return errors.New("restore 缺少 --backup")
+	}
+	lock, err := terminal.AcquireDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
+	report, err := hubdb.RestoreAndVerify(ctx, cfg.RestorePath, cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	return writeReport(cfg.Output, report)
+}
+
+func writeReport(out io.Writer, report hubdb.BackupReport) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	body, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(body))
+	return err
 }
 
 func runRunner(ctx context.Context, cfg Config) error {
