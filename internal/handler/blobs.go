@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"agentrepo/internal/model"
 	"agentrepo/internal/service/hub"
 )
 
@@ -24,19 +25,35 @@ func (s *Server) blobService() (*hub.Service, bool) {
 
 // blobCaller derives the repository scope from the accepted principal. Local
 // mode has no authenticator and is the machine owner.
-func (s *Server) blobCaller(r *http.Request) (hub.BlobCaller, bool) {
+func (s *Server) blobCaller(r *http.Request) (hub.BlobCaller, bool, error) {
 	if s.Auth == nil {
-		return hub.BlobCaller{Repos: []string{"*"}, Local: true}, true
+		return hub.BlobCaller{Repos: []string{"*"}, Local: true}, true, nil
 	}
 	principal, ok := hub.PrincipalFrom(r.Context())
 	if !ok || !principal.Authenticated {
-		return hub.BlobCaller{}, false
+		return hub.BlobCaller{}, false, nil
 	}
-	return hub.BlobCaller{
+	caller := hub.BlobCaller{
 		Repos:    principal.AllowedRepos,
 		DeviceID: principal.DeviceID,
 		Admin:    principal.Admin,
-	}, true
+	}
+	if svc, ok := s.Hub.(*hub.Service); ok && svc != nil {
+		items, _, err := svc.List()
+		if err != nil {
+			return hub.BlobCaller{}, false, err
+		}
+		caller.Sessions = append([]model.Session(nil), items...)
+		provided, err := svc.DeviceSnapshotStates()
+		if err != nil {
+			return hub.BlobCaller{}, false, err
+		}
+		caller.SnapshotProvidedByDevice = provided
+		caller.SessionsProvided = provided[principal.DeviceID]
+	} else if !caller.Admin && !hub.FullAccess(caller.Repos) {
+		return hub.BlobCaller{}, false, errors.New("无法读取会话目录")
+	}
+	return caller, true, nil
 }
 
 func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +62,11 @@ func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -103,7 +124,11 @@ func (s *Server) blobUploadStatus(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -122,7 +147,11 @@ func (s *Server) blobUploadPart(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -158,7 +187,11 @@ func (s *Server) blobUploadComplete(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -191,7 +224,11 @@ func (s *Server) blobUploadAbort(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -209,7 +246,11 @@ func (s *Server) blobDownload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return
@@ -242,7 +283,11 @@ func (s *Server) blobVerifyOne(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok := s.blobCaller(r)
+	caller, ok, callerErr := s.blobCaller(r)
+	if callerErr != nil {
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
+		return
+	}
 	if !ok {
 		fail(w, http.StatusUnauthorized, "未登录")
 		return

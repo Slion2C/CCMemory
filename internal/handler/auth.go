@@ -230,7 +230,14 @@ func (s *Server) lookupSession(r *http.Request, key string) (model.Session, bool
 	if !limited {
 		return item, ok, err
 	}
-	return hub.Decide(repos, item, ok, err)
+	if err != nil || !ok {
+		return hub.Decide(repos, item, ok, err)
+	}
+	items, _, listErr := s.directory().List()
+	if listErr != nil {
+		return model.Session{}, false, listErr
+	}
+	return hub.Decide(repos, item, ok, nil, items)
 }
 
 func denyRepo(w http.ResponseWriter) {

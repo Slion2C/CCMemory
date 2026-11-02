@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -123,7 +124,7 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 	// Authenticate above can succeed, then Revoke can run, before the socket
 	// is published. Attach checks the token again under the same lock as Revoke.
-	unregister, err := s.Devices.Attach(r.Context(), token, func() {
+	generation, unregister, err := s.Devices.AttachWithGeneration(r.Context(), token, func() {
 		// Close waits for a peer close frame and can block for about five
 		// seconds. Revoke must drop the TCP connection without that handshake.
 		_ = conn.CloseNow()
@@ -133,8 +134,29 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unregister()
-	conn.SetReadLimit(1 << 16)
-	ctx := r.Context()
+	conn.SetReadLimit(4 << 20)
+	ctx, cancel := context.WithCancel(r.Context())
+	refresh, detachRefresh := s.Devices.SubscribeRefresh()
+	defer detachRefresh()
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-refresh:
+				writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+				err := conn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"refresh"}`))
+				stop()
+				if err != nil {
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-refreshDone }()
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -146,6 +168,10 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		switch frame.Type {
 		case "hello", "heartbeat", "capabilities":
+		case "workspaces":
+			if err := s.Devices.ApplyWorkspacesForGeneration(ctx, device.ID, generation, frame); err != nil {
+				return
+			}
 		default:
 			continue
 		}

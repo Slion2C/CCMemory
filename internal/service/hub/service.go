@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/model"
+	"agentrepo/internal/repository/gitmeta"
 	"agentrepo/internal/repository/hubdb"
 	"agentrepo/internal/repository/local"
 )
@@ -62,7 +63,7 @@ func OpenLocal(dataDir string, roots []model.Root) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	svc.source = catalogSource{catalog: local.New(roots)}
+	svc.source = catalogSource{catalog: local.New(roots), store: svc.store}
 	return svc, nil
 }
 
@@ -133,6 +134,21 @@ func (s *Service) DeviceHub() *Devices { return s.devices }
 // Blobs is the content-addressed store attached to this service.
 func (s *Service) Blobs() *Blobs { return s.blobs }
 
+// DeviceSnapshotProvided distinguishes a runner that has not sent its first
+// complete snapshot from one that sent an empty snapshot.
+func (s *Service) DeviceSnapshotProvided(deviceID string) (bool, error) {
+	if deviceID == "" {
+		return true, nil
+	}
+	return s.store.DeviceSnapshotProvided(context.Background(), deviceID)
+}
+
+// DeviceSnapshotStates returns the current-generation snapshot markers used
+// by restricted blob callers to validate each persisted owner device.
+func (s *Service) DeviceSnapshotStates() (map[string]bool, error) {
+	return s.store.DeviceSnapshotStates(context.Background())
+}
+
 // VerifyContent cross-checks every blob reference against its physical file.
 func (s *Service) VerifyContent(ctx context.Context) (VerifyReport, error) {
 	return s.blobs.VerifyAll(ctx)
@@ -149,8 +165,23 @@ func (s *Service) SessionsFor(repos []string) ([]model.Session, string, error) {
 
 // Authorize applies the repository boundary to one session key.
 func (s *Service) Authorize(repos []string, key string) (model.Session, bool, error) {
-	item, ok, err := s.Get(key)
-	return Decide(repos, item, ok, err)
+	items, _, err := s.List()
+	if err != nil {
+		return model.Session{}, false, err
+	}
+	for _, item := range items {
+		if item.Key != key {
+			continue
+		}
+		// Decide against this exact snapshot and return the same row that was
+		// checked. A concurrent re-pair or refresh cannot authorize one row and
+		// then return a different version from a second read.
+		return Decide(repos, item, true, nil, items)
+	}
+	if FullAccess(repos) {
+		return model.Session{}, false, nil
+	}
+	return Decide(repos, model.Session{}, false, nil, items)
 }
 
 // Close releases the database file. On Windows this must happen before the
@@ -213,9 +244,13 @@ func (s *Service) Refresh() ([]string, []model.WarningDetail, error) {
 		if s.beforePersist != nil {
 			s.beforePersist(snap.Sessions)
 		}
-		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, snap.Sessions, snap.Roots); err != nil {
+		items, workspaces := gitmeta.Enrich(context.Background(), s.deviceID, snap.Sessions)
+		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, items, snap.Roots, workspaces); err != nil {
 			return nil, nil, err
 		}
+	}
+	if s.devices != nil {
+		s.devices.BroadcastRefresh()
 	}
 	if snap.Warnings == nil {
 		snap.Warnings = []string{}
@@ -251,6 +286,9 @@ func (s *Service) History(key string, before int64) (model.History, bool, error)
 	s.mu.Unlock()
 	if err != nil || !ok {
 		return model.History{}, ok, err
+	}
+	if !s.IsLocalSession(item) {
+		return model.History{}, true, errors.New("远程设备的会话历史尚不支持读取")
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err

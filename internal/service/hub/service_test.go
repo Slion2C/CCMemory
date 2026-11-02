@@ -2,6 +2,7 @@ package hub
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 
 	"agentrepo/internal/model"
 	"agentrepo/internal/repository/local"
+
+	_ "modernc.org/sqlite"
 )
 
 const nativeID = "11111111-1111-4111-8111-111111111111"
@@ -186,6 +189,60 @@ func TestHubReadsDirectoryPersistedByLocal(t *testing.T) {
 	}
 	if _, ok, err := hubSvc.Get(key); err != nil || !ok {
 		t.Fatalf("hub get ok=%v err=%v", ok, err)
+	}
+}
+
+func TestHubDerivesLegacyLocalRepositorySummary(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	cwd := filepath.Join(t.TempDir(), "legacy-project")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCodex(t, home, cwd)
+	localSvc, err := OpenLocal(dataDir, []model.Root{{Agent: "codex", Home: home}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := localSvc.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if err := localSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a v2 database: sessions have no repository identity and the v3
+	// workspace table has no historical rows to reconstruct it from.
+	db, err := sql.Open("sqlite", filepath.ToSlash(DatabasePath(dataDir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE sessions SET repo_key = '', repo_name = '', local_only = 1; DELETE FROM device_workspaces;`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := OpenHub(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	items, _, err := svc.List()
+	if err != nil || len(items) != 1 || items[0].RepoKey == "" || !items[0].LocalOnly {
+		t.Fatalf("legacy session identity = %+v, %v", items, err)
+	}
+	if len(FilterSessions(items, []string{items[0].RepoKey})) != 1 {
+		t.Fatal("restricted repository grant could not use derived local key")
+	}
+	repos, err := svc.RepositoriesFor(items)
+	if err != nil || len(repos) != 1 {
+		t.Fatalf("legacy repositories = %+v, %v", repos, err)
+	}
+	if !repos[0].LocalOnly || repos[0].RepoKey != items[0].RepoKey || repos[0].SessionCount != 1 || len(repos[0].Workspaces) != 1 || !repos[0].Workspaces[0].LocalOnly {
+		t.Fatalf("legacy local summary = %+v", repos)
 	}
 }
 

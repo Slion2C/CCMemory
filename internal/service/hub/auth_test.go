@@ -77,7 +77,7 @@ func TestCanAccessRepoAndDecideHideMissing(t *testing.T) {
 	if ok || !errors.Is(err, ErrForbidden) {
 		t.Fatalf("foreign scoped = ok %v err %v", ok, err)
 	}
-	item, ok, err := Decide(scoped, model.Session{Project: "alpha", Key: "a"}, true, nil)
+	item, ok, err := Decide(scoped, model.Session{Project: "alpha", Key: "a"}, true, nil, items)
 	if err != nil || !ok || item.Key != "a" {
 		t.Fatalf("allowed = %+v %v %v", item, ok, err)
 	}
@@ -93,6 +93,47 @@ func TestCanAccessRepoAndDecideHideMissing(t *testing.T) {
 	listed, _, err := svc.SessionsFor(scoped)
 	if err != nil || len(listed) != 0 {
 		t.Fatalf("empty scoped list = %+v %v", listed, err)
+	}
+}
+
+func TestLegacyRepositoryAliasesRejectAmbiguousIdentities(t *testing.T) {
+	items := []model.Session{
+		{Key: "one", DeviceID: "device-a", RepoKey: "git:host/org/one", RepoName: "demo", Project: "/same/demo"},
+		{Key: "two", DeviceID: "device-b", RepoKey: "git:host/org/two", RepoName: "demo", Project: "/same/demo"},
+	}
+	if got := FilterSessions(items, []string{"demo"}); len(got) != 0 {
+		t.Fatalf("ambiguous short name was authorized: %+v", got)
+	}
+	if got := FilterSessions(items, []string{"/same/demo"}); len(got) != 0 {
+		t.Fatalf("ambiguous project path was authorized: %+v", got)
+	}
+	if got := FilterSessions(items, []string{"git:host/org/one"}); len(got) != 1 || got[0].Key != "one" {
+		t.Fatalf("stable key did not authorize exactly one identity: %+v", got)
+	}
+	for _, item := range items {
+		if _, ok, err := Decide([]string{"demo"}, item, true, nil, items); ok || !errors.Is(err, ErrForbidden) {
+			t.Fatalf("ambiguous session was authorized: item=%+v ok=%v err=%v", item, ok, err)
+		}
+	}
+	if _, ok, err := Decide([]string{"git:host/org/one"}, items[0], true, nil, items); err != nil || !ok {
+		t.Fatalf("stable key session was not authorized: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := Decide([]string{"demo"}, items[0], true, nil, items[:1]); err != nil || !ok {
+		t.Fatalf("unique short name was not authorized: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestStableRepositoryGrantNeverFallsBackToLegacyAliases(t *testing.T) {
+	items := []model.Session{
+		{Key: "git-alias", DeviceID: "device-a", RepoKey: "git:host/org/other",
+			RepoName: "git:host/org/missing", Project: "/work/git-alias"},
+		{Key: "local-alias", DeviceID: "device-b", RepoKey: "local:device-b/other",
+			RepoName: "demo", Project: "local:device-b/work/missing"},
+	}
+	for _, grant := range []string{"git:host/org/missing", "local:device-b/work/missing"} {
+		if got := FilterSessions(items, []string{grant}); len(got) != 0 {
+			t.Fatalf("stable grant %q fell back to aliases: %+v", grant, got)
+		}
 	}
 }
 

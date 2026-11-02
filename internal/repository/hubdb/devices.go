@@ -133,6 +133,11 @@ func (s *Store) RedeemPairingToken(ctx context.Context, tokenHash string, device
 	if err != nil {
 		return fmt.Errorf("无法登记设备：%w", err)
 	}
+	for _, table := range []string{"sessions", "scan_roots", "device_workspaces", "device_snapshots"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE device_id = ?", device.ID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("无法提交设备配对：%w", err)
 	}

@@ -19,6 +19,11 @@ export function agentName(agent: string): string {
 }
 
 export type Session = {
+	deviceId?: string;
+	deviceName?: string;
+	repoKey?: string;
+	repoName?: string;
+	localOnly?: boolean;
   key: string;
   id: string;
   agent: Agent;
@@ -29,6 +34,29 @@ export type Session = {
   size: number;
   favorite: boolean;
   hidden: boolean;
+};
+
+export type RepoWorkspace = {
+  deviceId: string;
+  deviceName: string;
+  online: boolean;
+  cwd: string;
+  worktreeRoot: string;
+  commonDir: string;
+  remoteUrl: string;
+  headSha: string;
+  clean: boolean;
+  statusKnown: boolean;
+  isGit: boolean;
+  updatedAt: string;
+};
+
+export type RepositorySummary = {
+  repoKey: string;
+  name: string;
+  localOnly: boolean;
+  sessionCount: number;
+  workspaces: RepoWorkspace[];
 };
 
 export type Message = { role: "user" | "assistant" | "tool"; text: string; time?: string };

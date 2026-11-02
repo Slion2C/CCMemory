@@ -18,6 +18,7 @@ import {
   type AuthStatus,
   type Launch,
   type Session,
+  type RepositorySummary,
 } from "./api";
 import {
   afterAuthLoss,
@@ -45,7 +46,7 @@ const REFRESH_INTERVAL_MS = 5000;
 
 type View = "visible" | "hidden" | "favorites";
 
-type SessionResponse = { sessions: Session[]; metadataError?: string };
+type SessionResponse = { sessions: Session[]; repositories?: RepositorySummary[]; metadataError?: string };
 
 function sessionsPath(query: string): string {
   return query ? `/sessions?q=${encodeURIComponent(query)}` : "/sessions";
@@ -53,6 +54,7 @@ function sessionsPath(query: string): string {
 
 export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [repositories, setRepositories] = useState<RepositorySummary[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [dismissedWarnings, setDismissedWarnings] = useState("");
   const [error, setError] = useState("");
@@ -97,6 +99,7 @@ export default function App() {
       appliedQuery,
     });
     setSessions(cleared.sessions);
+    setRepositories([]);
     setSelectedKey(cleared.selectedKey);
     setSelectedSession(cleared.selectedSession);
     setPanelLaunch(cleared.panelLaunch);
@@ -138,6 +141,7 @@ export default function App() {
       const result = await api<SessionResponse>(sessionsPath(queryRef.current));
       if (stale()) return;
       setSessions(result.sessions);
+      setRepositories(result.repositories ?? []);
       if (!queryRef.current)
         setSelectedSession((previous) =>
           previous
@@ -233,7 +237,7 @@ export default function App() {
   const projects = useMemo(() => {
     const counts = new Map<string, number>();
     for (const session of scoped) {
-      const name = session.project || "未知工作目录";
+      const name = session.repoKey || session.project || "未知工作目录";
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
     return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
@@ -292,7 +296,7 @@ export default function App() {
       activeProject === "all"
         ? scoped
         : scoped.filter(
-            (session) => (session.project || "未知工作目录") === activeProject,
+            (session) => (session.repoKey || session.project || "未知工作目录") === activeProject,
           ),
     [scoped, activeProject],
   );
@@ -543,7 +547,9 @@ export default function App() {
             <option value="all">全部项目</option>
             {projects.map(([path]) => (
               <option value={path} key={path}>
-                {path}
+                {repositories.find((repo) => repo.repoKey === path)?.localOnly
+                  ? sessions.find((session) => session.repoKey === path)?.project || path
+                  : path.replace(/^git:/, "")}
               </option>
             ))}
           </select>
@@ -556,6 +562,7 @@ export default function App() {
           ) : (
             <SessionList
               sessions={visible}
+              repositories={repositories}
               query={appliedQuery}
               hiddenMatches={hiddenMatches}
               selectedKey={selectedKey}
@@ -717,8 +724,8 @@ export default function App() {
             <summary>本地会话与终端说明</summary>
             <div>
               <p data-testid="grouping-note">
-                项目按本机原生工作路径分组，不代表跨设备仓库身份。每 5
-                秒刷新，搜索覆盖标题、工作路径与原生 ID。
+                仓库按规范化 Git 远程身份归并，各设备保留自己的本地路径。
+                无远程或非 Git 目录标为“仅限本机”。每 5 秒刷新，搜索覆盖标题、工作路径与原生 ID。
               </p>
               <p data-testid="terminal-scope-note">
                 仅管理由 AgentRepo 启动的终端；在 AgentRepo

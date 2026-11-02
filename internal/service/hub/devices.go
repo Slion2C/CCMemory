@@ -149,8 +149,10 @@ type Devices struct {
 	// mu keeps token re-check, socket registration and revoke on one lock.
 	// A revoke that lands after Authenticate and before Register used to miss
 	// the socket; both sides now take mu first.
-	mu      sync.Mutex
-	stopped bool
+	mu         sync.Mutex
+	stopped    bool
+	refresh    map[chan struct{}]bool
+	generation map[string]uint64
 }
 
 // NewDevices binds the device tables to a connection registry. A nil registry
@@ -159,7 +161,7 @@ func NewDevices(store *hubdb.Store, live *RunnerRegistry) *Devices {
 	if live == nil {
 		live = NewRunnerRegistry()
 	}
-	return &Devices{store: store, live: live}
+	return &Devices{store: store, live: live, generation: map[string]uint64{}}
 }
 
 // CreatePairing issues a one-time code that expires in 15 minutes.
@@ -224,9 +226,21 @@ func (d *Devices) Pair(ctx context.Context, req model.PairRequest) (string, erro
 		Hostname:     trimField(req.Hostname, 128),
 		Capabilities: req.Capabilities,
 	}
+	// Pairing can replace a device's scope. Serialize it with snapshot ingest
+	// and revoke, then disconnect sockets authenticated with the old token.
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return "", ErrDeviceToken
+	}
 	if err := d.store.RedeemPairingToken(ctx, hubdb.HashToken(req.Token), device, hash); err != nil {
+		d.mu.Unlock()
 		return "", err
 	}
+	d.generation[device.ID]++
+	fns := d.live.drain(device.ID)
+	d.mu.Unlock()
+	finishClosers(fns)
 	return raw, nil
 }
 
@@ -309,16 +323,27 @@ func (d *Devices) Touch(ctx context.Context, id string, frame model.RunnerFrame)
 // Revoke takes the same lock, so a revoke that finished before Attach returns
 // cannot leave the socket registered.
 func (d *Devices) Attach(ctx context.Context, token string, closeFn func()) (func(), error) {
+	_, unregister, err := d.AttachWithGeneration(ctx, token, closeFn)
+	return unregister, err
+}
+
+// AttachWithGeneration returns the connection generation captured under the
+// same lock used by pairing and snapshot ingestion. An old socket can finish
+// decoding a frame after re-pairing, but its generation will then be rejected.
+func (d *Devices) AttachWithGeneration(ctx context.Context, token string, closeFn func()) (uint64, func(), error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
-		return nil, ErrDeviceToken
+		return 0, nil, ErrDeviceToken
 	}
 	device, err := d.Authenticate(ctx, token)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	return d.live.Register(device.ID, closeFn), nil
+	if d.generation[device.ID] == 0 {
+		d.generation[device.ID] = 1
+	}
+	return d.generation[device.ID], d.live.Register(device.ID, closeFn), nil
 }
 
 // CloseAll drops every control socket and refuses later registrations.
