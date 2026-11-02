@@ -26,6 +26,10 @@ func Text(value string) string {
 	return value
 }
 
+// Redact is the concise public alias used by callers that redact one text
+// field before serialization.
+func Redact(value string) string { return Text(value) }
+
 // Message returns an independent, redacted copy of a decoded message.
 func Message(value model.Message) model.Message {
 	value.Text = Text(value.Text)
