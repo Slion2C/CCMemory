@@ -24,6 +24,9 @@ type AuthService interface {
 
 // DeviceService is the capability surface consumed by HTTP handlers.
 type DeviceService interface {
+	AttachWithGeneration(context.Context, string, func()) (uint64, func(), error)
+	SubscribeRefresh() (chan struct{}, func())
+	ApplyWorkspacesForGeneration(context.Context, string, uint64, devices.Presence) error
 	CreatePairing(ctx context.Context, name string, repos []string) (devices.PairingToken, error)
 	Pair(ctx context.Context, req devices.PairInput) (string, error)
 	Authenticate(ctx context.Context, token string) (devices.Device, error)
@@ -66,4 +69,16 @@ type SessionDirectory interface {
 	Annotation(key string) (sessions.Annotation, error)
 	SetAnnotation(key string, a sessions.Annotation) error
 	Apply(s sessions.Session) (sessions.Session, error)
+}
+
+// RepositoryDirectory supplies persisted workspace metadata and snapshot epochs.
+type RepositoryDirectory interface {
+	RepositoriesFor([]sessions.Session) ([]sessions.RepositorySummary, error)
+	DeviceSnapshotStates() (map[string]bool, error)
+	IsLocalSession(sessions.Session) bool
+}
+
+// SessionAuthorizer checks the session and repository grants against one snapshot.
+type SessionAuthorizer interface {
+	Authorize([]string, string) (sessions.Session, bool, error)
 }

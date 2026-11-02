@@ -10,15 +10,17 @@ func FullAccess(repos []string) bool {
 	return false
 }
 
-// CanAccessRepo reports whether project is inside the grant. A full grant
-// allows every project, including one the caller is only probing for.
-func CanAccessRepo(repos []string, project string) bool {
+// CanAccessRepo matches exact identities. Resolve legacy aliases against the
+// complete session collection before using them for an authorization decision.
+func CanAccessRepo(repos []string, identities ...string) bool {
 	if FullAccess(repos) {
 		return true
 	}
 	for _, repo := range repos {
-		if repo == project {
-			return true
+		for _, identity := range identities {
+			if identity != "" && repo == identity {
+				return true
+			}
 		}
 	}
 	return false

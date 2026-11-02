@@ -13,16 +13,39 @@ import (
 
 	auth "agentrepo/internal/auth"
 	. "agentrepo/internal/content"
+	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/contentfs"
 	testsupport "agentrepo/internal/testsupport"
 )
 
 func deviceCaller(id string, repos ...string) BlobCaller {
-	return BlobCaller{Repos: repos, DeviceID: id}
+	items := make([]sessions.Session, 0, len(repos))
+	for _, repo := range repos {
+		if repo == "*" {
+			continue
+		}
+		key := repo
+		if !strings.HasPrefix(key, "git:") && !strings.HasPrefix(key, "local:") {
+			key = "local:" + key
+		}
+		items = append(items, sessions.Session{Key: "key-a", DeviceID: id, RepoKey: key, Project: repo})
+	}
+	return BlobCaller{Repos: repos, DeviceID: id, Sessions: items, SessionsProvided: true}
 }
 
 func browserCaller(repos ...string) BlobCaller {
-	return BlobCaller{Repos: repos}
+	items := make([]sessions.Session, 0, len(repos))
+	for _, repo := range repos {
+		if repo == "*" {
+			continue
+		}
+		key := repo
+		if !strings.HasPrefix(key, "git:") && !strings.HasPrefix(key, "local:") {
+			key = "local:" + key
+		}
+		items = append(items, sessions.Session{Key: "key-a", DeviceID: "dev-a", RepoKey: key, Project: repo})
+	}
+	return BlobCaller{Repos: repos, DeviceID: "dev-a", Sessions: items, SessionsProvided: true}
 }
 
 func TestBlobRoundTripAndDedupe(t *testing.T) {
@@ -37,6 +60,9 @@ func TestBlobRoundTripAndDedupe(t *testing.T) {
 	state, err := b.Init(ctx, spec, caller)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if upload, ok, err := svc.DB.GetBlobUpload(ctx, state.UploadID); err != nil || !ok || upload.RepoKey != "local:/work/a" {
+		t.Fatalf("upload repo identity = %+v %v %v", upload, ok, err)
 	}
 	if state.PartCount != 3 || len(state.UploadedParts) != 0 {
 		t.Fatalf("state = %+v", state)
@@ -222,6 +248,162 @@ func TestBlobAuthorization(t *testing.T) {
 		t.Fatalf("open = %v", err)
 	}
 	_ = file.Close()
+}
+
+func TestBlobAuthorizationBindsOwnerSessionToRepository(t *testing.T) {
+	svc := testsupport.OpenService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	items := []sessions.Session{
+		{Key: "session-a", DeviceID: "device-a", RepoKey: "git:host/org/a", RepoName: "demo", CWD: "/work/demo", Project: "/work/demo"},
+		{Key: "session-b", DeviceID: "device-b", RepoKey: "git:host/org/b", RepoName: "demo", CWD: "/work/demo", Project: "/work/demo"},
+	}
+	callerA := BlobCaller{Repos: []string{items[0].RepoKey}, DeviceID: items[0].DeviceID, Sessions: items}
+	callerB := BlobCaller{Repos: []string{items[1].RepoKey}, DeviceID: items[1].DeviceID, Sessions: items}
+
+	dataA := []byte("repository-a")
+	shaA := testsupport.BlobSHA(dataA)
+	testsupport.UploadBlob(t, b, BlobSpec{SHA256: shaA, Size: int64(len(dataA)), PartSize: 4,
+		Project: items[0].Project, SessionKey: items[0].Key}, callerA, dataA)
+	if _, err := b.AuthorizedRef(ctx, shaA, callerB); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("repo B read repo A blob = %v", err)
+	}
+
+	dataB := []byte("repository-b")
+	shaB := testsupport.BlobSHA(dataB)
+	testsupport.UploadBlob(t, b, BlobSpec{SHA256: shaB, Size: int64(len(dataB)), PartSize: 4,
+		Project: items[1].Project, SessionKey: items[1].Key}, callerB, dataB)
+	if ref, err := b.AuthorizedRef(ctx, shaB, callerB); err != nil || ref.OwnerDeviceID != items[1].DeviceID {
+		t.Fatalf("repo B read its blob = %+v %v", ref, err)
+	}
+
+	// An old reference without owner/session metadata is ambiguous when the
+	// same project path belongs to two stable repositories, so it stays hidden.
+	dataOld := []byte("legacy-ambiguous")
+	shaOld := testsupport.BlobSHA(dataOld)
+	testsupport.UploadBlob(t, b, BlobSpec{SHA256: shaOld, Size: int64(len(dataOld)), PartSize: 4,
+		Project: items[0].Project}, BlobCaller{Admin: true}, dataOld)
+	if _, err := b.AuthorizedRef(ctx, shaOld, callerA); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("ambiguous legacy ref was authorized = %v", err)
+	}
+}
+
+func TestBlobReferenceKeepsCreationRepoIdentityAcrossRepairingPair(t *testing.T) {
+	svc := testsupport.OpenService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	const project = "/work/reused"
+	const session = "native-reused"
+	oldRepo := sessions.Session{Key: session, DeviceID: "device-a", RepoKey: "git:host/org/old", Project: project}
+	newRepo := oldRepo
+	newRepo.RepoKey = "git:host/org/new"
+	oldCaller := BlobCaller{Repos: []string{oldRepo.RepoKey}, DeviceID: oldRepo.DeviceID, Sessions: []sessions.Session{oldRepo}}
+	data := []byte("before-repair")
+	result := testsupport.UploadBlob(t, b, BlobSpec{SHA256: testsupport.BlobSHA(data), Size: int64(len(data)), PartSize: 4,
+		Project: project, SessionKey: session}, oldCaller, data)
+	if result.Ref.RepoKey != oldRepo.RepoKey {
+		t.Fatalf("reference lost creation repo key: %+v", result.Ref)
+	}
+
+	newCaller := BlobCaller{Repos: []string{newRepo.RepoKey}, DeviceID: newRepo.DeviceID, Sessions: []sessions.Session{newRepo}}
+	if _, err := b.AuthorizedRef(ctx, result.Ref.SHA256, newCaller); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("repaired repo accessed old reference: %v", err)
+	}
+}
+
+func TestBlobPathGrantKeepsDeviceAndProjectBoundaryForSharedRepoKey(t *testing.T) {
+	svc := testsupport.OpenService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	items := []sessions.Session{
+		{Key: "session-a", DeviceID: "device-a", RepoKey: "git:host/org/shared", Project: "/work/a"},
+		{Key: "session-b", DeviceID: "device-b", RepoKey: "git:host/org/shared", Project: "/work/b"},
+	}
+	callerA := BlobCaller{Repos: []string{items[0].Project}, DeviceID: items[0].DeviceID, Sessions: items}
+	callerB := BlobCaller{Repos: []string{items[1].Project}, DeviceID: items[1].DeviceID, Sessions: items}
+	browserA := BlobCaller{Repos: []string{items[0].Project}, Sessions: items}
+
+	dataA := []byte("shared-repo-a")
+	resultA := testsupport.UploadBlob(t, b, BlobSpec{SHA256: testsupport.BlobSHA(dataA), Size: int64(len(dataA)), PartSize: 4,
+		Project: items[0].Project, SessionKey: items[0].Key}, callerA, dataA)
+	if _, err := b.AuthorizedRef(ctx, resultA.Ref.SHA256, browserA); err != nil {
+		t.Fatalf("path grant lost its device/project reference: %v", err)
+	}
+
+	dataB := []byte("shared-repo-b")
+	resultB := testsupport.UploadBlob(t, b, BlobSpec{SHA256: testsupport.BlobSHA(dataB), Size: int64(len(dataB)), PartSize: 4,
+		Project: items[1].Project, SessionKey: items[1].Key}, callerB, dataB)
+	if _, err := b.AuthorizedRef(ctx, resultB.Ref.SHA256, browserA); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("path grant crossed shared repo key boundary: %v", err)
+	}
+}
+
+func TestRestrictedBlobCallerRejectsEmptySnapshotAndLegacyReference(t *testing.T) {
+	svc := testsupport.OpenService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	data := []byte("legacy-blob")
+	sha := testsupport.BlobSHA(data)
+	legacy := BlobCaller{Admin: true}
+	testsupport.UploadBlob(t, b, BlobSpec{SHA256: sha, Size: int64(len(data)), PartSize: 4, Project: "/work/legacy"}, legacy, data)
+	restricted := BlobCaller{
+		Repos:            []string{"/work/legacy"},
+		Sessions:         []sessions.Session{},
+		SessionsProvided: true,
+	}
+	if _, err := b.AuthorizedRef(ctx, sha, restricted); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("empty snapshot authorized legacy reference: %v", err)
+	}
+	if _, err := b.Init(ctx, BlobSpec{SHA256: testsupport.BlobSHA([]byte("new")), Size: 3, PartSize: 3, Project: "/work/legacy"}, restricted); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("empty snapshot admitted upload: %v", err)
+	}
+}
+
+func TestRestrictedBlobCallerRequiresCurrentDeviceSnapshot(t *testing.T) {
+	svc := testsupport.OpenService(t)
+	b := svc.Blobs()
+	ctx := context.Background()
+	const project = "/work/repaired"
+	const owner = "dev-repaired01"
+	item := sessions.Session{Key: "session-repaired", DeviceID: owner, RepoKey: "git:host/org/repaired", Project: project}
+	ownerCaller := BlobCaller{
+		Repos:            []string{item.RepoKey},
+		DeviceID:         owner,
+		Sessions:         []sessions.Session{item},
+		SessionsProvided: true,
+	}
+	data := []byte("private-before-repair")
+	result := testsupport.UploadBlob(t, b, BlobSpec{SHA256: testsupport.BlobSHA(data), Size: int64(len(data)), PartSize: 4,
+		Project: project, SessionKey: item.Key}, ownerCaller, data)
+
+	// A path or short-name grant must not fall back to the old project-only
+	// rule while the owner device has been re-paired and has not sent its first
+	// snapshot in the new generation. This also covers legacy references whose
+	// persisted repo_key is empty.
+	withoutSnapshot := BlobCaller{Repos: []string{project}}
+	if _, err := b.AuthorizedRef(ctx, result.Ref.SHA256, withoutSnapshot); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("old private ref authorized before new snapshot: %v", err)
+	}
+	legacyData := []byte("legacy-before-repair")
+	legacy := testsupport.UploadBlob(t, b, BlobSpec{SHA256: testsupport.BlobSHA(legacyData), Size: int64(len(legacyData)), PartSize: 4,
+		Project: project}, BlobCaller{Admin: true}, legacyData)
+	if legacy.Ref.RepoKey != "" {
+		t.Fatalf("test legacy ref unexpectedly has repo key: %+v", legacy.Ref)
+	}
+	if _, err := b.AuthorizedRef(ctx, legacy.Ref.SHA256, withoutSnapshot); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("legacy ref authorized before new snapshot: %v", err)
+	}
+
+	// Once the current-generation snapshot contains the exact owner, repo and
+	// session tuple, the same restricted grant is allowed again.
+	current := BlobCaller{
+		Repos:                    []string{item.RepoKey},
+		Sessions:                 []sessions.Session{item},
+		SnapshotProvidedByDevice: map[string]bool{owner: true},
+	}
+	if _, err := b.AuthorizedRef(ctx, result.Ref.SHA256, current); err != nil {
+		t.Fatalf("current snapshot did not authorize ref: %v", err)
+	}
 }
 
 // A verification failure while merging must never publish bytes or disturb an

@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"os"
 	"sync"
+
+	"agentrepo/internal/auth"
 )
 
 // Service coordinates a session directory, history, attributes and legacy import.
 // Sources are injected; it neither opens storage nor chooses a process mode.
 type Service struct {
-	store    Store
-	source   Source
-	content  HistoryReader
-	deviceID string
-	legacy   LegacyAnnotations
+	store        Store
+	source       Source
+	content      HistoryReader
+	deviceID     string
+	legacy       LegacyAnnotations
+	repositories RepositorySupport
 
 	mu            sync.Mutex
 	legacyChecked bool
@@ -45,8 +48,23 @@ func (s *Service) SessionsFor(repos []string) ([]Session, string, error) {
 
 // Authorize applies the repository boundary to one session key.
 func (s *Service) Authorize(repos []string, key string) (Session, bool, error) {
-	item, ok, err := s.Get(key)
-	return Decide(repos, item, ok, err)
+	items, _, err := s.List()
+	if err != nil {
+		return Session{}, false, err
+	}
+	for _, item := range items {
+		if item.Key != key {
+			continue
+		}
+		// Decide against this exact snapshot and return the same row that was
+		// checked. A concurrent re-pair or refresh cannot authorize one row and
+		// then return a different version from a second read.
+		return Decide(repos, item, true, nil, items)
+	}
+	if auth.FullAccess(repos) {
+		return Session{}, false, nil
+	}
+	return Decide(repos, Session{}, false, nil, items)
 }
 
 // Problem re-reads a damaged metadata.json so a repair is visible, and imports
@@ -100,9 +118,17 @@ func (s *Service) Refresh() ([]string, []WarningDetail, error) {
 		if s.beforePersist != nil {
 			s.beforePersist(snap.Sessions)
 		}
-		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, snap.Sessions, snap.Roots); err != nil {
+		items := snap.Sessions
+		var workspaces []RepoWorkspace
+		if s.repositories.Enrich != nil {
+			items, workspaces = s.repositories.Enrich(context.Background(), s.deviceID, items)
+		}
+		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, items, snap.Roots, workspaces); err != nil {
 			return nil, nil, err
 		}
+	}
+	if s.repositories.Refreshed != nil {
+		s.repositories.Refreshed()
 	}
 	if snap.Warnings == nil {
 		snap.Warnings = []string{}
@@ -138,6 +164,9 @@ func (s *Service) History(key string, before int64) (History, bool, error) {
 	s.mu.Unlock()
 	if err != nil || !ok {
 		return History{}, ok, err
+	}
+	if !s.IsLocalSession(item) {
+		return History{}, true, errors.New("远程设备的会话历史尚不支持读取")
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err
@@ -218,6 +247,17 @@ func (e *legacyFileError) Error() string { return e.err.Error() }
 func (e *legacyFileError) Unwrap() error { return e.err }
 
 // New assembles session rules with explicitly supplied data sources.
-func New(store Store, source Source, history HistoryReader, deviceID string, legacy LegacyAnnotations) *Service {
-	return &Service{store: store, source: source, content: history, deviceID: deviceID, legacy: legacy}
+func New(store Store, source Source, history HistoryReader, deviceID string, legacy LegacyAnnotations, repositories RepositorySupport) *Service {
+	return &Service{store: store, source: source, content: history, deviceID: deviceID, legacy: legacy, repositories: repositories}
+}
+
+func (s *Service) DeviceSnapshotProvided(deviceID string) (bool, error) {
+	if deviceID == "" {
+		return true, nil
+	}
+	return s.store.DeviceSnapshotProvided(context.Background(), deviceID)
+}
+
+func (s *Service) DeviceSnapshotStates() (map[string]bool, error) {
+	return s.store.DeviceSnapshotStates(context.Background())
 }

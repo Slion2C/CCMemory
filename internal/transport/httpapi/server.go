@@ -154,6 +154,7 @@ func Hosts(port string) map[string]bool {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
+	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
@@ -231,28 +232,48 @@ func (s *Server) guard(next http.Handler) http.Handler {
 }
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
+	s.listDirectory(w, r, false)
+}
+
+func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
+	s.listDirectory(w, r, true)
+}
+
+func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositoriesOnly bool) {
 	repos, limited := s.scope(r)
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
-	if limited && repo != "" && !auth.CanAccessRepo(repos, repo) {
-		denyRepo(w)
-		return
-	}
-	items, metadataError, err := s.directory().List()
-	if err == nil && limited {
-		items = sessions.FilterSessions(items, repos)
+	var (
+		allItems      []sessions.Session
+		items         []sessions.Session
+		metadataError string
+		err           error
+	)
+	allItems, metadataError, err = s.directory().List()
+	if err == nil {
+		items = allItems
+		if limited {
+			items = sessions.FilterSessions(allItems, repos)
+		}
 	}
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "无法读取会话目录："+err.Error())
 		return
 	}
 	if repo != "" {
-		matched := make([]sessions.Session, 0)
-		for _, item := range items {
-			if item.Project == repo {
-				matched = append(matched, item)
-			}
+		matched := sessions.FilterByRepo(allItems, repo)
+		if !limited || auth.FullAccess(repos) {
+			items = matched
+		} else {
+			items = intersectSessions(items, matched)
 		}
-		items = matched
+		if limited && !auth.FullAccess(repos) && len(matched) == 0 {
+			denyRepo(w)
+			return
+		}
+		if limited && !auth.FullAccess(repos) && len(items) == 0 {
+			denyRepo(w)
+			return
+		}
 	}
 	// The metadata file is independent of the native catalog: a damaged file
 	// must never hide the catalog. The UI shows metadataError as a warning
@@ -262,10 +283,38 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		items = []sessions.Session{}
 	}
 	payload := map[string]any{"sessions": items}
+	if svc, ok := s.Sessions.(RepositoryDirectory); ok {
+		repositories, err := svc.RepositoriesFor(items)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "无法读取仓库目录")
+			return
+		}
+		payload["repositories"] = repositories
+	} else {
+		payload["repositories"] = sessions.AggregateRepositories(items, nil)
+	}
 	if metadataError != "" {
 		payload["metadataError"] = metadataError
 	}
+	if repositoriesOnly {
+		delete(payload, "sessions")
+		delete(payload, "metadataError")
+	}
 	response(w, payload)
+}
+
+func intersectSessions(left, right []sessions.Session) []sessions.Session {
+	allowed := make(map[string]bool, len(right))
+	for _, item := range right {
+		allowed[item.DeviceID+"\x00"+item.Key] = true
+	}
+	out := make([]sessions.Session, 0, len(left))
+	for _, item := range left {
+		if allowed[item.DeviceID+"\x00"+item.Key] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // searchSessions keeps the rows matching a search query. The query is trimmed
@@ -328,6 +377,10 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		fail(w, http.StatusConflict, "会话不存在或已从目录移除，请刷新后重试")
+		return
+	}
+	if svc, ok := s.Sessions.(RepositoryDirectory); ok && !svc.IsLocalSession(session) {
+		fail(w, http.StatusConflict, "远程设备终端尚未接入，请在所属设备上打开")
 		return
 	}
 	if s.Terminal == nil {
@@ -565,8 +618,7 @@ func (s *Server) allowTerminal(w http.ResponseWriter, r *http.Request) bool {
 		denyRepo(w)
 		return false
 	}
-	item, ok, err := s.directory().Get(launch.Key)
-	_, _, err = sessions.Decide(repos, item, ok, err)
+	_, _, err := s.lookupSession(r, launch.Key)
 	if errors.Is(err, auth.ErrForbidden) {
 		denyRepo(w)
 		return false

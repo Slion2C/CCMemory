@@ -125,7 +125,15 @@ func (c *control) Send(ctx context.Context, p devices.Presence) error {
 	}
 	return c.conn.Write(ctx, websocket.MessageText, raw)
 }
-func (c *control) Receive(ctx context.Context) error { _, _, err := c.conn.Read(ctx); return err }
+func (c *control) Receive(ctx context.Context) (devices.Presence, error) {
+	_, data, err := c.conn.Read(ctx)
+	if err != nil {
+		return devices.Presence{}, err
+	}
+	var frame hubwire.RunnerFrame
+	_ = json.Unmarshal(data, &frame)
+	return devices.Presence(frame), nil
+}
 func (c *control) Close() error {
 	defer c.stop()
 	// Shutdown must not wait for a peer to acknowledge a close frame.

@@ -3,12 +3,13 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"time"
 
-	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/sessions"
 )
 
 // Annotations returns every stored management attribute.
@@ -73,7 +74,7 @@ func (s *Store) SetAnnotation(ctx context.Context, key string, a sessions.Annota
 
 // ReplaceDirectory atomically replaces one device's scanned sessions and roots.
 // Annotations are not touched.
-func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []sessions.Session, roots []sessions.Root) error {
+func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []sessions.Session, roots []sessions.Root, workspaces ...[]sessions.RepoWorkspace) error {
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -86,14 +87,36 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []s
 	if _, err := tx.ExecContext(ctx, `DELETE FROM scan_roots WHERE device_id = ?`, deviceID); err != nil {
 		return fmt.Errorf("无法更新扫描根：%w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_workspaces WHERE device_id = ?`, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO device_snapshots (device_id, received_at) VALUES (?, ?)
+		ON CONFLICT(device_id) DO UPDATE SET received_at = excluded.received_at
+	`, deviceID, now()); err != nil {
+		return err
+	}
+	if len(workspaces) > 0 {
+		for _, w := range workspaces[0] {
+			w.DeviceID = deviceID
+			w.RemoteURL = sessions.SanitizedRemote(w.RemoteURL)
+			body, err := json.Marshal(w)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO device_workspaces (device_id,cwd,repo_key,observation_json) VALUES (?,?,?,?)`, deviceID, w.CWD, w.RepoKey, string(body)); err != nil {
+				return err
+			}
+		}
+	}
 	for _, item := range items {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO sessions (
 				device_id, session_key, agent, native_id, title, cwd, project,
-				updated_at, size, file_path, home
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				updated_at, size, file_path, home, repo_key, repo_name, local_only
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, deviceID, item.Key, item.Agent, item.ID, item.Title, item.CWD, item.Project,
-			item.Updated.UTC().Format(time.RFC3339Nano), item.Size, item.File, item.Home); err != nil {
+			item.Updated.UTC().Format(time.RFC3339Nano), item.Size, item.File, item.Home, item.RepoKey, item.RepoName, boolInt(item.LocalOnly)); err != nil {
 			return fmt.Errorf("无法写入会话目录：%w", err)
 		}
 	}
@@ -113,7 +136,7 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []s
 // ListSessions returns one device's persisted directory, newest first.
 func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]sessions.Session, error) {
 	rows, err := s.read.QueryContext(ctx, `
-		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home
+		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home, repo_key, repo_name, local_only
 		FROM sessions WHERE device_id = ?
 	`, deviceID)
 	if err != nil {
@@ -126,6 +149,7 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]sessions.S
 		if err != nil {
 			return nil, err
 		}
+		item = sessions.EnsureLocalSessionIdentity(deviceID, item)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -135,10 +159,47 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]sessions.S
 	return out, nil
 }
 
+// DeviceSnapshotProvided reports whether a runner has submitted at least one
+// complete workspace snapshot, including an intentionally empty one.
+func (s *Store) DeviceSnapshotProvided(ctx context.Context, deviceID string) (bool, error) {
+	var one int
+	err := s.read.QueryRowContext(ctx, `SELECT 1 FROM device_snapshots WHERE device_id = ?`, deviceID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("无法读取设备快照状态：%w", err)
+	}
+	return one == 1, nil
+}
+
+// DeviceSnapshotStates returns the devices that have submitted a complete
+// snapshot in their current pairing generation. Pairing removes the marker,
+// so an absent id means the new generation has not reported yet.
+func (s *Store) DeviceSnapshotStates(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT device_id FROM device_snapshots`)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取设备快照状态：%w", err)
+	}
+	defer rows.Close()
+	states := map[string]bool{}
+	for rows.Next() {
+		var deviceID string
+		if err := rows.Scan(&deviceID); err != nil {
+			return nil, err
+		}
+		states[deviceID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
 // Session returns one persisted directory entry.
 func (s *Store) Session(ctx context.Context, deviceID, key string) (sessions.Session, bool, error) {
 	row := s.read.QueryRowContext(ctx, `
-		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home
+		SELECT session_key, agent, native_id, title, cwd, project, updated_at, size, file_path, home, repo_key, repo_name, local_only
 		FROM sessions WHERE device_id = ? AND session_key = ?
 	`, deviceID, key)
 	item, err := scanSession(row)
@@ -148,6 +209,7 @@ func (s *Store) Session(ctx context.Context, deviceID, key string) (sessions.Ses
 	if err != nil {
 		return sessions.Session{}, false, fmt.Errorf("无法读取会话：%w", err)
 	}
+	item = sessions.EnsureLocalSessionIdentity(deviceID, item)
 	return item, true, nil
 }
 
@@ -223,13 +285,14 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-func scanSession(row scanner) (sessions.Session, error) {
+func scanSession(row scanner, extra ...any) (sessions.Session, error) {
 	var item sessions.Session
 	var updated string
-	if err := row.Scan(
+	dest := []any{
 		&item.Key, &item.Agent, &item.ID, &item.Title, &item.CWD, &item.Project,
-		&updated, &item.Size, &item.File, &item.Home,
-	); err != nil {
+		&updated, &item.Size, &item.File, &item.Home, &item.RepoKey, &item.RepoName, &item.LocalOnly,
+	}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return sessions.Session{}, err
 	}
 	t, err := time.Parse(time.RFC3339Nano, updated)

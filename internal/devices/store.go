@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"agentrepo/internal/sessions"
 )
 
 var (
@@ -18,6 +20,8 @@ var (
 
 // Store contains only persistence operations required by this capability.
 type Store interface {
+	DeviceRepos(context.Context, string) ([]string, error)
+	ReplaceDirectory(context.Context, string, []sessions.Session, []sessions.Root, ...[]sessions.RepoWorkspace) error
 	InsertPairingToken(ctx context.Context, id, tokenHash, deviceName string, repos []string, expiresAt time.Time) error
 	RedeemPairingToken(ctx context.Context, tokenHash string, device Device, newTokenHash string) error
 	DeviceByToken(ctx context.Context, tokenHash string) (Device, bool, error)

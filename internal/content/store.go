@@ -26,6 +26,7 @@ type BlobRef struct {
 	Project       string
 	SessionKey    string
 	OwnerDeviceID string
+	RepoKey       string
 	Kind          string
 	CreatedAt     time.Time
 }
@@ -37,6 +38,7 @@ type BlobUpload struct {
 	Size          int64
 	PartSize      int64
 	OwnerDeviceID string
+	RepoKey       string
 	Project       string
 	SessionKey    string
 	Kind          string
@@ -56,7 +58,7 @@ type BlobPart struct {
 // Store contains only persistence operations required by this capability.
 type Store interface {
 	CreateBlobUpload(ctx context.Context, u BlobUpload) error
-	FindReusableUpload(ctx context.Context, sha256, owner, project, sessionKey, kind string, size int64, now time.Time) (BlobUpload, bool, error)
+	FindReusableUpload(ctx context.Context, sha256, owner, repoKey, project, sessionKey, kind string, size int64, now time.Time) (BlobUpload, bool, error)
 	GetBlobUpload(ctx context.Context, uploadID string) (BlobUpload, bool, error)
 	ListBlobParts(ctx context.Context, uploadID string) ([]BlobPart, error)
 	PutBlobPart(ctx context.Context, p BlobPart) error

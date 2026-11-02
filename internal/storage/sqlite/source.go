@@ -9,16 +9,29 @@ import (
 // Source serves the directory a previous local run stored in SQLite.
 // It has nothing to scan, so Refresh is a no-op.
 type Source struct {
-	Store    *Store
-	DeviceID string
+	Store     *Store
+	DeviceID  string
+	LocalOnly bool
 }
 
 func (s Source) List(ctx context.Context) ([]sessions.Session, error) {
-	return s.Store.ListSessions(ctx, s.DeviceID)
+	if !s.LocalOnly {
+		return s.Store.ListActiveSessions(ctx)
+	}
+	items, err := s.Store.ListSessions(ctx, s.DeviceID)
+	for i := range items {
+		items[i].DeviceID = s.DeviceID
+	}
+	return items, err
 }
 
 func (s Source) Get(ctx context.Context, key string) (sessions.Session, bool, error) {
-	return s.Store.Session(ctx, s.DeviceID, key)
+	if !s.LocalOnly {
+		return s.Store.ActiveSession(ctx, key)
+	}
+	item, ok, err := s.Store.Session(ctx, s.DeviceID, key)
+	item.DeviceID = s.DeviceID
+	return item, ok, err
 }
 
 func (s Source) Roots(ctx context.Context) []sessions.Root {

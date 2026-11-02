@@ -11,6 +11,7 @@ import (
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/contentfs"
+	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	sqlite "agentrepo/internal/storage/sqlite"
 )
@@ -47,10 +48,22 @@ func open(dir string, roots []sessions.Root, local, readonly bool) (*Service, er
 	}
 	var src sessions.Source = sqlite.Source{Store: db, DeviceID: db.DeviceID()}
 	if local {
-		src = sessionfs.Source{Catalog: sessionfs.New(roots, agents.Transcripts()...)}
+		src = sessionfs.Source{Catalog: sessionfs.New(roots, agents.Transcripts()...), Directory: sqlite.Source{Store: db, DeviceID: db.DeviceID(), LocalOnly: true}}
 	}
-	svc := sessions.New(db, src, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")})
-	return &Service{Service: svc, DB: db, DataDir: dir, blobs: content.NewBlobs(db, contentfs.New(dir))}, nil
+	fixture := &Service{DB: db, DataDir: dir, blobs: content.NewBlobs(db, contentfs.New(dir))}
+	support := sessions.RepositorySupport{Enrich: gitmeta.Enrich, Online: func(id string) bool {
+		if fixture.devices != nil {
+			return fixture.devices.Online(id)
+		}
+		return id == db.DeviceID()
+	}, Refreshed: func() {
+		if fixture.devices != nil {
+			fixture.devices.BroadcastRefresh()
+		}
+	}}
+	svc := sessions.New(db, src, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	fixture.Service = svc
+	return fixture, nil
 }
 
 func (s *Service) Close() error { return s.DB.Close() }

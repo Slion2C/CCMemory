@@ -16,14 +16,24 @@ func (h HistoryReader) History(_ context.Context, s sessions.Session, before int
 // Source scans the native homes. Refresh returns the scanned snapshot;
 // the service is what persists it, so a source never writes SQLite.
 type Source struct {
-	Catalog *Catalog
+	Catalog   *Catalog
+	Directory interface {
+		List(context.Context) ([]sessions.Session, error)
+		Get(context.Context, string) (sessions.Session, bool, error)
+	}
 }
 
-func (s Source) List(context.Context) ([]sessions.Session, error) {
+func (s Source) List(ctx context.Context) ([]sessions.Session, error) {
+	if s.Directory != nil {
+		return s.Directory.List(ctx)
+	}
 	return s.Catalog.List(), nil
 }
 
-func (s Source) Get(_ context.Context, key string) (sessions.Session, bool, error) {
+func (s Source) Get(ctx context.Context, key string) (sessions.Session, bool, error) {
+	if s.Directory != nil {
+		return s.Directory.Get(ctx, key)
+	}
 	item, ok := s.Catalog.Get(key)
 	return item, ok, nil
 }

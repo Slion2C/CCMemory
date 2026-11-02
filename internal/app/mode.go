@@ -18,13 +18,15 @@ import (
 	"syscall"
 	"time"
 
+	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
-	"agentrepo/internal/devices"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/storage/gitmeta"
+	"agentrepo/internal/storage/sessionfs"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
 	"agentrepo/internal/transport/hubclient"
@@ -303,13 +305,22 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if cfg.HubURL == "" {
 		return errors.New("缺少 Hub 地址")
 	}
+	roots := []sessions.Root{}
+	if cfg.CodexHome != "" {
+		roots = append(roots, sessions.Root{Agent: "codex", Home: cfg.CodexHome})
+	}
+	if cfg.ClaudeHome != "" {
+		roots = append(roots, sessions.Root{Agent: "claude", Home: cfg.ClaudeHome})
+	}
 	client := &runner.Client{
-		Transport:  &hubclient.ControlClient{HubURL: cfg.HubURL},
-		DataDir:    cfg.DataDir,
-		PairToken:  cfg.PairToken,
-		DeviceName: cfg.DeviceName,
-		CodexBin:   cfg.CodexBin,
-		ClaudeBin:  cfg.ClaudeBin,
+		Source:          sessionfs.WorkspaceScanner{Catalog: sessionfs.New(roots, agents.Transcripts()...), Enrich: gitmeta.Enrich},
+		RefreshInterval: cfg.RefreshInterval,
+		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
+		DataDir:         cfg.DataDir,
+		PairToken:       cfg.PairToken,
+		DeviceName:      cfg.DeviceName,
+		CodexBin:        cfg.CodexBin,
+		ClaudeBin:       cfg.ClaudeBin,
 	}
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
@@ -373,7 +384,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		}
 		app.PublicOrigins = origins
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
-		app.Devices = devices.NewDevices(svc.db, nil)
+		app.Devices = svc.devices
 	}
 	// Hub control sockets are hijacked. Cancelling this context ends their
 	// reads, and CloseAll drops the TCP connection. Shutdown alone leaves

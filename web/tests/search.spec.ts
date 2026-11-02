@@ -220,16 +220,15 @@ test("同名目录按完整工作路径分成两个项目，不会合并", async
   }
 
   // Selecting one project never shows the other session.
-  await page.getByRole("combobox", { name: "筛选项目" }).selectOption(betaCWD);
+  await page.getByRole("combobox", { name: "筛选项目" }).selectOption({ label: betaCWD });
   await expect(page.getByTestId("project-path")).toHaveText([betaCWD]);
   await expect(page.getByTestId("session-cwd")).toHaveText(betaCWD);
 
-  // Project grouping is local path grouping; the UI must not imply that a
-  // cross-device repository identity exists.
+  // These fixtures have no remote; their entries remain explicitly local.
   await expect(page.getByTestId("grouping-note")).toContainText(
-    "本机原生工作路径",
+    "规范化 Git 远程身份",
   );
-  await expect(page.getByTestId("grouping-note")).toContainText("不代表跨设备");
+  await expect(page.getByTestId("repo-local-only")).toHaveText("仅限本机");
 });
 
 test("仅命中已隐藏会话时明确提示，并在已隐藏视图可见", async ({ page }) => {

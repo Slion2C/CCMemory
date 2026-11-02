@@ -223,11 +223,21 @@ func (s *Server) scope(r *http.Request) ([]string, bool) {
 
 func (s *Server) lookupSession(r *http.Request, key string) (sessions.Session, bool, error) {
 	repos, limited := s.scope(r)
+	if authorizer, ok := s.Sessions.(SessionAuthorizer); limited && ok {
+		return authorizer.Authorize(repos, key)
+	}
 	item, ok, err := s.directory().Get(key)
 	if !limited {
 		return item, ok, err
 	}
-	return sessions.Decide(repos, item, ok, err)
+	if err != nil || !ok {
+		return sessions.Decide(repos, item, ok, err)
+	}
+	items, _, listErr := s.directory().List()
+	if listErr != nil {
+		return sessions.Session{}, false, listErr
+	}
+	return sessions.Decide(repos, item, ok, nil, items)
 }
 
 func denyRepo(w http.ResponseWriter) {

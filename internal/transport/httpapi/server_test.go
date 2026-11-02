@@ -351,7 +351,7 @@ func TestSearchSessionsAcrossTitlePathAndID(t *testing.T) {
 	// A miss must encode an array, so the UI can render an empty state without
 	// treating it as an error.
 	w := serve(t, s, "GET", "/api/sessions?q=nothing-matches", "127.0.0.1:7433", "", "", "", "")
-	if got := strings.TrimSpace(w.Body.String()); got != `{"sessions":[]}` {
+	if got := strings.TrimSpace(w.Body.String()); got != `{"repositories":[],"sessions":[]}` {
 		t.Fatalf("search miss body = %q", got)
 	}
 
@@ -453,7 +453,7 @@ func TestRefreshEndpointScansReadOnly(t *testing.T) {
 	s := testServer(t, codexHome)
 
 	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
-	if got := strings.TrimSpace(w.Body.String()); got != `{"sessions":[]}` {
+	if got := strings.TrimSpace(w.Body.String()); got != `{"repositories":[],"sessions":[]}` {
 		t.Fatalf("empty catalog must encode an array, got %q", got)
 	}
 

@@ -2,6 +2,8 @@ package devices
 
 import (
 	"time"
+
+	"agentrepo/internal/sessions"
 )
 
 // Device is one paired runner. Token hashes never appear on this type: the
@@ -62,6 +64,8 @@ type PairInput struct {
 }
 
 type Presence struct {
+	Workspaces   []sessions.RepoWorkspace
+	Sessions     []sessions.Session
 	Type         string
 	DeviceID     string
 	RuntimeID    string

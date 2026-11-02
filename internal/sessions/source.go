@@ -36,3 +36,11 @@ type LegacyAnnotations interface {
 	Path() string
 	Read() (map[string]Annotation, string, error)
 }
+
+// RepositorySupport supplies optional probing and device liveness at assembly.
+// The session module owns when refresh happens, not Git process execution.
+type RepositorySupport struct {
+	Enrich    func(context.Context, string, []Session) ([]Session, []RepoWorkspace)
+	Online    func(string) bool
+	Refreshed func()
+}

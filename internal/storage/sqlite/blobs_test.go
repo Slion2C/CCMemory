@@ -22,6 +22,7 @@ func TestBlobUploadLifecycle(t *testing.T) {
 		Size:          10,
 		PartSize:      4,
 		OwnerDeviceID: "dev-a",
+		RepoKey:       "local:dev-a/work",
 		Project:       "/work/a",
 		SessionKey:    "key-a",
 		Kind:          "generic",
@@ -32,22 +33,22 @@ func TestBlobUploadLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	found, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-a", "/work/a", "key-a", "generic", 10, now)
+	found, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-a", upload.RepoKey, "/work/a", "key-a", "generic", 10, now)
 	if err != nil || !ok {
 		t.Fatalf("reusable = %+v %v %v", found, ok, err)
 	}
-	if found.UploadID != "up-1" || found.PartSize != 4 {
+	if found.UploadID != "up-1" || found.PartSize != 4 || found.RepoKey != upload.RepoKey {
 		t.Fatalf("found = %+v", found)
 	}
-	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-b", "/work/a", "key-a", "generic", 10, now); err != nil || ok {
+	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-b", upload.RepoKey, "/work/a", "key-a", "generic", 10, now); err != nil || ok {
 		t.Fatalf("other owner matched: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-a", "/work/a", "key-a", "generic", 11, now); err != nil || ok {
+	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "dev-a", upload.RepoKey, "/work/a", "key-a", "generic", 11, now); err != nil || ok {
 		t.Fatalf("different size matched: ok=%v err=%v", ok, err)
 	}
 
 	loaded, ok, err := s.GetBlobUpload(ctx, "up-1")
-	if err != nil || !ok || loaded.SHA256 != testSHA {
+	if err != nil || !ok || loaded.SHA256 != testSHA || loaded.RepoKey != upload.RepoKey {
 		t.Fatalf("get = %+v %v %v", loaded, ok, err)
 	}
 
@@ -66,7 +67,7 @@ func TestBlobUploadLifecycle(t *testing.T) {
 	}
 
 	ref := content.BlobRef{
-		SHA256: testSHA, Project: "/work/a", SessionKey: "key-a",
+		SHA256: testSHA, RepoKey: upload.RepoKey, Project: "/work/a", SessionKey: "key-a",
 		OwnerDeviceID: "dev-a", Kind: "generic", CreatedAt: now,
 	}
 	created, err := s.FinishBlobUpload(ctx, "up-1",
@@ -88,7 +89,7 @@ func TestBlobUploadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(refs) != 1 || refs[0].SessionKey != "key-a" {
+	if len(refs) != 1 || refs[0].SessionKey != "key-a" || refs[0].RepoKey != upload.RepoKey {
 		t.Fatalf("refs = %+v", refs)
 	}
 
@@ -123,7 +124,7 @@ func TestBlobUploadExpiryAndDelete(t *testing.T) {
 	if err := s.CreateBlobUpload(ctx, expired); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "", "/work/a", "", "", 1, now); err != nil || ok {
+	if _, ok, err := s.FindReusableUpload(ctx, testSHA, "", "", "/work/a", "", "", 1, now); err != nil || ok {
 		t.Fatalf("expired upload matched: ok=%v err=%v", ok, err)
 	}
 	ids, err := s.ExpiredBlobUploads(ctx, now)
