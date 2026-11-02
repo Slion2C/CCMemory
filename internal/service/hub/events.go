@@ -13,6 +13,7 @@ import (
 type EventBroker struct {
 	mu     sync.Mutex
 	next   uint64
+	latest int64
 	subs   map[uint64]chan model.HubEvent
 	closed bool
 }
@@ -47,6 +48,9 @@ func (b *EventBroker) Publish(event model.HubEvent) {
 	if b.closed {
 		return
 	}
+	if event.Seq > b.latest {
+		b.latest = event.Seq
+	}
 	for _, ch := range b.subs {
 		select {
 		case ch <- event:
@@ -63,6 +67,16 @@ func (b *EventBroker) Publish(event model.HubEvent) {
 			}
 		}
 	}
+}
+
+// Latest returns the highest sequence number observed by this process. It is
+// only a fast path; callers that need persisted events after a restart should
+// use Service.LatestEventSeq, which falls back to SQLite when this broker has
+// not seen a publication yet.
+func (b *EventBroker) Latest() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.latest
 }
 
 func (b *EventBroker) Close() {
@@ -100,6 +114,29 @@ func (s *Service) EventsAfter(ctx context.Context, repos []string, after int64) 
 		}
 	}
 	return out, nil
+}
+
+// LatestEventSeq returns the current durable event high-water mark without
+// returning the event payloads. A newly opened service has an empty broker, so
+// the first request falls back to the persisted log and then subsequent live
+// publications use the broker fast path.
+func (s *Service) LatestEventSeq(ctx context.Context) (int64, error) {
+	if s.events != nil {
+		if latest := s.events.Latest(); latest > 0 {
+			return latest, nil
+		}
+	}
+	events, err := s.store.ListEventsAfter(ctx, 0)
+	if err != nil {
+		return 0, err
+	}
+	var latest int64
+	for _, event := range events {
+		if event.Seq > latest {
+			latest = event.Seq
+		}
+	}
+	return latest, nil
 }
 
 func eventVisible(items []model.Session, event model.HubEvent) bool {

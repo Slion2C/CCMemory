@@ -27,7 +27,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if value == "" {
 		value = strings.TrimSpace(r.URL.Query().Get("lastEventId"))
 	}
-	if value != "" {
+	hasCursor := value != ""
+	if hasCursor {
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || parsed < 0 {
 			fail(w, http.StatusBadRequest, "Last-Event-ID 无效")
@@ -41,6 +42,17 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	stream, unsubscribe := svc.SubscribeEvents()
 	defer unsubscribe()
+	if !hasCursor {
+		// A first connection establishes a high-water mark and then waits for
+		// publications after it. Replaying from zero would make every existing
+		// history row look like a new browser refresh event.
+		latest, err := svc.LatestEventSeq(r.Context())
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "无法读取事件")
+			return
+		}
+		after = latest
+	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -64,17 +76,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-	catchup, err := svc.EventsAfter(r.Context(), repos, after)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "无法读取事件")
-		return
-	}
-	for _, event := range catchup {
-		if event.Seq > after && !writeEvent(event) {
+	if hasCursor {
+		catchup, err := svc.EventsAfter(r.Context(), repos, after)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "无法读取事件")
 			return
 		}
-		if event.Seq > after {
-			after = event.Seq
+		for _, event := range catchup {
+			if !emitEvent(after, event, writeEvent, &after) {
+				return
+			}
 		}
 	}
 	// A one-shot mode is useful to non-streaming API clients and deterministic
@@ -101,19 +112,14 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				for _, item := range missing {
-					if item.Seq <= after {
-						continue
-					}
-					if !writeEvent(item) {
+					if !emitEvent(after, item, writeEvent, &after) {
 						return
 					}
-					after = item.Seq
 				}
 			}
-			if !writeEvent(event) {
+			if !emitEvent(after, event, writeEvent, &after) {
 				return
 			}
-			after = event.Seq
 		case <-ping.C:
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
@@ -121,4 +127,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// emitEvent is the single sequence gate used by replay and live-gap repair.
+// EventsAfter can include the live marker that caused a gap, so advancing the
+// cursor here prevents that marker from being written twice.
+func emitEvent(after int64, event model.HubEvent, write func(model.HubEvent) bool, cursor *int64) bool {
+	if event.Seq <= after {
+		return true
+	}
+	if !write(event) {
+		return false
+	}
+	*cursor = event.Seq
+	return true
 }

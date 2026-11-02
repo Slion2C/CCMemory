@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"agentrepo/internal/model"
@@ -46,5 +47,26 @@ func TestEventsRequireCurrentSessionRepository(t *testing.T) {
 	newEvent := model.HubEvent{Seq: newSeq, DeviceID: device, SessionKey: base.Key, RepoKey: "git:host/new"}
 	if allowed, err := svc.AuthorizeEvent([]string{"git:host/new"}, newEvent); err != nil || !allowed {
 		t.Fatalf("current live event allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestValidateHistoryBatchLimits(t *testing.T) {
+	cases := []struct {
+		name  string
+		batch model.RunnerFrame
+	}{
+		{name: "message count", batch: model.RunnerFrame{Messages: make([]model.SyncedMessage, MaxHistoryBatchMessages+1)}},
+		{name: "single message", batch: model.RunnerFrame{Messages: []model.SyncedMessage{{Text: strings.Repeat("x", MaxHistoryMessageBytes+1)}}}},
+		{name: "batch text", batch: model.RunnerFrame{Messages: []model.SyncedMessage{{Text: strings.Repeat("x", MaxHistoryBatchBytes)}, {Text: "y"}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateHistoryBatch(tc.batch); err == nil {
+				t.Fatalf("ValidateHistoryBatch(%s) accepted an oversized batch", tc.name)
+			}
+		})
+	}
+	if err := ValidateHistoryBatch(model.RunnerFrame{Messages: []model.SyncedMessage{{Text: "超大记录已省略"}}}); err != nil {
+		t.Fatalf("oversized-line placeholder rejected: %v", err)
 	}
 }

@@ -2,9 +2,42 @@ package hub
 
 import (
 	"context"
+	"fmt"
 
 	"agentrepo/internal/model"
 )
+
+const (
+	// These limits mirror the runner's incremental history protocol: at most
+	// 200 source lines per batch, a 2 MiB single-line window, and a 512 KiB
+	// aggregate batch window. The Hub receives decoded messages, so the byte
+	// checks apply to UTF-8 message text rather than the JSON envelope.
+	MaxHistoryBatchMessages = 200
+	MaxHistoryMessageBytes  = 2 << 20
+	MaxHistoryBatchBytes    = 512 << 10
+)
+
+// ValidateHistoryBatch enforces the protocol limits before a frame reaches
+// SQLite. The runner replaces a line larger than the 2 MiB window with the
+// small "超大记录已省略" placeholder, so normal placeholder messages remain
+// well below these limits.
+func ValidateHistoryBatch(batch model.RunnerFrame) error {
+	if len(batch.Messages) > MaxHistoryBatchMessages {
+		return fmt.Errorf("历史批次消息数超过 %d 条", MaxHistoryBatchMessages)
+	}
+	var total int
+	for _, message := range batch.Messages {
+		size := len(message.Text)
+		if size > MaxHistoryMessageBytes {
+			return fmt.Errorf("单条历史正文超过 %d MiB", MaxHistoryMessageBytes>>20)
+		}
+		if total > MaxHistoryBatchBytes-size {
+			return fmt.Errorf("历史批次正文超过 %d KiB", MaxHistoryBatchBytes>>10)
+		}
+		total += size
+	}
+	return nil
+}
 
 // ApplyHistoryBatchForGeneration accepts history only from the currently
 // paired socket. The persisted session row supplies repo_key; runner claims
@@ -17,6 +50,9 @@ func (d *Devices) ApplyHistoryBatchForGeneration(ctx context.Context, id string,
 	}
 	if _, err := d.store.DeviceRepos(ctx, id); err != nil {
 		return model.SyncBoundary{}, 0, ErrDeviceToken
+	}
+	if err := ValidateHistoryBatch(batch); err != nil {
+		return model.SyncBoundary{}, 0, err
 	}
 	return d.store.AppendHistoryBatch(ctx, id, batch)
 }
@@ -32,6 +68,9 @@ func (d *Devices) ApplyHistoryBatch(ctx context.Context, id string, batch model.
 	}
 	if _, err := d.store.DeviceRepos(ctx, id); err != nil {
 		return model.SyncBoundary{}, 0, ErrDeviceToken
+	}
+	if err := ValidateHistoryBatch(batch); err != nil {
+		return model.SyncBoundary{}, 0, err
 	}
 	return d.store.AppendHistoryBatch(ctx, id, batch)
 }
