@@ -95,7 +95,12 @@ func TestOversizedLineWarningIsGeneratedOnceAcrossDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	var adapter sessions.TranscriptAdapter
-	for _, candidate := range agents.Transcripts() { if candidate.Name() == "codex" { adapter = candidate; break } }
+	for _, candidate := range agents.Transcripts() {
+		if candidate.Name() == "codex" {
+			adapter = candidate
+			break
+		}
+	}
 	ok := adapter != nil
 	if !ok {
 		t.Fatal("codex adapter unavailable")

@@ -14,18 +14,35 @@ import (
 	"github.com/coder/websocket"
 
 	"agentrepo/internal/agents"
-	hub "agentrepo/internal/protocol/hub"
 	"agentrepo/internal/devices"
+	hub "agentrepo/internal/protocol/hub"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/sessionfs"
 )
 
 const syncTestSessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 type testControl struct{ conn *websocket.Conn }
-func (c testControl) Send(ctx context.Context, p devices.Presence) error { body, err := json.Marshal(hub.RunnerFrame(p)); if err != nil { return err }; return c.conn.Write(ctx, websocket.MessageText, body) }
-func (c testControl) Receive(ctx context.Context) (devices.Presence, error) { _, data, err := c.conn.Read(ctx); if err != nil { return devices.Presence{}, err }; var f hub.RunnerFrame; if err := json.Unmarshal(data, &f); err != nil { return devices.Presence{}, err }; return devices.Presence(f), nil }
+
+func (c testControl) Send(ctx context.Context, p devices.Presence) error {
+	body, err := json.Marshal(hub.RunnerFrame(p))
+	if err != nil {
+		return err
+	}
+	return c.conn.Write(ctx, websocket.MessageText, body)
+}
+func (c testControl) Receive(ctx context.Context) (devices.Presence, error) {
+	_, data, err := c.conn.Read(ctx)
+	if err != nil {
+		return devices.Presence{}, err
+	}
+	var f hub.RunnerFrame
+	if err := json.Unmarshal(data, &f); err != nil {
+		return devices.Presence{}, err
+	}
+	return devices.Presence(f), nil
+}
 func (c testControl) Close() error { return c.conn.CloseNow() }
 
 func TestSeedHistoryUsesHubCursorAsAuthority(t *testing.T) {
@@ -227,12 +244,32 @@ func writeSyncTestSession(t *testing.T, home string, records ...map[string]any) 
 
 func testSyncClient(home string) *Client {
 	adapters := map[string]sessions.TranscriptAdapter{}
-	for _, adapter := range agents.Transcripts() { adapters[adapter.Name()] = adapter }
+	for _, adapter := range agents.Transcripts() {
+		adapters[adapter.Name()] = adapter
+	}
 	return &Client{
-		Source: sessionfs.WorkspaceScanner{Catalog: sessionfs.New([]sessions.Root{{Agent:"codex", Home:home}}, agents.Transcripts()...), Enrich: func(_ context.Context, _ string, items []sessions.Session) ([]sessions.Session, []sessions.RepoWorkspace) { return items, nil }},
+		Source: sessionfs.WorkspaceScanner{Catalog: sessionfs.New([]sessions.Root{{Agent: "codex", Home: home}}, agents.Transcripts()...), Enrich: func(_ context.Context, _ string, items []sessions.Session) ([]sessions.Session, []sessions.RepoWorkspace) {
+			return items, nil
+		}},
 		HistoryAdapters: adapters,
-		ReadIncremental: func(path string, offset int64) (IncrementalRead, error) { r, err := sessionfs.ReadIncrementalLines(path, offset); if err != nil{return IncrementalRead{},err}; out:=IncrementalRead{NextOffset:r.NextOffset,FileHeadHash:r.FileHeadHash,Reset:r.Reset,Warnings:r.Warnings}; for _, line:=range r.Lines { out.Lines=append(out.Lines,IncrementalLine{Offset:line.Offset,EndOffset:line.EndOffset,Data:line.Data}) }; return out,nil },
-		DecodeIncremental: func(adapter sessions.TranscriptAdapter, lines []IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail) { x:=make([]sessionfs.IncrementalLine,len(lines)); for i,l:=range lines{x[i]=sessionfs.IncrementalLine{Offset:l.Offset,EndOffset:l.EndOffset,Data:l.Data}}; return sessionfs.DecodeIncremental(adapter,x) },
+		ReadIncremental: func(path string, offset int64) (IncrementalRead, error) {
+			r, err := sessionfs.ReadIncrementalLines(path, offset)
+			if err != nil {
+				return IncrementalRead{}, err
+			}
+			out := IncrementalRead{NextOffset: r.NextOffset, FileHeadHash: r.FileHeadHash, Reset: r.Reset, Warnings: r.Warnings}
+			for _, line := range r.Lines {
+				out.Lines = append(out.Lines, IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data})
+			}
+			return out, nil
+		},
+		DecodeIncremental: func(adapter sessions.TranscriptAdapter, lines []IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail) {
+			x := make([]sessionfs.IncrementalLine, len(lines))
+			for i, l := range lines {
+				x[i] = sessionfs.IncrementalLine{Offset: l.Offset, EndOffset: l.EndOffset, Data: l.Data}
+			}
+			return sessionfs.DecodeIncremental(adapter, x)
+		},
 		RedactText: redact.Text,
 	}
 }
