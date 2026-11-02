@@ -123,6 +123,20 @@ func TestLegacyRepositoryAliasesRejectAmbiguousIdentities(t *testing.T) {
 	}
 }
 
+func TestStableRepositoryGrantNeverFallsBackToLegacyAliases(t *testing.T) {
+	items := []model.Session{
+		{Key: "git-alias", DeviceID: "device-a", RepoKey: "git:host/org/other",
+			RepoName: "git:host/org/missing", Project: "/work/git-alias"},
+		{Key: "local-alias", DeviceID: "device-b", RepoKey: "local:device-b/other",
+			RepoName: "demo", Project: "local:device-b/work/missing"},
+	}
+	for _, grant := range []string{"git:host/org/missing", "local:device-b/work/missing"} {
+		if got := FilterSessions(items, []string{grant}); len(got) != 0 {
+			t.Fatalf("stable grant %q fell back to aliases: %+v", grant, got)
+		}
+	}
+}
+
 func TestNormalizeRepos(t *testing.T) {
 	if _, err := NormalizeRepos(nil); err == nil {
 		t.Fatal("empty grant must fail")

@@ -38,16 +38,19 @@ func (s *Server) blobCaller(r *http.Request) (hub.BlobCaller, bool, error) {
 		DeviceID: principal.DeviceID,
 		Admin:    principal.Admin,
 	}
-	if !caller.Admin && !hub.FullAccess(caller.Repos) {
-		svc, ok := s.Hub.(*hub.Service)
-		if !ok || svc == nil {
-			return hub.BlobCaller{}, false, errors.New("无法读取会话目录")
-		}
+	if svc, ok := s.Hub.(*hub.Service); ok && svc != nil {
 		items, _, err := svc.List()
 		if err != nil {
 			return hub.BlobCaller{}, false, err
 		}
 		caller.Sessions = append([]model.Session(nil), items...)
+		provided, err := svc.DeviceSnapshotProvided(principal.DeviceID)
+		if err != nil {
+			return hub.BlobCaller{}, false, err
+		}
+		caller.SessionsProvided = provided
+	} else if !caller.Admin && !hub.FullAccess(caller.Repos) {
+		return hub.BlobCaller{}, false, errors.New("无法读取会话目录")
 	}
 	return caller, true, nil
 }

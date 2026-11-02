@@ -134,6 +134,15 @@ func (s *Service) DeviceHub() *Devices { return s.devices }
 // Blobs is the content-addressed store attached to this service.
 func (s *Service) Blobs() *Blobs { return s.blobs }
 
+// DeviceSnapshotProvided distinguishes a runner that has not sent its first
+// complete snapshot from one that sent an empty snapshot.
+func (s *Service) DeviceSnapshotProvided(deviceID string) (bool, error) {
+	if deviceID == "" {
+		return true, nil
+	}
+	return s.store.DeviceSnapshotProvided(context.Background(), deviceID)
+}
+
 // VerifyContent cross-checks every blob reference against its physical file.
 func (s *Service) VerifyContent(ctx context.Context) (VerifyReport, error) {
 	return s.blobs.VerifyAll(ctx)

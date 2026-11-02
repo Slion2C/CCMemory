@@ -25,6 +25,7 @@ type BlobObject struct {
 // device) access to an object.
 type BlobRef struct {
 	SHA256        string
+	RepoKey       string
 	Project       string
 	SessionKey    string
 	OwnerDeviceID string
@@ -39,6 +40,7 @@ type BlobUpload struct {
 	Size          int64
 	PartSize      int64
 	OwnerDeviceID string
+	RepoKey       string
 	Project       string
 	SessionKey    string
 	Kind          string
@@ -59,11 +61,11 @@ type BlobPart struct {
 func (s *Store) CreateBlobUpload(ctx context.Context, u BlobUpload) error {
 	_, err := s.write.ExecContext(ctx, `
 		INSERT INTO blob_uploads (
-			upload_id, sha256, size, part_size, owner_device_id, project,
+			upload_id, sha256, size, part_size, owner_device_id, repo_key, project,
 			session_key, kind, created_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, u.UploadID, u.SHA256, u.Size, u.PartSize, u.OwnerDeviceID, u.Project,
-		u.SessionKey, u.Kind, stamp(u.CreatedAt), stamp(u.ExpiresAt))
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, u.UploadID, u.SHA256, u.Size, u.PartSize, u.OwnerDeviceID, u.RepoKey,
+		u.Project, u.SessionKey, u.Kind, stamp(u.CreatedAt), stamp(u.ExpiresAt))
 	if err != nil {
 		return fmt.Errorf("无法创建上传任务：%w", err)
 	}
@@ -73,16 +75,16 @@ func (s *Store) CreateBlobUpload(ctx context.Context, u BlobUpload) error {
 // FindReusableUpload returns the newest unexpired upload with the same
 // declaration. The requested part size is deliberately ignored: a resume uses
 // the part size of the original upload.
-func (s *Store) FindReusableUpload(ctx context.Context, sha256, owner, project, sessionKey, kind string, size int64, now time.Time) (BlobUpload, bool, error) {
+func (s *Store) FindReusableUpload(ctx context.Context, sha256, owner, repoKey, project, sessionKey, kind string, size int64, now time.Time) (BlobUpload, bool, error) {
 	row := s.read.QueryRowContext(ctx, `
-		SELECT upload_id, sha256, size, part_size, owner_device_id, project,
+		SELECT upload_id, sha256, size, part_size, owner_device_id, repo_key, project,
 			session_key, kind, created_at, expires_at
 		FROM blob_uploads
-		WHERE sha256 = ? AND owner_device_id = ? AND project = ?
+		WHERE sha256 = ? AND owner_device_id = ? AND repo_key = ? AND project = ?
 			AND session_key = ? AND kind = ? AND size = ? AND expires_at > ?
 		ORDER BY created_at DESC, upload_id DESC
 		LIMIT 1
-	`, sha256, owner, project, sessionKey, kind, size, stamp(now))
+	`, sha256, owner, repoKey, project, sessionKey, kind, size, stamp(now))
 	upload, err := scanBlobUpload(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BlobUpload{}, false, nil
@@ -96,7 +98,7 @@ func (s *Store) FindReusableUpload(ctx context.Context, sha256, owner, project, 
 // GetBlobUpload loads one upload declaration.
 func (s *Store) GetBlobUpload(ctx context.Context, uploadID string) (BlobUpload, bool, error) {
 	row := s.read.QueryRowContext(ctx, `
-		SELECT upload_id, sha256, size, part_size, owner_device_id, project,
+		SELECT upload_id, sha256, size, part_size, owner_device_id, repo_key, project,
 			session_key, kind, created_at, expires_at
 		FROM blob_uploads WHERE upload_id = ?
 	`, uploadID)
@@ -224,7 +226,7 @@ func (s *Store) ListBlobObjects(ctx context.Context) ([]BlobObject, error) {
 // ListBlobRefs returns the references that point at one object.
 func (s *Store) ListBlobRefs(ctx context.Context, sha256 string) ([]BlobRef, error) {
 	rows, err := s.read.QueryContext(ctx, `
-		SELECT sha256, project, session_key, owner_device_id, kind, created_at
+		SELECT sha256, repo_key, project, session_key, owner_device_id, kind, created_at
 		FROM blob_refs WHERE sha256 = ? ORDER BY created_at, owner_device_id
 	`, sha256)
 	if err != nil {
@@ -237,7 +239,7 @@ func (s *Store) ListBlobRefs(ctx context.Context, sha256 string) ([]BlobRef, err
 // ListAllBlobRefs returns every object reference.
 func (s *Store) ListAllBlobRefs(ctx context.Context) ([]BlobRef, error) {
 	rows, err := s.read.QueryContext(ctx, `
-		SELECT sha256, project, session_key, owner_device_id, kind, created_at
+		SELECT sha256, repo_key, project, session_key, owner_device_id, kind, created_at
 		FROM blob_refs ORDER BY created_at, sha256
 	`)
 	if err != nil {
@@ -285,10 +287,10 @@ func (s *Store) FinishBlobUpload(ctx context.Context, uploadID string, object Bl
 		return false, fmt.Errorf("无法更新内容对象校验时间：%w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO blob_refs (sha256, project, session_key, owner_device_id, kind, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(sha256, project, session_key, owner_device_id, kind) DO NOTHING
-	`, ref.SHA256, ref.Project, ref.SessionKey, ref.OwnerDeviceID, ref.Kind, stamp(ref.CreatedAt)); err != nil {
+		INSERT INTO blob_refs (sha256, repo_key, project, session_key, owner_device_id, kind, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(sha256, repo_key, project, session_key, owner_device_id, kind) DO NOTHING
+	`, ref.SHA256, ref.RepoKey, ref.Project, ref.SessionKey, ref.OwnerDeviceID, ref.Kind, stamp(ref.CreatedAt)); err != nil {
 		return false, fmt.Errorf("无法保存内容引用：%w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM blob_uploads WHERE upload_id = ?`, uploadID); err != nil {
@@ -338,7 +340,7 @@ func scanBlobUpload(row scanner) (BlobUpload, error) {
 	var created, expires string
 	if err := row.Scan(
 		&upload.UploadID, &upload.SHA256, &upload.Size, &upload.PartSize,
-		&upload.OwnerDeviceID, &upload.Project, &upload.SessionKey, &upload.Kind,
+		&upload.OwnerDeviceID, &upload.RepoKey, &upload.Project, &upload.SessionKey, &upload.Kind,
 		&created, &expires,
 	); err != nil {
 		return BlobUpload{}, err
@@ -358,7 +360,7 @@ func scanBlobRefs(rows *sql.Rows) ([]BlobRef, error) {
 	for rows.Next() {
 		var ref BlobRef
 		var created string
-		if err := rows.Scan(&ref.SHA256, &ref.Project, &ref.SessionKey, &ref.OwnerDeviceID, &ref.Kind, &created); err != nil {
+		if err := rows.Scan(&ref.SHA256, &ref.RepoKey, &ref.Project, &ref.SessionKey, &ref.OwnerDeviceID, &ref.Kind, &created); err != nil {
 			return nil, fmt.Errorf("无法读取内容引用：%w", err)
 		}
 		t, err := parseStamp(created)

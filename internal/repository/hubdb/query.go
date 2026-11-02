@@ -91,6 +91,12 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []m
 	if _, err := tx.ExecContext(ctx, `DELETE FROM device_workspaces WHERE device_id = ?`, deviceID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO device_snapshots (device_id, received_at) VALUES (?, ?)
+		ON CONFLICT(device_id) DO UPDATE SET received_at = excluded.received_at
+	`, deviceID, now()); err != nil {
+		return err
+	}
 	if len(workspaces) > 0 {
 		for _, w := range workspaces[0] {
 			w.DeviceID = deviceID
@@ -152,6 +158,20 @@ func (s *Store) ListSessions(ctx context.Context, deviceID string) ([]model.Sess
 	}
 	sortSessions(out)
 	return out, nil
+}
+
+// DeviceSnapshotProvided reports whether a runner has submitted at least one
+// complete workspace snapshot, including an intentionally empty one.
+func (s *Store) DeviceSnapshotProvided(ctx context.Context, deviceID string) (bool, error) {
+	var one int
+	err := s.read.QueryRowContext(ctx, `SELECT 1 FROM device_snapshots WHERE device_id = ?`, deviceID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("无法读取设备快照状态：%w", err)
+	}
+	return one == 1, nil
 }
 
 // Session returns one persisted directory entry.

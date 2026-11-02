@@ -47,6 +47,10 @@ func TestWorkspaceSnapshotPersistsAndRollsBackAtomically(t *testing.T) {
 	if err := s.ReplaceDirectory(ctx, id, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	provided, err := s.DeviceSnapshotProvided(ctx, id)
+	if err != nil || !provided {
+		t.Fatalf("empty snapshot marker = %v %v", provided, err)
+	}
 	mappings, err = s.Workspaces(ctx)
 	if err != nil || len(mappings) != 0 {
 		t.Fatal("removed session mapping retained")

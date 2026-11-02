@@ -1,6 +1,10 @@
 package hub
 
-import "agentrepo/internal/model"
+import (
+	"strings"
+
+	"agentrepo/internal/model"
+)
 
 // FullAccess reports whether the grant is the whole directory.
 func FullAccess(repos []string) bool {
@@ -53,6 +57,18 @@ func projectIdentity(item model.Session) string {
 
 func resolveRepoGrant(items []model.Session, grant string) repoGrantMatcher {
 	matcher := repoGrantMatcher{grant: grant}
+	// local:/git: values are stable repository identities. They are never
+	// aliases, so a stale or temporarily absent snapshot entry must not make
+	// the grant fall back to a same-named project or path.
+	if strings.HasPrefix(grant, "local:") || strings.HasPrefix(grant, "git:") {
+		for _, item := range items {
+			if item.RepoKey == grant {
+				matcher.exactKey = grant
+				break
+			}
+		}
+		return matcher
+	}
 	// A stable key has priority over every legacy alias, even if a repository
 	// happens to have the same display name or project path.
 	for _, item := range items {

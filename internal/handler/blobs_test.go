@@ -48,6 +48,17 @@ func pairBlobDevice(t *testing.T, srv *Server, id string, repos []string) string
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, repo := range repos {
+		if repo == "*" || strings.HasPrefix(repo, "git:") || strings.HasPrefix(repo, "local:") {
+			continue
+		}
+		if err := srv.Devices.ApplyWorkspaces(context.Background(), id, model.RunnerFrame{
+			Workspaces: []model.RepoWorkspace{{CWD: repo, WorktreeRoot: repo}},
+			Sessions:   []model.Session{{Key: "session-" + id, CWD: repo, Updated: time.Now().UTC()}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return token
 }
 
@@ -192,12 +203,12 @@ func TestBlobHTTPResumeDedupeRange(t *testing.T) {
 func TestBlobHTTPAuthorizationBoundaries(t *testing.T) {
 	srv, dataDir := newBlobServer(t)
 	owner := pairBlobDevice(t, srv, "dev-owner01", []string{"/work/a"})
-	sameRepo := pairBlobDevice(t, srv, "dev-other01", []string{"/work/a"})
 	otherRepo := pairBlobDevice(t, srv, "dev-other02", []string{"/work/b"})
 
 	data := []byte("secret-bytes")
 	sha := blobSHAOf(data)
 	uploadOverHTTP(t, srv, owner, "/work/a", data, 4)
+	sameRepo := pairBlobDevice(t, srv, "dev-other01", []string{"/work/a"})
 
 	if rec := blobDownloadReq(srv, sameRepo, sha, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("same-repo device download = %d %s", rec.Code, rec.Body.String())
@@ -214,7 +225,21 @@ func TestBlobHTTPAuthorizationBoundaries(t *testing.T) {
 	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blobs/"+sha, "", "", "", headerCookie(admin)); rec.Code != http.StatusOK {
 		t.Fatalf("admin download = %d %s", rec.Code, rec.Body.String())
 	}
-	browser, _, _, err := srv.Auth.IssueToken(context.Background(), "reader", []string{"/work/a"})
+	items, _, err := srv.Hub.(*hub.Service).List()
+	if err != nil || len(items) == 0 {
+		t.Fatalf("list snapshots = %+v %v", items, err)
+	}
+	var ownerRepoKey string
+	for _, item := range items {
+		if item.DeviceID == "dev-owner01" {
+			ownerRepoKey = item.RepoKey
+			break
+		}
+	}
+	if ownerRepoKey == "" {
+		t.Fatalf("owner repo key missing: %+v", items)
+	}
+	browser, _, _, err := srv.Auth.IssueToken(context.Background(), "reader", []string{ownerRepoKey})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +262,7 @@ func TestBlobHTTPAuthorizationBoundaries(t *testing.T) {
 	if err := os.Remove(filepath.Join(hub.ObjectsDir(dataDir), sha[:2], sha)); err != nil {
 		t.Fatal(err)
 	}
-	if rec := blobDownloadReq(srv, owner, sha, nil); rec.Code != http.StatusGone {
+	if rec := blobDownloadReq(srv, browser, sha, nil); rec.Code != http.StatusGone {
 		t.Fatalf("corrupt download = %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -283,6 +308,28 @@ func TestBlobHTTPAuthorizationBindsRepositoryIdentity(t *testing.T) {
 	}
 	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/blobs/"+shaB+"/verify", browserB, "", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Fatalf("repo B verify = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBlobHTTPRejectsCompleteEmptyDeviceSnapshot(t *testing.T) {
+	srv, _ := newBlobServer(t)
+	ctx := context.Background()
+	pairing, err := srv.Devices.CreatePairing(ctx, "desk", []string{"/work/a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := srv.Devices.Pair(ctx, model.PairRequest{
+		Token: pairing.Token, DeviceID: "dev-empty-snapshot", RuntimeID: "rt-empty-snapshot", Name: "desk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Devices.ApplyWorkspaces(ctx, "dev-empty-snapshot", model.RunnerFrame{}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := hubCall(t, srv, http.MethodPost, "/api/hub/blob-uploads", token,
+		mustJSON(t, map[string]any{"sha256": blobSHAOf([]byte("empty-snapshot")), "size": 14, "partSize": 4, "project": "/work/a"}), "", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("empty snapshot upload = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
