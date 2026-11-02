@@ -38,6 +38,7 @@ type Server struct {
 	PublicOrigins map[string]bool
 	Auth          AuthService
 	Devices       DeviceService
+	Events        EventService
 	// runners counts control-channel handlers that passed the closing check.
 	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
 	// does not track hijacked connections, and their request context is not
@@ -156,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
+	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)

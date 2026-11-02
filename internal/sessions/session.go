@@ -22,6 +22,9 @@ type Session struct {
 	Size       int64     `json:"size"`
 	Favorite   bool      `json:"favorite"`
 	Hidden     bool      `json:"hidden"`
+	// SyncKey is the un-namespaced storage key used by Hub history rows.
+	// It is deliberately omitted from the browser contract.
+	SyncKey string `json:"-"`
 
 	// File and Home are internal handles for later history/terminal tickets and
 	// are deliberately not serialized.

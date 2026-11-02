@@ -206,6 +206,23 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [sessionReady, auth, load]);
 
+  // One shared SSE connection refreshes the directory and asks the open
+  // history view to reload after a durable history event. EventSource carries
+  // Last-Event-ID automatically when a connection is re-established.
+  useEffect(() => {
+    if (!auth || !sessionReady) return;
+    const events = new EventSource("/api/events");
+    const onHistory = () => {
+      void load(false);
+      window.dispatchEvent(new Event("agentrepo-history-event"));
+    };
+    events.addEventListener("history", onHistory);
+    return () => {
+      events.removeEventListener("history", onHistory);
+      events.close();
+    };
+  }, [auth, sessionReady, load]);
+
   // The search box debounces; only a settled query is fetched. The guard keeps
   // the initial empty value from triggering a second load on mount.
   useEffect(() => {
@@ -724,8 +741,8 @@ export default function App() {
             <summary>本地会话与终端说明</summary>
             <div>
               <p data-testid="grouping-note">
-                仓库按规范化 Git 远程身份归并，各设备保留自己的本地路径。
-                无远程或非 Git 目录标为“仅限本机”。每 5 秒刷新，搜索覆盖标题、工作路径与原生 ID。
+                仓库按规范化 Git 远程身份归并，各设备保留自己的本机原生工作路径，
+                不代表跨设备共享路径。无远程或非 Git 目录标为“仅限本机”。每 5 秒刷新，搜索覆盖标题、工作路径与原生 ID。
               </p>
               <p data-testid="terminal-scope-note">
                 仅管理由 AgentRepo 启动的终端；在 AgentRepo

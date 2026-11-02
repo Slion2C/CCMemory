@@ -25,8 +25,10 @@ import (
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
 	"agentrepo/internal/transport/hubclient"
@@ -42,7 +44,9 @@ const (
 	Runner Kind = "runner"
 	// Verify checks a stopped hub's SQLite references against its CAS files.
 	// It opens the database, so it takes the same data-directory lock.
-	Verify Kind = "verify"
+	Verify  Kind = "verify"
+	Backup  Kind = "backup"
+	Restore Kind = "restore"
 )
 
 // Info is reported once the process is ready to serve, or ready to wait.
@@ -86,7 +90,9 @@ type Config struct {
 	// open across shutdown.
 	BeforePersist func([]sessions.Session)
 	// Output receives the verify report. Nil means stdout.
-	Output io.Writer
+	Output      io.Writer
+	BackupPath  string
+	RestorePath string
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -97,14 +103,14 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, Verify:
+	case Local, Hub, Runner, Verify, Backup, Restore:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return fmt.Errorf("无效端口：%d", cfg.Port)
 	}
-	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome} {
+	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome, &cfg.BackupPath, &cfg.RestorePath} {
 		if *dir == "" {
 			continue
 		}
@@ -124,6 +130,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return runHub(ctx, cfg)
 	case Verify:
 		return runVerify(ctx, cfg)
+	case Backup:
+		return runBackup(ctx, cfg)
+	case Restore:
+		return runRestore(ctx, cfg)
 	default:
 		return runRunner(ctx, cfg)
 	}
@@ -286,6 +296,53 @@ func runVerify(ctx context.Context, cfg Config) error {
 	return nil
 }
 
+func runBackup(ctx context.Context, cfg Config) error {
+	if cfg.BackupPath == "" {
+		return errors.New("backup 缺少 --out")
+	}
+	st, err := sqlite.Open(databasePath(cfg.DataDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.BackupTo(ctx, cfg.BackupPath); err != nil {
+		return err
+	}
+	report, err := sqlite.VerifyBackup(ctx, cfg.BackupPath)
+	if err != nil {
+		return err
+	}
+	return writeReport(cfg.Output, report)
+}
+
+func runRestore(ctx context.Context, cfg Config) error {
+	if cfg.RestorePath == "" {
+		return errors.New("restore 缺少 --backup")
+	}
+	lock, err := datalock.Acquire(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
+	report, err := sqlite.RestoreAndVerify(ctx, cfg.RestorePath, cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	return writeReport(cfg.Output, report)
+}
+
+func writeReport(out io.Writer, report sqlite.BackupReport) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	body, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(body))
+	return err
+}
+
 func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
@@ -312,6 +369,10 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if cfg.ClaudeHome != "" {
 		roots = append(roots, sessions.Root{Agent: "claude", Home: cfg.ClaudeHome})
 	}
+	adapterMap := map[string]sessions.TranscriptAdapter{}
+	for _, adapter := range agents.Transcripts() {
+		adapterMap[adapter.Name()] = adapter
+	}
 	client := &runner.Client{
 		Source:          sessionfs.WorkspaceScanner{Catalog: sessionfs.New(roots, agents.Transcripts()...), Enrich: gitmeta.Enrich},
 		RefreshInterval: cfg.RefreshInterval,
@@ -321,6 +382,26 @@ func runRunner(ctx context.Context, cfg Config) error {
 		DeviceName:      cfg.DeviceName,
 		CodexBin:        cfg.CodexBin,
 		ClaudeBin:       cfg.ClaudeBin,
+		HistoryAdapters: adapterMap,
+		ReadIncremental: func(path string, offset int64) (runner.IncrementalRead, error) {
+			r, err := sessionfs.ReadIncrementalLines(path, offset)
+			if err != nil {
+				return runner.IncrementalRead{}, err
+			}
+			out := runner.IncrementalRead{NextOffset: r.NextOffset, FileHeadHash: r.FileHeadHash, Reset: r.Reset, Warnings: r.Warnings}
+			for _, line := range r.Lines {
+				out.Lines = append(out.Lines, runner.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data})
+			}
+			return out, nil
+		},
+		DecodeIncremental: func(adapter sessions.TranscriptAdapter, lines []runner.IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail) {
+			converted := make([]sessionfs.IncrementalLine, len(lines))
+			for i, line := range lines {
+				converted[i] = sessionfs.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data}
+			}
+			return sessionfs.DecodeIncremental(adapter, converted)
+		},
+		RedactText: redact.Text,
 	}
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
@@ -369,6 +450,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
+		Events:       svc.Service,
 	}
 	if terminals != nil {
 		app.Terminal = terminals

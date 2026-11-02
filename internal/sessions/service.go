@@ -19,6 +19,7 @@ type Service struct {
 	deviceID     string
 	legacy       LegacyAnnotations
 	repositories RepositorySupport
+	events       *EventBroker
 
 	mu            sync.Mutex
 	legacyChecked bool
@@ -166,7 +167,27 @@ func (s *Service) History(key string, before int64) (History, bool, error) {
 		return History{}, ok, err
 	}
 	if !s.IsLocalSession(item) {
-		return History{}, true, errors.New("远程设备的会话历史尚不支持读取")
+		store, ok := s.store.(interface {
+			ReadPersistedHistory(context.Context, string, string, int64) (History, bool, error)
+			SyncBoundary(context.Context, string, string, bool) (SyncBoundary, error)
+		})
+		if !ok {
+			return History{}, true, errors.New("远程设备的会话历史尚不支持读取")
+		}
+		storageKey := item.SyncKey
+		if storageKey == "" {
+			storageKey = key
+		}
+		history, found, err := store.ReadPersistedHistory(context.Background(), item.DeviceID, storageKey, before)
+		if err != nil || !found {
+			return history, found, err
+		}
+		boundary, err := store.SyncBoundary(context.Background(), item.DeviceID, storageKey, s.repositories.Online != nil && s.repositories.Online(item.DeviceID))
+		if err != nil {
+			return history, true, err
+		}
+		history.SyncState, history.SyncBoundary = &boundary, &boundary
+		return history, true, nil
 	}
 	history, err := s.content.History(context.Background(), item, before)
 	return history, true, err
@@ -248,7 +269,80 @@ func (e *legacyFileError) Unwrap() error { return e.err }
 
 // New assembles session rules with explicitly supplied data sources.
 func New(store Store, source Source, history HistoryReader, deviceID string, legacy LegacyAnnotations, repositories RepositorySupport) *Service {
-	return &Service{store: store, source: source, content: history, deviceID: deviceID, legacy: legacy, repositories: repositories}
+	return &Service{store: store, source: source, content: history, deviceID: deviceID, legacy: legacy, repositories: repositories, events: NewEventBroker()}
+}
+
+func (s *Service) SubscribeEvents() (<-chan HubEvent, func()) { return s.events.Subscribe() }
+func (s *Service) PublishEvent(event HubEvent)                { s.events.Publish(event) }
+func (s *Service) EventRepoKey(deviceID, sessionKey string) string {
+	items, _, err := s.List()
+	if err != nil {
+		return ""
+	}
+	for _, item := range items {
+		if item.DeviceID == deviceID && (item.SyncKey == sessionKey || (item.SyncKey == "" && item.Key == sessionKey)) {
+			return item.RepoKey
+		}
+	}
+	return ""
+}
+func (s *Service) EventsAfter(ctx context.Context, repos []string, after int64) ([]HubEvent, error) {
+	store, ok := s.store.(interface {
+		ListEventsAfter(context.Context, int64) ([]HubEvent, error)
+	})
+	if !ok {
+		return nil, errors.New("事件存储不可用")
+	}
+	events, err := store.ListEventsAfter(ctx, after)
+	if err != nil {
+		return nil, err
+	}
+	if auth.FullAccess(repos) {
+		return events, nil
+	}
+	items, _, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	visible := FilterSessions(items, repos)
+	out := make([]HubEvent, 0, len(events))
+	for _, event := range events {
+		if eventVisible(visible, event) {
+			out = append(out, event)
+		}
+	}
+	return out, nil
+}
+func (s *Service) LatestEventSeq(ctx context.Context) (int64, error) {
+	events, err := s.EventsAfter(ctx, []string{"*"}, 0)
+	if err != nil {
+		return 0, err
+	}
+	var latest int64
+	for _, event := range events {
+		if event.Seq > latest {
+			latest = event.Seq
+		}
+	}
+	return latest, nil
+}
+func (s *Service) AuthorizeEvent(repos []string, event HubEvent) (bool, error) {
+	if auth.FullAccess(repos) {
+		return true, nil
+	}
+	items, _, err := s.List()
+	if err != nil {
+		return false, err
+	}
+	return eventVisible(FilterSessions(items, repos), event), nil
+}
+func eventVisible(items []Session, event HubEvent) bool {
+	for _, item := range items {
+		if item.DeviceID == event.DeviceID && item.RepoKey == event.RepoKey && (item.SyncKey == event.SessionKey || (item.SyncKey == "" && item.Key == event.SessionKey)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) DeviceSnapshotProvided(deviceID string) (bool, error) {

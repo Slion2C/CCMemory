@@ -20,13 +20,26 @@ type PairRequest struct {
 // RunnerFrame is one control-channel message. hello, heartbeat and
 // capabilities share this shape; unused fields stay empty.
 type RunnerFrame struct {
-	Workspaces   []sessions.RepoWorkspace   `json:"workspaces,omitempty"`
-	Sessions     []sessions.Session         `json:"sessions,omitempty"`
-	Type         string                     `json:"type"`
-	DeviceID     string                     `json:"deviceId,omitempty"`
-	RuntimeID    string                     `json:"runtimeId,omitempty"`
-	OS           string                     `json:"os,omitempty"`
-	Arch         string                     `json:"arch,omitempty"`
-	Hostname     string                     `json:"hostname,omitempty"`
-	Capabilities devices.DeviceCapabilities `json:"capabilities"`
+	Workspaces      []sessions.RepoWorkspace          `json:"workspaces,omitempty"`
+	Sessions        []sessions.Session                `json:"sessions,omitempty"`
+	Type            string                            `json:"type"`
+	DeviceID        string                            `json:"deviceId,omitempty"`
+	RuntimeID       string                            `json:"runtimeId,omitempty"`
+	OS              string                            `json:"os,omitempty"`
+	Arch            string                            `json:"arch,omitempty"`
+	Hostname        string                            `json:"hostname,omitempty"`
+	Capabilities    devices.DeviceCapabilities        `json:"capabilities"`
+	SessionKey      string                            `json:"sessionKey,omitempty"`
+	RepoKey         string                            `json:"repoKey,omitempty"`
+	FileHeadHash    string                            `json:"fileHeadHash,omitempty"`
+	StartOffset     int64                             `json:"startOffset,omitempty"`
+	EndOffset       int64                             `json:"endOffset,omitempty"`
+	SyncedRecords   int64                             `json:"syncedRecords,omitempty"`
+	Reset           bool                              `json:"reset,omitempty"`
+	Messages        []sessions.SyncedMessage          `json:"messages,omitempty"`
+	Warnings        []sessions.WarningDetail          `json:"warnings,omitempty"`
+	Error           string                            `json:"error,omitempty"`
+	CommittedOffset int64                             `json:"committedOffset,omitempty"`
+	EventSeq        int64                             `json:"eventSeq,omitempty"`
+	HistoryCursors  map[string]sessions.HistoryCursor `json:"historyCursors,omitempty"`
 }

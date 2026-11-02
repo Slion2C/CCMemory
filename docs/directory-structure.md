@@ -28,6 +28,7 @@ internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警
+│   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
 ├── content/              内容寻址对象：分片上传、哈希校验、发布与引用
@@ -44,13 +45,13 @@ internal/
 │   └── internal/transcript/ 两个适配器共用的 JSONL 扫描与文本提取
 │
 ├── storage/
-│   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用；migrations/ 内嵌且只向前
+│   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用、历史游标/消息和 Hub 事件；migrations/ 内嵌且只向前（历史同步为 0007）
 │   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
 │   ├── contentfs/        数据目录下的对象、上传分片与临时文件
 │   └── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
 │
 ├── transport/
-│   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口
+│   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口；/api/events 提供授权后的历史 SSE
 │   └── hubclient/        Runner 调用 Hub 的 HTTP / WebSocket 客户端
 │
 ├── protocol/

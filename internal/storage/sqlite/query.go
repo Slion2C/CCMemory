@@ -80,6 +80,28 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []s
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	oldRepos := map[string]string{}
+	oldRows, err := tx.QueryContext(ctx, `SELECT session_key, repo_key FROM sessions WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return err
+	}
+	for oldRows.Next() {
+		var key, repo string
+		if err := oldRows.Scan(&key, &repo); err != nil {
+			oldRows.Close()
+			return err
+		}
+		oldRepos[key] = repo
+	}
+	if err := oldRows.Err(); err != nil {
+		oldRows.Close()
+		return err
+	}
+	oldRows.Close()
+	newRepos := map[string]string{}
+	for _, item := range items {
+		newRepos[item.Key] = item.RepoKey
+	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE device_id = ?`, deviceID); err != nil {
 		return fmt.Errorf("无法更新会话目录：%w", err)
@@ -125,6 +147,16 @@ func (s *Store) ReplaceDirectory(ctx context.Context, deviceID string, items []s
 			INSERT INTO scan_roots (device_id, agent, home) VALUES (?, ?, ?)
 		`, deviceID, root.Agent, root.Home); err != nil {
 			return fmt.Errorf("无法写入扫描根：%w", err)
+		}
+	}
+	for key, oldRepo := range oldRepos {
+		if newRepo, ok := newRepos[key]; !ok || newRepo != oldRepo {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM session_messages WHERE device_id=? AND session_key=?`, deviceID, key); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, key); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

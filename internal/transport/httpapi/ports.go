@@ -35,6 +35,17 @@ type DeviceService interface {
 	Touch(ctx context.Context, id string, frame devices.Presence) (bool, error)
 	Attach(ctx context.Context, token string, closeFn func()) (func(), error)
 	CloseAll()
+	ApplyHistoryBatchForGeneration(context.Context, string, uint64, devices.Presence) (sessions.SyncBoundary, int64, error)
+	SyncCursors(context.Context, string) (map[string]sessions.HistoryCursor, error)
+}
+
+type EventService interface {
+	SubscribeEvents() (<-chan sessions.HubEvent, func())
+	LatestEventSeq(context.Context) (int64, error)
+	EventsAfter(context.Context, []string, int64) ([]sessions.HubEvent, error)
+	AuthorizeEvent([]string, sessions.HubEvent) (bool, error)
+	PublishEvent(sessions.HubEvent)
+	EventRepoKey(string, string) string
 }
 
 // ContentService is the capability surface consumed by HTTP handlers.

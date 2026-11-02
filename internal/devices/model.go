@@ -64,13 +64,26 @@ type PairInput struct {
 }
 
 type Presence struct {
-	Workspaces   []sessions.RepoWorkspace
-	Sessions     []sessions.Session
-	Type         string
-	DeviceID     string
-	RuntimeID    string
-	OS           string
-	Arch         string
-	Hostname     string
-	Capabilities DeviceCapabilities
+	Workspaces      []sessions.RepoWorkspace
+	Sessions        []sessions.Session
+	Type            string
+	DeviceID        string
+	RuntimeID       string
+	OS              string
+	Arch            string
+	Hostname        string
+	Capabilities    DeviceCapabilities
+	SessionKey      string
+	RepoKey         string
+	FileHeadHash    string
+	StartOffset     int64
+	EndOffset       int64
+	SyncedRecords   int64
+	Reset           bool
+	Messages        []sessions.SyncedMessage
+	Warnings        []sessions.WarningDetail
+	Error           string
+	CommittedOffset int64
+	EventSeq        int64
+	HistoryCursors  map[string]sessions.HistoryCursor
 }

@@ -69,6 +69,17 @@ export type History = {
   hasMore: boolean;
   warnings: string[];
   warningDetails?: WarningDetail[];
+  syncState?: SyncState;
+  syncBoundary?: SyncState;
+};
+
+export type SyncState = {
+  deviceId: string;
+  deviceName?: string;
+  deviceOnline: boolean;
+  committedOffset: number;
+  syncedRecords: number;
+  syncedAt?: string;
 };
 
 export type LaunchStatus = "opening" | "running" | "exited" | "failed" | "unknown";

@@ -74,8 +74,8 @@ func TestHubRejectsUnauthenticatedAPIEventsAndTerminal(t *testing.T) {
 	}
 	eventsHeader := headerCookie(cookie)
 	eventsHeader.Set("Accept", "text/event-stream")
-	events := hubCall(t, srv, http.MethodGet, "/api/events", "", "", "", eventsHeader)
-	if events.Code != http.StatusNotFound {
+	events := hubCall(t, srv, http.MethodGet, "/api/events?once=1", "", "", "", eventsHeader)
+	if events.Code != http.StatusOK {
 		t.Fatalf("authenticated SSE = %d %s", events.Code, events.Body.String())
 	}
 	terminal := hubCall(t, srv, http.MethodGet, "/api/launches/any/terminal", "", "", "", headerCookie(cookie))

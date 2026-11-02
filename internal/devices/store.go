@@ -28,4 +28,6 @@ type Store interface {
 	ListRunnerDevices(ctx context.Context) ([]Device, error)
 	RevokeDevice(ctx context.Context, id string) error
 	TouchDevice(ctx context.Context, id, runtimeID, osName, arch, hostname, capabilities string) (bool, error)
+	AppendHistoryBatch(context.Context, string, Presence) (sessions.SyncBoundary, int64, error)
+	SyncCursors(context.Context, string) (map[string]sessions.HistoryCursor, error)
 }

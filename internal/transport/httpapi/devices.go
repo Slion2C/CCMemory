@@ -10,6 +10,7 @@ import (
 
 	devices "agentrepo/internal/devices"
 	hubwire "agentrepo/internal/protocol/hub"
+	"agentrepo/internal/sessions"
 
 	"github.com/coder/websocket"
 )
@@ -172,6 +173,33 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			if err := s.Devices.ApplyWorkspacesForGeneration(ctx, device.ID, generation, devices.Presence(frame)); err != nil {
 				return
 			}
+		case "history_batch":
+			if err := devices.ValidateHistoryBatch(devices.Presence(frame)); err != nil {
+				writeRunnerError(ctx, conn, frame.SessionKey, err)
+				return
+			}
+			boundary, seq, err := s.Devices.ApplyHistoryBatchForGeneration(ctx, device.ID, generation, devices.Presence(frame))
+			if err != nil {
+				writeRunnerError(ctx, conn, frame.SessionKey, err)
+				return
+			}
+			publisher := s.Events
+			if publisher == nil { if fallback, ok := s.Sessions.(EventService); ok { publisher = fallback } }
+			if publisher != nil && seq > 0 {
+				publisher.PublishEvent(sessions.HubEvent{Seq: seq, EventType: "history_appended", DeviceID: device.ID, SessionKey: frame.SessionKey, RepoKey: publisher.EventRepoKey(device.ID, frame.SessionKey), CommittedOffset: boundary.CommittedOffset, SyncedRecords: boundary.SyncedRecords, CreatedAt: boundary.SyncedAt})
+			}
+		alive, err := s.Devices.Touch(ctx, device.ID, devices.Presence(frame))
+			if err != nil || !alive {
+				return
+			}
+			ack, err := json.Marshal(map[string]any{"type": "history_ack", "sessionKey": frame.SessionKey, "committedOffset": boundary.CommittedOffset, "syncedRecords": boundary.SyncedRecords, "eventSeq": seq})
+			if err != nil {
+				return
+			}
+			if err := conn.Write(ctx, websocket.MessageText, ack); err != nil {
+				return
+			}
+			continue
 		default:
 			continue
 		}
@@ -179,7 +207,14 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		if err != nil || !alive {
 			return
 		}
-		ack, err := json.Marshal(map[string]string{"type": frame.Type})
+		ackPayload := map[string]any{"type": frame.Type}
+		if frame.Type == "hello" {
+			if cursors, err := s.Devices.SyncCursors(ctx, device.ID); err == nil {
+				ackPayload["type"] = "hello_ack"
+				ackPayload["historyCursors"] = cursors
+			}
+		}
+		ack, err := json.Marshal(ackPayload)
 		if err != nil {
 			return
 		}
@@ -187,6 +222,17 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func writeRunnerError(ctx context.Context, conn *websocket.Conn, sessionKey string, err error) {
+	if err == nil {
+		return
+	}
+	payload, marshalErr := json.Marshal(map[string]any{"type": "error", "sessionKey": sessionKey, "error": err.Error()})
+	if marshalErr != nil {
+		return
+	}
+	_ = conn.Write(ctx, websocket.MessageText, payload)
 }
 
 func writeHubError(w http.ResponseWriter, err error) {
