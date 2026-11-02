@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Device is one paired runner. Token hashes never appear on this type: the
 // repository stores only sha256(token), and the raw device token is returned
@@ -89,16 +92,42 @@ type RunnerFrame struct {
 	// History batch fields are populated only for Type == "history_batch".
 	// RepoKey is retained for wire compatibility but is never an authorization
 	// source; the Hub resolves the persisted session row by device and key.
-	SessionKey      string           `json:"sessionKey,omitempty"`
-	RepoKey         string           `json:"repoKey,omitempty"`
-	FileHeadHash    string           `json:"fileHeadHash,omitempty"`
-	StartOffset     int64            `json:"startOffset,omitempty"`
-	EndOffset       int64            `json:"endOffset,omitempty"`
-	SyncedRecords   int64            `json:"syncedRecords,omitempty"`
-	Reset           bool             `json:"reset,omitempty"`
-	Messages        []SyncedMessage  `json:"messages,omitempty"`
-	Warnings        []WarningDetail  `json:"warnings,omitempty"`
-	CommittedOffset int64            `json:"committedOffset,omitempty"`
-	EventSeq        int64            `json:"eventSeq,omitempty"`
-	HistoryCursors  map[string]int64 `json:"historyCursors,omitempty"`
+	SessionKey      string                   `json:"sessionKey,omitempty"`
+	RepoKey         string                   `json:"repoKey,omitempty"`
+	FileHeadHash    string                   `json:"fileHeadHash,omitempty"`
+	StartOffset     int64                    `json:"startOffset,omitempty"`
+	EndOffset       int64                    `json:"endOffset,omitempty"`
+	SyncedRecords   int64                    `json:"syncedRecords,omitempty"`
+	Reset           bool                     `json:"reset,omitempty"`
+	Messages        []SyncedMessage          `json:"messages,omitempty"`
+	Warnings        []WarningDetail          `json:"warnings,omitempty"`
+	CommittedOffset int64                    `json:"committedOffset,omitempty"`
+	EventSeq        int64                    `json:"eventSeq,omitempty"`
+	HistoryCursors  map[string]HistoryCursor `json:"historyCursors,omitempty"`
+}
+
+// HistoryCursor is the Hub's durable resume point for one native transcript.
+// The file head is part of the cursor because a byte offset is meaningful only
+// for the exact file version from which it was read.
+type HistoryCursor struct {
+	Offset        int64  `json:"offset"`
+	FileHeadHash  string `json:"fileHeadHash,omitempty"`
+	SyncedRecords int64  `json:"syncedRecords,omitempty"`
+}
+
+// UnmarshalJSON accepts the pre-file-head wire form (a bare offset) so a
+// runner can reconnect to an older Hub while newer Hubs send the full cursor.
+func (c *HistoryCursor) UnmarshalJSON(data []byte) error {
+	var offset int64
+	if err := json.Unmarshal(data, &offset); err == nil {
+		*c = HistoryCursor{Offset: offset}
+		return nil
+	}
+	type cursor HistoryCursor
+	var decoded cursor
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*c = HistoryCursor(decoded)
+	return nil
 }

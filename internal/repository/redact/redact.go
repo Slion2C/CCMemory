@@ -13,7 +13,7 @@ var (
 	privateKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	tokenRE      = regexp.MustCompile(`(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|arp_[A-Za-z0-9_-]{20,}|ard_[A-Za-z0-9_-]{20,})`)
 	authRE       = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;]+`)
-	secretRE     = regexp.MustCompile(`(?i)\b(api[_-]?key|secret|password|access[_-]?token|client[_-]?secret)\b(\s*[:=]\s*["']?)([^\s"',;]{8,})`)
+	assignmentRE = regexp.MustCompile(`(?i)\b([A-Za-z_][A-Za-z0-9_-]*)(\s*[:=]\s*["']?)([^\s"',;]+)`)
 )
 
 // Text replaces private-key blocks, common service tokens, authorization
@@ -22,8 +22,33 @@ func Text(value string) string {
 	value = privateKeyRE.ReplaceAllString(value, "[REDACTED:PRIVATE_KEY]")
 	value = tokenRE.ReplaceAllString(value, "[REDACTED:TOKEN]")
 	value = authRE.ReplaceAllString(value, `${1}[REDACTED:AUTH]`)
-	value = secretRE.ReplaceAllString(value, `${1}${2}[REDACTED:SECRET]`)
+	value = assignmentRE.ReplaceAllStringFunc(value, func(match string) string {
+		parts := assignmentRE.FindStringSubmatch(match)
+		if len(parts) != 4 || !sensitiveKeyName(parts[1]) {
+			return match
+		}
+		return parts[1] + parts[2] + "[REDACTED:SECRET]"
+	})
 	return value
+}
+
+func sensitiveKeyName(key string) bool {
+	key = strings.ToUpper(key)
+	parts := strings.FieldsFunc(key, func(r rune) bool { return r == '_' || r == '-' })
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part {
+		case "PASSWORD", "SECRET", "CREDENTIAL", "PRIVATE":
+			return true
+		}
+	}
+	joined := strings.Join(parts, "_")
+	if strings.HasSuffix(joined, "API_KEY") || strings.HasSuffix(joined, "ACCESS_TOKEN") || strings.HasSuffix(joined, "CLIENT_SECRET") {
+		return true
+	}
+	return parts[len(parts)-1] == "TOKEN"
 }
 
 // Redact is the concise public alias used by callers that redact one text

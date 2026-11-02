@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"agentrepo/internal/repository/native"
 )
 
 func TestReadIncrementalTornLineAndReadOnly(t *testing.T) {
@@ -76,5 +78,27 @@ func TestReadIncrementalOversizedLineAdvancesWithoutLoadingBody(t *testing.T) {
 	}
 	if string(result.Lines[0].Data) != `{"oversized":true}` {
 		t.Fatalf("placeholder = %q", result.Lines[0].Data)
+	}
+}
+
+func TestOversizedLineWarningIsGeneratedOnceAcrossDecode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large.jsonl")
+	line := append([]byte(`{"type":"response_item","payload":{"type":"message","content":"`), make([]byte, 2<<20+128)...)
+	line = append(line, []byte(`"}}`)...)
+	line = append(line, '\n')
+	if err := os.WriteFile(path, line, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read, err := ReadIncrementalLines(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, ok := native.For("codex")
+	if !ok {
+		t.Fatal("codex adapter unavailable")
+	}
+	_, decodeWarnings := DecodeIncremental(adapter, read.Lines)
+	if len(read.Warnings) != 1 || len(decodeWarnings) != 0 {
+		t.Fatalf("warnings were duplicated: read=%v decode=%v", read.Warnings, decodeWarnings)
 	}
 }

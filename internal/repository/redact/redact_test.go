@@ -22,6 +22,29 @@ func TestTextRedactsConfiguredSecretClasses(t *testing.T) {
 	}
 }
 
+func TestTextRedactsPrefixedSensitiveEnvironmentKeys(t *testing.T) {
+	input := "OPENAI_API_KEY=abcdefgh DATABASE_PASSWORD=hunter2! AWS_SECRET_ACCESS_KEY=aws-secret-value GITHUB_TOKEN=github-token-value"
+	got := Text(input)
+	for _, secret := range []string{"abcdefgh", "hunter2!", "aws-secret-value", "github-token-value"} {
+		if contains(got, secret) {
+			t.Fatalf("secret remained (%s): %q", secret, got)
+		}
+	}
+	if count := stringsCount(got, "[REDACTED:SECRET]"); count != 4 {
+		t.Fatalf("redacted assignment count = %d, got %q", count, got)
+	}
+}
+
+func TestTextDoesNotOverRedactSimilarKeyNames(t *testing.T) {
+	input := "TOKEN_COUNT=12345678 SECRETARY=abcdefgh API_KEY_NAME=public-value MONKEY=abcdefgh"
+	got := Text(input)
+	for _, want := range []string{"TOKEN_COUNT=12345678", "SECRETARY=abcdefgh", "API_KEY_NAME=public-value", "MONKEY=abcdefgh"} {
+		if !contains(got, want) {
+			t.Fatalf("similar key changed (%s): %q", want, got)
+		}
+	}
+}
+
 func TestRedactSecretsPreservesSourceFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.jsonl")
 	source := []byte(`{"text":"sk-12345678901234567890"}`)
@@ -50,4 +73,16 @@ func index(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func stringsCount(s, sub string) int {
+	count := 0
+	for start := 0; ; {
+		i := index(s[start:], sub)
+		if i < 0 {
+			return count
+		}
+		count++
+		start += i + len(sub)
+	}
 }

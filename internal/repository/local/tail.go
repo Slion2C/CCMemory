@@ -166,7 +166,6 @@ func DecodeIncremental(adapter native.Adapter, lines []IncrementalLine) ([]model
 	for _, line := range lines {
 		if bytes.Equal(line.Data, []byte(`{"oversized":true}`)) {
 			out = append(out, model.SyncedMessage{LineOffset: line.Offset, LineEndOffset: line.EndOffset, MsgIndex: 0, Role: "tool", Kind: "oversized", Text: "[超大记录已省略]"})
-			warnings = append(warnings, model.WarningDetail{Kind: string(native.Oversized), Message: "单条历史记录超过 2 MiB，正文已省略"})
 			continue
 		}
 		messages, ws := adapter.Decode(line.Data)

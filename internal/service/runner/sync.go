@@ -40,15 +40,15 @@ func (s *workspaceSync) resetHistory() {
 	s.mu.Unlock()
 }
 
-func (s *workspaceSync) seedHistory(cursors map[string]int64) {
+func (s *workspaceSync) seedHistory(cursors map[string]model.HistoryCursor) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for key, offset := range cursors {
-		current := s.cursors[key]
-		if offset > current.offset {
-			current.offset = offset
-			s.cursors[key] = current
-		}
+	// The Hub owns the durable boundary. Replacing the complete map also
+	// handles a restored/recreated Hub cursor that moved backwards and a
+	// session whose cursor was deleted there.
+	s.cursors = make(map[string]historyCursor, len(cursors))
+	for key, cursor := range cursors {
+		s.cursors[key] = historyCursor{offset: cursor.Offset, head: cursor.FileHeadHash, records: cursor.SyncedRecords}
 	}
 }
 
@@ -98,7 +98,10 @@ func (s *workspaceSync) sendHistory(ctx context.Context, conn *websocket.Conn, a
 		}
 		messages, warnings := local.DecodeIncremental(adapter, read.Lines)
 		warnings = append(warnings, read.Warnings...)
-		if len(messages) == 0 && len(warnings) == 0 {
+		// A complete batch may contain only native records that this adapter
+		// intentionally ignores. It still has to be acknowledged so the byte
+		// cursor advances past those records.
+		if len(read.Lines) == 0 && read.NextOffset == cursor.offset {
 			continue
 		}
 		frame := model.RunnerFrame{Type: "history_batch", SessionKey: item.Key, RepoKey: item.RepoKey, FileHeadHash: read.FileHeadHash, StartOffset: cursor.offset, EndOffset: read.NextOffset, SyncedRecords: cursor.records + int64(len(read.Lines)), Reset: reset, Messages: messages, Warnings: warnings}
