@@ -28,11 +28,20 @@ type ManagedProcess interface {
 	Close() error
 }
 
+// SafeStartError may only be returned after proving no process was started or
+// the complete supervised tree has exited. Ordinary errors remain unknown.
+type SafeStartError struct{ Err error }
+
+func (e *SafeStartError) Error() string { return e.Err.Error() }
+func (e *SafeStartError) Unwrap() error { return e.Err }
+
 type runReceipt struct {
-	Claim     sessions.RunClaim      `json:"claim"`
-	NativeKey string                 `json:"nativeKey"`
-	Phase     string                 `json:"phase"`
-	Evidence  *sessions.StopEvidence `json:"evidence,omitempty"`
+	Failure        string                 `json:"failure,omitempty"`
+	FailureStopped bool                   `json:"failureStopped,omitempty"`
+	Claim          sessions.RunClaim      `json:"claim"`
+	NativeKey      string                 `json:"nativeKey"`
+	Phase          string                 `json:"phase"`
+	Evidence       *sessions.StopEvidence `json:"evidence,omitempty"`
 }
 
 // Executor retains a durable start receipt before creating any process. An
@@ -44,6 +53,12 @@ type Executor struct {
 	Transport           ExecutionTransport
 	Start               func(context.Context, sessions.Run) (ManagedProcess, error)
 	Snapshot            func(context.Context, string, sessions.Run) (string, error)
+	PrepareTransfer     func(context.Context, string, sessions.Execution) (sessions.TransferReport, error)
+	BeforeStop          func(context.Context, sessions.Execution) error
+	DeliverInput        func(context.Context, ManagedProcess, string, string) error
+	Stream              func(context.Context, string, sessions.RunClaim, ManagedProcess) error
+	streams             map[string]context.CancelFunc
+	streamWG            sync.WaitGroup
 	deviceID, runtimeID string
 	processes           map[string]ManagedProcess
 	receipts            map[string]runReceipt
@@ -56,6 +71,7 @@ func (x *Executor) Bind(device, runtime string) {
 	x.processes = map[string]ManagedProcess{}
 	x.receipts = map[string]runReceipt{}
 	x.claims = map[string]*sessions.RunClaim{}
+	x.streams = map[string]context.CancelFunc{}
 }
 
 func (x *Executor) receiptPath(id string) string {
@@ -114,6 +130,24 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 	x.claims = claims
 	x.claimMu.Unlock()
 	for _, e := range all {
+		if t := e.Transfer; t != nil && x.PrepareTransfer != nil {
+			actor := t.Target
+			if t.Phase == "source" {
+				actor = t.Source
+			}
+			if actor.DeviceID == x.deviceID && actor.RuntimeID == x.runtimeID && (t.Phase == "source" || t.Phase == "target" || t.Phase == "importing") {
+				report, prepErr := x.PrepareTransfer(ctx, token, e)
+				report.Attempt = t.Attempt
+				report.Phase = t.Phase
+				if prepErr != nil {
+					report.Error = prepErr.Error()
+				}
+				if _, err = x.Transport.UpdateExecution(ctx, token, e.Key, sessions.ExecutionRequest{Action: "transfer_report", Claim: actor.Claim(e.Key), Report: &report}); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		r := e.Runs[e.CurrentRun]
 		// A stale local process is stopped even if the current owner is another device.
 		for id, p := range x.processes {
@@ -129,7 +163,36 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 		if r.DeviceID != x.deviceID || r.RuntimeID != x.runtimeID {
 			continue
 		}
+		if receipt, ok := x.receipts[r.ID]; ok && receipt.Phase == "failed" && (r.State == sessions.RunStarting || r.State == sessions.RunUnknown) {
+			if err = x.reportStartFailure(ctx, token, e.Key, receipt); err != nil {
+				return err
+			}
+			continue
+		}
 		switch r.State {
+		case sessions.RunRunning:
+			if x.DeliverInput != nil && (e.Transfer == nil || e.Transfer.Phase == "complete") {
+				for _, i := range e.Inputs {
+					if i.State == "delivered" {
+						continue
+					}
+					p := x.processes[r.ID]
+					if p == nil {
+						break
+					}
+					q := sessions.ExecutionRequest{Action: "reserve_input", Claim: r.Claim(e.Key), InputID: i.ID}
+					if _, err = x.Transport.UpdateExecution(ctx, token, e.Key, q); err != nil {
+						return err
+					}
+					if err = x.DeliverInput(ctx, p, i.ID, i.Text); err != nil {
+						return err
+					}
+					q.Action = "ack_input"
+					if _, err = x.Transport.UpdateExecution(ctx, token, e.Key, q); err != nil {
+						return err
+					}
+				}
+			}
 		case sessions.RunStarting:
 			if err = x.start(ctx, token, e, r); err != nil {
 				return err
@@ -165,6 +228,9 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 		}
 	}
 	if exists && (receipt.Claim != claim || receipt.Phase != "running" || x.processes[r.ID] == nil) {
+		if receipt.Claim == claim && receipt.Phase == "failed" {
+			return x.reportStartFailure(ctx, token, e.Key, receipt)
+		}
 		return fmt.Errorf("%w：run_id 已消费，停止状态未知", sessions.ErrExecutionConflict)
 	}
 	if !exists {
@@ -178,6 +244,16 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 		}
 		p, err := x.Start(ctx, r)
 		if err != nil {
+			if e.Transfer != nil && e.Transfer.Target.ID == r.ID {
+				var safe *SafeStartError
+				receipt.Phase = "failed"
+				receipt.Failure = err.Error()
+				receipt.FailureStopped = errors.As(err, &safe)
+				if saveErr := x.save(receipt); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
+				return x.reportStartFailure(ctx, token, e.Key, receipt)
+			}
 			return err
 		}
 		x.processes[r.ID] = p
@@ -191,6 +267,23 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 	if errors.Is(err, sessions.ErrExecutionFenced) {
 		return errors.Join(err, x.fenceLocked(ctx, r.NativeKey))
 	}
+	if err == nil && x.Stream != nil && x.streams[r.ID] == nil {
+		streamCtx, cancel := context.WithCancel(ctx)
+		x.streams[r.ID] = cancel
+		p := x.processes[r.ID]
+		x.streamWG.Add(1)
+		go func() {
+			defer x.streamWG.Done()
+			if streamErr := x.Stream(streamCtx, token, claim, p); errors.Is(streamErr, sessions.ErrExecutionFenced) {
+				_ = x.Fence(streamCtx, r.NativeKey)
+			}
+		}()
+	}
+	return err
+}
+
+func (x *Executor) reportStartFailure(ctx context.Context, token, key string, receipt runReceipt) error {
+	_, err := x.Transport.UpdateExecution(ctx, token, key, sessions.ExecutionRequest{Action: "start_failed", Claim: receipt.Claim, FailureStopped: receipt.FailureStopped, Report: &sessions.TransferReport{Error: receipt.Failure}})
 	return err
 }
 
@@ -203,6 +296,16 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.Execution,
 		p := x.processes[r.ID]
 		if p == nil {
 			return sessions.ErrExecutionConflict
+		}
+		if receipt.Phase == "running" && e.Transfer != nil && x.BeforeStop != nil {
+			if err := x.BeforeStop(ctx, e); err != nil {
+				_, reportErr := x.Transport.UpdateExecution(ctx, token, e.Key, sessions.ExecutionRequest{Action: "stop_blocked", Claim: r.Claim(e.Key), Report: &sessions.TransferReport{Error: err.Error()}})
+				return reportErr
+			}
+		}
+		receipt.Phase = "stopping"
+		if err := x.save(receipt); err != nil {
+			return err
 		}
 		if err := stopManaged(ctx, p); err != nil {
 			return err
@@ -233,6 +336,22 @@ func (x *Executor) Fence(ctx context.Context, native string) error {
 	return x.fenceLocked(ctx, native)
 }
 
+// FenceRejected cannot kill a newer process because an earlier catalog batch
+// (which had no claim) arrived after its ownership was registered.
+func (x *Executor) FenceRejected(ctx context.Context, native string, rejected *sessions.RunClaim) error {
+	if rejected == nil {
+		return nil
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for id := range x.processes {
+		if x.receipts[id].NativeKey == native && x.receipts[id].Claim == *rejected {
+			return x.fenceLocked(ctx, native)
+		}
+	}
+	return nil
+}
+
 func stopManaged(ctx context.Context, p ManagedProcess) error {
 	pauseErr := p.Pause(ctx)
 	stopErr := p.Stop(ctx)
@@ -254,8 +373,12 @@ func (x *Executor) fenceLocked(ctx context.Context, native string) error {
 }
 func (x *Executor) Close() {
 	x.mu.Lock()
-	defer x.mu.Unlock()
+	for _, cancel := range x.streams {
+		cancel()
+	}
 	for _, p := range x.processes {
 		_ = p.Close()
 	}
+	x.mu.Unlock()
+	x.streamWG.Wait()
 }

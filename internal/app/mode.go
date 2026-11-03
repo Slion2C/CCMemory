@@ -57,16 +57,18 @@ type Info struct {
 
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
 type Config struct {
-	Kind           Kind
-	Port           int
-	DataDir        string
-	CodexHome      string
-	ClaudeHome     string
-	CodexBin       string
-	ClaudeBin      string
-	WebDir         string
-	NativeTerminal bool
-	HiddenTerminal bool
+	// WorkerExecutable injects a real worker binary for process integration tests.
+	WorkerExecutable string
+	Kind             Kind
+	Port             int
+	DataDir          string
+	CodexHome        string
+	ClaudeHome       string
+	CodexBin         string
+	ClaudeBin        string
+	WebDir           string
+	NativeTerminal   bool
+	HiddenTerminal   bool
 	// HubURL is the runner's hub. It is dialed only when a pairing code or a
 	// saved device token is present.
 	HubURL string
@@ -408,7 +410,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		},
 		RedactText: redact.Text,
 	}
-	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), "")
+	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), cfg.WorkerExecutable)
 	if err != nil {
 		return err
 	}

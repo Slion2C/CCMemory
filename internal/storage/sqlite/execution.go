@@ -180,5 +180,13 @@ func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*se
 			return e, err
 		}
 	}
+	if e.Transfer != nil {
+		if err = reserve("handoff", e.Transfer.ID); err != nil {
+			return e, err
+		}
+		if err = reserve("run", e.Transfer.Target.ID); err != nil {
+			return e, err
+		}
+	}
 	return e, tx.Commit()
 }

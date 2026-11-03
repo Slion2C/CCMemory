@@ -3,6 +3,7 @@ import { Play, ShieldCheck, X } from "lucide-react";
 import { ApiError, agentName, type Launch, type Session } from "./api";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
+import RemoteSession from "./RemoteSession";
 import {
   acknowledgeLaunch,
   fetchLaunch,
@@ -16,6 +17,8 @@ import {
 type Tab = "terminal" | "history";
 
 type Props = {
+  remote?: boolean;
+  admin?: boolean;
   /** Catalog session; absent for a bare launch that has no row yet. */
   session?: Session;
   /** Bare launch from a new session or the recent-launch list. */
@@ -32,6 +35,8 @@ type Props = {
  * stays in the page layout and closing the panel never stops the launch.
  */
 export default function SessionPanel({
+  remote = false,
+  admin = false,
   session,
   launch: bare,
   launches,
@@ -198,7 +203,9 @@ export default function SessionPanel({
           aria-labelledby="panel-tab-terminal"
           data-testid="panel-terminal"
         >
-          {launch && active ? (
+          {remote && session ? (
+            <RemoteSession key={session.key} session={session} admin={admin} />
+          ) : launch && active ? (
             // The key remounts the view once an opening launch reports running,
             // so a socket attempted before the worker published its endpoint is
             // retried instead of staying failed on the same launch id.

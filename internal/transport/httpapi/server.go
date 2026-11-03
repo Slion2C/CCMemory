@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/coder/websocket"
 	"io"
 	"io/fs"
 	"net/http"
@@ -30,13 +31,16 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
-	Executions   *sessions.Executions
-	StateEngine  *agentstate.Engine
-	Sessions     SessionDirectory
-	Blobs        ContentService
-	Terminal     TerminalService
-	Assets       fs.FS
-	AllowedHosts map[string]bool
+	relayMu       sync.Mutex
+	relays        map[string]*remoteRun
+	remoteSockets map[*websocket.Conn]bool
+	Executions    *sessions.Executions
+	StateEngine   *agentstate.Engine
+	Sessions      SessionDirectory
+	Blobs         ContentService
+	Terminal      TerminalService
+	Assets        fs.FS
+	AllowedHosts  map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
@@ -96,6 +100,7 @@ func (s *Server) BeginShutdown() {
 		return
 	}
 	s.markClosing()
+	s.closeRemoteSockets()
 	if s.Devices != nil {
 		s.Devices.CloseAll()
 	}
@@ -174,6 +179,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
 	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
+	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
+	mux.HandleFunc("GET /api/hub/executions/{key}/relay", s.remoteRelay)
+	mux.HandleFunc("GET /api/hub/executions/{key}/terminal", s.remoteTerminal)
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)

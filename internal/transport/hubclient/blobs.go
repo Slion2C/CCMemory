@@ -38,9 +38,11 @@ type BlobMeta struct {
 // independent of the control websocket, so a large transfer never delays
 // heartbeats.
 type BlobClient struct {
-	HubURL     string
-	Token      string
-	HTTPClient *http.Client
+	// DownloadPrefix scopes a restore to the Hub-authorized handoff package.
+	DownloadPrefix string
+	HubURL         string
+	Token          string
+	HTTPClient     *http.Client
 	// Attempts bounds how many times one part request is tried. Values below
 	// one mean the default of three.
 	Attempts int
@@ -256,7 +258,11 @@ func (c *BlobClient) Download(ctx context.Context, digest, dest string) error {
 	if !validDigest(digest) {
 		return errors.New("无效的内容哈希")
 	}
-	req, err := c.request(ctx, http.MethodGet, "/api/hub/blobs/"+digest, nil)
+	prefix := c.DownloadPrefix
+	if prefix == "" {
+		prefix = "/api/hub/blobs/"
+	}
+	req, err := c.request(ctx, http.MethodGet, prefix+digest, nil)
 	if err != nil {
 		return err
 	}

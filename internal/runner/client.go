@@ -178,7 +178,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	refreshCh := make(chan struct{}, 1)
 	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
-	fencedCh := make(chan string, 8)
+	fencedCh := make(chan devices.Presence, 8)
 	readDone := make(chan struct{})
 	defer func() {
 		stopRead()
@@ -187,9 +187,9 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		// Consume that definitive rejection before the outer loop reconnects.
 		for {
 			select {
-			case key := <-fencedCh:
+			case frame := <-fencedCh:
 				if c.Executor != nil {
-					_ = c.Executor.Fence(ctx, key)
+					_ = c.Executor.FenceRejected(ctx, frame.SessionKey, frame.RunClaim)
 				}
 			default:
 				return
@@ -207,7 +207,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			switch frame.Type {
 			case "fenced":
 				select {
-				case fencedCh <- frame.SessionKey:
+				case fencedCh <- frame:
 				case <-readCtx.Done():
 					return
 				}
@@ -252,12 +252,13 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
 		if errors.Is(err, sessions.ErrExecutionFenced) && c.Executor != nil {
 			select {
-			case key := <-fencedCh:
-				_ = c.Executor.Fence(ctx, key)
+			case frame := <-fencedCh:
+				_ = c.Executor.FenceRejected(ctx, frame.SessionKey, frame.RunClaim)
 			default:
 			}
+		} else {
+			return err
 		}
-		return err
 	}
 	ticker := time.NewTicker(c.Heartbeat)
 	defer ticker.Stop()
@@ -272,9 +273,9 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return nil
 			}
 			return err
-		case key := <-fencedCh:
+		case frame := <-fencedCh:
 			if c.Executor != nil {
-				if err := c.Executor.Fence(ctx, key); err != nil {
+				if err := c.Executor.FenceRejected(ctx, frame.SessionKey, frame.RunClaim); err != nil {
 					return err
 				}
 			}
@@ -286,14 +287,18 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return err
 			}
 			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
-				return err
+				if !errors.Is(err, sessions.ErrExecutionFenced) {
+					return err
+				}
 			}
 		case <-refreshCh:
 			if err := syncer.send(ctx, conn, true); err != nil {
 				return err
 			}
 			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
-				return err
+				if !errors.Is(err, sessions.ErrExecutionFenced) {
+					return err
+				}
 			}
 		case <-ticker.C:
 			beat := devices.Presence{Type: "heartbeat", RuntimeID: runtimeID}

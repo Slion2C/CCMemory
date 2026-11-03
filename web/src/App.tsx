@@ -709,6 +709,8 @@ export default function App() {
         )}
         {panelOpen ? (
           <SessionPanel
+            remote={auth?.mode === "hub"}
+            admin={auth?.admin ?? false}
             session={panelSession}
             launch={panelLaunch}
             launches={launches}

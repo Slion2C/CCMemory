@@ -1,7 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,6 +17,7 @@ import (
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/terminal"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -40,14 +44,16 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		return sessions.Session{}, fmt.Errorf("原生会话尚未就绪，拒绝退化为空白会话")
 	}
-	return &runner.Executor{Dir: cfg.DataDir, Transport: transport,
+	x := &runner.Executor{Dir: cfg.DataDir, Transport: transport,
 		Start: func(ctx context.Context, r sessions.Run) (runner.ManagedProcess, error) {
 			item, err := find(ctx, r)
 			if err != nil {
-				return nil, err
+				return nil, &runner.SafeStartError{Err: err}
 			}
 			var job *processjob.Job
+			attempted := false
 			manager.Open = func(self, path string) error {
+				attempted = true
 				env := []string{}
 				for _, entry := range os.Environ() {
 					if !strings.HasPrefix(strings.ToUpper(entry), "AGENTREPO_WORKER_STDIO=") {
@@ -61,7 +67,10 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
 			if err != nil {
 				if job != nil {
-					job.Close()
+					return nil, (&runnerProcess{job: job, manager: manager, id: launch.ID}).startFailure(err)
+				}
+				if !attempted {
+					return nil, &runner.SafeStartError{Err: err}
 				}
 				return nil, err
 			}
@@ -77,18 +86,15 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 							return p, nil
 						}
 						if state.Status == terminal.StatusFailed || state.Status == terminal.StatusExited {
-							p.Close()
-							return nil, fmt.Errorf("受管启动失败：%s", state.Error)
+							return nil, p.startFailure(fmt.Errorf("受管启动失败：%s", state.Error))
 						}
 					}
 				}
 				select {
 				case <-ctx.Done():
-					p.Close()
-					return nil, ctx.Err()
+					return nil, p.startFailure(ctx.Err())
 				case <-deadline.C:
-					p.Close()
-					return nil, fmt.Errorf("受管启动未确认")
+					return nil, p.startFailure(fmt.Errorf("受管启动未确认"))
 				case <-tick.C:
 				}
 			}
@@ -104,7 +110,54 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			})
 			return result.ManifestSHA256, err
 		},
-	}, nil
+	}
+	x.PrepareTransfer = transferPreparation(cfg, source, x.Snapshot)
+	x.BeforeStop = func(ctx context.Context, e sessions.Execution) error {
+		t := e.Transfer
+		w := gitmeta.ProbeDirectory(ctx, t.Source.DeviceID, t.SourceWorkspace.CWD)
+		if err := sessions.CheckTransferWorkspace(w); err != nil {
+			return err
+		}
+		if w.HeadSHA != t.SourceWorkspace.HeadSHA || w.RepoKey != t.SourceWorkspace.RepoKey {
+			return fmt.Errorf("源工作区在预检后发生变化，未停止源 Agent")
+		}
+		return nil
+	}
+	x.Stream = func(ctx context.Context, token string, claim sessions.RunClaim, p runner.ManagedProcess) error {
+		rp, ok := p.(*runnerProcess)
+		if !ok {
+			return fmt.Errorf("受管终端不存在")
+		}
+		return transport.Relay(ctx, token, claim, func() (terminal.WorkerEndpoint, error) { return rp.manager.Endpoint(rp.id) })
+	}
+	x.DeliverInput = func(ctx context.Context, p runner.ManagedProcess, id, text string) error {
+		rp, ok := p.(*runnerProcess)
+		if !ok {
+			return fmt.Errorf("受管输入通道不存在")
+		}
+		ep, err := rp.manager.Endpoint(rp.id)
+		if err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(map[string]string{"id": id, "text": text})
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "POST", "http://"+ep.Address+"/input", bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+ep.Token)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 204 {
+			return fmt.Errorf("排队输入未确认（HTTP %d），保留凭据避免重复投递", res.StatusCode)
+		}
+		return nil
+	}
+	return x, nil
 }
 
 type runnerProcess struct {
@@ -155,3 +208,16 @@ func (p *runnerProcess) Stop(ctx context.Context) error {
 	return p.manager.Acknowledge(p.id)
 }
 func (p *runnerProcess) Close() error { return p.job.Close() }
+
+func (p *runnerProcess) startFailure(cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer p.Close()
+	if err := p.job.Stop(ctx); err != nil {
+		return errors.Join(cause, err)
+	}
+	if p.id != "" {
+		_ = p.manager.Acknowledge(p.id)
+	}
+	return &runner.SafeStartError{Err: cause}
+}
