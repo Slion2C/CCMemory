@@ -17,7 +17,11 @@ import (
 // grant.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	svc := s.Events
-	if svc == nil { if fallback, ok := s.Sessions.(EventService); ok { svc = fallback } }
+	if svc == nil {
+		if fallback, ok := s.Sessions.(EventService); ok {
+			svc = fallback
+		}
+	}
 	if svc == nil {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return

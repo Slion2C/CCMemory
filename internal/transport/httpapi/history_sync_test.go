@@ -16,8 +16,8 @@ import (
 	"agentrepo/internal/devices"
 	hubwire "agentrepo/internal/protocol/hub"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/sqlite"
 	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/storage/sqlite"
 )
 
 func TestSSEStreamAndLastEventIDCatchup(t *testing.T) {
@@ -183,7 +183,9 @@ func newHistoryServer(t *testing.T, data string) (*Server, *sqlite.Store, func()
 	t.Helper()
 	path := filepath.Join(data, "hub", "agentrepo.db")
 	st, err := sqlite.Open(path)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	dev := devices.NewDevices(st, nil)
 	source := sqlite.Source{Store: st, DeviceID: st.DeviceID()}
 	support := sessions.RepositorySupport{Online: func(id string) bool { return dev != nil && dev.Online(id) }}
