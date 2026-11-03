@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -91,6 +92,46 @@ func TestRemoteTerminalRequiresExplicitInputAndFencesOldRun(t *testing.T) {
 	kind, input := readBrowserFrame(t, up)
 	if kind != websocket.MessageBinary || string(input) != string([]byte{3}) {
 		t.Fatalf("unexpected input %q", input)
+	}
+	// A fresh observer gets exactly the bounded tail, not the whole stream.
+	payload := bytes.Repeat([]byte("r"), wire.ReplayLimit+256)
+	copy(payload[len(payload)-8:], "tail-end")
+	if err = up.Write(context.Background(), websocket.MessageBinary, payload); err != nil {
+		t.Fatal(err)
+	}
+	down.SetReadLimit(wire.MaxServerFrame)
+	readBrowserFrame(t, down) // Hub has consumed the full payload before attach.
+	other := dial("/api/hub/executions/remote/terminal", headerCookie(admin))
+	defer other.CloseNow()
+	other.SetReadLimit(wire.MaxServerFrame)
+	_, mode = readBrowserFrame(t, other)
+	if wire.ModeAllowsWriting(mode) {
+		t.Fatal("second observer inherited input lock")
+	}
+	readBrowserFrame(t, other)
+	_, replay := readBrowserFrame(t, other)
+	var marker wire.ReplayFrame
+	if json.Unmarshal(replay, &marker) != nil || marker.Bytes != wire.ReplayLimit || marker.Dropped != int64(len("visible-output")+256) {
+		t.Fatalf("replay marker %s", replay)
+	}
+	_, replay = readBrowserFrame(t, other)
+	if !bytes.Equal(replay, payload[len(payload)-wire.ReplayLimit:]) {
+		t.Fatal("replay did not retain exactly 1 MiB tail")
+	}
+	other.Write(context.Background(), websocket.MessageText, []byte(`{"type":"mode","writable":true}`))
+	_, mode = readBrowserFrame(t, other)
+	if !wire.ModeAllowsWriting(mode) {
+		t.Fatal("explicit takeover failed")
+	}
+	_, mode = readBrowserFrame(t, down)
+	if wire.ModeAllowsWriting(mode) {
+		t.Fatal("old browser retained input lock")
+	}
+	down.Write(context.Background(), websocket.MessageBinary, []byte("old-holder"))
+	other.Write(context.Background(), websocket.MessageText, wire.EncodeSizeFrame(120, 40))
+	_, input = readBrowserFrame(t, up)
+	if wire.ControlType(input) != wire.FrameSize {
+		t.Fatalf("old holder wrote instead of target resize: %q", input)
 	}
 	_, err = srv.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "unknown"})
 	if err != nil {

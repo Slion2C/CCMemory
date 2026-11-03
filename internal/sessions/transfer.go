@@ -102,14 +102,21 @@ func (e *Execution) transfer(q ExecutionRequest) error {
 		next.Target.OwnerVersion = 0
 		next.Target.State = "pending"
 		if r.State == RunStopped {
-			h, ok := e.Handoffs[e.ActiveHandoff]
-			if !ok || h.Evidence == nil || t == nil || t.SourceWorkspace.HeadSHA == "" {
+			if t == nil || t.SourceWorkspace.HeadSHA == "" {
+				return ErrExecutionConflict
+			}
+			h, ok := e.Handoffs[t.ID]
+			if !ok || h.Evidence == nil || e.Runs[h.SourceRun].State != RunStopped {
 				return ErrExecutionConflict
 			}
 			next.SourceWorkspace = t.SourceWorkspace
+			// The stopped current run may be a target that failed to start.
+			// Its predecessor still owns the saved native-package references.
+			next.Source = t.Source
 			next.PreviewSHA = h.Evidence.ManifestSHA256
 			next.Phase = "target"
-			e.Handoffs[next.ID] = Handoff{ID: next.ID, SourceRun: r.ID, Target: next.Target, State: "ready", Evidence: h.Evidence}
+			e.CurrentRun = h.SourceRun
+			e.Handoffs[next.ID] = Handoff{ID: next.ID, SourceRun: h.SourceRun, Target: next.Target, State: "ready", Evidence: h.Evidence}
 			e.ActiveHandoff = next.ID
 		}
 		e.Transfer = next

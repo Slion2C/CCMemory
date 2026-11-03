@@ -142,6 +142,7 @@ export default function RemoteSession({
     session.deviceName ??
     "源设备";
   const pending = Boolean(transfer && transfer.phase !== "complete");
+  const canChooseTarget = !pending || transfer?.phase === "failed";
   const chooseTarget = (id: string) => {
     setTarget(id);
     const w = repos
@@ -161,10 +162,10 @@ export default function RemoteSession({
       },
     });
   };
-  const handoff = () => {
+  const handoff = async () => {
     const d = devices.find((d) => d.id === target);
     if (!d?.runtimeId) return;
-    void act({
+    const accepted = await act({
       action: "prepare",
       handoffId: crypto.randomUUID(),
       targetCwd: cwd,
@@ -175,6 +176,11 @@ export default function RemoteSession({
         nativeKey,
       },
     });
+    if (accepted) {
+      setShowTransfer(false);
+      setTarget("");
+      setCwd("");
+    }
   };
   const retry = () => {
     if (!transfer) return;
@@ -224,7 +230,7 @@ export default function RemoteSession({
         {admin &&
           run &&
           (run.state === "running" || run.state === "stopped") &&
-          !pending && (
+          canChooseTarget && (
             <button
               disabled={busy}
               onClick={() => setShowTransfer(!showTransfer)}
@@ -242,12 +248,12 @@ export default function RemoteSession({
       {!admin && !execution && (
         <p className="panel-hint">请管理员先启动受管会话。</p>
       )}
-      {showTransfer && !pending && (
+      {showTransfer && canChooseTarget && (
         <form
           className="transfer-form"
           onSubmit={(e) => {
             e.preventDefault();
-            handoff();
+            void handoff();
           }}
         >
           <h3>选择接力目标</h3>

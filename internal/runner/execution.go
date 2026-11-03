@@ -274,9 +274,9 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 		x.streamWG.Add(1)
 		go func() {
 			defer x.streamWG.Done()
-			if streamErr := x.Stream(streamCtx, token, claim, p); errors.Is(streamErr, sessions.ErrExecutionFenced) {
-				_ = x.Fence(streamCtx, r.NativeKey)
-			}
+			// A terminal can be refused during a normal handoff. Only the
+			// execution/control path may stop a process or discard its supervisor.
+			_ = x.Stream(streamCtx, token, claim, p)
 		}()
 	}
 	return err

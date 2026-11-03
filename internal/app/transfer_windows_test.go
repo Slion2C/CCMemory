@@ -3,13 +3,20 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,12 +64,46 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
+	// Lose one response AFTER Hub commits target import/activation. The
+	// Runner must query durable state without dropping its healthy control WS.
+	targetURL, _ := url.Parse("http://" + addr)
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	direct := proxy.Director
+	proxy.Director = func(r *http.Request) { direct(r); r.Host = addr }
+	var lost atomic.Bool
+	proxy.ModifyResponse = func(res *http.Response) error {
+		if res.StatusCode == 200 && res.Request.Header.Get("X-Test-Lose-Reply") == "yes" && lost.CompareAndSwap(false, true) {
+			return fmt.Errorf("test: committed reply lost")
+		}
+		return nil
+	}
+	faultProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/executions/") {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var q sessions.ExecutionRequest
+			if json.Unmarshal(raw, &q) == nil && q.Action == "transfer_report" && q.Report != nil && q.Report.Phase == "importing" {
+				r.Header.Set("X-Test-Lose-Reply", "yes")
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer faultProxy.Close()
 	for _, spec := range []struct{ name, home string }{{"A", homeA}, {"B", homeB}} {
 		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
 		var pairing struct{ Token string }
 		json.Unmarshal(raw, &pairing)
+		interval := 100 * time.Millisecond
+		hubURL := faultProxy.URL
+		if spec.name == "A" {
+			// Leave enough time for the terminal relay to disconnect and retry
+			// before the source observes stopping on its control poll.
+			interval = 5 * time.Second
+			hubURL = "http://" + addr
+		}
 		runnerCtx, stop := context.WithCancel(context.Background())
-		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: "http://" + addr, PairToken: pairing.Token, DeviceName: spec.name, DataDir: t.TempDir(), ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: 100 * time.Millisecond})
+		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: hubURL, PairToken: pairing.Token, DeviceName: spec.name, DataDir: t.TempDir(), ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: interval})
 		defer func() { stop(); p.wait(t) }()
 	}
 	var ds struct{ Devices []devices.Device }
@@ -90,7 +131,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	wait := func(pred func(sessions.Execution) bool) sessions.Execution {
 		t.Helper()
 		var all []sessions.Execution
-		deadline := time.Now().Add(25 * time.Second)
+		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
 			_, raw := hubJSON(t, addr, "GET", "/api/hub/executions", cookie, "")
 			json.Unmarshal(raw, &all)
@@ -133,6 +174,9 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	})
 	if done.OwnerVersion != 2 || done.CurrentRun != "real-b" {
 		t.Fatalf("ownership %+v", done)
+	}
+	if !lost.Load() {
+		t.Fatal("response-loss fault was not exercised")
 	}
 	targetPath := filepath.Join(homeB, "projects", claude.EncodeProjectDir(cwdB), nativeID+".jsonl")
 	restored, err := os.ReadFile(targetPath)

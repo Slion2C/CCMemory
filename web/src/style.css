@@ -11,8 +11,8 @@
   --soft: #e9efe7;
   --paper: #fff;
   --sidebar: #f0f1ee;
-	--ink: #242c2a;
-	--error-ink: #7d2f23;
+  --ink: #242c2a;
+  --error-ink: #7d2f23;
   --shadow: 0 1px 2px rgb(36 44 42 / 8%);
 }
 
@@ -1625,7 +1625,8 @@ code {
 .repo-workspace code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; font-size: 10px; }
 .repo-workspace > code { display: block; }
 /* Hub operations share the existing workspace and keep execution location explicit. */
-.remote-session { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; overflow: auto; padding: 12px; }
+.remote-session { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; overflow: auto; padding: 12px; background: var(--paper); color: var(--ink); }
+.remote-session > :not(.live-terminal) { flex-shrink: 0; }
 .remote-summary { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
 .remote-summary p, .transfer-form p, .transfer-progress p { margin: 5px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .remote-session button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }

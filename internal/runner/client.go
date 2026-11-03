@@ -242,9 +242,17 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		if c.Executor == nil {
 			return nil
 		}
-		return c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
+		err := c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
 			return syncer.flush(ctx, conn, historyAckCh, key)
 		})
+		if err == nil || errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+			return err
+		}
+		// An HTTP reply can be lost after its durable transition committed.
+		// Keep the independent control connection alive and query on the next
+		// scan. Receipts prevent re-launch; control EOF/revocation still fences.
+		log.Printf("Runner 执行推进暂未确认：%v；下次扫描重新查询", err)
+		return nil
 	}
 	if err := step(); err != nil {
 		return err

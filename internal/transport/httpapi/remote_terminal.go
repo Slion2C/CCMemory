@@ -248,6 +248,10 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.relayMu.Lock()
+	if s.relays[e.Key] != rr {
+		s.relayMu.Unlock()
+		return
+	}
 	rr.clients[watcher] = true
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(false, false)})
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, rr.size})

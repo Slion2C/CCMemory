@@ -44,7 +44,7 @@ Hub 再次验证源设备、运行实例、清单身份、CAS 中全部文件的
 - 管理员：`start`（Run）、`handoff`（handoffId + 固定目标 Run）、`activate`（handoffId）、`input`（inputHolder + 旧 inputLockVersion）。
 - 当前在线 Runner：`permit`、`running`、`stopped`、`control`，均附带完整 Claim；`stopped` 还需要 handoffId 和 StopEvidence。
 
-调用方在 start 前准备已有原生会话，在 handoff 前完成目标预检，在 activate 前完成目标恢复导入。Runner 找不到指定原生会话会拒绝启动，绝不降级成新会话。这里的 `control` 是输入路由的围栏检查接口，不发送 PTY 字节；#25 必须将该检查与实际远程路由接起来。
+调用方在 start 前准备已有原生会话，在 handoff 前完成目标预检，在 activate 前完成目标恢复导入。Runner 找不到指定原生会话会拒绝启动，绝不降级成新会话。这里的 `control` 是输入路由的围栏检查接口，不发送 PTY 字节；网页接力已通过事务内的 `Executions.Control` 将检查与有超时限制的远程写入串行化，完整流程和新增接口见 [handoff.md](handoff.md)。
 
 ## 本地验证
 

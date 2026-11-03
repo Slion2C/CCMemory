@@ -243,6 +243,21 @@ func testHandoff(t *testing.T, guided bool) {
 		if moved.OwnerVersion != 3 {
 			t.Fatal("retry reused consumed start version")
 		}
+		call(tokens[b.DeviceID], sessions.ExecutionRequest{Action: "start_failed", Claim: moved.Runs[b.ID].Claim(moved.Key), FailureStopped: true, Report: &sessions.TransferReport{Error: "未创建进程"}}, 200)
+		// A user may also choose a fresh recovery operation using the saved
+		// source package, even after a consumed target start permit and A offline.
+		b.ID = "run-b-fresh"
+		fresh := call("", sessions.ExecutionRequest{Action: "prepare", HandoffID: "fresh-offline-recovery", Run: b, TargetCWD: "C:/target"}, 200)
+		if fresh.Transfer.Phase != "target" || fresh.Transfer.Source.DeviceID != a.DeviceID || fresh.CurrentRun != a.ID {
+			t.Fatal("offline recovery lost the original snapshot owner")
+		}
+		res := hubCall(t, srv, http.MethodGet, "/api/hub/executions/platform/package/"+fresh.Transfer.PreviewSHA, tokens[b.DeviceID], "", "", nil)
+		if res.Code != 200 {
+			t.Fatalf("saved source package inaccessible: %d %s", res.Code, res.Body.String())
+		}
+		for _, phase := range []string{"target", "importing"} {
+			moved = call(tokens[b.DeviceID], sessions.ExecutionRequest{Action: "transfer_report", Claim: b.Claim("platform"), Report: &sessions.TransferReport{Phase: phase, Attempt: 1, Workspace: sessions.RepoWorkspace{CWD: "C:/target", RepoKey: "git:example/repo", IsGit: true, Clean: true, StatusKnown: true, HeadSHA: strings.Repeat("a", 40)}}}, 200)
+		}
 	}
 	call(tokens[a.DeviceID], sessions.ExecutionRequest{Action: "running", Claim: claim}, 409)
 	if !guided {

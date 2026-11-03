@@ -3,7 +3,6 @@ package hubclient
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -22,10 +21,9 @@ func (c *ControlClient) Relay(ctx context.Context, token string, claim sessions.
 		if err != nil {
 			return err
 		}
-		err = c.relayOnce(ctx, token, claim, ep)
-		if errors.Is(err, sessions.ErrExecutionFenced) {
-			return err
-		}
+		// Refusal can be temporary (stopping followed by a failed Git recheck).
+		// Keep retrying while this supervisor still owns a live local endpoint.
+		_ = c.relayOnce(ctx, token, claim, ep)
 		timer := time.NewTimer(500 * time.Millisecond)
 		select {
 		case <-ctx.Done():

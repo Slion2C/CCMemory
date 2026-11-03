@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -243,47 +242,12 @@ func (s *Server) verifyStop(r *http.Request, q sessions.ExecutionRequest) error 
 	if !ok {
 		return sessions.ErrExecutionFenced
 	}
-	check := func(hash string) error {
-		ref, err := s.Blobs.AuthorizedRef(r.Context(), hash, caller)
-		if err != nil {
-			return err
-		}
-		if ref.OwnerDeviceID != run.DeviceID || ref.SessionKey != "device:"+run.DeviceID+":"+run.NativeKey {
-			return sessions.ErrExecutionConflict
-		}
-		verified, err := s.Blobs.VerifyObject(r.Context(), hash)
-		if err != nil {
-			return err
-		}
-		if !verified.OK {
-			return sessions.ErrExecutionConflict
-		}
-		return nil
-	}
-	if err = check(q.Evidence.ManifestSHA256); err != nil {
-		return err
-	}
-	f, _, err := s.Blobs.OpenObject(r.Context(), q.Evidence.ManifestSHA256)
+	m, err := s.verifyNativeManifest(r.Context(), run, q.Evidence.ManifestSHA256, caller)
 	if err != nil {
 		return err
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
-	f.Close()
-	if err != nil {
-		return err
-	}
-	m, err := s.StateEngine.ReadManifest(raw)
-	if err != nil {
-		return err
-	}
-	if m.SessionKey != run.NativeKey {
-		return sessions.ErrExecutionConflict
 	}
 	adapter, _ := s.StateEngine.For(m.Agent)
 	for _, file := range m.Files {
-		if err = check(file.SHA256); err != nil {
-			return err
-		}
 		if file.Kind == adapter.MainKind() {
 			f, obj, err := s.Blobs.OpenObject(r.Context(), file.SHA256)
 			if err != nil {
