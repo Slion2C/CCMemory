@@ -1,0 +1,365 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"sync"
+	"time"
+
+	"agentrepo/internal/auth"
+	wire "agentrepo/internal/protocol/terminal"
+	"agentrepo/internal/sessions"
+	"github.com/coder/websocket"
+)
+
+type remoteFrame struct {
+	kind websocket.MessageType
+	data []byte
+}
+type remoteWatcher struct {
+	id    string
+	conn  *websocket.Conn
+	queue chan remoteFrame
+}
+type remoteRun struct {
+	claim   sessions.RunClaim
+	up      *websocket.Conn
+	clients map[*remoteWatcher]bool
+	ring    []byte
+	total   int64
+	size    []byte
+}
+
+func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocket.Conn, func(), error) {
+	c := http.NewResponseController(w)
+	_ = c.SetReadDeadline(time.Time{})
+	_ = c.SetWriteDeadline(time.Time{})
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closing {
+		conn.CloseNow()
+		return nil, nil, context.Canceled
+	}
+	if s.remoteSockets == nil {
+		s.remoteSockets = map[*websocket.Conn]bool{}
+	}
+	s.remoteSockets[conn] = true
+	return conn, func() { conn.CloseNow(); s.closeMu.Lock(); delete(s.remoteSockets, conn); s.closeMu.Unlock() }, nil
+}
+func (s *Server) closeRemoteSockets() {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	for c := range s.remoteSockets {
+		c.CloseNow()
+	}
+}
+func remoteWrite(ctx context.Context, c *websocket.Conn, f remoteFrame) error {
+	ctx, cancel := context.WithTimeout(ctx, wire.WriteTimeout)
+	defer cancel()
+	return c.Write(ctx, f.kind, f.data)
+}
+func remoteEnqueue(c *remoteWatcher, f remoteFrame) {
+	select {
+	case c.queue <- f:
+	default:
+		c.conn.CloseNow()
+	}
+}
+func (s *Server) remoteAllowed(e sessions.Execution, p auth.AuthPrincipal) bool {
+	if p.Admin {
+		return true
+	}
+	if p.DeviceID != "" || !p.Authenticated {
+		return false
+	}
+	all, _, err := s.directory().List()
+	if err != nil {
+		return false
+	}
+	for _, item := range sessions.FilterSessions(all, p.AllowedRepos) {
+		for _, run := range e.Runs {
+			if item.DeviceID == run.DeviceID && (item.SyncKey == run.NativeKey || item.Key == "device:"+run.DeviceID+":"+run.NativeKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	if p.DeviceID == "" || s.Executions == nil {
+		fail(w, 403, "需要执行设备凭据")
+		return
+	}
+	e, err := s.Executions.Get(r.Context(), r.PathValue("key"))
+	if err != nil {
+		executionError(w, err)
+		return
+	}
+	run := e.Runs[e.CurrentRun]
+	if run.DeviceID != p.DeviceID || (run.State != sessions.RunRunning && run.State != sessions.RunStarting) {
+		executionError(w, sessions.ErrExecutionFenced)
+		return
+	}
+	conn, closeConn, err := s.acceptRemote(w, r)
+	if err != nil {
+		return
+	}
+	defer closeConn()
+	conn.SetReadLimit(wire.MaxServerFrame)
+	token, _ := bearerToken(r)
+	detach, err := s.Devices.Attach(r.Context(), token, func() { conn.CloseNow() })
+	if err != nil {
+		return
+	}
+	defer detach()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	_, raw, err := conn.Read(firstCtx)
+	stop()
+	if err != nil {
+		return
+	}
+	var claim sessions.RunClaim
+	if json.Unmarshal(raw, &claim) != nil || claim != run.Claim(e.Key) {
+		return
+	}
+	current, err := s.Executions.Get(ctx, e.Key)
+	if err != nil || current.Fence(claim, false) != nil {
+		return
+	}
+	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30)}
+	s.relayMu.Lock()
+	if s.relays == nil {
+		s.relays = map[string]*remoteRun{}
+	}
+	if old := s.relays[e.Key]; old != nil {
+		old.up.CloseNow()
+		for c := range old.clients {
+			c.conn.CloseNow()
+		}
+	}
+	s.relays[e.Key] = rr
+	s.relayMu.Unlock()
+	defer func() {
+		s.relayMu.Lock()
+		defer s.relayMu.Unlock()
+		if s.relays[e.Key] == rr {
+			delete(s.relays, e.Key)
+		}
+		for c := range rr.clients {
+			c.conn.CloseNow()
+		}
+	}()
+	if remoteWrite(ctx, conn, remoteFrame{websocket.MessageText, []byte(`{"type":"ready"}`)}) != nil {
+		return
+	}
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				e, err := s.Executions.Get(ctx, claim.SessionKey)
+				if err != nil || e.Fence(claim, false) != nil {
+					conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+	for {
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		latest, err := s.Executions.Get(ctx, claim.SessionKey)
+		if err != nil || latest.Fence(claim, false) != nil {
+			return
+		}
+		if kind == websocket.MessageText && wire.ControlType(data) != wire.FrameSize {
+			continue
+		}
+		s.relayMu.Lock()
+		if kind == websocket.MessageBinary {
+			rr.total += int64(len(data))
+			rr.ring = append(rr.ring, data...)
+			if len(rr.ring) > wire.ReplayLimit {
+				rr.ring = append([]byte(nil), rr.ring[len(rr.ring)-wire.ReplayLimit:]...)
+			}
+		} else {
+			rr.size = append([]byte(nil), data...)
+		}
+		for c := range rr.clients {
+			remoteEnqueue(c, remoteFrame{kind, data})
+		}
+		s.relayMu.Unlock()
+	}
+}
+
+func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
+	if s.Executions == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	e, err := s.Executions.Get(r.Context(), r.PathValue("key"))
+	if err != nil || !s.remoteAllowed(e, p) {
+		denyRepo(w)
+		return
+	}
+	s.relayMu.Lock()
+	rr := s.relays[e.Key]
+	s.relayMu.Unlock()
+	if rr == nil {
+		fail(w, 409, "远程终端尚未连接，请稍后重试")
+		return
+	}
+	if e.Fence(rr.claim, false) != nil {
+		executionError(w, sessions.ErrExecutionFenced)
+		return
+	}
+	conn, closeConn, err := s.acceptRemote(w, r)
+	if err != nil {
+		return
+	}
+	defer closeConn()
+	conn.SetReadLimit(wire.MaxClientFrame)
+	random := make([]byte, 16)
+	if _, err = rand.Read(random); err != nil {
+		return
+	}
+	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.relayMu.Lock()
+	if s.relays[e.Key] != rr {
+		s.relayMu.Unlock()
+		return
+	}
+	rr.clients[watcher] = true
+	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(false, false)})
+	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, rr.size})
+	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeReplayFrame(len(rr.ring), rr.total-int64(len(rr.ring)))})
+	if len(rr.ring) > 0 {
+		remoteEnqueue(watcher, remoteFrame{websocket.MessageBinary, append([]byte(nil), rr.ring...)})
+	}
+	s.relayMu.Unlock()
+	defer func() {
+		s.relayMu.Lock()
+		delete(rr.clients, watcher)
+		s.relayMu.Unlock()
+		e, err := s.Executions.Get(context.Background(), rr.claim.SessionKey)
+		if err == nil && e.InputHolder == watcher.id {
+			s.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputVersion: e.InputVersion})
+		}
+		s.broadcastRemoteMode(rr)
+	}()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	defer func() { cancel(); conn.CloseNow(); wg.Wait() }()
+	rawToken, _ := tokenFrom(r)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case f := <-watcher.queue:
+				if remoteWrite(ctx, conn, f) != nil {
+					conn.CloseNow()
+					return
+				}
+			case <-ticker.C:
+				current, err := s.Executions.Get(ctx, rr.claim.SessionKey)
+				if err != nil || current.Fence(rr.claim, false) != nil {
+					conn.CloseNow()
+					return
+				}
+				principal, err := s.Auth.Authenticate(ctx, rawToken)
+				if err != nil || !s.remoteAllowed(current, principal) {
+					conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+	for {
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		current, err := s.Executions.Get(ctx, e.Key)
+		if err != nil || current.Fence(rr.claim, false) != nil {
+			return
+		}
+		if kind == websocket.MessageText && wire.ControlType(data) == wire.FrameMode {
+			holder := watcher.id
+			if !wire.RequestedWritable(data) {
+				if current.InputHolder != watcher.id {
+					continue
+				}
+				holder = ""
+			}
+			_, err = s.Executions.Apply(ctx, e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputHolder: holder, InputVersion: current.InputVersion})
+			if err != nil {
+				return
+			}
+			s.broadcastRemoteMode(rr)
+			continue
+		}
+		if current.InputHolder != watcher.id {
+			continue
+		}
+		if kind == websocket.MessageText {
+			switch wire.ControlType(data) {
+			case wire.FrameInput:
+				var frame wire.InputFrame
+				if json.Unmarshal(data, &frame) != nil {
+					continue
+				}
+				data, err = base64.StdEncoding.DecodeString(frame.Data)
+				if err != nil {
+					continue
+				}
+				kind = websocket.MessageBinary
+			case wire.FrameSize:
+			default:
+				continue
+			}
+		}
+		err = s.Executions.Control(ctx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: watcher.id, InputVersion: current.InputVersion}, func() error { return remoteWrite(ctx, rr.up, remoteFrame{kind, data}) })
+		if err != nil {
+			return
+		}
+	}
+}
+func (s *Server) broadcastRemoteMode(rr *remoteRun) {
+	e, err := s.Executions.Get(context.Background(), rr.claim.SessionKey)
+	if err != nil {
+		return
+	}
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	for c := range rr.clients {
+		writer := e.InputHolder == c.id
+		remoteEnqueue(c, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(e.InputHolder != "", writer)})
+	}
+}

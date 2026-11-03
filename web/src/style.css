@@ -11,6 +11,8 @@
   --soft: #e9efe7;
   --paper: #fff;
   --sidebar: #f0f1ee;
+  --ink: #242c2a;
+  --error-ink: #7d2f23;
   --shadow: 0 1px 2px rgb(36 44 42 / 8%);
 }
 
@@ -1622,3 +1624,20 @@ code {
 .repo-workspace { padding: 5px 0; border-bottom: 1px solid var(--border, #ddd); }
 .repo-workspace code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; font-size: 10px; }
 .repo-workspace > code { display: block; }
+/* Hub operations share the existing workspace and keep execution location explicit. */
+.remote-session { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; overflow: auto; padding: 12px; background: var(--paper); color: var(--ink); }
+.remote-session > :not(.live-terminal) { flex-shrink: 0; }
+.remote-summary { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+.remote-summary p, .transfer-form p, .transfer-progress p { margin: 5px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.remote-session button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.transfer-form, .transfer-input { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.transfer-form h3 { font-size: 14px; margin: 0; }
+.transfer-form label, .transfer-input label { display: grid; gap: 6px; font-size: 12px; }
+.transfer-form input, .transfer-form select, .transfer-input textarea { width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; padding: 8px; background: var(--paper); color: var(--ink); font: inherit; }
+.transfer-input textarea { min-height: 70px; resize: vertical; }
+.transfer-form button, .transfer-input button { justify-self: start; }
+.transfer-progress { border-top: 1px solid var(--line); padding-top: 10px; font-size: 13px; }
+.transfer-progress .transfer-error { color: var(--error-ink); }
+.transfer-input span { color: var(--muted); font-size: 12px; }
+.remote-session > .live-terminal { flex: 1; min-height: 260px; }
+@media (max-width: 600px) { .remote-summary > button { width: 100%; } .remote-session { padding: 8px; } }

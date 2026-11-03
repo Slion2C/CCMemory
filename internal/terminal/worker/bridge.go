@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -71,19 +72,20 @@ func (c *bridgeClient) write(ctx context.Context, f frame) error {
 // input lease (b.writer) so two writable windows can never interleave bytes
 // silently; everyone else is told who is typing.
 type Bridge struct {
-	mu       sync.Mutex
-	inputMu  sync.Mutex
-	paused   bool // protected by inputMu; irreversible for this worker
-	pty      pty.Pty
-	ring     []byte
-	total    int64
-	clients  map[*bridgeClient]struct{}
-	cols     int
-	rows     int
-	writable bool
-	writer   *bridgeClient
-	nextSeq  int64
-	closed   bool
+	deliveries map[string]inputDelivery // guarded by inputMu; never evict dedup keys
+	mu         sync.Mutex
+	inputMu    sync.Mutex
+	paused     bool // protected by inputMu; irreversible for this worker
+	pty        pty.Pty
+	ring       []byte
+	total      int64
+	clients    map[*bridgeClient]struct{}
+	cols       int
+	rows       int
+	writable   bool
+	writer     *bridgeClient
+	nextSeq    int64
+	closed     bool
 	// queue is the per-client frame budget; tests may lower it.
 	queue int
 }
@@ -460,6 +462,50 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 	}
 
 	handler := http.NewServeMux()
+	handler.HandleFunc("POST /input", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		var q struct {
+			ID   string `json:"id"`
+			Text string `json:"text"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&q) != nil || q.ID == "" || len(q.ID) > 128 || len(q.Text) == 0 || len(q.Text) > 64<<10 {
+			http.Error(w, "invalid input", 400)
+			return
+		}
+		b.inputMu.Lock()
+		defer b.inputMu.Unlock()
+		if b.paused {
+			http.Error(w, "input closed", 409)
+			return
+		}
+		digest := sha256.Sum256([]byte(q.Text))
+		if old, ok := b.deliveries[q.ID]; ok {
+			if old.hash != digest || !old.done {
+				http.Error(w, "input outcome unknown", 409)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if len(b.deliveries) >= 1024 {
+			http.Error(w, "input receipt limit", 409)
+			return
+		}
+		if b.deliveries == nil {
+			b.deliveries = map[string]inputDelivery{}
+		}
+		b.deliveries[q.ID] = inputDelivery{hash: digest}
+		n, err := b.pty.Write([]byte(q.Text))
+		if err != nil || n != len(q.Text) {
+			http.Error(w, "input outcome unknown", 409)
+			return
+		}
+		b.deliveries[q.ID] = inputDelivery{hash: digest, done: true}
+		w.WriteHeader(204)
+	})
 	handler.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "forbidden", 403)

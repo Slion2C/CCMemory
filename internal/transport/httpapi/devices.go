@@ -217,7 +217,18 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			boundary, seq, err := s.Devices.ApplyHistoryBatchForGeneration(ctx, device.ID, generation, devices.Presence(frame))
 			if err != nil {
-				writeRunnerError(ctx, conn, frame.SessionKey, err)
+				if errors.Is(err, sessions.ErrExecutionFenced) {
+					raw, _ := json.Marshal(hubwire.RunnerFrame{Type: "fenced", SessionKey: frame.SessionKey, RunClaim: frame.RunClaim, Error: err.Error()})
+					_ = conn.Write(ctx, websocket.MessageText, raw)
+				} else {
+					writeRunnerError(ctx, conn, frame.SessionKey, err)
+				}
+				// A catalog upload can race first ownership registration. Reject
+				// the batch, but let the same runtime fetch its new claim. Closing
+				// its control socket here would turn a valid start into unknown.
+				if errors.Is(err, sessions.ErrExecutionFenced) {
+					continue
+				}
 				return
 			}
 			publisher := s.Events

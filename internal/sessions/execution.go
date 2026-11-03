@@ -64,6 +64,8 @@ type Handoff struct {
 // Execution is a durable platform identity. Native bindings and prior runs
 // survive ownership transfers and are never inferred from browser input locks.
 type Execution struct {
+	Inputs        []QueuedInput      `json:"inputs,omitempty"`
+	Transfer      *Transfer          `json:"transfer,omitempty"`
 	Key           string             `json:"key"`
 	OwnerVersion  int64              `json:"ownerVersion"`
 	CurrentRun    string             `json:"currentRun"`
@@ -75,13 +77,18 @@ type Execution struct {
 }
 
 type ExecutionRequest struct {
-	Action       string        `json:"action"`
-	Run          Run           `json:"run,omitempty"`
-	Claim        RunClaim      `json:"claim,omitempty"`
-	HandoffID    string        `json:"handoffId,omitempty"`
-	Evidence     *StopEvidence `json:"evidence,omitempty"`
-	InputHolder  string        `json:"inputHolder,omitempty"`
-	InputVersion int64         `json:"inputLockVersion,omitempty"`
+	InputID        string          `json:"inputId,omitempty"`
+	InputText      string          `json:"inputText,omitempty"`
+	FailureStopped bool            `json:"failureStopped,omitempty"`
+	TargetCWD      string          `json:"targetCwd,omitempty"`
+	Report         *TransferReport `json:"report,omitempty"`
+	Action         string          `json:"action"`
+	Run            Run             `json:"run,omitempty"`
+	Claim          RunClaim        `json:"claim,omitempty"`
+	HandoffID      string          `json:"handoffId,omitempty"`
+	Evidence       *StopEvidence   `json:"evidence,omitempty"`
+	InputHolder    string          `json:"inputHolder,omitempty"`
+	InputVersion   int64           `json:"inputLockVersion,omitempty"`
 }
 
 // ExecutionStore serializes the transition and its durable write in one
@@ -131,6 +138,10 @@ func (e *Execution) apply(q ExecutionRequest) error {
 	}
 	r := e.Runs[e.CurrentRun]
 	switch q.Action {
+	case "queue_input", "reserve_input", "ack_input":
+		return e.queueInput(q)
+	case "prepare", "retry", "transfer_report", "start_failed", "stop_blocked":
+		return e.transfer(q)
 	case "start":
 		if !validRun(q.Run) {
 			return ErrExecutionConflict
@@ -155,6 +166,10 @@ func (e *Execution) apply(q ExecutionRequest) error {
 		}
 		r.State = RunRunning
 		e.Runs[r.ID] = r
+		if e.Transfer != nil && e.Transfer.Target.ID == r.ID {
+			e.Transfer.Phase = "complete"
+			e.Transfer.Error = ""
+		}
 	case "permit":
 		if err := e.Fence(q.Claim, false); err != nil {
 			return err
@@ -167,10 +182,12 @@ func (e *Execution) apply(q ExecutionRequest) error {
 			return ErrExecutionConflict
 		}
 		if h, ok := e.Handoffs[q.HandoffID]; ok {
-			if sameRun(h.Target, q.Run) {
+			if sameRun(h.Target, q.Run) && h.State != "cancelled" {
 				return nil
 			}
-			return ErrExecutionConflict
+			if !sameRun(h.Target, q.Run) || h.State != "cancelled" || h.SourceRun != r.ID {
+				return ErrExecutionConflict
+			}
 		}
 		if r.State != RunRunning || e.ActiveHandoff != "" || q.Run.ID == r.ID || q.Run.NativeKey != r.NativeKey {
 			return ErrExecutionConflict
@@ -205,6 +222,9 @@ func (e *Execution) apply(q ExecutionRequest) error {
 		e.Handoffs[h.ID] = h
 		r.State = RunStopped
 		e.Runs[r.ID] = r
+		if e.Transfer != nil && e.Transfer.ID == h.ID {
+			e.Transfer.Phase = "importing"
+		}
 	case "activate":
 		h, ok := e.Handoffs[q.HandoffID]
 		if !ok {
@@ -227,6 +247,11 @@ func (e *Execution) apply(q ExecutionRequest) error {
 		e.ActiveHandoff = ""
 		e.clearInput()
 	case "input":
+		if q.Claim.RunID != "" {
+			if err := e.Fence(q.Claim, false); err != nil {
+				return err
+			}
+		}
 		if r.State != RunRunning || q.InputVersion != e.InputVersion {
 			return ErrExecutionConflict
 		}
@@ -253,6 +278,18 @@ func (e *Execution) apply(q ExecutionRequest) error {
 	return nil
 }
 
+// Control serializes a bounded terminal write with ownership/input changes.
+func (s *Executions) Control(ctx context.Context, key string, q ExecutionRequest, send func() error) error {
+	_, err := s.store.ChangeExecution(ctx, key, func(e *Execution) error {
+		q.Action = "control"
+		if err := e.apply(q); err != nil {
+			return err
+		}
+		return send()
+	})
+	return err
+}
+
 func (e *Execution) clearInput() { e.InputVersion++; e.InputHolder = "" }
 
 // Recover never treats a service restart, disconnect or changed runtime as a
@@ -265,6 +302,10 @@ func (s *Executions) Recover(ctx context.Context, deviceID, runtimeID string) er
 	for _, e := range all {
 		_, err = s.store.ChangeExecution(ctx, e.Key, func(current *Execution) error {
 			r := current.Runs[current.CurrentRun]
+			if t := current.Transfer; t != nil && (t.Phase == "target" || t.Phase == "importing") && (deviceID == "" || (t.Target.DeviceID == deviceID && (runtimeID == "" || t.Target.RuntimeID != runtimeID))) {
+				t.Phase = "failed"
+				t.Error = "目标 Runner 连接中断，请上线后按原交接重试"
+			}
 			if deviceID == "" || (r.DeviceID == deviceID && (runtimeID == "" || r.RuntimeID != runtimeID)) {
 				return current.apply(ExecutionRequest{Action: "unknown"})
 			}

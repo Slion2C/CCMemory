@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -57,13 +56,69 @@ func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch q.Action {
-		case "permit", "running", "stopped", "control":
+		case "permit", "running", "stopped", "control", "transfer_report", "reserve_input", "ack_input", "start_failed", "stop_blocked":
 		default:
 			fail(w, 403, "无权访问")
 			return
 		}
 	} else if _, ok := s.requireAdmin(w, r); !ok {
 		return
+	}
+	if (q.Action == "transfer_report" || q.Action == "start_failed" || q.Action == "stop_blocked") && principal.DeviceID == "" {
+		fail(w, 403, "预检结果必须由对应 Runner 提交")
+		return
+	}
+	if q.Action == "prepare" || q.Action == "retry" {
+		current, err := s.Executions.Get(r.Context(), r.PathValue("key"))
+		if err != nil {
+			executionError(w, err)
+			return
+		}
+		target := q.Run
+		if q.Action == "retry" && current.Transfer != nil {
+			target = current.Transfer.Target
+		}
+		ds, err := s.Devices.List(r.Context())
+		if err != nil {
+			executionError(w, err)
+			return
+		}
+		online := false
+		for _, d := range ds {
+			if d.ID == target.DeviceID && (q.Action == "retry" || d.RuntimeID == target.RuntimeID) && d.Online && d.RevokedAt == nil {
+				online = true
+				if q.Action == "retry" {
+					q.Run.RuntimeID = d.RuntimeID
+					q.Run.DeviceID = target.DeviceID
+					q.Run.NativeKey = target.NativeKey
+				}
+			}
+		}
+		if !online {
+			fail(w, 409, "目标设备不在线或 Runner 已重启，请重新选择目标")
+			return
+		}
+	}
+	if q.Action == "transfer_report" && q.Report != nil && q.Report.Phase == "source" && q.Report.Error == "" {
+		e, err := s.Executions.Get(r.Context(), r.PathValue("key"))
+		if err != nil {
+			executionError(w, err)
+			return
+		}
+		if e.Transfer == nil || q.Claim != e.Transfer.Source.Claim(e.Key) {
+			executionError(w, sessions.ErrExecutionFenced)
+			return
+		}
+		if _, err = s.transferManifest(r.Context(), e.Transfer.Source, q.Report.ManifestSHA); err != nil {
+			executionError(w, err)
+			return
+		}
+	}
+	if q.Action == "handoff" || q.Action == "activate" {
+		if e, err := s.Executions.Get(r.Context(), r.PathValue("key")); err == nil && e.Transfer != nil {
+			fail(w, 409, "请通过接力流程推进，不能跳过预检与导入")
+			return
+		}
 	}
 	if q.Action == "stopped" {
 		if principal.DeviceID == "" {
@@ -100,10 +155,9 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	if p.DeviceID == "" {
-		if _, ok := s.requireAdmin(w, r); !ok {
-			return
-		}
+	if !p.Authenticated {
+		fail(w, 401, "未登录")
+		return
 	}
 	all, err := s.Executions.List(r.Context())
 	if err != nil {
@@ -117,7 +171,7 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []sessions.Execution{}
 	for _, e := range all {
-		if executionVisible(e, p, scope) {
+		if (p.DeviceID == "" && s.remoteAllowed(e, p)) || (p.DeviceID != "" && executionVisible(e, p, scope)) {
 			out = append(out, e)
 		}
 	}
@@ -134,6 +188,9 @@ func (s *Server) executionScope(p auth.AuthPrincipal) (map[string]bool, error) {
 	}
 	scope := map[string]bool{}
 	for _, item := range sessions.FilterSessions(items, p.AllowedRepos) {
+		if item.RepoKey != "" {
+			scope["repo:"+item.RepoKey] = true
+		}
 		if item.DeviceID == p.DeviceID {
 			key := item.SyncKey
 			if key == "" {
@@ -160,6 +217,9 @@ func executionVisible(e sessions.Execution, p auth.AuthPrincipal, scope map[stri
 			return true
 		}
 	}
+	if e.Transfer != nil && e.Transfer.Target.DeviceID == p.DeviceID && (scope == nil || allowed(e.Transfer.Target) || scope["repo:"+e.Transfer.SourceWorkspace.RepoKey]) {
+		return true
+	}
 	return false
 }
 
@@ -182,47 +242,12 @@ func (s *Server) verifyStop(r *http.Request, q sessions.ExecutionRequest) error 
 	if !ok {
 		return sessions.ErrExecutionFenced
 	}
-	check := func(hash string) error {
-		ref, err := s.Blobs.AuthorizedRef(r.Context(), hash, caller)
-		if err != nil {
-			return err
-		}
-		if ref.OwnerDeviceID != run.DeviceID || ref.SessionKey != "device:"+run.DeviceID+":"+run.NativeKey {
-			return sessions.ErrExecutionConflict
-		}
-		verified, err := s.Blobs.VerifyObject(r.Context(), hash)
-		if err != nil {
-			return err
-		}
-		if !verified.OK {
-			return sessions.ErrExecutionConflict
-		}
-		return nil
-	}
-	if err = check(q.Evidence.ManifestSHA256); err != nil {
-		return err
-	}
-	f, _, err := s.Blobs.OpenObject(r.Context(), q.Evidence.ManifestSHA256)
+	m, err := s.verifyNativeManifest(r.Context(), run, q.Evidence.ManifestSHA256, caller)
 	if err != nil {
 		return err
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
-	f.Close()
-	if err != nil {
-		return err
-	}
-	m, err := s.StateEngine.ReadManifest(raw)
-	if err != nil {
-		return err
-	}
-	if m.SessionKey != run.NativeKey {
-		return sessions.ErrExecutionConflict
 	}
 	adapter, _ := s.StateEngine.For(m.Agent)
 	for _, file := range m.Files {
-		if err = check(file.SHA256); err != nil {
-			return err
-		}
 		if file.Kind == adapter.MainKind() {
 			f, obj, err := s.Blobs.OpenObject(r.Context(), file.SHA256)
 			if err != nil {

@@ -29,7 +29,13 @@ type Size = { cols: number; rows: number };
 // only accepted after the worker's explicit mode frame and only by the single
 // browser holding the writer lease, and the shared PTY size changes only when
 // the user asks for it.
-export default function LiveTerminal({ launchId }: { launchId: string }) {
+export default function LiveTerminal({
+  launchId,
+  remotePath,
+}: {
+  launchId: string;
+  remotePath?: string;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -84,7 +90,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
 
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(
-      `${scheme}://${location.host}/api/launches/${encodeURIComponent(launchId)}/terminal`,
+      `${scheme}://${location.host}${remotePath ?? `/api/launches/${encodeURIComponent(launchId)}/terminal`}`,
     );
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
@@ -155,7 +161,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
       termRef.current = null;
       fit.current = null;
     };
-  }, [launchId, attempt]);
+  }, [launchId, remotePath, attempt]);
 
   // The worker's mode frame is the only source of truth for interactivity; the
   // UI mirrors it instead of deciding locally.
@@ -190,13 +196,13 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
 
   const toggleInput = useCallback(() => {
     if (modePending) return;
-    if (!sendControl(modeRequest(!writable))) return;
+    if (!sendControl(modeRequest(remotePath ? !writer : !writable))) return;
     setModePending(true);
     // The authoritative mode frame clears this; the timer only avoids a stuck
     // button if the worker connection dies mid-request.
     window.clearTimeout(pendingTimer.current);
     pendingTimer.current = window.setTimeout(() => setModePending(false), 3000);
-  }, [writable, modePending, sendControl]);
+  }, [writable, writer, remotePath, modePending, sendControl]);
 
   const sendCtrlC = useCallback(() => {
     const ws = wsRef.current;
@@ -244,7 +250,7 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
           <button
             type="button"
             role="switch"
-            aria-checked={writable}
+            aria-checked={remotePath ? writer : writable}
             data-testid="input-toggle"
             disabled={connection !== "connected" || modePending}
             onClick={toggleInput}
@@ -252,7 +258,13 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
               writable ? "切回只读，立即停止接受网页输入" : "显式开启网页输入"
             }
           >
-            {writable ? "关闭网页输入" : "开启网页输入"}
+            {remotePath
+              ? writer
+                ? "释放输入锁"
+                : "获取输入锁"
+              : writable
+                ? "关闭网页输入"
+                : "开启网页输入"}
           </button>
           <button
             type="button"
@@ -272,7 +284,9 @@ export default function LiveTerminal({ launchId }: { launchId: string }) {
             data-testid="resize-terminal"
             data-cols={size?.cols}
             data-rows={size?.rows}
-            disabled={connection !== "connected"}
+            disabled={
+              connection !== "connected" || Boolean(remotePath && !interactive)
+            }
             onClick={applySize}
             title={`${size ? `共享 PTY：${size.cols} 列 × ${size.rows} 行。` : ""}按当前网页面板尺寸调整共享 PTY`}
           >
