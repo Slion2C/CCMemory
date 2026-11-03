@@ -17,6 +17,7 @@ var ErrUnauthorized = errors.New("Hub 拒绝了设备凭据")
 
 // Client pairs once and then keeps a control websocket open.
 type Client struct {
+	Protocol          *ProtocolRunner
 	Executor          *Executor
 	Source            WorkspaceSource
 	RefreshInterval   time.Duration
@@ -57,6 +58,16 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 	id, runtimeID, err := LoadOrCreate(c.DataDir)
 	if err != nil {
 		return err
+	}
+	if c.Protocol != nil {
+		if err := c.Protocol.Bind(id.DeviceID, runtimeID); err != nil {
+			return err
+		}
+		defer func() {
+			if err := c.Protocol.Close(); err != nil {
+				log.Printf("Runner 停止证据保留待重试：%v", err)
+			}
+		}()
 	}
 	if c.Executor != nil {
 		c.Executor.Bind(id.DeviceID, runtimeID)
@@ -172,7 +183,6 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	if err := syncer.send(ctx, conn, true); err != nil {
 		return err
 	}
-	onReady()
 
 	errCh := make(chan error, 1)
 	refreshCh := make(chan struct{}, 1)
@@ -242,9 +252,17 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		if c.Executor == nil {
 			return nil
 		}
-		err := c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
-			return syncer.flush(ctx, conn, historyAckCh, key)
-		})
+		var err error
+		if c.Protocol != nil {
+			err = c.Protocol.Step(ctx, id.Token)
+			if err == nil {
+				err = c.Executor.Orchestrate(ctx, id.Token, c.Protocol)
+			}
+		} else {
+			err = c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
+				return syncer.flush(ctx, conn, historyAckCh, key)
+			})
+		}
 		if err == nil || errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
 			return err
 		}
@@ -254,10 +272,17 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		log.Printf("Runner 执行推进暂未确认：%v；下次扫描重新查询", err)
 		return nil
 	}
+	sendHistory := func() error {
+		if c.Protocol != nil {
+			return nil
+		}
+		return syncer.sendHistory(ctx, conn, historyAckCh)
+	}
 	if err := step(); err != nil {
 		return err
 	}
-	if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+	onReady()
+	if err := sendHistory(); err != nil {
 		if errors.Is(err, sessions.ErrExecutionFenced) && c.Executor != nil {
 			select {
 			case frame := <-fencedCh:
@@ -294,7 +319,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			if err := syncer.send(ctx, conn, false); err != nil {
 				return err
 			}
-			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+			if err := sendHistory(); err != nil {
 				if !errors.Is(err, sessions.ErrExecutionFenced) {
 					return err
 				}
@@ -303,7 +328,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			if err := syncer.send(ctx, conn, true); err != nil {
 				return err
 			}
-			if err := syncer.sendHistory(ctx, conn, historyAckCh); err != nil {
+			if err := sendHistory(); err != nil {
 				if !errors.Is(err, sessions.ErrExecutionFenced) {
 					return err
 				}

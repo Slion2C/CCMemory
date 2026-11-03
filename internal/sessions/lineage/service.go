@@ -1,0 +1,881 @@
+package lineage
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"time"
+)
+
+type Service struct {
+	store         Store
+	now           func() time.Time
+	verify        CheckpointVerifier
+	allowRecovery func(string) bool
+}
+
+type Options struct {
+	Now              func() time.Time
+	VerifyCheckpoint CheckpointVerifier
+	// A deployment can prohibit unproven recovery for selected repositories.
+	AllowRecovery func(repoKey string) bool
+}
+
+func New(store Store, opts Options) *Service {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.AllowRecovery == nil {
+		opts.AllowRecovery = func(string) bool { return true }
+	}
+	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery}
+}
+
+const leaseDuration = 60 * time.Second
+const reservationDuration = 60 * time.Second
+
+func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
+	out := Snapshot{States: []State{}, Copies: []Copy{}}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		if caller.Principal == "" {
+			return ErrForbidden
+		}
+		if caller.DeviceID != "" {
+			r, err := tx.Runtime(caller.DeviceID)
+			if err != nil && !errors.Is(err, ErrMissing) {
+				return err
+			}
+			out.Runtime = r
+		}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		visible := map[string]bool{}
+		for _, state := range states {
+			if allowed(caller, state.RepoKey) {
+				if err := Expire(tx, &state, s.now().UTC()); err != nil {
+					return err
+				}
+				out.States = append(out.States, state)
+				visible[state.ID] = true
+				if err := tx.PutState(state); err != nil {
+					return err
+				}
+			}
+		}
+		copies, err := tx.Copies()
+		if err != nil {
+			return err
+		}
+		for _, c := range copies {
+			if visible[c.LineageID] {
+				out.Copies = append(out.Copies, c)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Service) History(ctx context.Context, caller Caller, id string, after int64, limit int) (HistoryPage, error) {
+	if after < 0 || limit < 1 || limit > 256 {
+		return HistoryPage{}, ErrConflict
+	}
+	var page HistoryPage
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !allowed(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		page.Head = state.HistoryHead
+		page.From, err = tx.HeadAt(id, after)
+		if err != nil {
+			return err
+		}
+		page.Lines, err = tx.History(id, after, limit)
+		if err != nil {
+			return err
+		}
+		page.Through, err = Advance(page.From, page.Lines)
+		return err
+	})
+	return page, err
+}
+
+func validID(s string) bool { return s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\x00\r\n") }
+func newID() string         { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+func allowed(c Caller, repo string) bool {
+	if c.Principal == "" {
+		return false
+	}
+	for _, grant := range c.Repos {
+		if grant == "*" || grant == repo {
+			return true
+		}
+	}
+	return false
+}
+func runtimeEqual(a, b Runtime) bool { return a == b && a.Generation > 0 }
+func currentRuntime(tx Transaction, r Runtime) error {
+	stored, err := tx.Runtime(r.DeviceID)
+	if errors.Is(err, ErrMissing) || (err == nil && !runtimeEqual(stored, r)) {
+		return ErrFenced
+	}
+	return err
+}
+
+func (s *Service) Get(ctx context.Context, caller Caller, id string) (State, error) {
+	var state State
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		var err error
+		state, err = tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !allowed(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if err = Expire(tx, &state, s.now().UTC()); err != nil {
+			return err
+		}
+		return tx.PutState(state)
+	})
+	return state, err
+}
+
+// Apply serializes runtime fencing, repository scope, content CAS and the
+// idempotency receipt with the write. Errors never leave partial transitions.
+func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, error) {
+	if q.Version != Version {
+		return Result{}, ErrUnsupported
+	}
+	if caller.Principal == "" || !validID(q.RequestID) || !validID(q.Action) {
+		return Result{}, ErrForbidden
+	}
+	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" {
+		return Result{}, ErrForbidden
+	}
+	hash := HashRequest(q)
+	if q.RequestHash != "" && q.RequestHash != hash {
+		return Result{}, ErrConflict
+	}
+	var result Result
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		now := s.now().UTC() // sample AFTER entering the serialized transaction
+		if q.Action != "runtime.register" {
+			if caller.DeviceID != q.Runtime.DeviceID && !caller.Admin {
+				return ErrForbidden
+			}
+			// Old runtimes may archive evidence for their own Run; they cannot
+			// mutate any current authority. All other actions require generation.
+			if q.Action != "archive.stale" {
+				if err := currentRuntime(tx, q.Runtime); err != nil {
+					return err
+				}
+			}
+		}
+		var state State
+		if q.Action != "runtime.register" && q.Action != "runtime.release" {
+			if !validID(q.LineageID) {
+				return ErrConflict
+			}
+			var err error
+			state, err = tx.State(q.LineageID)
+			if errors.Is(err, ErrMissing) && q.Action == "lineage.create" {
+				if !validID(q.RepoKey) || (!strings.HasPrefix(q.RepoKey, "git:") && !strings.HasPrefix(q.RepoKey, "local:")) {
+					return ErrConflict
+				}
+				state = State{ID: q.LineageID, RepoKey: q.RepoKey, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+			} else if err != nil {
+				return err
+			}
+			if !allowed(caller, state.RepoKey) {
+				return ErrForbidden
+			}
+			if err := Expire(tx, &state, now); err != nil {
+				return err
+			}
+			if q.Action == "history.batch" || q.Action == "observer.heartbeat" {
+				if err := owns(&state, q); err != nil {
+					return err
+				}
+			}
+		}
+		// Authorization is deliberately checked again on a retry. A durable
+		// receipt is not a capability after a grant or runtime is revoked.
+		old, err := tx.Receipt(caller.Principal, q.Action, q.RequestID)
+		if err == nil {
+			if old.Hash != hash {
+				return ErrConflict
+			}
+			if q.Action == "runtime.register" {
+				if old.Result.Runtime == nil {
+					return ErrConflict
+				}
+				if err := currentRuntime(tx, *old.Result.Runtime); err != nil {
+					return err
+				}
+			}
+			result = old.Result
+			return nil
+		}
+		if !errors.Is(err, ErrMissing) {
+			return err
+		}
+		if q.Action == "runtime.register" {
+			result, err = registerRuntime(tx, caller, q)
+		} else if q.Action == "runtime.release" {
+			states, e := tx.States()
+			if e != nil {
+				return e
+			}
+			for _, state := range states {
+				for _, run := range state.Runs {
+					if run.Runtime == q.Runtime && (run.State == "running" || run.State == "starting" || run.State == "stopping" || run.State == "stop_unknown") {
+						return ErrConflict
+					}
+				}
+			}
+			r := q.Runtime
+			r.ID = ""
+			result = Result{Runtime: &r}
+			err = tx.PutRuntime(r)
+		} else {
+			if err = Expire(tx, &state, now); err != nil {
+				return err
+			}
+			result, err = s.transition(ctx, tx, caller, &state, q, now)
+			if err == nil {
+				err = tx.PutState(state)
+			}
+			if result.State == nil {
+				result.State = &state
+			}
+		}
+		if err != nil {
+			return err
+		}
+		return tx.PutReceipt(caller.Principal, q.Action, q.RequestID, Receipt{Hash: hash, Result: result})
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
+	r := q.Runtime
+	if !validID(r.DeviceID) || !validID(r.ID) || !validID(r.MachineID) {
+		return Result{}, ErrConflict
+	}
+	if caller.DeviceID != r.DeviceID && !caller.Admin {
+		return Result{}, ErrForbidden
+	}
+	old, err := tx.Runtime(r.DeviceID)
+	if err == nil {
+		if old.ID == r.ID && old.MachineID == r.MachineID {
+			if r.Generation != 0 && r.Generation != old.Generation {
+				return Result{}, ErrFenced
+			}
+			return Result{Runtime: &old}, nil
+		}
+		if old.ID != "" && (!caller.Admin || !q.Replace) {
+			return Result{}, ErrForbidden
+		}
+		if r.Generation != old.Generation {
+			return Result{}, ErrFenced
+		}
+		r.Generation++
+	} else if errors.Is(err, ErrMissing) {
+		if r.Generation != 0 || q.Replace {
+			return Result{}, ErrConflict
+		}
+		r.Generation = 1
+	} else {
+		return Result{}, err
+	}
+	if err = tx.PutRuntime(r); err != nil {
+		return Result{}, err
+	}
+	return Result{Runtime: &r}, nil
+}
+
+// Expire applies clock/runtime fences without claiming that a process stopped.
+func Expire(tx Transaction, state *State, now time.Time) error {
+	for id, run := range state.Runs {
+		if run.State != "pending" || run.Runtime.Generation == 0 {
+			continue
+		}
+		err := currentRuntime(tx, run.Runtime)
+		if err != nil && !errors.Is(err, ErrFenced) {
+			return err
+		}
+		if err != nil {
+			run.State, run.SessionAcquired = "not_started", "never"
+			run.Failure = &StartFailure{Reason: "process_exited", ProcessState: "not_created", SessionAcquired: "never"}
+			state.Runs[id] = run
+		}
+	}
+	if state.Lease != nil {
+		l := state.Lease
+		err := currentRuntime(tx, l.Runtime)
+		if err != nil && !errors.Is(err, ErrFenced) {
+			return err
+		}
+		if !now.Before(l.ExpiresAt) || err != nil {
+			if r, ok := state.Runs[l.RunID]; ok && r.State != "stopped" {
+				r.State = "stop_unknown"
+				state.Runs[r.ID] = r
+			}
+			state.Lease = nil
+		}
+	}
+	if p := state.Reservation; p != nil {
+		err := currentRuntime(tx, p.Runtime)
+		if err != nil && !errors.Is(err, ErrFenced) {
+			return err
+		}
+		if !now.Before(p.ExpiresAt) || err != nil {
+			r := state.Runs[p.RunID]
+			if r.State == "starting" {
+				r.State = "stop_unknown"
+				state.Runs[r.ID] = r
+			}
+			state.Reservation = nil
+		}
+	}
+	return nil
+}
+
+func owns(state *State, q Request) error {
+	if state.Lease == nil || state.Lease.Claim != q.Claim || q.Claim.Runtime != q.Runtime || q.Copy.ID != q.Claim.CopyID {
+		return ErrFenced
+	}
+	return nil
+}
+
+func boundCopy(tx Transaction, state *State, q Request) (Copy, error) {
+	c, err := tx.Copy(q.Copy.ID)
+	if err != nil {
+		return c, err
+	}
+	if c.LineageID != state.ID || c.DeviceID != q.Runtime.DeviceID {
+		// A fork retires the old upload binding, but not its managed process
+		// history. Late proof must still be attachable to that original Run.
+		if c.LineageID == "" && c.DeviceID == q.Runtime.DeviceID && (q.Action == "archive.stale" || q.Action == "stop.evidence") {
+			r, ok := state.Runs[q.RunID]
+			if ok && r.CopyID == c.ID && r.Runtime == q.Runtime {
+				return c, nil
+			}
+		}
+		return c, ErrFenced
+	}
+	return c, nil
+}
+
+func prefix(tx Transaction, id string, head Head) (bool, error) {
+	if !head.Valid() {
+		return false, ErrConflict
+	}
+	h, err := tx.HeadAt(id, head.Records)
+	if errors.Is(err, ErrMissing) {
+		return false, nil
+	}
+	return h == head, err
+}
+
+func grant(state *State, q Request, mode string, now time.Time) {
+	state.Epoch++
+	state.Lease = &Lease{Claim: Claim{LeaseID: newID(), Epoch: state.Epoch, Runtime: q.Runtime, CopyID: q.Copy.ID}, Mode: mode, Base: state.HistoryHead, ExpiresAt: now.Add(leaseDuration)}
+	state.IssuedClaims[state.Lease.LeaseID] = state.Lease.Claim
+}
+
+func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
+	switch q.Action {
+	case "lineage.create":
+		if state.RepoKey != q.RepoKey {
+			return Result{}, ErrConflict
+		}
+		return Result{}, nil
+	case "copy.register":
+		c := q.Copy
+		if c.DeviceID != q.Runtime.DeviceID || c.LineageID != state.ID || !validID(c.ID) || !validID(c.HomeID) || !validID(c.FileInstanceID) || !validID(c.NativeKey) {
+			return Result{}, ErrConflict
+		}
+		old, err := tx.Copy(c.ID)
+		if err == nil && old != c && !(old.HomeID == "" && old.FileInstanceID == "" && old.DeviceID == c.DeviceID && old.NativeKey == c.NativeKey && old.LineageID == c.LineageID) {
+			return Result{}, ErrConflict
+		}
+		if err != nil && !errors.Is(err, ErrMissing) {
+			return Result{}, err
+		}
+		return Result{Copy: &c}, tx.PutCopy(c)
+	}
+	c, err := boundCopy(tx, state, q)
+	if err != nil {
+		return Result{}, err
+	}
+	switch q.Action {
+	case "run.stop":
+		r, ok := state.Runs[q.RunID]
+		if !ok || r.Runtime != q.Runtime || r.CopyID != c.ID {
+			return Result{}, ErrFenced
+		}
+		if r.State != "stopped" && r.State != "not_started" {
+			r.State = "stopping"
+			state.Runs[r.ID] = r
+			state.InputHolder = ""
+			state.InputVersion++
+		}
+	case "observer.register", "reconcile":
+		return reconcile(tx, state, q, now)
+	case "observer.heartbeat":
+		if err := owns(state, q); err != nil {
+			return Result{}, err
+		}
+		state.Lease.ExpiresAt = now.Add(leaseDuration)
+	case "observer.release":
+		if err := owns(state, q); err != nil {
+			return Result{}, err
+		}
+		if state.Lease.Mode != "observed" || state.Reservation != nil {
+			return Result{}, ErrConflict
+		}
+		state.Lease = nil
+	case "history.batch":
+		if err := owns(state, q); err != nil {
+			return Result{}, err
+		}
+		if !validID(q.BatchID) || len(q.Lines) == 0 {
+			return Result{}, ErrConflict
+		}
+		// The batch key survives a changed outer requestId after an ACK loss.
+		batchHash := q
+		batchHash.RequestID, batchHash.RequestHash = "", ""
+		digest := HashRequest(batchHash)
+		key := state.ID + ":" + q.Claim.LeaseID
+		old, err := tx.Receipt(key, "history.batch", q.BatchID)
+		if err == nil {
+			if old.Hash != digest {
+				return Result{}, ErrConflict
+			}
+			return old.Result, nil
+		}
+		if !errors.Is(err, ErrMissing) {
+			return Result{}, err
+		}
+		head, err := Advance(q.ExpectedHead, q.Lines)
+		if err != nil || head != q.ResultingHead || q.ExpectedHead != state.HistoryHead {
+			return Result{}, ErrConflict
+		}
+		event, err := tx.Append(state.ID, q.ExpectedHead, q.Lines)
+		if err != nil {
+			return Result{}, err
+		}
+		state.HistoryHead = head
+		refreshRecoverable(state)
+		result := Result{State: state, Event: event}
+		if err := tx.PutReceipt(key, "history.batch", q.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
+			return Result{}, err
+		}
+		return result, nil
+	case "start.reserve":
+		return s.reserve(tx, caller, state, q, now)
+	case "lease.upgrade", "lease.activate":
+		return activate(state, q, now)
+	case "start_failed":
+		return startFailed(state, q)
+	case "checkpoint.put":
+		return s.checkpoint(ctx, tx, state, c, q)
+	case "stop.evidence", "archive.stale":
+		return stop(tx, state, q)
+	case "fork.create":
+		return fork(tx, state, c, caller, q, now)
+	default:
+		// Unknown operations never fall back to a compatibility reducer.
+		return Result{}, ErrUnsupported
+	}
+	return Result{}, nil
+}
+
+func reconcile(tx Transaction, state *State, q Request, now time.Time) (Result, error) {
+	base, err := prefix(tx, state.ID, q.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	if !base || !q.LocalHead.Valid() {
+		return Result{}, ErrConflict
+	}
+	// Prove the local tail, not a caller-supplied content relationship.
+	local, err := Advance(q.Base, q.Lines)
+	if err != nil || local != q.LocalHead {
+		return Result{}, ErrConflict
+	}
+	isPrefix, err := prefix(tx, state.ID, local)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Content: "fork", Authority: "none"}
+	if local == state.HistoryHead {
+		result.Content = "synced"
+	} else if isPrefix {
+		result.Content = "stale"
+	}
+	if state.Lease != nil {
+		if state.Lease.Runtime == q.Runtime && state.Lease.CopyID == q.Copy.ID {
+			covers := q.Base.Records <= state.HistoryHead.Records && local.Records >= state.HistoryHead.Records
+			if covers {
+				n := state.HistoryHead.Records - q.Base.Records
+				at, err := Advance(q.Base, q.Lines[:int(n)])
+				if err != nil {
+					return Result{}, err
+				}
+				if at == state.HistoryHead {
+					result.Content, result.Authority = "synced", "claim"
+				}
+			}
+		}
+		return result, nil
+	}
+	if state.Reservation != nil {
+		return result, nil
+	}
+	if q.Base == state.HistoryHead && local != q.Base {
+		result.Content = "adopt"
+	}
+	if q.WantLease && (result.Content == "synced" || result.Content == "adopt") {
+		grant(state, q, "observed", now)
+		result.Authority = "claim"
+	}
+	return result, nil
+}
+
+func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
+	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
+		return Result{}, ErrConflict
+	}
+	if run, exists := state.Runs[q.RunID]; exists {
+		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || run.CopyID != q.Copy.ID || run.Epoch != 0 || run.Evidence != nil {
+			return Result{}, ErrConflict
+		}
+	}
+	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: now.Add(reservationDuration)}
+	if state.Lease != nil {
+		if err := owns(state, q); err != nil {
+			return Result{}, err
+		}
+		if state.Lease.Mode != "observed" {
+			return Result{}, ErrConflict
+		}
+		claim := state.Lease.Claim
+		p.Observed = &claim
+	} else if state.HistoryHead != EmptyHead() {
+		if err := covered(state, q.CheckpointID); err != nil {
+			return Result{}, err
+		}
+	}
+	for _, r := range state.Runs {
+		if r.State != "stop_unknown" {
+			continue
+		}
+		// Same-copy observed upgrade is not recovery, but an earlier unknown
+		// managed Run on another runtime still needs explicit acknowledgement.
+		if r.Runtime == q.Runtime && r.CopyID == q.Copy.ID && p.Observed != nil {
+			continue
+		}
+		if !s.allowRecovery(state.RepoKey) {
+			return Result{}, ErrForbidden
+		}
+		if !caller.Admin || !q.RecoveryConfirmed {
+			return Result{}, ErrRecoveryConfirmation
+		}
+	}
+	state.Reservation = p
+	state.Runs[q.RunID] = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+	return Result{}, nil
+}
+
+func covered(state *State, id string) error {
+	cp, ok := state.Checkpoints[id]
+	if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+		return ErrCheckpointLag
+	}
+	return nil
+}
+
+func activate(state *State, q Request, now time.Time) (Result, error) {
+	p := state.Reservation
+	if p == nil || p.ID != q.ReservationID || p.RunID != q.RunID || p.CopyID != q.Copy.ID || p.Runtime != q.Runtime {
+		return Result{}, ErrFenced
+	}
+	if q.SessionAcquired != "yes" || !validID(q.ProcessHandle) {
+		return Result{}, ErrConflict
+	}
+	if state.Runs[q.RunID].State != "starting" {
+		return Result{}, ErrConflict
+	}
+	if p.Observed != nil {
+		if q.Action != "lease.upgrade" || q.Claim != *p.Observed {
+			return Result{}, ErrFenced
+		}
+		if err := owns(state, q); err != nil {
+			return Result{}, err
+		}
+	} else {
+		if q.Action != "lease.activate" || state.Lease != nil {
+			return Result{}, ErrFenced
+		}
+		if state.HistoryHead != p.ExpectedHead {
+			return Result{}, ErrCheckpointLag
+		}
+		if state.HistoryHead != EmptyHead() {
+			if err := covered(state, p.CheckpointID); err != nil {
+				return Result{}, err
+			}
+		}
+	}
+	grant(state, q, "managed", now)
+	state.Lease.RunID = q.RunID
+	state.CurrentRun = q.RunID
+	r := state.Runs[q.RunID]
+	r.Epoch, r.State, r.SessionAcquired, r.ProcessHandle = state.Epoch, "running", "yes", q.ProcessHandle
+	state.Runs[r.ID] = r
+	state.Reservation = nil
+	return Result{}, nil
+}
+
+func startFailed(state *State, q Request) (Result, error) {
+	r, ok := state.Runs[q.RunID]
+	if !ok || r.Runtime != q.Runtime || r.CopyID != q.Copy.ID || r.State != "starting" || q.Failure == nil {
+		return Result{}, ErrFenced
+	}
+	f := *q.Failure
+	switch f.Reason {
+	case "native_busy", "auth_required", "version_incompatible", "workspace_invalid", "process_exited", "unknown":
+	default:
+		return Result{}, ErrConflict
+	}
+	if f.SessionAcquired != "yes" && f.SessionAcquired != "never" && f.SessionAcquired != "unknown" {
+		return Result{}, ErrConflict
+	}
+	safe := f.ProcessState == "not_created" || f.ProcessState == "created_exited_tree_zero"
+	if !safe && f.ProcessState != "created_alive_or_unknown" {
+		return Result{}, ErrConflict
+	}
+	if f.ProcessState == "not_created" && f.SessionAcquired != "never" {
+		return Result{}, ErrConflict
+	}
+	if f.Reason == "native_busy" && f.SessionAcquired != "never" {
+		return Result{}, ErrConflict
+	}
+	r.Failure, r.SessionAcquired = &f, f.SessionAcquired
+	r.State = "stop_unknown"
+	if safe {
+		r.State = "failed"
+		if f.SessionAcquired == "never" {
+			r.State = "not_started"
+		}
+		if state.Reservation != nil && state.Reservation.RunID == r.ID {
+			state.Reservation = nil
+		}
+	}
+	state.Runs[r.ID] = r
+	return Result{}, nil
+}
+
+func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, copy Copy, q Request) (Result, error) {
+	if q.Checkpoint == nil {
+		return Result{}, ErrConflict
+	}
+	cp := *q.Checkpoint
+	if !cp.CoversThrough.Valid() {
+		return Result{}, ErrConflict
+	}
+	if !validID(cp.ID) || !ValidHash(cp.Manifest) || cp.Claim != q.Claim || cp.Claim.Runtime != q.Runtime || cp.Claim.CopyID != copy.ID {
+		return Result{}, ErrConflict
+	}
+	if _, exists := state.Checkpoints[cp.ID]; exists {
+		return Result{}, ErrConflict
+	}
+	if cp.Recoverability != "partial" && cp.Recoverability != "verified" {
+		return Result{}, ErrConflict
+	}
+	if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
+		return Result{}, ErrConflict
+	}
+	if cp.NativeCut.Offset < 0 || cp.NativeCut.Records < 0 || !ValidHash(cp.NativeCut.Hash) || !validID(cp.NativeCut.AdapterVersion) {
+		return Result{}, ErrConflict
+	}
+	if cp.Claim.Epoch <= 0 || cp.Claim.Epoch > state.Epoch {
+		return Result{}, ErrFenced
+	}
+	cp.Archived = owns(state, q) != nil
+	if !cp.Archived {
+		ok, err := prefix(tx, state.ID, cp.CoversThrough)
+		if err != nil {
+			return Result{}, err
+		}
+		if !ok {
+			return Result{}, ErrConflict
+		}
+	} else {
+		// Only an issued lease can archive, including an expired observation
+		// lease. Archival cannot manufacture a new writer claim.
+		if state.IssuedClaims[cp.Claim.LeaseID] != cp.Claim {
+			return Result{}, ErrFenced
+		}
+	}
+	if cp.Recoverability == "verified" {
+		if s.verify == nil {
+			return Result{}, ErrUnsupported
+		}
+		if err := s.verify(ctx, copy, cp); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := tx.Pin(*state, copy, cp); err != nil {
+		return Result{}, err
+	}
+	state.Checkpoints[cp.ID] = cp
+	refreshRecoverable(state)
+	return Result{Archived: cp.Archived}, nil
+}
+
+func refreshRecoverable(state *State) {
+	state.RecoverableCheckpoint, state.Recoverable = "", false
+	var best int64 = -1
+	for id, cp := range state.Checkpoints {
+		if cp.Archived || cp.Recoverability != "verified" {
+			continue
+		}
+		if cp.CoversThrough.Records > best || (cp.CoversThrough.Records == best && id < state.RecoverableCheckpoint) {
+			state.RecoverableCheckpoint, best = id, cp.CoversThrough.Records
+			state.Recoverable = cp.CoversThrough == state.HistoryHead
+		}
+	}
+}
+
+func stop(tx Transaction, state *State, q Request) (Result, error) {
+	p := q.Evidence
+	if p == nil || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || p.Supervisor != "windows-job" || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
+		return Result{}, ErrConflict
+	}
+	r, ok := state.Runs[q.RunID]
+	if !ok || r.Runtime != q.Runtime || r.CopyID != q.Copy.ID || p.EpochAtStop != r.Epoch || r.State == "not_started" {
+		return Result{}, ErrFenced
+	}
+	if r.Evidence != nil {
+		return Result{}, ErrConflict
+	}
+	if !p.FinalHistory.Valid() {
+		return Result{}, ErrConflict
+	}
+	if p.CheckpointID != "" {
+		cp, ok := state.Checkpoints[p.CheckpointID]
+		if !ok || cp.Claim != q.Claim || cp.CoversThrough != p.FinalHistory {
+			return Result{}, ErrCheckpointLag
+		}
+	}
+	active := state.Lease != nil && state.Lease.RunID == r.ID && owns(state, q) == nil
+	if state.Lease != nil && state.Lease.RunID == r.ID && !active {
+		return Result{}, ErrFenced
+	}
+	if q.Action == "archive.stale" && active {
+		return Result{}, ErrConflict
+	}
+	if active && p.FinalHistory != state.HistoryHead {
+		return Result{}, ErrConflict
+	}
+	// Old evidence establishes the old process fact only. Its local tail may
+	// diverge and must not move the current lineage head or release its lease.
+	r.State, r.Evidence = "stopped", p
+	state.Runs[r.ID] = r
+	if active {
+		state.Lease = nil
+	}
+	if state.Reservation != nil && state.Reservation.RunID == r.ID {
+		state.Reservation = nil
+	}
+	return Result{Archived: !active}, nil
+}
+
+func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now time.Time) (Result, error) {
+	if !validID(q.ForkID) || !validID(q.ForkCopyID) || q.ForkID == state.ID || q.ForkCopyID == copy.ID {
+		return Result{}, ErrConflict
+	}
+	if state.Lease != nil && state.Lease.CopyID == copy.ID {
+		return Result{}, ErrConflict
+	}
+	if state.Reservation != nil && state.Reservation.CopyID == copy.ID {
+		return Result{}, ErrConflict
+	}
+	cp, ok := state.Checkpoints[q.CheckpointID]
+	if q.CheckpointID != "" && (!ok || cp.Archived || cp.CoversThrough != q.Base) {
+		return Result{}, ErrConflict
+	}
+	if q.CheckpointID == "" {
+		ok, err := prefix(tx, state.ID, q.Base)
+		if err != nil {
+			return Result{}, err
+		}
+		if !ok {
+			return Result{}, ErrConflict
+		}
+		cp.CoversThrough = q.Base
+	}
+	if q.HistoryGap && !caller.Admin {
+		return Result{}, ErrForbidden
+	}
+	if _, err := tx.State(q.ForkID); !errors.Is(err, ErrMissing) {
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{}, ErrConflict
+	}
+	if _, err := tx.Copy(q.ForkCopyID); !errors.Is(err, ErrMissing) {
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{}, ErrConflict
+	}
+	child := State{ID: q.ForkID, RepoKey: state.RepoKey, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if q.CheckpointID == "" {
+		child.Checkpoints = map[string]Checkpoint{}
+	}
+	if err := tx.PutState(child); err != nil {
+		return Result{}, err
+	}
+	if err := tx.ForkHistory(state.ID, child.ID, cp.CoversThrough); err != nil {
+		return Result{}, err
+	}
+	// The physical instance keeps its registration. The new fork copy identity
+	// supersedes it atomically; the old identity cannot upload either lineage.
+	copy.LineageID = ""
+	if err := tx.PutCopy(copy); err != nil {
+		return Result{}, err
+	}
+	childCopy := copy
+	childCopy.ID, childCopy.LineageID = q.ForkCopyID, child.ID
+	if err := tx.PutCopy(childCopy); err != nil {
+		return Result{}, err
+	}
+	// Reuse only already pinned parent objects, preserving the parent's owner.
+	if q.CheckpointID != "" {
+		if err := tx.Pin(child, Copy{DeviceID: cp.Claim.Runtime.DeviceID, NativeKey: copy.NativeKey}, cp); err != nil {
+			return Result{}, err
+		}
+	}
+	q.Copy.ID = childCopy.ID
+	grant(&child, q, "observed", now)
+	refreshRecoverable(&child)
+	if err := tx.PutState(child); err != nil {
+		return Result{}, err
+	}
+	return Result{State: &child, Copy: &childCopy, Content: "fork", Authority: "claim"}, nil
+}

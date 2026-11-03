@@ -4,6 +4,8 @@
 
 本文是总体协议说明。细节补充、完整时序、特殊情况和验收见 [ADR-0003：会话执行与同步协议细节](adr/0003-session-execution-protocol-details.md)；讨论记录见 [docs/adr/discussions/](adr/discussions/)。文中引用的 `§6.2`、`§8.1`、`§11` 等均指该 ADR 的对应章节；本文末尾的概要和索引不改变 ADR 的章节编号。规则冲突时，以 ADR-0003 的字段、提交条件和异常分支为准。
 
+2026-11-03 [执行协议框架](m1.1/execution-protocol-framework.md) 已接入 Hub 与 Runner，并提供旧执行数据的事务迁移和网页兼容视图。Handoff 仅是上层操作编排，底层不定义 Handoff 实体或阶段。真实 Codex/Claude 的原生占用确认能力尚未认证，按用户要求暂以受管 Worker 启动成功默认放行；具体实现与验证边界见该说明。
+
 ## 结论
 
 1. **上传线性化**：同一 lineage 同时只有一个活跃写租约；只有 lease holder 能上传；旧 epoch 一律拒绝。平台不承诺执行唯一，也不承诺外部副作用恰好一次。

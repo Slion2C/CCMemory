@@ -16,8 +16,8 @@ import (
 	"agentrepo/internal/devices"
 	hubwire "agentrepo/internal/protocol/hub"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/sqlite"
 	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/storage/sqlite"
 )
 
 func TestSSEStreamAndLastEventIDCatchup(t *testing.T) {
@@ -44,6 +44,8 @@ func testRemoteHistoryBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	disconnected := make(chan struct{})
+	srv.afterRunner = func() { close(disconnected) }
 	conn := dialRunner(t, srv, token)
 	send := func(frame hubwire.RunnerFrame) {
 		t.Helper()
@@ -102,6 +104,13 @@ func testRemoteHistoryBatch(t *testing.T) {
 		t.Fatalf("sync state = %+v", history.SyncState)
 	}
 	_ = conn.CloseNow()
+	// Closing the client socket is not an acknowledgement that the Hub has
+	// unregistered it. Wait for that event before asserting offline history.
+	select {
+	case <-disconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Hub did not finish unregistering the disconnected Runner")
+	}
 	page = hubCall(t, srv, http.MethodGet, "/api/sessions/"+remoteKey+"/history", "", "", "", headerCookie(admin))
 	if page.Code != http.StatusOK {
 		t.Fatalf("offline history = %d %s", page.Code, page.Body.String())
@@ -183,7 +192,9 @@ func newHistoryServer(t *testing.T, data string) (*Server, *sqlite.Store, func()
 	t.Helper()
 	path := filepath.Join(data, "hub", "agentrepo.db")
 	st, err := sqlite.Open(path)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	dev := devices.NewDevices(st, nil)
 	source := sqlite.Source{Store: st, DeviceID: st.DeviceID()}
 	support := sessions.RepositorySupport{Online: func(id string) bool { return dev != nil && dev.Online(id) }}

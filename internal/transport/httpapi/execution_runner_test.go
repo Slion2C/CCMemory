@@ -50,12 +50,12 @@ func TestHTTPFenceStopsProcessBeforeAnyReconnect(t *testing.T) {
 	}))
 	defer server.Close()
 	srv.AllowedHosts[strings.TrimPrefix(server.URL, "http://")] = true
-	run := sessions.Run{ID: "fenced-run", DeviceID: "dev_fenced01", RuntimeID: "rt-dev_fenced01", NativeKey: "native"}
+	run := sessions.RunView{ID: "fenced-run", DeviceID: "dev_fenced01", RuntimeID: "rt-dev_fenced01", NativeKey: "native"}
 	if _, err := srv.Executions.Apply(context.Background(), "fenced-session", sessions.ExecutionRequest{Action: "start", Run: run}); err != nil {
 		t.Fatal(err)
 	}
 	process := &fencedProcess{}
-	x := &runner.Executor{Dir: t.TempDir(), Transport: &hubclient.ControlClient{HubURL: server.URL}, Start: func(context.Context, sessions.Run) (runner.ManagedProcess, error) { return process, nil }}
+	x := &runner.Executor{Dir: t.TempDir(), Transport: &hubclient.ControlClient{HubURL: server.URL}, Start: func(context.Context, sessions.RunView) (runner.ManagedProcess, error) { return process, nil }}
 	x.Bind(run.DeviceID, run.RuntimeID)
 	defer x.Close()
 	err := x.Step(context.Background(), token, nil)
@@ -89,12 +89,12 @@ func TestRunnerRetriesLostStartAcknowledgementWithoutAnotherProcess(t *testing.T
 	srv.AllowedHosts[strings.TrimPrefix(server.URL, "http://")] = true
 	transport := &hubclient.ControlClient{HubURL: server.URL}
 	ctx := context.Background()
-	run := sessions.Run{ID: "run-retry", DeviceID: "dev_retry0001", RuntimeID: "rt-dev_retry0001", NativeKey: "native"}
+	run := sessions.RunView{ID: "run-retry", DeviceID: "dev_retry0001", RuntimeID: "rt-dev_retry0001", NativeKey: "native"}
 	if _, err := srv.Executions.Apply(ctx, "platform-retry", sessions.ExecutionRequest{Action: "start", Run: run}); err != nil {
 		t.Fatal(err)
 	}
 	var starts atomic.Int32
-	x := &runner.Executor{Dir: t.TempDir(), Transport: transport, Start: func(context.Context, sessions.Run) (runner.ManagedProcess, error) {
+	x := &runner.Executor{Dir: t.TempDir(), Transport: transport, Start: func(context.Context, sessions.RunView) (runner.ManagedProcess, error) {
 		starts.Add(1)
 		return &simulatedProcess{}, nil
 	}}

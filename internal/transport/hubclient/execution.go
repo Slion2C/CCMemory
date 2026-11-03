@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 )
 
 func (c *ControlClient) executionRequest(ctx context.Context, token, method, path string, body any, out any) error {
@@ -22,10 +24,20 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 			return err
 		}
 	}
-	endpoint, err := apiURL(c.HubURL, path)
+	requestPath, err := url.ParseRequestURI(path)
 	if err != nil {
 		return err
 	}
+	endpoint, err := apiURL(c.HubURL, requestPath.Path)
+	if err != nil {
+		return err
+	}
+	endpointURL, err := url.Parse(endpoint)
+	if err != nil {
+		return err
+	}
+	endpointURL.RawPath, endpointURL.RawQuery = requestPath.RawPath, requestPath.RawQuery
+	endpoint = endpointURL.String()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -37,6 +49,21 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 		return err
 	}
 	defer res.Body.Close()
+	if strings.HasPrefix(path, "/api/hub/protocol/") && res.StatusCode != 200 {
+		if res.StatusCode == 401 {
+			return runner.ErrUnauthorized
+		}
+		var body struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body)
+		for _, known := range []error{lineage.ErrFenced, lineage.ErrMissing, lineage.ErrForbidden, lineage.ErrConflict, lineage.ErrCheckpointLag, lineage.ErrRecoveryConfirmation, lineage.ErrUnsupported} {
+			if body.Error == known.Error() {
+				return known
+			}
+		}
+		return fmt.Errorf("执行协议请求失败（HTTP %d）", res.StatusCode)
+	}
 	if res.Header.Get("X-AgentRepo-Fenced") == "stop" {
 		return sessions.ErrExecutionFenced
 	}
@@ -48,13 +75,13 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 	}
 	return json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(out)
 }
-func (c *ControlClient) Executions(ctx context.Context, token string) ([]sessions.Execution, error) {
-	var out []sessions.Execution
+func (c *ControlClient) Executions(ctx context.Context, token string) ([]sessions.ExecutionView, error) {
+	var out []sessions.ExecutionView
 	err := c.executionRequest(ctx, token, "GET", "/api/hub/executions", nil, &out)
 	return out, err
 }
-func (c *ControlClient) UpdateExecution(ctx context.Context, token, key string, q sessions.ExecutionRequest) (sessions.Execution, error) {
-	var out sessions.Execution
+func (c *ControlClient) UpdateExecution(ctx context.Context, token, key string, q sessions.ExecutionRequest) (sessions.ExecutionView, error) {
+	var out sessions.ExecutionView
 	err := c.executionRequest(ctx, token, "POST", "/api/hub/executions/"+url.PathEscape(key), q, &out)
 	return out, err
 }

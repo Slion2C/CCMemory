@@ -2,20 +2,24 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
+	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 )
 
-func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot func(context.Context, string, sessions.Run) (string, error)) func(context.Context, string, sessions.Execution) (sessions.TransferReport, error) {
-	return func(ctx context.Context, token string, e sessions.Execution) (sessions.TransferReport, error) {
+func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot func(context.Context, string, sessions.RunView) (string, error)) func(context.Context, string, sessions.ExecutionView) (sessions.TransferReport, error) {
+	return func(ctx context.Context, token string, e sessions.ExecutionView) (sessions.TransferReport, error) {
 		var report sessions.TransferReport
 		t := e.Transfer
 		if runtime.GOOS != "windows" {
@@ -79,6 +83,13 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 		if manifest.Agent == "codex" {
 			bin, home = cfg.CodexBin, cfg.CodexHome
 		}
+		if t.Target.RuntimeGeneration > 0 {
+			sum := sha256.Sum256([]byte(t.Target.ID))
+			home = filepath.Join(cfg.DataDir, "runner", "homes", hex.EncodeToString(sum[:]), manifest.Agent)
+			if err := os.MkdirAll(home, 0700); err != nil {
+				return report, err
+			}
+		}
 		target, err := engine.ProbeTargetFor(ctx, manifest.Agent, bin, home)
 		if err != nil {
 			return report, err
@@ -102,6 +113,30 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 				return report, fmt.Errorf("目标工作区在预检后发生变化")
 			}
 			err = engine.ApplyRestore(ctx, plan)
+			if err == nil && t.Target.RuntimeGeneration > 0 {
+				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, agents.Transcripts()...).Refresh()
+				for _, item := range items {
+					if item.Key == t.Target.NativeKey {
+						canonical, e := filepath.EvalSymlinks(item.Home)
+						if e != nil {
+							return report, e
+						}
+						canonical, e = filepath.Abs(canonical)
+						if e != nil {
+							return report, e
+						}
+						instance, e := fileidentity.ID(item.File)
+						if e != nil {
+							return report, e
+						}
+						report.CopyID = runner.PhysicalCopyID(t.Target.DeviceID, canonical, instance, item.Key)
+						break
+					}
+				}
+				if report.CopyID == "" {
+					return report, fmt.Errorf("恢复后的目标 copy 无法识别")
+				}
+			}
 		}
 		return report, err
 	}

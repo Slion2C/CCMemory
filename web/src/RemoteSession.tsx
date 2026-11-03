@@ -14,6 +14,7 @@ type Run = {
   runtimeId: string;
   nativeKey: string;
   state?: string;
+  failureReason?: string;
   ownerVersion?: number;
 };
 type Transfer = {
@@ -41,10 +42,13 @@ const phases: Record<string, string> = {
   failed: "接力未完成",
 };
 const states: Record<string, string> = {
+  pending: "等待 Runner 确认本地记录",
   starting: "正在启动",
   running: "运行中",
   stopping: "正在停止",
   stopped: "已确认停止",
+  not_started: "未取得原生会话，未启动",
+  failed: "启动失败，进程已退出",
   stop_unknown: "停止状态未知，禁止接管",
 };
 
@@ -141,6 +145,9 @@ export default function RemoteSession({
     (run?.deviceId === session.deviceId ? session.deviceName : run?.deviceId) ??
     session.deviceName ??
     "源设备";
+  const canStart =
+    !execution ||
+    (!transfer && (run?.state === "not_started" || run?.state === "failed"));
   const pending = Boolean(transfer && transfer.phase !== "complete");
   const canChooseTarget = !pending || transfer?.phase === "failed";
   const chooseTarget = (id: string) => {
@@ -218,7 +225,7 @@ export default function RemoteSession({
               : "关闭网页不会结束 Agent。只管理由 AgentRepo 启动的进程。"}
           </p>
         </div>
-        {admin && loaded && !execution && (
+        {admin && loaded && canStart && (
           <button
             className="primary"
             disabled={busy || !sourceDevice?.online || !nativeKey}
@@ -240,6 +247,11 @@ export default function RemoteSession({
             </button>
           )}
       </div>
+      {run?.failureReason === "version_incompatible" && (
+        <p className="transfer-error">
+          上次启动因缺少会话占用确认被阻止，可重新启动。
+        </p>
+      )}
       {error && (
         <p className="banner error" role="alert">
           {error}

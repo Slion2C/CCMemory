@@ -9,7 +9,7 @@ type QueuedInput struct {
 	RunID string `json:"runId,omitempty"`
 }
 
-func (e *Execution) queueInput(q ExecutionRequest) error {
+func (e *ExecutionView) queueInput(q ExecutionRequest) error {
 	if q.InputID == "" || len(q.InputID) > 128 {
 		return ErrExecutionConflict
 	}

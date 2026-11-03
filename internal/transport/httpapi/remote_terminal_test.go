@@ -34,7 +34,7 @@ func TestRemoteTerminalRequiresExplicitInputAndFencesOldRun(t *testing.T) {
 	control := dialRunner(t, srv, token)
 	defer control.CloseNow()
 	admin := loginAdmin(t, srv)
-	r := sessions.Run{ID: "remote-run", DeviceID: "dev_remote25", RuntimeID: "rt-dev_remote25", NativeKey: "claude:remote"}
+	r := sessions.RunView{ID: "remote-run", DeviceID: "dev_remote25", RuntimeID: "rt-dev_remote25", NativeKey: "claude:remote"}
 	e, err := srv.Executions.Apply(context.Background(), "remote", sessions.ExecutionRequest{Action: "start", Run: r})
 	if err != nil {
 		t.Fatal(err)

@@ -74,7 +74,7 @@ func testHandoff(t *testing.T, guided bool) {
 		exchange(conns[id], hub.RunnerFrame{Type: "hello", RuntimeID: "rt-" + id})
 		exchange(conns[id], hub.RunnerFrame{Type: "workspaces", Sessions: []sessions.Session{item}, Workspaces: []sessions.RepoWorkspace{{CWD: cwd, WorktreeRoot: cwd}}})
 	}
-	call := func(token string, q sessions.ExecutionRequest, want int) sessions.Execution {
+	call := func(token string, q sessions.ExecutionRequest, want int) sessions.ExecutionView {
 		t.Helper()
 		header := http.Header{}
 		origin := ""
@@ -86,14 +86,14 @@ func testHandoff(t *testing.T, guided bool) {
 		if got.Code != want {
 			t.Fatalf("%s: %d %s", q.Action, got.Code, got.Body.String())
 		}
-		var e sessions.Execution
+		var e sessions.ExecutionView
 		if want == 200 {
 			json.Unmarshal(got.Body.Bytes(), &e)
 		}
 		return e
 	}
-	a := sessions.Run{ID: "run-a", DeviceID: "dev_ownera001", RuntimeID: "rt-dev_ownera001", NativeKey: key}
-	b := sessions.Run{ID: "run-b", DeviceID: "dev_ownerb001", RuntimeID: "rt-dev_ownerb001", NativeKey: key}
+	a := sessions.RunView{ID: "run-a", DeviceID: "dev_ownera001", RuntimeID: "rt-dev_ownera001", NativeKey: key}
+	b := sessions.RunView{ID: "run-b", DeviceID: "dev_ownerb001", RuntimeID: "rt-dev_ownerb001", NativeKey: key}
 	e := call("", sessions.ExecutionRequest{Action: "start", Run: a}, 200)
 	claim := e.Runs[a.ID].Claim(e.Key)
 	call(tokens[a.DeviceID], sessions.ExecutionRequest{Action: "running", Claim: claim}, 200)
@@ -159,7 +159,7 @@ func testHandoff(t *testing.T, guided bool) {
 		sourceWorkspace := sessions.RepoWorkspace{CWD: cwd, RepoKey: "git:example/repo", IsGit: true, Clean: true, StatusKnown: true, HeadSHA: strings.Repeat("a", 40)}
 		targetWorkspace := sourceWorkspace
 		targetWorkspace.CWD = "C:/target"
-		report := func(actor sessions.Run, phase string, attempt int, w sessions.RepoWorkspace, problem string) sessions.Execution {
+		report := func(actor sessions.RunView, phase string, attempt int, w sessions.RepoWorkspace, problem string) sessions.ExecutionView {
 			return call(tokens[actor.DeviceID], sessions.ExecutionRequest{Action: "transfer_report", Claim: actor.Claim("platform"), Report: &sessions.TransferReport{Phase: phase, Attempt: attempt, Workspace: w, ManifestSHA: uploaded.ManifestSHA256, Error: problem}}, 200)
 		}
 		a = e.Runs[a.ID]
@@ -188,7 +188,7 @@ func testHandoff(t *testing.T, guided bool) {
 		call(tokens[a.DeviceID], sessions.ExecutionRequest{Action: "reserve_input", Claim: claim, InputID: "queued25"}, 409)
 	}
 	zero := uint32(0)
-	proof := &sessions.StopEvidence{Supervisor: "windows-job", ActiveProcesses: &zero, InputClosed: true, HistoryHead: "head", HistoryOffset: int64(len(record)), ManifestSHA256: uploaded.ManifestSHA256}
+	proof := &sessions.StopBundleView{Supervisor: "windows-job", ActiveProcesses: &zero, InputClosed: true, HistoryHead: "head", HistoryOffset: int64(len(record)), ManifestSHA256: uploaded.ManifestSHA256}
 	stop := sessions.ExecutionRequest{Action: "stopped", Claim: claim, HandoffID: handoff, Evidence: proof}
 	call(tokens[a.DeviceID], stop, 409) // CAS exists, but final history has not committed.
 	ack := exchange(conns[a.DeviceID], hub.RunnerFrame{Type: "history_batch", RunClaim: &claim, SessionKey: key, FileHeadHash: "head", EndOffset: int64(len(record)), Messages: []sessions.SyncedMessage{{LineEndOffset: int64(len(record)), Text: "final history", Role: "user"}}})
@@ -209,10 +209,10 @@ func testHandoff(t *testing.T, guided bool) {
 			t.Fatal(err)
 		}
 	} // Durable stop survives Hub restart.
-	var moved, again sessions.Execution
+	var moved, again sessions.ExecutionView
 	if guided {
 		conns[a.DeviceID].CloseNow()
-		report := func(phase string, attempt int, problem string) sessions.Execution {
+		report := func(phase string, attempt int, problem string) sessions.ExecutionView {
 			return call(tokens[b.DeviceID], sessions.ExecutionRequest{Action: "transfer_report", Claim: b.Claim("platform"), Report: &sessions.TransferReport{Phase: phase, Attempt: attempt, Error: problem, Workspace: sessions.RepoWorkspace{CWD: "C:/target", RepoKey: "git:example/repo", IsGit: true, Clean: true, StatusKnown: true, HeadSHA: strings.Repeat("a", 40)}}}, 200)
 		}
 		failed := report("importing", 3, "目标文件被占用")

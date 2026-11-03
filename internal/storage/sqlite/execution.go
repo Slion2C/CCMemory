@@ -5,188 +5,324 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 )
 
+func (t *protocolTx) executionView(state lineage.State) (sessions.ExecutionView, error) {
+	if err := lineage.Expire(t, &state, time.Now().UTC()); err != nil {
+		return sessions.ExecutionView{}, err
+	}
+	if err := t.PutState(state); err != nil {
+		return sessions.ExecutionView{}, err
+	}
+	var journal string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT progress_json FROM execution_operation_journal WHERE lineage_id=?`, state.ID).Scan(&journal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return sessions.ExecutionView{}, err
+	}
+	return executionView(state, []byte(journal), t.Copy)
+}
+
 func fenceHistory(ctx context.Context, tx *sql.Tx, device, native string, claim *sessions.RunClaim) error {
-	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT e.state_json FROM execution_bindings b JOIN executions e ON e.session_key=b.session_key WHERE b.device_id=? AND b.native_key=?`, device, native).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	runtime, err := (&protocolTx{ctx: ctx, tx: tx}).Runtime(device)
+	if err == nil && runtime.Generation > 0 {
+		return sessions.ErrExecutionFenced
+	}
+	if err != nil && !errors.Is(err, lineage.ErrMissing) {
+		return err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM protocol_copies WHERE device_id=? AND native_key=? AND lineage_id<>''`, device, native).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
 		if claim != nil {
 			return sessions.ErrExecutionFenced
 		}
 		return nil
 	}
-	if err != nil {
-		return err
-	}
 	if claim == nil || claim.DeviceID != device {
 		return sessions.ErrExecutionFenced
 	}
-	var e sessions.Execution
-	if err = json.Unmarshal([]byte(raw), &e); err != nil {
+	t := &protocolTx{ctx: ctx, tx: tx}
+	s, err := t.State(claim.SessionKey)
+	if err != nil {
+		return sessions.ErrExecutionFenced
+	}
+	if run := s.Runs[claim.RunID]; run.Runtime.Generation > 0 {
+		return sessions.ErrExecutionFenced
+	}
+	e, err := t.executionView(s)
+	if err != nil {
 		return err
+	}
+	if s.Lease != nil {
+		if s.Lease.RunID != claim.RunID || s.Lease.Epoch != claim.OwnerVersion || s.Lease.Runtime.ID != claim.RuntimeID {
+			return sessions.ErrExecutionFenced
+		}
 	}
 	return e.Fence(*claim, true)
 }
 
-func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.Execution, error) {
-	if err := ctx.Err(); err != nil {
-		return sessions.Execution{}, err
-	}
-	ctx = context.WithoutCancel(ctx)
-	var raw string
-	err := s.read.QueryRowContext(ctx, `SELECT state_json FROM executions WHERE session_key=?`, key).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return sessions.Execution{}, sessions.ErrExecutionMissing
-	}
-	var e sessions.Execution
-	if err == nil {
-		err = json.Unmarshal([]byte(raw), &e)
-	}
-	return e, err
+func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.ExecutionView, error) {
+	var out sessions.ExecutionView
+	err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		state, err := tx.State(key)
+		if errors.Is(err, lineage.ErrMissing) {
+			return sessions.ErrExecutionMissing
+		}
+		if err != nil {
+			return err
+		}
+		out, err = tx.(*protocolTx).executionView(state)
+		return err
+	})
+	return out, err
 }
 
-func (s *Store) ListExecutions(ctx context.Context) ([]sessions.Execution, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// modernc v1.39 can discard an allocated driver.Rows when cancellation
-	// races SELECT completion, leaving its statement/file open after DB.Close.
-	// Finish these short local operations once admitted. The DB busy timeout
-	// bounds lock waits, and Hub shutdown joins handlers before closing SQLite.
-	ctx = context.WithoutCancel(ctx)
-	rows, err := s.read.QueryContext(ctx, `SELECT state_json FROM executions ORDER BY session_key`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []sessions.Execution{}
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
+func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, error) {
+	out := []sessions.ExecutionView{}
+	err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		t := tx.(*protocolTx)
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT state_json FROM protocol_lineages ORDER BY lineage_id`)
+		if err != nil {
+			return err
 		}
-		var e sessions.Execution
-		if err := json.Unmarshal([]byte(raw), &e); err != nil {
-			return nil, err
+		var states []lineage.State
+		for rows.Next() {
+			var raw string
+			if err = rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			var state lineage.State
+			if err = json.Unmarshal([]byte(raw), &state); err != nil {
+				rows.Close()
+				return err
+			}
+			states = append(states, state)
 		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, state := range states {
+			e, err := t.executionView(state)
+			if err != nil {
+				return err
+			}
+			out = append(out, e)
+		}
+		return nil
+	})
+	return out, err
 }
 
-func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*sessions.Execution) error) (sessions.Execution, error) {
-	if err := ctx.Err(); err != nil {
-		return sessions.Execution{}, err
-	}
-	ctx = context.WithoutCancel(ctx)
-	tx, err := s.write.BeginTx(ctx, nil)
-	if err != nil {
-		return sessions.Execution{}, err
-	}
-	defer tx.Rollback()
-	e := sessions.Execution{Key: key}
-	var raw string
-	err = tx.QueryRowContext(ctx, `SELECT state_json FROM executions WHERE session_key=?`, key).Scan(&raw)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return e, err
-	}
-	if err == nil {
-		if err = json.Unmarshal([]byte(raw), &e); err != nil {
-			return e, err
-		}
-	}
-	var previous sessions.Execution
-	if raw != "" {
-		if err = json.Unmarshal([]byte(raw), &previous); err != nil {
-			return e, err
-		}
-	}
-	if err = change(&e); err != nil {
-		return e, err
-	}
-	// Validate final-history evidence against the durable cursor in the SAME
-	// writer transaction used to publish readiness/advance ownership.
-	for _, h := range e.Handoffs {
-		if h.Evidence == nil {
-			continue
-		}
-		if previous.Handoffs[h.ID].Evidence != nil {
-			continue
-		}
-		r := e.Runs[h.SourceRun]
-		p := h.Evidence
-		var offset int64
-		var head string
-		err = tx.QueryRowContext(ctx, `SELECT committed_offset,file_head_hash FROM session_sync_cursors WHERE device_id=? AND session_key=?`, r.DeviceID, r.NativeKey).Scan(&offset, &head)
-		if err != nil || offset != p.HistoryOffset || head != p.HistoryHead {
-			return e, sessions.ErrExecutionConflict
-		}
-	}
-	data, err := json.Marshal(e)
-	if err != nil {
-		return e, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO executions(session_key,state_json) VALUES(?,?) ON CONFLICT(session_key) DO UPDATE SET state_json=excluded.state_json`, key, string(data)); err != nil {
-		return e, err
-	}
-	bind := func(r sessions.Run) error {
-		var old string
-		if err := tx.QueryRowContext(ctx, `SELECT session_key FROM execution_bindings WHERE native_key=? AND session_key<>? LIMIT 1`, r.NativeKey, key).Scan(&old); err == nil {
-			return sessions.ErrExecutionConflict
-		} else if !errors.Is(err, sql.ErrNoRows) {
+// ChangeExecution adapts the old presentation reducer to canonical facts.
+// Only operation progress is stored separately; there is no second Run store.
+func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*sessions.ExecutionView) error) (sessions.ExecutionView, error) {
+	var out sessions.ExecutionView
+	err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		t := tx.(*protocolTx)
+		state, err := t.State(key)
+		if errors.Is(err, lineage.ErrMissing) {
+			state = lineage.State{ID: key, HistoryHead: lineage.EmptyHead()}
+		} else if err != nil {
 			return err
 		}
-		err := tx.QueryRowContext(ctx, `SELECT session_key FROM execution_bindings WHERE device_id=? AND native_key=?`, r.DeviceID, r.NativeKey).Scan(&old)
-		if err == nil && old != key {
-			return sessions.ErrExecutionConflict
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := lineage.Expire(t, &state, time.Now().UTC()); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO execution_bindings(device_id,native_key,session_key) VALUES(?,?,?)`, r.DeviceID, r.NativeKey, key)
+		previous, err := t.executionView(state)
+		if err != nil {
+			return err
+		}
+		// A deep copy keeps pre-transition evidence independent of the reducer.
+		raw, err := json.Marshal(previous)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		if err = change(&out); err != nil {
+			return err
+		}
+		for _, h := range out.Handoffs {
+			if h.Evidence == nil || previous.Handoffs[h.ID].Evidence != nil {
+				continue
+			}
+			r, p := out.Runs[h.SourceRun], h.Evidence
+			var offset int64
+			var head string
+			err = t.tx.QueryRowContext(t.ctx, `SELECT committed_offset,file_head_hash FROM session_sync_cursors WHERE device_id=? AND session_key=?`, r.DeviceID, r.NativeKey).Scan(&offset, &head)
+			if err != nil || offset != p.HistoryOffset || head != p.HistoryHead {
+				return sessions.ErrExecutionConflict
+			}
+		}
+		next, copies, journal, err := normalizeExecution(out, state)
+		if err != nil {
+			return err
+		}
+		// Resolve imported view references to registered physical copies and
+		// current runtime generations, without duplicating those identities.
+		registered, err := t.Copies()
+		if err != nil {
+			return err
+		}
+		for i, c := range copies {
+			var match *lineage.Copy
+			for _, known := range registered {
+				if known.ID == c.ID && known.HomeID != "" {
+					if known.DeviceID != c.DeviceID || known.NativeKey != c.NativeKey || known.LineageID != key {
+						return lineage.ErrConflict
+					}
+					v := known
+					match = &v
+					break
+				}
+			}
+			if match == nil {
+				for _, known := range registered {
+					if known.LineageID == key && known.DeviceID == c.DeviceID && known.NativeKey == c.NativeKey && known.HomeID != "" {
+						if match != nil {
+							return lineage.ErrConflict
+						}
+						v := known
+						match = &v
+					}
+				}
+			}
+			if match != nil {
+				for id, r := range next.Runs {
+					if r.CopyID == c.ID {
+						r.CopyID = match.ID
+						next.Runs[id] = r
+					}
+				}
+				copies[i] = *match
+			}
+		}
+		for id, r := range next.Runs {
+			rt, err := t.Runtime(r.Runtime.DeviceID)
+			if err == nil && rt.ID == r.Runtime.ID && (state.Runs[id].ID == "" || r.State == "pending") {
+				r.Runtime = rt
+				next.Runs[id] = r
+			} else if err != nil && !errors.Is(err, lineage.ErrMissing) {
+				return err
+			}
+		}
+		if r := next.Runs[next.CurrentRun]; r.State == "starting" && r.Runtime.Generation > 0 && (state.CurrentRun != r.ID || state.Runs[r.ID].ID == "") {
+			if state.Reservation != nil {
+				return lineage.ErrConflict
+			}
+			for _, old := range state.Runs {
+				if old.State == "stop_unknown" {
+					return lineage.ErrRecoveryConfirmation
+				}
+			}
+			if state.Lease != nil && (state.Lease.Mode != "observed" || state.Lease.Runtime != r.Runtime || state.Lease.CopyID != r.CopyID || !time.Now().Before(state.Lease.ExpiresAt)) {
+				return lineage.ErrFenced
+			}
+			// An application start request creates a primitive reservation, never
+			// a lease. The Runner must confirm acquisition before activation.
+			next.Epoch = state.Epoch
+			r.Epoch = 0
+			next.Runs[r.ID] = r
+			checkpoint := ""
+			if source := state.Runs[state.CurrentRun]; source.Evidence != nil {
+				checkpoint = source.Evidence.CheckpointID
+			}
+			if state.Lease == nil && state.HistoryHead != lineage.EmptyHead() {
+				cp, ok := state.Checkpoints[checkpoint]
+				if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+					if out.Transfer != nil {
+						return lineage.ErrCheckpointLag
+					}
+					// A local start is an intent until its Runner re-reads the
+					// physical copy and obtains an observed lease at this head.
+					r.State = "pending"
+					next.Runs[r.ID] = r
+				}
+			}
+			for _, c := range copies {
+				if c.ID == r.CopyID && c.HomeID == "" {
+					return lineage.ErrUnsupported
+				}
+			}
+			if r.State == "starting" {
+				next.Reservation = &lineage.Reservation{ID: "start-" + r.ID, RunID: r.ID, Runtime: r.Runtime, CopyID: r.CopyID, ExpectedHead: state.HistoryHead, CheckpointID: checkpoint, ExpiresAt: time.Now().UTC().Add(time.Minute)}
+				if state.Lease != nil && state.Lease.Mode == "observed" && state.Lease.Runtime == r.Runtime && state.Lease.CopyID == r.CopyID {
+					claim := state.Lease.Claim
+					next.Reservation.Observed = &claim
+				}
+			}
+		}
+		if err = t.PutState(next); err != nil {
+			return err
+		}
+		for _, c := range copies {
+			var other string
+			err = sql.ErrNoRows
+			if c.HomeID == "" {
+				err = t.tx.QueryRowContext(t.ctx, `SELECT lineage_id FROM protocol_copies WHERE native_key=? AND lineage_id<>'' AND lineage_id<>? LIMIT 1`, c.NativeKey, key).Scan(&other)
+			}
+			if err == nil {
+				return sessions.ErrExecutionConflict
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			old, err := t.Copy(c.ID)
+			if err == nil {
+				if old.LineageID != c.LineageID {
+					return sessions.ErrExecutionConflict
+				}
+				c = old
+			} else if !errors.Is(err, lineage.ErrMissing) {
+				return err
+			}
+			if err = t.PutCopy(c); err != nil {
+				return err
+			}
+		}
+		reserve := func(kind, id string) error {
+			var old string
+			err := t.tx.QueryRowContext(t.ctx, `SELECT lineage_id FROM protocol_entity_ids WHERE kind=? AND id=?`, kind, id).Scan(&old)
+			if err == nil && old != key {
+				return sessions.ErrExecutionConflict
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			_, err = t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO protocol_entity_ids(kind,id,lineage_id) VALUES(?,?,?)`, kind, id, key)
+			return err
+		}
+		for id := range next.Runs {
+			if err = reserve("run", id); err != nil {
+				return err
+			}
+		}
+		for id := range out.Handoffs {
+			if err = reserve("operation", id); err != nil {
+				return err
+			}
+		}
+		if out.Transfer != nil {
+			if err = reserve("operation", out.Transfer.ID); err != nil {
+				return err
+			}
+		}
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO execution_operation_journal(lineage_id,progress_json) VALUES(?,?) ON CONFLICT(lineage_id) DO UPDATE SET progress_json=excluded.progress_json`, key, string(journal))
+		if err != nil {
+			return err
+		}
+		out, err = t.executionView(next)
 		return err
-	}
-	reserve := func(kind, id string) error {
-		var old string
-		err := tx.QueryRowContext(ctx, `SELECT session_key FROM execution_ids WHERE kind=? AND id=?`, kind, id).Scan(&old)
-		if err == nil && old != key {
-			return sessions.ErrExecutionConflict
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO execution_ids(kind,id,session_key) VALUES(?,?,?)`, kind, id, key)
-		return err
-	}
-	for _, r := range e.Runs {
-		if err = bind(r); err != nil {
-			return e, err
-		}
-		if err = reserve("run", r.ID); err != nil {
-			return e, err
-		}
-	}
-	for _, h := range e.Handoffs {
-		if err = bind(h.Target); err != nil {
-			return e, err
-		}
-		if err = reserve("run", h.Target.ID); err != nil {
-			return e, err
-		}
-		if err = reserve("handoff", h.ID); err != nil {
-			return e, err
-		}
-	}
-	if e.Transfer != nil {
-		if err = reserve("handoff", e.Transfer.ID); err != nil {
-			return e, err
-		}
-		if err = reserve("run", e.Transfer.Target.ID); err != nil {
-			return e, err
-		}
-	}
-	return e, tx.Commit()
+	})
+	return out, err
 }

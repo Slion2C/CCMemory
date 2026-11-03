@@ -16,8 +16,8 @@ import (
 )
 
 type ExecutionTransport interface {
-	Executions(context.Context, string) ([]sessions.Execution, error)
-	UpdateExecution(context.Context, string, string, sessions.ExecutionRequest) (sessions.Execution, error)
+	Executions(context.Context, string) ([]sessions.ExecutionView, error)
+	UpdateExecution(context.Context, string, string, sessions.ExecutionRequest) (sessions.ExecutionView, error)
 }
 
 // ManagedProcess closes ALL input before terminating and verifying its OS job.
@@ -36,12 +36,12 @@ func (e *SafeStartError) Error() string { return e.Err.Error() }
 func (e *SafeStartError) Unwrap() error { return e.Err }
 
 type runReceipt struct {
-	Failure        string                 `json:"failure,omitempty"`
-	FailureStopped bool                   `json:"failureStopped,omitempty"`
-	Claim          sessions.RunClaim      `json:"claim"`
-	NativeKey      string                 `json:"nativeKey"`
-	Phase          string                 `json:"phase"`
-	Evidence       *sessions.StopEvidence `json:"evidence,omitempty"`
+	Failure        string                   `json:"failure,omitempty"`
+	FailureStopped bool                     `json:"failureStopped,omitempty"`
+	Claim          sessions.RunClaim        `json:"claim"`
+	NativeKey      string                   `json:"nativeKey"`
+	Phase          string                   `json:"phase"`
+	Evidence       *sessions.StopBundleView `json:"evidence,omitempty"`
 }
 
 // Executor retains a durable start receipt before creating any process. An
@@ -51,10 +51,10 @@ type Executor struct {
 	claimMu             sync.RWMutex
 	Dir                 string
 	Transport           ExecutionTransport
-	Start               func(context.Context, sessions.Run) (ManagedProcess, error)
-	Snapshot            func(context.Context, string, sessions.Run) (string, error)
-	PrepareTransfer     func(context.Context, string, sessions.Execution) (sessions.TransferReport, error)
-	BeforeStop          func(context.Context, sessions.Execution) error
+	Start               func(context.Context, sessions.RunView) (ManagedProcess, error)
+	Snapshot            func(context.Context, string, sessions.RunView) (string, error)
+	PrepareTransfer     func(context.Context, string, sessions.ExecutionView) (sessions.TransferReport, error)
+	BeforeStop          func(context.Context, sessions.ExecutionView) error
 	DeliverInput        func(context.Context, ManagedProcess, string, string) error
 	Stream              func(context.Context, string, sessions.RunClaim, ManagedProcess) error
 	streams             map[string]context.CancelFunc
@@ -212,7 +212,7 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 	return nil
 }
 
-func (x *Executor) start(ctx context.Context, token string, e sessions.Execution, r sessions.Run) error {
+func (x *Executor) start(ctx context.Context, token string, e sessions.ExecutionView, r sessions.RunView) error {
 	claim := r.Claim(e.Key)
 	receipt, exists := x.receipts[r.ID]
 	if !exists {
@@ -287,7 +287,7 @@ func (x *Executor) reportStartFailure(ctx context.Context, token, key string, re
 	return err
 }
 
-func (x *Executor) stop(ctx context.Context, token string, e sessions.Execution, r sessions.Run, flush func(context.Context, string) (sessions.HistoryCursor, error)) error {
+func (x *Executor) stop(ctx context.Context, token string, e sessions.ExecutionView, r sessions.RunView, flush func(context.Context, string) (sessions.HistoryCursor, error)) error {
 	receipt, ok := x.receipts[r.ID]
 	if !ok {
 		return sessions.ErrExecutionConflict
@@ -320,7 +320,7 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.Execution,
 		}
 		zero := uint32(0)
 		receipt.Phase = "stopped"
-		receipt.Evidence = &sessions.StopEvidence{Supervisor: "windows-job", ActiveProcesses: &zero, InputClosed: true, HistoryOffset: cursor.Offset, HistoryHead: cursor.FileHeadHash, ManifestSHA256: digest}
+		receipt.Evidence = &sessions.StopBundleView{Supervisor: "windows-job", ActiveProcesses: &zero, InputClosed: true, HistoryOffset: cursor.Offset, HistoryHead: cursor.FileHeadHash, ManifestSHA256: digest}
 		if err = x.save(receipt); err != nil {
 			return err
 		}

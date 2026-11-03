@@ -58,6 +58,16 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if err := os.WriteFile(sourcePath, record, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// A pre-existing copy with the same native UUID must remain untouched.
+	originalTargetPath := filepath.Join(homeB, "projects", claude.EncodeProjectDir(cwdB), nativeID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(originalTargetPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	encodedB, _ := json.Marshal(cwdB)
+	originalTarget := bytes.ReplaceAll(record, encoded, encodedB)
+	if err := os.WriteFile(originalTargetPath, originalTarget, 0600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hub := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword})
@@ -117,20 +127,20 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		a, b = b, a
 	}
 	native := sessions.Key("claude", nativeID)
-	post := func(q sessions.ExecutionRequest) sessions.Execution {
+	post := func(q sessions.ExecutionRequest) sessions.ExecutionView {
 		t.Helper()
 		raw, _ := json.Marshal(q)
-		status, body := hubJSON(t, addr, "POST", "/api/hub/executions/real-transfer", cookie, string(raw))
+		status, body := hubJSON(t, addr, "POST", "/api/hub/executions/platform-claude-"+nativeID, cookie, string(raw))
 		if status != 200 {
 			t.Fatalf("%s: %d %s", q.Action, status, body)
 		}
-		var e sessions.Execution
+		var e sessions.ExecutionView
 		json.Unmarshal(body, &e)
 		return e
 	}
-	wait := func(pred func(sessions.Execution) bool) sessions.Execution {
+	wait := func(pred func(sessions.ExecutionView) bool) sessions.ExecutionView {
 		t.Helper()
-		var all []sessions.Execution
+		var all []sessions.ExecutionView
 		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
 			_, raw := hubJSON(t, addr, "GET", "/api/hub/executions", cookie, "")
@@ -146,17 +156,17 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 			time.Sleep(50 * time.Millisecond)
 		}
 		t.Fatalf("execution timeout: %+v", all)
-		return sessions.Execution{}
+		return sessions.ExecutionView{}
 	}
-	post(sessions.ExecutionRequest{Action: "start", Run: sessions.Run{ID: "real-a", DeviceID: a.ID, RuntimeID: a.RuntimeID, NativeKey: native}})
-	wait(func(e sessions.Execution) bool { return e.Runs[e.CurrentRun].State == sessions.RunRunning })
+	post(sessions.ExecutionRequest{Action: "start", Run: sessions.RunView{ID: "real-a", DeviceID: a.ID, RuntimeID: a.RuntimeID, NativeKey: native}})
+	wait(func(e sessions.ExecutionView) bool { return e.Runs[e.CurrentRun].State == sessions.RunRunning })
 	// The remote terminal is a real outbound Runner -> Hub -> browser bridge.
 	connect := func() *websocket.Conn {
 		t.Helper()
 		var c *websocket.Conn
 		var err error
 		for i := 0; i < 30; i++ {
-			c, _, err = websocket.Dial(ctx, "ws://"+addr+"/api/hub/executions/real-transfer/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{"agentrepo_session=" + cookie}}})
+			c, _, err = websocket.Dial(ctx, "ws://"+addr+"/api/hub/executions/platform-claude-"+nativeID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{"agentrepo_session=" + cookie}}})
 			if err == nil {
 				return c
 			}
@@ -167,18 +177,18 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	browser := connect()
 	browser.CloseNow()
-	post(sessions.ExecutionRequest{Action: "prepare", HandoffID: "real-handoff", TargetCWD: cwdB, Run: sessions.Run{ID: "real-b", DeviceID: b.ID, RuntimeID: b.RuntimeID, NativeKey: native}})
+	post(sessions.ExecutionRequest{Action: "prepare", HandoffID: "real-handoff", TargetCWD: cwdB, Run: sessions.RunView{ID: "real-b", DeviceID: b.ID, RuntimeID: b.RuntimeID, NativeKey: native}})
 	post(sessions.ExecutionRequest{Action: "queue_input", InputID: "queued-real", InputText: "queued-message\r"})
-	done := wait(func(e sessions.Execution) bool {
+	done := wait(func(e sessions.ExecutionView) bool {
 		return e.Transfer != nil && e.Transfer.Phase == "complete" && len(e.Inputs) == 1 && e.Inputs[0].State == "delivered"
 	})
-	if done.OwnerVersion != 2 || done.CurrentRun != "real-b" {
+	if done.OwnerVersion != 3 || done.CurrentRun != "real-b" {
 		t.Fatalf("ownership %+v", done)
 	}
 	if !lost.Load() {
 		t.Fatal("response-loss fault was not exercised")
 	}
-	targetPath := filepath.Join(homeB, "projects", claude.EncodeProjectDir(cwdB), nativeID+".jsonl")
+	targetPath := filepath.Join(done.Runs[done.CurrentRun].Home, "projects", claude.EncodeProjectDir(cwdB), nativeID+".jsonl")
 	restored, err := os.ReadFile(targetPath)
 	if err != nil {
 		t.Fatal(err)
@@ -186,6 +196,10 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	var doc map[string]any
 	if json.Unmarshal(restored, &doc) != nil || doc["cwd"] != cwdB {
 		t.Fatalf("restore %s", restored)
+	}
+	untouched, err := os.ReadFile(originalTargetPath)
+	if err != nil || !bytes.Equal(untouched, originalTarget) || targetPath == originalTargetPath {
+		t.Fatal("target original copy overwritten or selected")
 	}
 	original, _ := os.ReadFile(sourcePath)
 	if string(original) != string(record) {

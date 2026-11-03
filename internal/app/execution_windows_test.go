@@ -56,7 +56,7 @@ func main(){if len(os.Args)>1 && os.Args[1]=="child" {time.Sleep(time.Minute);re
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := sessions.Run{ID: "run-a", DeviceID: "device-a", RuntimeID: "runtime-a", NativeKey: sessions.Key("claude", nativeID)}
+	run := sessions.RunView{ID: "run-a", DeviceID: "device-a", RuntimeID: "runtime-a", NativeKey: sessions.Key("claude", nativeID)}
 	for i := 0; i < 2; i++ {
 		p, err := x.Start(context.Background(), run)
 		if err != nil {

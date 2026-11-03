@@ -1,0 +1,251 @@
+// Package lineage implements the upload authority protocol in ADR-0003.
+// A lease authorizes history writes; it never proves exclusive execution.
+package lineage
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"agentrepo/internal/sessions"
+)
+
+var (
+	ErrConflict             = errors.New("protocol_conflict")
+	ErrFenced               = errors.New("fenced")
+	ErrMissing              = errors.New("protocol_not_found")
+	ErrForbidden            = errors.New("protocol_forbidden")
+	ErrCheckpointLag        = errors.New("checkpoint_lag")
+	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
+	ErrUnsupported          = errors.New("protocol_capability_unavailable")
+)
+
+const Version = 1
+
+type Runtime struct {
+	DeviceID   string `json:"deviceId"`
+	ID         string `json:"runtimeId"`
+	Generation int64  `json:"generation"`
+	MachineID  string `json:"machineId"`
+}
+
+type Copy struct {
+	ID             string `json:"copyId"`
+	DeviceID       string `json:"deviceId"`
+	HomeID         string `json:"homeId"`
+	FileInstanceID string `json:"fileInstanceId"`
+	NativeKey      string `json:"nativeKey"`
+	LineageID      string `json:"lineageId"`
+}
+
+// Head hashes complete UTF-8 JSON records, including their newline. Offset is
+// the protocol stream byte offset, not an Agent's native file offset.
+type Head struct {
+	Offset  int64  `json:"historyOffset"`
+	Records int64  `json:"recordCount"`
+	Hash    string `json:"chainHash"`
+}
+
+type NativeCut struct {
+	Offset         int64  `json:"offset"`
+	Records        int64  `json:"recordCount"`
+	Hash           string `json:"chainHash"`
+	AdapterVersion string `json:"adapterVersion"`
+}
+
+type Claim struct {
+	LeaseID string  `json:"leaseId"`
+	Epoch   int64   `json:"epoch"`
+	Runtime Runtime `json:"runtime"`
+	CopyID  string  `json:"copyId"`
+}
+
+type Lease struct {
+	Claim
+	Mode      string    `json:"mode"`
+	Base      Head      `json:"base"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	RunID     string    `json:"runId,omitempty"`
+}
+
+type Reservation struct {
+	ID           string    `json:"id"`
+	RunID        string    `json:"runId"`
+	Runtime      Runtime   `json:"runtime"`
+	CopyID       string    `json:"copyId"`
+	ExpectedHead Head      `json:"expectedHead"`
+	CheckpointID string    `json:"checkpointId,omitempty"`
+	Observed     *Claim    `json:"observed,omitempty"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+}
+
+type Run struct {
+	ID              string        `json:"id"`
+	Runtime         Runtime       `json:"runtime"`
+	CopyID          string        `json:"copyId"`
+	Epoch           int64         `json:"epoch"`
+	State           string        `json:"state"`
+	SessionAcquired string        `json:"sessionAcquired"`
+	ProcessHandle   string        `json:"processHandle,omitempty"`
+	Failure         *StartFailure `json:"failure,omitempty"`
+	Evidence        *Evidence     `json:"evidence,omitempty"`
+}
+
+type StartFailure struct {
+	Reason          string `json:"reason"`
+	ProcessState    string `json:"processState"`
+	SessionAcquired string `json:"sessionAcquired"`
+}
+
+type Evidence struct {
+	ID              string  `json:"id"`
+	RunID           string  `json:"runId"`
+	EpochAtStop     int64   `json:"epochAtStop"`
+	Supervisor      string  `json:"supervisor"`
+	InputClosed     bool    `json:"inputClosed"`
+	ActiveProcesses *uint32 `json:"activeProcesses"`
+	FinalHistory    Head    `json:"finalHistory"`
+	CheckpointID    string  `json:"checkpointId,omitempty"`
+	// Imported cursors are not record-chain proofs and never enter Head.
+	LegacyCursor *sessions.HistoryCursor `json:"legacyCursor,omitempty"`
+}
+
+type Checkpoint struct {
+	ID             string    `json:"id"`
+	NativeCut      NativeCut `json:"nativeCut"`
+	CoversThrough  Head      `json:"coversThrough"`
+	Manifest       string    `json:"manifest"`
+	Objects        []string  `json:"objects"`
+	Recoverability string    `json:"recoverability"`
+	CaptureMode    string    `json:"captureMode"`
+	Claim          Claim     `json:"claim"`
+	Archived       bool      `json:"archived"`
+}
+
+type Parent struct {
+	LineageID    string `json:"lineageId"`
+	CheckpointID string `json:"checkpointId"`
+	Head         Head   `json:"head"`
+}
+
+type State struct {
+	ID                    string                 `json:"lineageId"`
+	RepoKey               string                 `json:"repoKey"`
+	Epoch                 int64                  `json:"epoch"`
+	HistoryHead           Head                   `json:"historyHead"`
+	Lease                 *Lease                 `json:"lease,omitempty"`
+	IssuedClaims          map[string]Claim       `json:"issuedClaims"`
+	Reservation           *Reservation           `json:"reservation,omitempty"`
+	Runs                  map[string]Run         `json:"runs"`
+	Checkpoints           map[string]Checkpoint  `json:"checkpoints"`
+	RecoverableCheckpoint string                 `json:"recoverableCheckpoint,omitempty"`
+	Recoverable           bool                   `json:"recoverable"`
+	Parent                *Parent                `json:"parent,omitempty"`
+	HistoryGap            bool                   `json:"historyGap"`
+	Open                  bool                   `json:"open"`
+	CurrentRun            string                 `json:"currentRun,omitempty"`
+	Inputs                []sessions.QueuedInput `json:"inputs,omitempty"`
+	InputVersion          int64                  `json:"inputLockVersion,omitempty"`
+	InputHolder           string                 `json:"inputHolder,omitempty"`
+}
+
+// Caller is constructed by the authenticated transport, never decoded from a
+// request. Repo grants are exact stable identities, with "*" as full access.
+type Caller struct {
+	Principal string
+	DeviceID  string
+	Admin     bool
+	Repos     []string
+}
+
+type Request struct {
+	Version           int           `json:"version"`
+	Action            string        `json:"action"`
+	RequestID         string        `json:"requestId"`
+	RequestHash       string        `json:"requestHash,omitempty"`
+	LineageID         string        `json:"lineageId,omitempty"`
+	RepoKey           string        `json:"repoKey,omitempty"`
+	Runtime           Runtime       `json:"runtime"`
+	Replace           bool          `json:"replace,omitempty"`
+	Copy              Copy          `json:"copy"`
+	Claim             Claim         `json:"claim"`
+	Base              Head          `json:"base"`
+	LocalHead         Head          `json:"localHead"`
+	ExpectedHead      Head          `json:"expectedHead"`
+	ResultingHead     Head          `json:"resultingHead"`
+	Lines             []string      `json:"lines,omitempty"`
+	BatchID           string        `json:"batchId,omitempty"`
+	WantLease         bool          `json:"wantLease,omitempty"`
+	RunID             string        `json:"runId,omitempty"`
+	ReservationID     string        `json:"reservationId,omitempty"`
+	CheckpointID      string        `json:"checkpointId,omitempty"`
+	SessionAcquired   string        `json:"sessionAcquired,omitempty"`
+	ProcessHandle     string        `json:"processHandle,omitempty"`
+	RecoveryConfirmed bool          `json:"recoveryConfirmed,omitempty"`
+	Failure           *StartFailure `json:"failure,omitempty"`
+	Evidence          *Evidence     `json:"evidence,omitempty"`
+	Checkpoint        *Checkpoint   `json:"checkpoint,omitempty"`
+	ForkID            string        `json:"forkId,omitempty"`
+	ForkCopyID        string        `json:"forkCopyId,omitempty"`
+	HistoryGap        bool          `json:"historyGap,omitempty"`
+}
+
+type Result struct {
+	Event     *sessions.HubEvent `json:"event,omitempty"`
+	State     *State             `json:"state,omitempty"`
+	Runtime   *Runtime           `json:"runtime,omitempty"`
+	Copy      *Copy              `json:"copy,omitempty"`
+	Content   string             `json:"content,omitempty"`
+	Authority string             `json:"authority,omitempty"`
+	Archived  bool               `json:"archived,omitempty"`
+}
+
+type Receipt struct {
+	Hash   string `json:"hash"`
+	Result Result `json:"result"`
+}
+
+type HistoryPage struct {
+	From    Head     `json:"from"`
+	Through Head     `json:"through"`
+	Head    Head     `json:"head"`
+	Lines   []string `json:"lines"`
+}
+
+type Snapshot struct {
+	Runtime Runtime `json:"runtime"`
+	States  []State `json:"states"`
+	Copies  []Copy  `json:"copies"`
+}
+
+// Transaction includes every condition and durable write, including receipt
+// publication. Implementations must roll back ALL writes on callback error.
+type Transaction interface {
+	Runtime(string) (Runtime, error)
+	PutRuntime(Runtime) error
+	Copy(string) (Copy, error)
+	PutCopy(Copy) error
+	State(string) (State, error)
+	PutState(State) error
+	States() ([]State, error)
+	Copies() ([]Copy, error)
+	Receipt(string, string, string) (Receipt, error)
+	PutReceipt(string, string, string, Receipt) error
+	HeadAt(string, int64) (Head, error)
+	History(string, int64, int) ([]string, error)
+	Append(string, Head, []string) (*sessions.HubEvent, error)
+	ForkHistory(string, string, Head) error
+	// Pin checks object ownership in the same transaction and retains the CAS
+	// references. A missing closure fails the entire checkpoint/fork operation.
+	Pin(State, Copy, Checkpoint) error
+}
+
+type Store interface {
+	ProtocolTransaction(context.Context, func(Transaction) error) error
+}
+
+// CheckpointVerifier is an adapter-backed trust boundary. It must verify the
+// manifest closure AND that nativeCut maps to coversThrough, and reject live
+// snapshots unless the adapter provides a consistency contract. Nil disables
+// verified checkpoints, rather than trusting a caller's "verified" string.
+type CheckpointVerifier func(context.Context, Copy, Checkpoint) error

@@ -28,6 +28,7 @@ internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
+│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
@@ -140,8 +141,12 @@ docs/
 │   └── <session-key>.lock     Worker 持有的会话锁
 ├── logs/<id>.log           Worker 日志
 ├── runner/device.json      Runner 的设备身份与令牌
-├── runner/runs/<sha256(run_id)>.json   消费过的启动许可与最终停止证据；重启不重放启动
+├── runner/runs/<sha256(run_id)>.json   旧版启动凭据，保留用于兼容
+├── runner/protocol-runs/<digest>.json 新协议启动消费与停止证据；重启不重放启动
+├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
+├── runner/checkpoint-objects/<sha256> 停止后在本地固定的检查点对象
+├── runner/homes/<run-hash>/<agent>/   接力恢复的独立原生 home
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 
-原生会话留在 `--codex-home` / `--claude-home` 指定的目录；恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。它们不属于上述固定数据目录布局。
+用户原生会话留在 `--codex-home` / `--claude-home` 指定的目录；Runner 另在每个规范化 home 的 `.agentrepo-runner/server.lock` 持有观察互斥锁。恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。这些临时暂存区不属于上述固定数据目录布局；Runner 的最终恢复目标则位于 `runner/homes/`。

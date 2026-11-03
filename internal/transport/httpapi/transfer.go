@@ -15,13 +15,13 @@ import (
 
 // transferManifest grants only files in the selected native closure. A target
 // device never gets the source device's bearer token or a global CAS grant.
-func (s *Server) transferManifest(ctx context.Context, source sessions.Run, digest string) (agentstate.Manifest, error) {
+func (s *Server) transferManifest(ctx context.Context, source sessions.RunView, digest string) (agentstate.Manifest, error) {
 	return s.verifyNativeManifest(ctx, source, digest, content.BlobCaller{DeviceID: source.DeviceID, Repos: []string{"*"}})
 }
 
 // verifyNativeManifest checks ownership, native identity and every CAS object
 // in one place; callers choose the authorization scope before invoking it.
-func (s *Server) verifyNativeManifest(ctx context.Context, source sessions.Run, digest string, caller content.BlobCaller) (agentstate.Manifest, error) {
+func (s *Server) verifyNativeManifest(ctx context.Context, source sessions.RunView, digest string, caller content.BlobCaller) (agentstate.Manifest, error) {
 	var m agentstate.Manifest
 	if s.Blobs == nil || s.StateEngine == nil {
 		return m, sessions.ErrExecutionConflict

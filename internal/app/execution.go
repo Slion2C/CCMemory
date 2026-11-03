@@ -32,20 +32,20 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 	}
 	manager.Executables["codex"] = cfg.CodexBin
 	manager.Executables["claude"] = cfg.ClaudeBin
-	find := func(ctx context.Context, r sessions.Run) (sessions.Session, error) {
+	find := func(ctx context.Context, r sessions.RunView) (sessions.Session, error) {
 		items, _, err := source.Snapshot(ctx, r.DeviceID)
 		if err != nil {
 			return sessions.Session{}, err
 		}
 		for _, item := range items {
-			if item.Key == r.NativeKey {
+			if item.Key == r.NativeKey && (r.Home == "" || item.Home == r.Home) {
 				return item, nil
 			}
 		}
 		return sessions.Session{}, fmt.Errorf("原生会话尚未就绪，拒绝退化为空白会话")
 	}
 	x := &runner.Executor{Dir: cfg.DataDir, Transport: transport,
-		Start: func(ctx context.Context, r sessions.Run) (runner.ManagedProcess, error) {
+		Start: func(ctx context.Context, r sessions.RunView) (runner.ManagedProcess, error) {
 			item, err := find(ctx, r)
 			if err != nil {
 				return nil, &runner.SafeStartError{Err: err}
@@ -99,7 +99,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				}
 			}
 		},
-		Snapshot: func(ctx context.Context, token string, r sessions.Run) (string, error) {
+		Snapshot: func(ctx context.Context, token string, r sessions.RunView) (string, error) {
 			item, err := find(ctx, r)
 			if err != nil {
 				return "", err
@@ -112,7 +112,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		},
 	}
 	x.PrepareTransfer = transferPreparation(cfg, source, x.Snapshot)
-	x.BeforeStop = func(ctx context.Context, e sessions.Execution) error {
+	x.BeforeStop = func(ctx context.Context, e sessions.ExecutionView) error {
 		t := e.Transfer
 		w := gitmeta.ProbeDirectory(ctx, t.Source.DeviceID, t.SourceWorkspace.CWD)
 		if err := sessions.CheckTransferWorkspace(w); err != nil {

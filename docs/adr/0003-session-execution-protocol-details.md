@@ -6,6 +6,12 @@
 
 章节编号沿用原协议（§6～§12），因此正文中的 `§6.2`、`§8.1`、`§8.9` 等交叉引用仍指向本文对应小节。总体说明只保留结论、术语、不变量和状态模型；规则冲突时，以本文的字段、提交条件和异常分支为准。
 
+## 2026-11-03 边界修订
+
+Handoff 仅是上层对停止、检查点、恢复和启动操作的编排，不是领域实体，也不是底层协议状态机。本文时序中的 handoff 名称和关联 ID 属于编排层；底层只处理 Run、Copy、Lease、Reservation、Checkpoint 和停止证据，不接收 `handoff.*` 动作。本修订优先于此前将这些操作合列为协议帧的描述。当前实现和能力限制见 [执行协议框架](../m1.1/execution-protocol-framework.md)。
+
+按用户后续指令，当前组装层临时以受管 Worker 启动成功默认通过原生占用确认，过程句柄标记为 `assumed-native-<runId>`。这是原生适配器完成前的运行策略，不代表已识别 `native_busy`；显式注入的确认能力仍需成功。
+
 ## 讨论记录
 
 - [第一轮讨论稿](discussions/execution-protocol-debate.md)
@@ -206,7 +212,7 @@ sequenceDiagram
     participant RB as Runner B
 
     H->>RA: handoff.prepare(source=A, target=B, checkpoint rule)
-    H->>H: 写 reservation(target=B, handoffId, expiry)
+    H->>H: 记录上层编排进度；启动时申请普通 reservation
     RA-->>H: source final history + stopBundle
     H->>H: 校验 source epoch / bundle / coversThrough，lease -> Reserved
     H->>RB: transfer_report(target plan)
@@ -521,9 +527,9 @@ checkpoint {
 - fork 创建、历史发布、对象引用发布、后续读取都校验当前授权；已持有 lease 不豁免撤销。
 - 没有可恢复包时允许创建 `history-only fork`，但必须明确标记不可恢复；不能把它标成可直接续跑。
 
-## 9. 协议动作与帧
+## 9. 底层协议动作与上层编排
 
-以下为概念动作，现有实现使用 `devices.Presence` 与 `POST /api/hub/executions/{key}` 承载，字段需要按目标模型扩展。所有改变权属的动作统一携带：
+以下为目标协议的概念动作；已实现的底层动作通过 `POST /api/hub/protocol/actions` 承载，具体支持范围见实现说明。网页兼容接口 `POST /api/hub/executions/{key}` 属于上层。所有改变权属的动作统一携带：
 
 ```text
 { lineageId, epoch, holderId, runtimeId, copyId, requestId, requestHash }
@@ -545,10 +551,6 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 | `start_failed` | Runner → Hub | reason, processState, sessionAcquired, processCreated, treeExited | `(runId, requestId)`；释放条件见 8.1 |
 | `stop.evidence` | Runner → Hub | runId, epochAtStop, evidence, checkpoint, finalHistory | 当前 epoch 释放；旧 epoch 归档 |
 | `stopBundle.seal` | Runner → Hub | evidence, checkpoint, finalHistory, signature | 事务内验证引用/覆盖/来源；整体幂等 |
-| `handoff.prepare` | Hub → Runner | sourceRun, targetCopy, reservation | 写 reservation，不改变 source lease |
-| `handoff.imported` | Runner → Hub | sourcePackageId, transformPlan, coversThrough | 绑定 reservation generation |
-| `handoff.activate` | Hub → Runner | handoffId, targetRun | 条件提交；重复返回同一激活结果 |
-| `handoff.cancel` | Hub ↔ Runner | handoffId, reason | 激活前终止；激活后转为停止目标 |
 | `fast_forward` | Hub → Runner | base, expectedHead, extraTailDigest | 空闲租约 + 前缀逐条一致 + 审计 |
 | `archive.stale` | Runner → Hub | runId, epochAtStop, bundle | 旧 epoch 归档；不改变当前 lease/head |
 | `runtime.register` | Runner → Hub | deviceId, runtimeId, generation, machineId | 单活；旧 generation fence |
@@ -564,7 +566,20 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 - `stopBundle.seal` 可以先分别接收对象、历史、证据，最终在事务里封存；不要求单条网络消息原子传输。
 - 旧 epoch 的 `checkpoint.put`/`stop.evidence` 只能进入归档路径，不能推进当前 head 或释放新租约。
 
-## 10. 与当前实现的差距
+### 9.1 上层接力编排
+
+以下是编排接口的阶段名称，不是底层动作或持久实体。编排层以通用 requestId、Run ID 和检查点引用关联步骤，按条件组合底层操作。
+
+| 编排操作 | 方向 | 关联信息 | 上层职责 |
+| --- | --- | --- | --- |
+| `handoff.prepare` | Hub → Runner | sourceRun, targetCopy, reservation | 写 reservation，不改变 source lease |
+| `handoff.imported` | Runner → Hub | sourcePackageId, transformPlan, coversThrough | 绑定 reservation generation |
+| `handoff.activate` | Hub → Runner | handoffId, targetRun | 条件提交；重复返回同一激活结果 |
+| `handoff.cancel` | Hub ↔ Runner | handoffId, reason | 激活前终止；激活后转为停止目标 |
+
+## 10. 实施前差距（历史基线）
+
+下表保留协议制定时的代码基线；实体迁移、Runner 切换和当前仍缺少的原生能力以 [执行协议框架](../m1.1/execution-protocol-framework.md) 为准。
 
 | 目标概念 | 当前实现 | 差距 |
 | --- | --- | --- |

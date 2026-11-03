@@ -73,7 +73,7 @@ func remoteEnqueue(c *remoteWatcher, f remoteFrame) {
 		c.conn.CloseNow()
 	}
 }
-func (s *Server) remoteAllowed(e sessions.Execution, p auth.AuthPrincipal) bool {
+func (s *Server) remoteAllowed(e sessions.ExecutionView, p auth.AuthPrincipal) bool {
 	if p.Admin {
 		return true
 	}

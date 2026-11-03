@@ -22,13 +22,13 @@ func TestExecutionOwnershipIsIndependentFromInputAndBlocksUnprovenHandoff(t *tes
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
 	cookie := loginAdmin(t, srv)
-	call := func(q sessions.ExecutionRequest, status int) sessions.Execution {
+	call := func(q sessions.ExecutionRequest, status int) sessions.ExecutionView {
 		t.Helper()
 		res := hubCall(t, srv, http.MethodPost, "/api/hub/executions/platform-one", "", mustJSON(t, q), "http://127.0.0.1:7433", headerCookie(cookie))
 		if res.Code != status {
 			t.Fatalf("%s: %d %s", q.Action, res.Code, res.Body.String())
 		}
-		var out sessions.Execution
+		var out sessions.ExecutionView
 		if status == 200 {
 			if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
 				t.Fatal(err)
@@ -36,14 +36,14 @@ func TestExecutionOwnershipIsIndependentFromInputAndBlocksUnprovenHandoff(t *tes
 		}
 		return out
 	}
-	source := sessions.Run{ID: "run-a", DeviceID: "device-a", RuntimeID: "runtime-a", NativeKey: "codex:test"}
+	source := sessions.RunView{ID: "run-a", DeviceID: "device-a", RuntimeID: "runtime-a", NativeKey: "codex:test"}
 	first := call(sessions.ExecutionRequest{Action: "start", Run: source}, 200)
 	if first.OwnerVersion != 1 || first.CurrentRun != "run-a" {
 		t.Fatalf("initial: %+v", first)
 	}
 	call(sessions.ExecutionRequest{Action: "start", Run: source}, 200)
 	// A second operation may not replace an unproven executor.
-	call(sessions.ExecutionRequest{Action: "start", Run: sessions.Run{ID: "run-b", DeviceID: "device-b", RuntimeID: "runtime-b", NativeKey: "codex:test"}}, 409)
+	call(sessions.ExecutionRequest{Action: "start", Run: sessions.RunView{ID: "run-b", DeviceID: "device-b", RuntimeID: "runtime-b", NativeKey: "codex:test"}}, 409)
 	claim := first.Runs["run-a"].Claim(first.Key)
 	// Running reports are normally sent by the authenticated source Runner.
 	if _, err := srv.Executions.Apply(context.Background(), first.Key, sessions.ExecutionRequest{Action: "running", Claim: claim}); err != nil {
@@ -54,7 +54,7 @@ func TestExecutionOwnershipIsIndependentFromInputAndBlocksUnprovenHandoff(t *tes
 	if switched.InputVersion != locked.InputVersion+1 || switched.OwnerVersion != 1 || switched.CurrentRun != "run-a" {
 		t.Fatalf("input changed execution: %+v", switched)
 	}
-	target := sessions.Run{ID: "run-b", DeviceID: "device-b", RuntimeID: "runtime-b", NativeKey: "codex:test"}
+	target := sessions.RunView{ID: "run-b", DeviceID: "device-b", RuntimeID: "runtime-b", NativeKey: "codex:test"}
 	call(sessions.ExecutionRequest{Action: "handoff", HandoffID: "handoff-1", Run: target}, 200)
 	call(sessions.ExecutionRequest{Action: "activate", HandoffID: "handoff-1"}, 409)
 	// Reusing an id with different parameters is a conflict, not a second command.
@@ -82,7 +82,7 @@ func TestObsoleteSocketDisconnectCannotInvalidateCurrentRun(t *testing.T) {
 		cancel()
 	}
 	ctx := context.Background()
-	run := sessions.Run{ID: "socket-run", DeviceID: "dev_sockets01", RuntimeID: "rt-dev_sockets01", NativeKey: "native"}
+	run := sessions.RunView{ID: "socket-run", DeviceID: "dev_sockets01", RuntimeID: "rt-dev_sockets01", NativeKey: "native"}
 	e, err := srv.Executions.Apply(ctx, "socket-session", sessions.ExecutionRequest{Action: "start", Run: run})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +118,7 @@ func TestRepairingDeviceWithNarrowerScopeCannotReadOrUpdateOldExecution(t *testi
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
 	_ = pairBlobDevice(t, srv, "dev_scope001", []string{"*"})
-	run := sessions.Run{ID: "scope-run", DeviceID: "dev_scope001", RuntimeID: "rt-dev_scope001", NativeKey: "private-native"}
+	run := sessions.RunView{ID: "scope-run", DeviceID: "dev_scope001", RuntimeID: "rt-dev_scope001", NativeKey: "private-native"}
 	e, err := srv.Executions.Apply(context.Background(), "private-platform", sessions.ExecutionRequest{Action: "start", Run: run})
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestHubReopenRetainsOwnerAndBlocksNewRuntime(t *testing.T) {
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
 	ctx := context.Background()
-	run := sessions.Run{ID: "persisted-run", DeviceID: "dev_persist01", RuntimeID: "old-runtime", NativeKey: "native"}
+	run := sessions.RunView{ID: "persisted-run", DeviceID: "dev_persist01", RuntimeID: "old-runtime", NativeKey: "native"}
 	e, err := srv.Executions.Apply(ctx, "persisted-platform", sessions.ExecutionRequest{Action: "start", Run: run})
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +205,7 @@ func TestManagedHistoryRequiresCurrentOwnerAndRestartDoesNotReleaseIt(t *testing
 	if err := srv.Devices.(*devices.Devices).ApplyWorkspaces(ctx, "dev_execution01", devices.Presence{Sessions: []sessions.Session{{Key: "codex:test", Agent: "codex", ID: "test", CWD: "/repo", Project: "/repo"}}, Workspaces: []sessions.RepoWorkspace{{CWD: "/repo", WorktreeRoot: "/repo"}}}); err != nil {
 		t.Fatal(err)
 	}
-	run := sessions.Run{ID: "run-a", DeviceID: "dev_execution01", RuntimeID: "rt-dev_execution01", NativeKey: "codex:test"}
+	run := sessions.RunView{ID: "run-a", DeviceID: "dev_execution01", RuntimeID: "rt-dev_execution01", NativeKey: "codex:test"}
 	e, err := srv.Executions.Apply(ctx, "platform", sessions.ExecutionRequest{Action: "start", Run: run})
 	if err != nil {
 		t.Fatal(err)

@@ -25,8 +25,8 @@ import (
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
-	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
@@ -59,16 +59,19 @@ type Info struct {
 type Config struct {
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
-	Kind             Kind
-	Port             int
-	DataDir          string
-	CodexHome        string
-	ClaudeHome       string
-	CodexBin         string
-	ClaudeBin        string
-	WebDir           string
-	NativeTerminal   bool
-	HiddenTerminal   bool
+	// SessionAcquisition overrides the temporary default of accepting worker
+	// readiness as native acquisition. A configured verifier must still succeed.
+	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
+	Kind               Kind
+	Port               int
+	DataDir            string
+	CodexHome          string
+	ClaudeHome         string
+	CodexBin           string
+	ClaudeBin          string
+	WebDir             string
+	NativeTerminal     bool
+	HiddenTerminal     bool
 	// HubURL is the runner's hub. It is dialed only when a pairing code or a
 	// saved device token is present.
 	HubURL string
@@ -381,7 +384,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          sessionfs.WorkspaceScanner{Catalog: sessionfs.New(roots, agents.Transcripts()...), Enrich: gitmeta.Enrich},
+		Source:          runnerSource{roots: roots, dir: cfg.DataDir},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,
@@ -415,6 +418,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	client.Executor = executor
+	client.Protocol = runnerProtocol(cfg, runnerSource{roots: roots, dir: cfg.DataDir, all: true}, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
 		if cfg.Ready != nil {
@@ -480,6 +484,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(cfg.DataDir)})
 		app.StateEngine = agents.StateEngine()
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

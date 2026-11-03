@@ -10,7 +10,7 @@ import (
 )
 
 func isExecutionPath(path string) bool {
-	return path == "/api/hub/executions" || strings.HasPrefix(path, "/api/hub/executions/")
+	return path == "/api/hub/executions" || strings.HasPrefix(path, "/api/hub/executions/") || strings.HasPrefix(path, "/api/hub/protocol/")
 }
 
 func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
@@ -169,7 +169,7 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 		executionError(w, err)
 		return
 	}
-	out := []sessions.Execution{}
+	out := []sessions.ExecutionView{}
 	for _, e := range all {
 		if (p.DeviceID == "" && s.remoteAllowed(e, p)) || (p.DeviceID != "" && executionVisible(e, p, scope)) {
 			out = append(out, e)
@@ -202,11 +202,11 @@ func (s *Server) executionScope(p auth.AuthPrincipal) (map[string]bool, error) {
 	return scope, nil
 }
 
-func executionVisible(e sessions.Execution, p auth.AuthPrincipal, scope map[string]bool) bool {
+func executionVisible(e sessions.ExecutionView, p auth.AuthPrincipal, scope map[string]bool) bool {
 	if p.Admin {
 		return true
 	}
-	allowed := func(r sessions.Run) bool { return r.DeviceID == p.DeviceID && (scope == nil || scope[r.NativeKey]) }
+	allowed := func(r sessions.RunView) bool { return r.DeviceID == p.DeviceID && (scope == nil || scope[r.NativeKey]) }
 	for _, r := range e.Runs {
 		if allowed(r) {
 			return true
