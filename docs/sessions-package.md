@@ -1,6 +1,6 @@
 # internal/sessions 包类图
 
-本文描述 `internal/sessions` 的类型关系与职责边界，供修改执行权、交接、目录或授权代码前快速定位。执行权、观察者、写租约与冲突分叉的目标协议见 [execution-protocol.md](execution-protocol.md)。
+本文描述 `internal/sessions` 的类型关系与职责边界，供修改执行权、交接、目录或授权代码前快速定位。执行权、观察者、写租约与冲突分叉的总体协议见 [execution-protocol.md](execution-protocol.md)，细节规则见 [ADR-0003](adr/0003-session-execution-protocol-details.md)。
 
 - 依赖方向由 `internal/architecture/tests_test.go` 强制：本包不得引用 `app`、`storage`、`transport`、`agents`，也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
 - 图中的关系符号：`*--` 组合，`o--` 聚合，`-->` 关联，`..>` 依赖或返回。

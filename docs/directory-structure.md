@@ -110,8 +110,12 @@ docs/
 ├── technology-stack.md     技术栈选择与验证门槛
 ├── directory-structure.md  本文档
 ├── sessions-package.md     internal/sessions 的类型关系与职责边界
-├── execution-protocol.md   会话观察、写租约、重连协调与冲突分叉的目标协议
+├── execution-protocol.md   总体协议说明：结论、术语、不变量与状态模型
 ├── adr/                    架构决策记录
+│   ├── 0001-first-agent-combination.md
+│   ├── 0002-codex-native-state.md
+│   ├── 0003-session-execution-protocol-details.md   协议细节：时序、特例、动作与验收
+│   └── discussions/        协议讨论与审查记录
 ├── m1.1/                   M1.1 切片的实现说明，如跨设备仓库身份
 ├── research/               外部方案调研
 └── agents/                 供 AI Agent 使用的协作约定（Issue、分诊标签、领域文档）
