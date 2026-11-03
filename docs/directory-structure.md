@@ -68,6 +68,8 @@ internal/
     └── legacyjson/       旧版 metadata.json 格式，用于兼容性测试
 ```
 
+`internal/sessions` 的类型关系与职责边界见 [sessions-package.md](sessions-package.md)。
+
 依赖规则要点：
 
 - 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
@@ -107,6 +109,8 @@ docs/
 ├── architecture.md         总体目标架构（含尚未实现的部分）
 ├── technology-stack.md     技术栈选择与验证门槛
 ├── directory-structure.md  本文档
+├── sessions-package.md     internal/sessions 的类型关系与职责边界
+├── execution-protocol.md   会话观察、写租约、重连协调与冲突分叉的目标协议
 ├── adr/                    架构决策记录
 ├── m1.1/                   M1.1 切片的实现说明，如跨设备仓库身份
 ├── research/               外部方案调研
