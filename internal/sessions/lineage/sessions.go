@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sort"
 	"strings"
+
+	"agentrepo/internal/sessions"
 )
 
 // Sessions lists logical sessions. A lineage is the session; product metadata
@@ -23,6 +25,10 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 		if err != nil {
 			return err
 		}
+		rows, err := tx.Listening("")
+		if err != nil {
+			return err
+		}
 		for _, state := range states {
 			if !visible(caller, state.RepoKey) {
 				continue
@@ -33,7 +39,7 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
-			view := SessionView{State: state, RepoKey: state.RepoKey, Workspace: state.Workspace, Copies: []Copy{}}
+			view := SessionView{State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
 			view.ID = state.ID
 			view.Title, view.Agent = sessionMetadata(state)
 			view.UpdatedAt = state.UpdatedAt
@@ -75,7 +81,11 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if err != nil {
 			return err
 		}
-		view = SessionView{ID: state.ID, RepoKey: state.RepoKey, Workspace: state.Workspace, State: state, Copies: []Copy{}}
+		rows, err := tx.Listening("")
+		if err != nil {
+			return err
+		}
+		view = SessionView{ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
 		view.Title, view.Agent = sessionMetadata(state)
 		view.UpdatedAt = state.UpdatedAt
 		for _, copy := range copies {
@@ -226,7 +236,6 @@ func (s *Service) replaceListening(tx Transaction, caller Caller, device string,
 			if state.Agent == "" {
 				state.Agent = v.Agent
 			}
-			rememberWorkspace(&state, device, v.CWD)
 			if v.UpdatedAt.After(state.UpdatedAt) {
 				state.UpdatedAt = v.UpdatedAt
 			}
@@ -287,20 +296,9 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 		if selected && out.LineageID == "" {
 			out.LineageID = "hub-" + newID()
 			now := s.now().UTC()
-			state := State{ID: out.LineageID, RepoKey: out.RepoKey, Title: out.Title, Agent: out.Agent, Workspace: &Workspace{DeviceID: out.DeviceID, CWD: out.CWD}, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+			state := State{ID: out.LineageID, RepoKey: out.RepoKey, Title: out.Title, Agent: out.Agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 			if err = tx.PutState(state); err != nil {
 				return err
-			}
-		}
-		if selected && out.LineageID != "" {
-			state, err := tx.State(out.LineageID)
-			if err != nil {
-				return err
-			}
-			if rememberWorkspace(&state, out.DeviceID, out.CWD) {
-				if err = tx.PutState(state); err != nil {
-					return err
-				}
 			}
 		}
 		out.Selected = selected
@@ -503,7 +501,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		}
 		title, agent := sessionMetadata(state)
 		now := s.now().UTC()
-		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, Workspace: state.Workspace, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead, Recoverable: true, RecoverableCheckpoint: cp.ID}
+		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead, Recoverable: true, RecoverableCheckpoint: cp.ID}
 		if err = tx.PutState(child); err != nil {
 			return err
 		}
@@ -545,16 +543,12 @@ func (s *Service) ImportLegacy(ctx context.Context, caller Caller, device, nativ
 		}
 		state, err := tx.State(id)
 		if errors.Is(err, ErrMissing) {
-			state = State{ID: id, RepoKey: match.RepoKey, Title: match.Title, Agent: match.Agent, Workspace: &Workspace{DeviceID: match.DeviceID, CWD: match.CWD}, UpdatedAt: s.now().UTC(), HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+			state = State{ID: id, RepoKey: match.RepoKey, Title: match.Title, Agent: match.Agent, UpdatedAt: s.now().UTC(), HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
 		} else if err != nil {
 			return err
-		} else if rememberWorkspace(&state, match.DeviceID, match.CWD) {
-			if err = tx.PutState(state); err != nil {
-				return err
-			}
 		}
 		match.LineageID = id
 		match.Selected = true
@@ -563,17 +557,34 @@ func (s *Service) ImportLegacy(ctx context.Context, caller Caller, device, nativ
 	})
 }
 
-// rememberWorkspace records the latest device and directory reported for an
-// imported native session. Empty report fields never erase known metadata.
-func rememberWorkspace(state *State, device, cwd string) bool {
-	if device == "" || cwd == "" {
-		return false
+// workspaceFor reuses the Runner's discovery row for display metadata. The
+// stored CWD already identifies the imported session's workspace, so the
+// lineage does not persist a second copy of the device and path. Forked
+// sessions fall back to their parent's workspace.
+func workspaceFor(state State, rows []Listening) *sessions.RepoWorkspace {
+	ids := []string{state.ID}
+	if state.Parent != nil {
+		ids = append(ids, state.Parent.LineageID)
 	}
-	if state.Workspace != nil && state.Workspace.DeviceID == device && state.Workspace.CWD == cwd {
-		return false
+	for _, id := range ids {
+		for i := range rows {
+			row := &rows[i]
+			if row.LineageID != id || row.CWD == "" {
+				continue
+			}
+			return &sessions.RepoWorkspace{
+				DeviceID:  row.DeviceID,
+				CWD:       row.CWD,
+				Project:   sessions.ProjectFromCWD(row.CWD),
+				RepoKey:   row.RepoKey,
+				RepoName:  sessions.LocalRepoName(row.CWD),
+				LocalOnly: strings.HasPrefix(row.RepoKey, "local:"),
+				IsGit:     strings.HasPrefix(row.RepoKey, "git:"),
+				UpdatedAt: row.UpdatedAt,
+			}
+		}
 	}
-	state.Workspace = &Workspace{DeviceID: device, CWD: cwd}
-	return true
+	return nil
 }
 
 func sessionMetadata(state State) (title, agent string) {

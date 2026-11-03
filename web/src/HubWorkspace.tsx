@@ -16,6 +16,7 @@ import {
   type Agent,
   type DeviceInfo,
   type Message,
+  type RepoWorkspace,
 } from "./api";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
@@ -47,13 +48,12 @@ type State = {
   historyGap?: boolean;
   parent?: { lineageId: string };
 };
-type Workspace = { deviceId: string; cwd: string };
 type View = {
   id: string;
   title: string;
   agent: Agent;
   repoKey: string;
-  workspace?: Workspace;
+  workspace?: RepoWorkspace;
   updatedAt: string;
   state: State;
   copies: { copyId: string; deviceId: string; nativeKey: string }[];

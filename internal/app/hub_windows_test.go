@@ -104,7 +104,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		views = nil
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
-			if v.ID == c.LineageID {
+			if v.State.ID == c.LineageID {
 				return v
 			}
 		}
@@ -152,7 +152,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		views = nil
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
-			if v.ID == "hub-fresh" {
+			if v.State.ID == "hub-fresh" {
 				return v.State.Runs[v.State.CurrentRun].State == "initializing" && v.State.Lease == nil && len(v.Copies) == 0
 			}
 		}
@@ -195,7 +195,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		views = nil
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
-			if v.ID == "hub-fresh" {
+			if v.State.ID == "hub-fresh" {
 				return v.State.Runs[v.State.CurrentRun].State == "running" && len(v.Copies) == 1
 			}
 		}
@@ -207,7 +207,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		views = nil
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
-			if v.ID == "hub-fresh" {
+			if v.State.ID == "hub-fresh" {
 				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
 			}
 		}

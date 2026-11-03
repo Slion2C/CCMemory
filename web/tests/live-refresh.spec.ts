@@ -347,7 +347,9 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
     page.getByText("Runner A · 已确认停止", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("观察租约 · Runner A", { exact: true }),
+    page
+      .getByRole("region", { name: "会话租约" })
+      .getByText("观察租约 · Runner A", { exact: true }),
   ).toBeVisible();
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
   const request = page.waitForRequest(
@@ -413,6 +415,7 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
     "color",
     "rgb(35, 90, 72)",
   );
+  await page.screenshot({ path: "../work/hub-managed-lease.png" });
   f.expireLease();
   await signal(page, "executions");
   await expect(row).toHaveAttribute("data-lease-mode", "none");

@@ -134,20 +134,11 @@ type Parent struct {
 	Head         Head   `json:"head"`
 }
 
-// Workspace is the device and directory an imported native session belongs
-// to. It is display metadata captured when the local session is selected; the
-// repository identity itself stays in RepoKey.
-type Workspace struct {
-	DeviceID string `json:"deviceId"`
-	CWD      string `json:"cwd"`
-}
-
 type State struct {
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
 	Title                 string                 `json:"title,omitempty"`
 	Agent                 string                 `json:"agent,omitempty"`
-	Workspace             *Workspace             `json:"workspace,omitempty"`
 	UpdatedAt             time.Time              `json:"updatedAt,omitempty"`
 	Epoch                 int64                  `json:"epoch"`
 	HistoryHead           Head                   `json:"historyHead"`
@@ -190,14 +181,14 @@ type Listening struct {
 // physical copies. A pending Run is the start intent; there is no separate
 // order record.
 type SessionView struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	Agent     string     `json:"agent"`
-	RepoKey   string     `json:"repoKey"`
-	Workspace *Workspace `json:"workspace,omitempty"`
-	UpdatedAt time.Time  `json:"updatedAt"`
-	State     State      `json:"state"`
-	Copies    []Copy     `json:"copies"`
+	ID        string                  `json:"id"`
+	Title     string                  `json:"title"`
+	Agent     string                  `json:"agent"`
+	RepoKey   string                  `json:"repoKey"`
+	Workspace *sessions.RepoWorkspace `json:"workspace,omitempty"`
+	UpdatedAt time.Time               `json:"updatedAt"`
+	State     State                   `json:"state"`
+	Copies    []Copy                  `json:"copies"`
 }
 
 type Inventory struct {

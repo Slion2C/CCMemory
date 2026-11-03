@@ -45,7 +45,7 @@ func TestHubDiscoverySelectionAndPersistentIdentity(t *testing.T) {
 		}
 	}
 	if imported == nil || imported.Workspace == nil || imported.Workspace.DeviceID != "a" || imported.Workspace.CWD != "C:/work" {
-		t.Fatalf("import did not retain the native workspace: %+v", imported)
+		t.Fatalf("import did not expose the native workspace: %+v", imported)
 	}
 	inv, err = f.svc.Inventory(ctx, actor, "a", nil, true, f.a)
 	if err != nil || len(inv.Candidates) != 1 || !inv.Candidates[0].Selected || inv.Candidates[0].Present {
@@ -66,7 +66,7 @@ func TestHubDiscoverySelectionAndPersistentIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, session := range restricted {
-		if session.ID == selected.LineageID {
+		if session.State.ID == selected.LineageID {
 			t.Fatal("leaked session metadata")
 		}
 	}
@@ -87,7 +87,7 @@ func TestHubConcurrentStartsAndInitializationBinding(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			_, err := f.svc.RequestStart(ctx, admin, session.ID, "a", id, false, f.a.ID)
+			_, err := f.svc.RequestStart(ctx, admin, session.State.ID, "a", id, false, f.a.ID)
 			errs <- err
 		}(id)
 	}
@@ -107,19 +107,19 @@ func TestHubConcurrentStartsAndInitializationBinding(t *testing.T) {
 	views, _ := f.svc.Sessions(ctx, admin)
 	var intent lineage.Run
 	for _, view := range views {
-		if view.ID == session.ID {
+		if view.State.ID == session.State.ID {
 			intent = view.State.Runs[view.State.CurrentRun]
 		}
 	}
 	if intent.State != "pending" {
 		t.Fatalf("start intent is not a pending Run: %+v", intent)
 	}
-	again, err := f.svc.RequestStart(ctx, admin, session.ID, "a", intent.ID, false, f.a.ID)
+	again, err := f.svc.RequestStart(ctx, admin, session.State.ID, "a", intent.ID, false, f.a.ID)
 	if err != nil || again.ID != intent.ID {
 		t.Fatal("lost start idempotency", err)
 	}
 	q := f.q("init.reserve", f.a)
-	q.LineageID = session.ID
+	q.LineageID = session.State.ID
 	q.RunID = intent.ID
 	res, err := f.svc.Apply(ctx, lineage.Caller{Principal: "runner", DeviceID: "a", Repos: []string{"*"}}, q)
 	if err != nil {
@@ -128,26 +128,26 @@ func TestHubConcurrentStartsAndInitializationBinding(t *testing.T) {
 	if res.State.Lease != nil || res.State.Runs[q.RunID].CopyID != "" || res.State.Runs[q.RunID].State != "initializing" {
 		t.Fatal("initialization forged lease or copy")
 	}
-	ex, err := f.store.ReadExecution(ctx, session.ID)
+	ex, err := f.store.ReadExecution(ctx, session.State.ID)
 	if err != nil || ex.Runs[ex.CurrentRun].State != "initializing" {
 		t.Fatal("initialization view", err)
 	}
-	cp := lineage.Copy{ID: "fresh-copy", DeviceID: "a", HomeID: "fresh-home", FileInstanceID: "fresh-file", NativeKey: "native-key", LineageID: session.ID}
+	cp := lineage.Copy{ID: "fresh-copy", DeviceID: "a", HomeID: "fresh-home", FileInstanceID: "fresh-file", NativeKey: "native-key", LineageID: session.State.ID}
 	q = f.q("copy.register", f.a)
-	q.LineageID = session.ID
+	q.LineageID = session.State.ID
 	q.Copy = cp
 	if _, err = f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
 	q = f.q("init.bind_copy", f.a)
-	q.LineageID = session.ID
+	q.LineageID = session.State.ID
 	q.RunID = intent.ID
 	q.Copy = cp
 	if _, err = f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
 	q = f.q("lease.activate", f.a)
-	q.LineageID = session.ID
+	q.LineageID = session.State.ID
 	q.RunID = intent.ID
 	q.ReservationID = intent.ID
 	q.Copy = cp
@@ -171,17 +171,17 @@ func TestHubPreparationFailureBeforeReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.ID, "a", "run-broken", false, f.a.ID); err != nil {
+	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-broken", false, f.a.ID); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("run.fail", f.a)
-	q.LineageID = session.ID
+	q.LineageID = session.State.ID
 	q.RunID = "run-broken"
 	q.Failure = &lineage.StartFailure{Reason: "preparation_failed", ProcessState: "not_created", SessionAcquired: "never", Message: "checkpoint_lag"}
 	if _, err = f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
-	state, err := f.svc.Get(ctx, admin, session.ID)
+	state, err := f.svc.Get(ctx, admin, session.State.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestHubPreparationFailureBeforeReserve(t *testing.T) {
 	if err = sessions.NewExecutions(f.store).Recover(ctx, "", ""); err != nil {
 		t.Fatalf("recover after preparation failure: %v", err)
 	}
-	after, err := f.svc.Get(ctx, admin, session.ID)
+	after, err := f.svc.Get(ctx, admin, session.State.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,16 +210,16 @@ func TestRuntimeReleaseSurvivesUnknownRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.ID, "a", "run-unknown", false, f.a.ID); err != nil {
+	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-unknown", false, f.a.ID); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("run.fail", f.a)
-	q.LineageID, q.RunID = session.ID, "run-unknown"
+	q.LineageID, q.RunID = session.State.ID, "run-unknown"
 	q.Failure = &lineage.StartFailure{Reason: "unknown", ProcessState: "created_alive_or_unknown", SessionAcquired: "yes"}
 	if _, err = f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
-	state, err := f.svc.Get(ctx, admin, session.ID)
+	state, err := f.svc.Get(ctx, admin, session.State.ID)
 	if err != nil || state.Runs["run-unknown"].State != "stop_unknown" {
 		t.Fatalf("setup did not create stop_unknown: %+v %v", state, err)
 	}
@@ -234,7 +234,7 @@ func TestRuntimeReleaseSurvivesUnknownRun(t *testing.T) {
 	if res.Runtime == nil || res.Runtime.Generation != f.a.Generation+1 {
 		t.Fatalf("runtime was not replaced: %+v", res.Runtime)
 	}
-	if state, err = f.svc.Get(ctx, admin, session.ID); err != nil || state.Runs["run-unknown"].State != "stop_unknown" {
+	if state, err = f.svc.Get(ctx, admin, session.State.ID); err != nil || state.Runs["run-unknown"].State != "stop_unknown" {
 		t.Fatalf("release faked a stop: %+v %v", state, err)
 	}
 }
@@ -248,11 +248,11 @@ func TestRuntimeReleaseRefusesInitializingRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.ID, "a", "run-initializing", false, f.a.ID); err != nil {
+	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-initializing", false, f.a.ID); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("init.reserve", f.a)
-	q.LineageID, q.RunID = session.ID, "run-initializing"
+	q.LineageID, q.RunID = session.State.ID, "run-initializing"
 	if _, err = f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestHubDeleteSessionRemovesOwnedDataAndUnlinksDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, view := range views {
-		if view.ID == selected.LineageID {
+		if view.State.ID == selected.LineageID {
 			t.Fatal("deleted session is still listed")
 		}
 	}
@@ -355,31 +355,31 @@ func TestHubDeleteSessionRefusesActivePendingUnknownAndParent(t *testing.T) {
 	}
 
 	pending, _ := f.svc.CreateSession(ctx, admin, "delete-pending", "pending", "claude")
-	if _, err := f.svc.RequestStart(ctx, admin, pending.ID, "a", "run-pending", false, f.a.ID); err != nil {
+	if _, err := f.svc.RequestStart(ctx, admin, pending.State.ID, "a", "run-pending", false, f.a.ID); err != nil {
 		t.Fatal(err)
 	}
-	reject(pending.ID, "pending")
-	if err := f.svc.StopSession(ctx, admin, pending.ID); err != nil {
+	reject(pending.State.ID, "pending")
+	if err := f.svc.StopSession(ctx, admin, pending.State.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.svc.DeleteSession(ctx, admin, pending.ID); err != nil {
+	if err := f.svc.DeleteSession(ctx, admin, pending.State.ID); err != nil {
 		t.Fatalf("cancelled start could not be deleted: %v", err)
 	}
 
 	live, _ := f.svc.CreateSession(ctx, admin, "delete-live", "live", "claude")
-	if _, err := f.svc.RequestStart(ctx, admin, live.ID, "a", "run-live", false, f.a.ID); err != nil {
+	if _, err := f.svc.RequestStart(ctx, admin, live.State.ID, "a", "run-live", false, f.a.ID); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("init.reserve", f.a)
-	q.LineageID, q.RunID = live.ID, "run-live"
+	q.LineageID, q.RunID = live.State.ID, "run-live"
 	if _, err := f.svc.Apply(ctx, protocolAdmin(), q); err != nil {
 		t.Fatal(err)
 	}
-	reject(live.ID, "live")
+	reject(live.State.ID, "live")
 
 	unknown, _ := f.svc.CreateSession(ctx, admin, "delete-unknown", "unknown", "claude")
 	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-		state, err := tx.State(unknown.ID)
+		state, err := tx.State(unknown.State.ID)
 		if err != nil {
 			return err
 		}
@@ -389,21 +389,21 @@ func TestHubDeleteSessionRefusesActivePendingUnknownAndParent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reject(unknown.ID, "unknown")
+	reject(unknown.State.ID, "unknown")
 
 	parent, _ := f.svc.CreateSession(ctx, admin, "delete-parent", "parent", "claude")
 	child, _ := f.svc.CreateSession(ctx, admin, "delete-child", "child", "claude")
 	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-		state, err := tx.State(child.ID)
+		state, err := tx.State(child.State.ID)
 		if err != nil {
 			return err
 		}
-		state.Parent = &lineage.Parent{LineageID: parent.ID, CheckpointID: "checkpoint", Head: lineage.EmptyHead()}
+		state.Parent = &lineage.Parent{LineageID: parent.State.ID, CheckpointID: "checkpoint", Head: lineage.EmptyHead()}
 		return tx.PutState(state)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reject(parent.ID, "parent")
+	reject(parent.State.ID, "parent")
 }
 
 func protocolAdmin() lineage.Caller {
@@ -443,6 +443,35 @@ func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
 	f.apply(q)
 	if f.state().Lease != nil || f.state().Recoverable {
 		t.Fatal("ordinary stop required checkpoint or claimed recovery")
+	}
+	f.apply(cp)
+	if !f.state().Recoverable || f.state().Checkpoints[cp.Checkpoint.ID].Archived {
+		t.Fatal("late frozen final checkpoint did not become recoverable")
+	}
+}
+
+func TestLateFinalCheckpointAfterStopAndObservedResumption(t *testing.T) {
+	f := newProtocolFixture(t)
+	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
+	claim := f.managed()
+	cp := f.checkpoint(claim, f.state().HistoryHead)
+	cp.Checkpoint.Recoverability = "verified"
+	q := f.q("stop.evidence", f.a)
+	zero := uint32(0)
+	q.RunID = "run-a"
+	q.Claim = claim
+	q.Evidence = &lineage.Evidence{ID: "stop-no-package", RunID: "run-a", EpochAtStop: claim.Epoch, Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: f.state().HistoryHead}
+	f.apply(q)
+	if f.state().Lease != nil || f.state().Recoverable {
+		t.Fatal("ordinary stop required checkpoint or claimed recovery")
+	}
+	observer := f.q("observer.register", f.a)
+	observer.Base = f.state().HistoryHead
+	observer.LocalHead = observer.Base
+	observer.WantLease = true
+	f.apply(observer)
+	if f.state().Lease.Mode != "observed" || f.state().Epoch <= claim.Epoch {
+		t.Fatal("listener did not resume responsibility")
 	}
 	f.apply(cp)
 	if !f.state().Recoverable || f.state().Checkpoints[cp.Checkpoint.ID].Archived {

@@ -853,9 +853,11 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	}
 	cp.Archived = owns(state, q) != nil
 	// A frozen final package can finish after ordinary stop released the lease.
-	if cp.Archived && state.Lease == nil && state.Epoch == cp.Claim.Epoch && state.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
+	sameObserver := state.Lease != nil && state.Lease.Mode == "observed" && state.Lease.Runtime == cp.Claim.Runtime && state.Lease.CopyID == copy.ID
+	idleFinal := (state.Lease == nil && state.Epoch == cp.Claim.Epoch) || sameObserver
+	if cp.Archived && idleFinal && state.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
 		r := state.Runs[state.CurrentRun]
-		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough {
+		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough && state.HistoryHead == cp.CoversThrough {
 			cp.Archived = false
 		}
 	}
@@ -996,7 +998,7 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		}
 		return Result{}, ErrConflict
 	}
-	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Workspace: state.Workspace, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	child := State{ID: q.ForkID, RepoKey: state.RepoKey, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
 	if q.CheckpointID == "" {
 		child.Checkpoints = map[string]Checkpoint{}
 	}
