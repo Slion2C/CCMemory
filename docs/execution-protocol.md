@@ -69,7 +69,7 @@
 
 - **本地唯一写者**：同一个原生会话文件，同一时刻只能有一个 Agent 进程。Runner 的受管启动遇到占用必须失败，不得杀掉用户进程来抢占。
 - **占用错误可识别**：Agent 因用户进程占用而拒绝启动时，Runner 必须给出可区分的 `native_busy`；无法确认时走 `unknown` 保守路径，不能猜成 `native_busy`，也不能猜成可重试失败。
-- **观察常驻**：Runner 在运行期间持续监控本地 Agent 会话文件，无论会话是受管还是用户自启、是否持有写租约；监控本身不产生写权。只有 Runner 退出才暂停，下次启动重新扫描并恢复。
+- **观察常驻**：Runner 在运行期间持续监控本地 Agent 会话文件，无论会话是受管还是用户自启、是否持有写租约；已选监听会话即使没有新增内容，也持续申请并维护 observed lease，标识由谁负责推送更新；仍须 Hub 校验内容关系、授权和唯一持有者。停止监听释放观察租约，Runner 重启后恢复监听选择。
 - **一个 lineage 同时只有一个活跃 lease**。新持有者必须使用更大的 epoch；`epoch` 单调递增，不因过期、重启或切换持有者回退。
 - **只有 lease holder 能上传**。Hub 在同一事务里校验 `leaseId/epoch/holder/runtime/copy`、有效期、授权和预期 head；旧 epoch 一律拒绝。
 - **lease 过期 ≠ 进程停止**。旧进程可能仍在本地运行，只能标记 `stale writer`。
@@ -131,7 +131,7 @@ stateDiagram-v2
     ManagedStopping --> StopUnknown: 证明缺失
     StopUnknown --> ManagedStopped: 同一 Runner 后续补齐
     Materialized --> UserObserved: 观察到用户 Agent 写入
-    UserObserved --> Materialized: 用户声明退出 / 空闲阈值
+    UserObserved --> Materialized: 用户声明退出 / 原生活跃度变化
     ManagedStopped --> UserObserved: 用户续用
     ManagedStopped --> Materialized: 空闲
     UserObserved --> StaleWriter: 租约过期或新 epoch 被取得
@@ -143,7 +143,7 @@ stateDiagram-v2
 
 说明：
 
-- `UserObserved` 只表示“观察到用户 Agent 在写”，不表示已经证明进程存活；`UserObserved → Materialized` 只能由用户声明退出或空闲阈值触发，不是停止证明。
+- `UserObserved` 只表示“观察到用户 Agent 在写”，不表示已经证明进程存活；`UserObserved → Materialized` 描述原生活跃度变化，不是停止证明，也不自动取消监听责任；副本状态与观察租约分开。
 - `StaleWriter` 是同步/授权状态，不表示进程已经退出。它仍可能在本地写文件。
 - `ManagedRunning → StaleWriter` 只发生在 Runner 离线、租约过期、其他设备取得新 epoch 时。Runner 重连后必须先停止本地进程并补齐停止证明，才能把 Run 标成 `ManagedStopped`。
 - `ManagedStopped → UserObserved` 表示正常停止后用户又在本机启动 Agent；如果此时 X0 的租约已被其他设备持有，一发现本地增长就进入 `StaleWriter`，新增内容进入 X1。仅监听、没有新增时不触发。

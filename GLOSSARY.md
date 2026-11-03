@@ -8,7 +8,7 @@ AgentRepo 管理跨设备的原生 Agent 会话、副本、历史同步与受管
 
 **Local candidate（本地候选会话）**：Runner 已发现、可供用户选择导入的原生会话；被发现不表示已经导入 Hub。
 
-**Listening selection（监听选择）**：用户将某份物理副本纳入持续观察和同步的选择；选中不产生写权，停止监听不删除历史或终止用户自启进程。
+**Listening selection（监听选择）**：用户将某份物理副本纳入持续观察和同步的选择；Runner 据此申请并维护观察租约，标识更新责任。配置选择本身不能绕过 Hub 授权，停止监听不删除历史或终止用户自启进程。
 
 **Lineage（会话谱系）**：跨设备稳定的逻辑会话身份，拥有独立的历史与上传授权。分叉产生新的 lineage。
 _Avoid_: 把原生会话 UUID 当作跨设备唯一身份
@@ -19,7 +19,7 @@ _Avoid_: 用 Run 表示文件副本
 **Run（受管运行）**：Runner 监督的一次 Agent 进程生命周期，关联一个 copy；pending 状态只是启动意图，尚未产生进程。进程停止与上传租约失效是不同事实。
 _Avoid_: 用 Lease 表示进程、把 pending Run 当作已启动进程
 
-**Writer lease（写租约）**：某 runtime 对指定 lineage 的限时上传授权。observed 与 managed 都可上传，只有 managed 关联已接管的 Run。
+**Writer lease（写租约）**：某 runtime 对指定 lineage 的限时上传授权。observed 表示监听和推送更新的责任，managed（前端称执行租约）表示已接管的受管运行；两者都可上传。
 _Avoid_: 执行唯一证明
 
 **Handoff（接力）**：上层对停止源 Run、固定检查点、恢复目标 copy、启动目标 Run 等操作的编排，不是独立实体。底层协议只描述这些操作涉及的事实与条件。
