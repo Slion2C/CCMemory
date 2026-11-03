@@ -418,7 +418,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	client.Executor = executor
-	client.Protocol = runnerProtocol(cfg, runnerSource{roots: roots, dir: cfg.DataDir, all: true}, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
+	protocolSource := runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true}
+	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
+	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
 		if cfg.Ready != nil {

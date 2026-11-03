@@ -88,6 +88,34 @@ func TestProtocolHTTPAuthenticatedRoundTripAndIsolation(t *testing.T) {
 	}
 }
 
+func TestHubSessionDeleteHTTP(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Protocol = lineage.New(st, lineage.Options{})
+	cookie := loginAdmin(t, srv)
+	origin := "http://127.0.0.1:7433"
+	created := hubCall(t, srv, http.MethodPost, "/api/hub/sessions", "", `{"id":"delete-http","title":"delete","agent":"claude"}`, origin, headerCookie(cookie))
+	if created.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", created.Code, created.Body.String())
+	}
+	listed := hubCall(t, srv, http.MethodGet, "/api/hub/sessions", "", "", "", headerCookie(cookie))
+	if !jsonContains(listed.Body.String(), "delete-http") {
+		t.Fatalf("created session missing: %s", listed.Body.String())
+	}
+	removed := hubCall(t, srv, http.MethodDelete, "/api/hub/sessions/delete-http", "", "", origin, headerCookie(cookie))
+	if removed.Code != http.StatusOK {
+		t.Fatalf("delete = %d %s", removed.Code, removed.Body.String())
+	}
+	listed = hubCall(t, srv, http.MethodGet, "/api/hub/sessions", "", "", "", headerCookie(cookie))
+	if jsonContains(listed.Body.String(), "delete-http") {
+		t.Fatalf("deleted session still listed: %s", listed.Body.String())
+	}
+	again := hubCall(t, srv, http.MethodDelete, "/api/hub/sessions/delete-http", "", "", origin, headerCookie(cookie))
+	if again.Code != http.StatusNotFound {
+		t.Fatalf("repeat delete = %d", again.Code)
+	}
+}
+
 func TestProtocolHTTPBrowserCannotForgeProcessEvidence(t *testing.T) {
 	srv, st, cleanup := newHistoryServer(t, t.TempDir())
 	defer cleanup()

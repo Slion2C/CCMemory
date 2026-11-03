@@ -1,3 +1,4 @@
+import HubWorkspace from "./HubWorkspace";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   EyeOff,
@@ -42,11 +43,15 @@ import SessionList, { projectName } from "./SessionList";
 import SessionPanel from "./SessionPanel";
 import Warnings from "./Warnings";
 
-const REFRESH_INTERVAL_MS = 5000;
+import { notifyResource, useLiveRefresh, type Resource } from "./liveRefresh";
 
 type View = "visible" | "hidden" | "favorites";
 
-type SessionResponse = { sessions: Session[]; repositories?: RepositorySummary[]; metadataError?: string };
+type SessionResponse = {
+  sessions: Session[];
+  repositories?: RepositorySummary[];
+  metadataError?: string;
+};
 
 function sessionsPath(query: string): string {
   return query ? `/sessions?q=${encodeURIComponent(query)}` : "/sessions";
@@ -131,7 +136,8 @@ export default function App() {
   const load = useCallback(async (scan: boolean) => {
     const request = ++requestRef.current;
     const epoch = sessionEpoch();
-    const stale = () => request !== requestRef.current || !sessionCurrent(epoch);
+    const stale = () =>
+      request !== requestRef.current || !sessionCurrent(epoch);
     try {
       if (scan) {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
@@ -184,7 +190,11 @@ export default function App() {
       })
       .catch((cause) => {
         if (cancelled || isAbortError(cause)) return;
-        if (cause instanceof ApiError && (cause.status === 0 || cause.status === 401)) return;
+        if (
+          cause instanceof ApiError &&
+          (cause.status === 0 || cause.status === 401)
+        )
+          return;
         setError("无法确认登录状态：" + String(cause));
       });
     return () => {
@@ -195,42 +205,69 @@ export default function App() {
   const sessionReady =
     auth !== null && (auth.mode === "local" || auth.authenticated);
 
-  useEffect(() => {
-    if (!auth || !sessionReady) return;
-    const scan = auth.mode === "local";
-    void load(scan);
-    const timer = window.setInterval(
-      () => void load(scan),
-      REFRESH_INTERVAL_MS,
-    );
-    return () => window.clearInterval(timer);
-  }, [sessionReady, auth, load]);
+  const reloadDirectory = useCallback(() => load(false), [load]);
+  useLiveRefresh(
+    reloadDirectory,
+    "directory devices history",
+    sessionReady && auth?.mode === "local",
+  );
+  const refreshHistory = useCallback(() => {
+    window.dispatchEvent(new Event("agentrepo-history-event"));
+  }, []);
+  useLiveRefresh(
+    refreshHistory,
+    "history",
+    sessionReady && auth?.mode === "local",
+  );
 
-  // One shared SSE connection refreshes the directory and asks the open
-  // history view to reload after a durable history event. EventSource carries
-  // Last-Event-ID automatically when a connection is re-established.
+  // One stream per authenticated page. Reconnect and foreground transitions
+  // invalidate snapshots; hints contain no scoped entity data.
   useEffect(() => {
     if (!auth || !sessionReady) return;
-    const events = new EventSource("/api/events");
-    const onHistory = () => {
-      void load(false);
-      window.dispatchEvent(new Event("agentrepo-history-event"));
+    let events: EventSource | undefined;
+    const connect = () => {
+      events?.close();
+      events = undefined;
+      if (document.hidden) return;
+      events = new EventSource("/api/events");
+      events.addEventListener("open", () => notifyResource("all"));
+      events.addEventListener("history", () => {
+        notifyResource("history");
+      });
+      events.addEventListener("change", (event) => {
+        try {
+          const resource = (
+            JSON.parse((event as MessageEvent<string>).data) as {
+              resource: Resource;
+            }
+          ).resource;
+          if (
+            ["directory", "devices", "executions", "launches"].includes(
+              resource,
+            )
+          )
+            notifyResource(resource);
+        } catch {
+          /* malformed hints do not affect the durable replay cursor */
+        }
+      });
     };
-    events.addEventListener("history", onHistory);
+    document.addEventListener("visibilitychange", connect);
+    connect();
     return () => {
-      events.removeEventListener("history", onHistory);
-      events.close();
+      document.removeEventListener("visibilitychange", connect);
+      events?.close();
     };
-  }, [auth, sessionReady, load]);
+  }, [auth, sessionReady]);
 
   // The search box debounces; only a settled query is fetched. The guard keeps
   // the initial empty value from triggering a second load on mount.
   useEffect(() => {
-    if (!sessionReady) return;
+    if (!sessionReady || auth?.mode === "hub") return;
     if (appliedQuery === queryRef.current) return;
     queryRef.current = appliedQuery;
     void load(false);
-  }, [appliedQuery, load, sessionReady]);
+  }, [appliedQuery, load, sessionReady, auth?.mode]);
 
   const hiddenCount = useMemo(
     () => sessions.filter((session) => session.hidden).length,
@@ -272,7 +309,7 @@ export default function App() {
 
   // The single /api/status poll loop: session cards resolve their launch by key,
   // the panel also matches new-session launches, and a bare launch polls by ID.
-  const launches = useStatusLaunches(sessionReady);
+  const launches = useStatusLaunches(sessionReady && auth?.mode === "local");
 
   const logout = async () => {
     // Drop in-flight catalog reads before the POST, so a slow search cannot
@@ -285,7 +322,8 @@ export default function App() {
     } catch (cause) {
       if (
         isAbortError(cause) ||
-        (cause instanceof ApiError && (cause.status === 0 || cause.status === 401))
+        (cause instanceof ApiError &&
+          (cause.status === 0 || cause.status === 401))
       ) {
         return;
       }
@@ -313,7 +351,9 @@ export default function App() {
       activeProject === "all"
         ? scoped
         : scoped.filter(
-            (session) => (session.repoKey || session.project || "未知工作目录") === activeProject,
+            (session) =>
+              (session.repoKey || session.project || "未知工作目录") ===
+              activeProject,
           ),
     [scoped, activeProject],
   );
@@ -465,6 +505,14 @@ export default function App() {
     );
   }
 
+  if (auth?.mode === "hub" && auth.authenticated)
+    return (
+      <HubWorkspace
+        admin={Boolean(auth.admin)}
+        onLogout={() => void logout()}
+      />
+    );
+
   return (
     <div
       className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
@@ -565,7 +613,8 @@ export default function App() {
             {projects.map(([path]) => (
               <option value={path} key={path}>
                 {repositories.find((repo) => repo.repoKey === path)?.localOnly
-                  ? sessions.find((session) => session.repoKey === path)?.project || path
+                  ? sessions.find((session) => session.repoKey === path)
+                      ?.project || path
                   : path.replace(/^git:/, "")}
               </option>
             ))}
@@ -675,7 +724,11 @@ export default function App() {
               </button>
             )}
             {auth?.mode === "hub" && (
-              <button type="button" className="text-button" onClick={() => void logout()}>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => void logout()}
+              >
                 退出
               </button>
             )}
@@ -743,8 +796,10 @@ export default function App() {
             <summary>本地会话与终端说明</summary>
             <div>
               <p data-testid="grouping-note">
-                仓库按规范化 Git 远程身份归并，各设备保留自己的本机原生工作路径，
-                不代表跨设备共享路径。无远程或非 Git 目录标为“仅限本机”。每 5 秒刷新，搜索覆盖标题、工作路径与原生 ID。
+                仓库按规范化 Git
+                远程身份归并，各设备保留自己的本机原生工作路径，
+                不代表跨设备共享路径。无远程或非 Git 目录标为“仅限本机”。每 5
+                秒刷新，搜索覆盖标题、工作路径与原生 ID。
               </p>
               <p data-testid="terminal-scope-note">
                 仅管理由 AgentRepo 启动的终端；在 AgentRepo
@@ -752,7 +807,8 @@ export default function App() {
               </p>
               {auth?.mode === "hub" ? (
                 <p>
-                  Hub 需要登录。未授权的仓库会得到同样的拒绝，不会说明该仓库是否存在。
+                  Hub
+                  需要登录。未授权的仓库会得到同样的拒绝，不会说明该仓库是否存在。
                 </p>
               ) : (
                 <p data-testid="loopback-note">

@@ -1,0 +1,260 @@
+package httpapi
+
+import (
+	"io"
+	"net/http"
+
+	"agentrepo/internal/sessions/lineage"
+)
+
+func (s *Server) hubSessions(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	c := protocolCaller(r)
+	if r.Method == "GET" {
+		out, err := s.Protocol.Sessions(r.Context(), c)
+		if err != nil {
+			protocolError(w, err)
+			return
+		}
+		response(w, out)
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var q struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+		Agent string `json:"agent"`
+	}
+	if !readJSON(w, r, &q) {
+		return
+	}
+	out, err := s.Protocol.CreateSession(r.Context(), c, q.ID, q.Title, q.Agent)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	s.notifyChange("directory")
+	response(w, out)
+}
+
+func (s *Server) hubSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if err := s.Protocol.DeleteSession(r.Context(), protocolCaller(r), r.PathValue("id")); err != nil {
+		protocolError(w, err)
+		return
+	}
+	s.wakeHubRunners()
+	s.notifyChange("directory")
+	s.notifyChange("executions")
+	response(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var q struct {
+		Action            string `json:"action"`
+		DeviceID          string `json:"deviceId"`
+		RequestID         string `json:"requestId"`
+		RecoveryConfirmed bool   `json:"recoveryConfirmed"`
+	}
+	if !readJSON(w, r, &q) {
+		return
+	}
+	c := protocolCaller(r)
+	id := r.PathValue("id")
+	switch q.Action {
+	case "fork":
+		out, err := s.Protocol.ForkSession(r.Context(), c, id, q.RequestID)
+		if err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.notifyChange("directory")
+		response(w, out)
+		return
+	case "stop":
+		if err := s.Protocol.StopSession(r.Context(), c, id); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, map[string]bool{"ok": true})
+		return
+	case "start":
+	default:
+		fail(w, 400, "操作无效")
+		return
+	}
+	session, err := s.Protocol.Session(r.Context(), c, id)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	ds, err := s.Devices.List(r.Context())
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	online := false
+	expectedRuntime := ""
+	for _, d := range ds {
+		if d.ID != q.DeviceID || !d.Online || d.RevokedAt != nil {
+			continue
+		}
+		scope := false
+		for _, grant := range d.AllowedRepos {
+			if grant == "*" || grant == session.State.RepoKey {
+				scope = true
+			}
+		}
+		if !scope {
+			fail(w, 409, "目标 Runner 未获该会话范围的授权")
+			return
+		}
+		if d.OS != "windows" {
+			fail(w, 409, "目标 Runner 暂不支持受管执行")
+			return
+		}
+		available := false
+		for _, agent := range d.Capabilities.Agents {
+			if agent.Name == session.Agent && agent.Available {
+				available = true
+			}
+		}
+		if !available {
+			fail(w, 409, "目标 Runner 尚未安装或无法启动该 Agent")
+			return
+		}
+		online = true
+		expectedRuntime = d.RuntimeID
+	}
+	if !online {
+		fail(w, 409, "目标 Runner 不在线")
+		return
+	}
+	out, err := s.Protocol.RequestStart(r.Context(), c, id, q.DeviceID, q.RequestID, q.RecoveryConfirmed, expectedRuntime)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	s.wakeHubRunners()
+	s.notifyChange("executions")
+	response(w, out)
+}
+
+func (s *Server) hubCandidates(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	c := protocolCaller(r)
+	device := r.URL.Query().Get("deviceId")
+	var in []lineage.Listening
+	var expected []lineage.Runtime
+	if r.Method == "POST" {
+		device = c.DeviceID
+		if device == "" {
+			fail(w, 403, "需要设备凭据")
+			return
+		}
+		var payload struct {
+			Runtime    lineage.Runtime     `json:"runtime"`
+			Candidates []lineage.Listening `json:"candidates"`
+		}
+		if !readJSON(w, r, &payload) {
+			return
+		}
+		in = payload.Candidates
+		expected = append(expected, payload.Runtime)
+	}
+	out, err := s.Protocol.Inventory(r.Context(), c, device, in, r.Method == "POST", expected...)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, out)
+}
+
+func (s *Server) hubListening(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	var q struct {
+		DeviceID string `json:"deviceId"`
+		ID       string `json:"id"`
+		Selected bool   `json:"selected"`
+	}
+	if !readJSON(w, r, &q) {
+		return
+	}
+	out, err := s.Protocol.SelectListening(r.Context(), protocolCaller(r), q.DeviceID, q.ID, q.Selected)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	s.wakeHubRunners()
+	s.notifyChange("directory")
+	s.notifyChange("executions")
+	response(w, out)
+}
+
+func (s *Server) hubSessionPackage(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	state, err := s.Protocol.Get(r.Context(), protocolCaller(r), r.PathValue("id"))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	allowed := false
+	sha := r.PathValue("sha")
+	for _, cp := range state.Checkpoints {
+		if cp.Manifest == sha {
+			allowed = true
+		}
+		for _, o := range cp.Objects {
+			if o == sha {
+				allowed = true
+			}
+		}
+	}
+	if !allowed {
+		fail(w, 404, "文件不存在")
+		return
+	}
+	f, _, err := s.Blobs.OpenObject(r.Context(), sha)
+	if err != nil {
+		fail(w, 404, "文件不存在")
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) wakeHubRunners() {
+	if d, ok := s.Devices.(interface{ BroadcastRefresh() }); ok {
+		d.BroadcastRefresh()
+	}
+}

@@ -106,7 +106,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run := e.Runs[e.CurrentRun]
-	if run.DeviceID != p.DeviceID || (run.State != sessions.RunRunning && run.State != sessions.RunStarting) {
+	if run.DeviceID != p.DeviceID || (run.State != "initializing" && run.State != sessions.RunRunning && run.State != sessions.RunStarting) {
 		executionError(w, sessions.ErrExecutionFenced)
 		return
 	}

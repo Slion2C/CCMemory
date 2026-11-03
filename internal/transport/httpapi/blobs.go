@@ -46,6 +46,37 @@ func (s *Server) blobCaller(r *http.Request) (content.BlobCaller, bool, error) {
 	} else if !caller.Admin && !auth.FullAccess(caller.Repos) {
 		return content.BlobCaller{}, false, errors.New("无法读取会话目录")
 	}
+	if id := r.Header.Get("X-AgentRepo-Copy"); id != "" {
+		if principal.DeviceID == "" || s.Protocol == nil {
+			return content.BlobCaller{}, false, auth.ErrForbidden
+		}
+		snap, err := s.Protocol.Snapshot(r.Context(), protocolCaller(r))
+		if err != nil {
+			return content.BlobCaller{}, false, err
+		}
+		found := false
+		for _, copy := range snap.Copies {
+			if copy.ID != id || copy.DeviceID != principal.DeviceID || copy.LineageID != r.Header.Get("X-AgentRepo-Lineage") {
+				continue
+			}
+			for _, state := range snap.States {
+				if state.ID == copy.LineageID {
+					project := r.Header.Get("X-AgentRepo-Project")
+					if len(project) > 8192 {
+						return content.BlobCaller{}, false, auth.ErrForbidden
+					}
+					caller.Sessions = []sessions.Session{{Key: "device:" + copy.DeviceID + ":" + copy.NativeKey, SyncKey: copy.NativeKey, DeviceID: copy.DeviceID, RepoKey: state.RepoKey, Project: project}}
+					caller.SessionsProvided = true
+					caller.SnapshotProvidedByDevice = map[string]bool{copy.DeviceID: true}
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return content.BlobCaller{}, false, auth.ErrForbidden
+		}
+	}
 	return caller, true, nil
 }
 
@@ -85,6 +116,17 @@ func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.SessionKey != "" {
 		item, found, err := s.lookupSession(r, body.SessionKey)
+		if r.Header.Get("X-AgentRepo-Copy") != "" {
+			found = false
+			err = nil
+			for _, v := range caller.Sessions {
+				if v.Key == body.SessionKey {
+					item = v
+					found = true
+					break
+				}
+			}
+		}
 		if errors.Is(err, auth.ErrForbidden) {
 			denyRepo(w)
 			return

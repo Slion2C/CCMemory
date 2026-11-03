@@ -80,21 +80,27 @@ type Reservation struct {
 }
 
 type Run struct {
-	ID              string        `json:"id"`
-	Runtime         Runtime       `json:"runtime"`
-	CopyID          string        `json:"copyId"`
-	Epoch           int64         `json:"epoch"`
-	State           string        `json:"state"`
-	SessionAcquired string        `json:"sessionAcquired"`
-	ProcessHandle   string        `json:"processHandle,omitempty"`
-	Failure         *StartFailure `json:"failure,omitempty"`
-	Evidence        *Evidence     `json:"evidence,omitempty"`
+	ID                string        `json:"id"`
+	Runtime           Runtime       `json:"runtime"`
+	CopyID            string        `json:"copyId"`
+	Epoch             int64         `json:"epoch"`
+	State             string        `json:"state"`
+	SessionAcquired   string        `json:"sessionAcquired"`
+	ProcessHandle     string        `json:"processHandle,omitempty"`
+	RecoveryConfirmed bool          `json:"recoveryConfirmed,omitempty"`
+	Failure           *StartFailure `json:"failure,omitempty"`
+	Evidence          *Evidence     `json:"evidence,omitempty"`
+	// Origin marks who owns preparation of a pending start. Hub-requested
+	// starts are prepared by the Runner's managed-start path; a legacy transfer
+	// target stays with the transfer workflow.
+	Origin string `json:"origin,omitempty"`
 }
 
 type StartFailure struct {
 	Reason          string `json:"reason"`
 	ProcessState    string `json:"processState"`
 	SessionAcquired string `json:"sessionAcquired"`
+	Message         string `json:"message,omitempty"`
 }
 
 type Evidence struct {
@@ -128,9 +134,21 @@ type Parent struct {
 	Head         Head   `json:"head"`
 }
 
+// Workspace is the device and directory an imported native session belongs
+// to. It is display metadata captured when the local session is selected; the
+// repository identity itself stays in RepoKey.
+type Workspace struct {
+	DeviceID string `json:"deviceId"`
+	CWD      string `json:"cwd"`
+}
+
 type State struct {
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
+	Title                 string                 `json:"title,omitempty"`
+	Agent                 string                 `json:"agent,omitempty"`
+	Workspace             *Workspace             `json:"workspace,omitempty"`
+	UpdatedAt             time.Time              `json:"updatedAt,omitempty"`
 	Epoch                 int64                  `json:"epoch"`
 	HistoryHead           Head                   `json:"historyHead"`
 	Lease                 *Lease                 `json:"lease,omitempty"`
@@ -147,6 +165,43 @@ type State struct {
 	Inputs                []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion          int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder           string                 `json:"inputHolder,omitempty"`
+}
+
+// Listening is a Runner-discovered native session. Discovery never imports it:
+// selected means the session is bound to a lineage. It is not a second session
+// model; the lineage stays the source of truth once selected.
+type Listening struct {
+	ID            string    `json:"id"`
+	CopyID        string    `json:"copyId,omitempty"`
+	DeviceID      string    `json:"deviceId"`
+	LineageID     string    `json:"lineageId,omitempty"`
+	NativeKey     string    `json:"nativeKey"`
+	RepoKey       string    `json:"repoKey"`
+	Title         string    `json:"title"`
+	Agent         string    `json:"agent"`
+	CWD           string    `json:"cwd"`
+	Selected      bool      `json:"selected"`
+	Present       bool      `json:"present"`
+	SyncedRecords int64     `json:"syncedRecords"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// SessionView is the Hub view of one logical session: a lineage plus its
+// physical copies. A pending Run is the start intent; there is no separate
+// order record.
+type SessionView struct {
+	ID        string     `json:"id"`
+	Title     string     `json:"title"`
+	Agent     string     `json:"agent"`
+	RepoKey   string     `json:"repoKey"`
+	Workspace *Workspace `json:"workspace,omitempty"`
+	UpdatedAt time.Time  `json:"updatedAt"`
+	State     State      `json:"state"`
+	Copies    []Copy     `json:"copies"`
+}
+
+type Inventory struct {
+	Candidates []Listening `json:"candidates"`
 }
 
 // Caller is constructed by the authenticated transport, never decoded from a
@@ -227,8 +282,15 @@ type Transaction interface {
 	PutCopy(Copy) error
 	State(string) (State, error)
 	PutState(State) error
+	// DeleteState removes a lineage and every protocol row it owns. Callers
+	// must first prove that no live, pending, unknown or child session depends
+	// on it.
+	DeleteState(string) error
 	States() ([]State, error)
 	Copies() ([]Copy, error)
+	// Listening returns typed Runner discovery rows. An empty device returns all.
+	Listening(string) ([]Listening, error)
+	PutListening(Listening) error
 	Receipt(string, string, string) (Receipt, error)
 	PutReceipt(string, string, string, Receipt) error
 	HeadAt(string, int64) (Head, error)

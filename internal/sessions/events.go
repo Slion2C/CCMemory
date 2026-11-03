@@ -2,7 +2,8 @@ package sessions
 
 import "sync"
 
-// EventBroker fans out committed events without blocking SQLite writers.
+// EventBroker fans out durable history events and transient invalidation hints
+// without blocking SQLite writers. Hints have Seq=0 and contain no identity.
 type EventBroker struct {
 	mu     sync.Mutex
 	next   uint64

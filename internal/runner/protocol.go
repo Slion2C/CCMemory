@@ -41,19 +41,33 @@ func (e *AcquisitionError) Error() string { return e.Err.Error() }
 func (e *AcquisitionError) Unwrap() error { return e.Err }
 
 type ProtocolReceipt struct {
-	LineageID  string                `json:"lineageId"`
-	Run        lineage.Run           `json:"run"`
-	Copy       lineage.Copy          `json:"copy"`
-	Claim      lineage.Claim         `json:"claim"`
-	Phase      string                `json:"phase"`
-	Evidence   *lineage.Evidence     `json:"evidence,omitempty"`
-	Failure    *lineage.StartFailure `json:"failure,omitempty"`
-	Checkpoint *lineage.Checkpoint   `json:"checkpoint,omitempty"`
+	PendingCheckpoint bool                  `json:"pendingCheckpoint,omitempty"`
+	Orphaned          bool                  `json:"orphaned,omitempty"`
+	Agent             string                `json:"agent,omitempty"`
+	CWD               string                `json:"cwd,omitempty"`
+	LineageID         string                `json:"lineageId"`
+	Run               lineage.Run           `json:"run"`
+	Copy              lineage.Copy          `json:"copy"`
+	Claim             lineage.Claim         `json:"claim"`
+	Phase             string                `json:"phase"`
+	Evidence          *lineage.Evidence     `json:"evidence,omitempty"`
+	Failure           *lineage.StartFailure `json:"failure,omitempty"`
+	Checkpoint        *lineage.Checkpoint   `json:"checkpoint,omitempty"`
 }
 
 // ProtocolRunner owns runtime registration, physical-copy observation and the
 // primitive lease lifecycle. Workflow sequencing belongs to its caller.
 type ProtocolRunner struct {
+	// ObservationPaused lets application preparation yield update responsibility.
+	ObservationPaused  map[string]bool
+	ObservationBudget  time.Duration
+	observeNext        int
+	observationBacklog bool
+	OnActivated        func(string)
+	Prepare            func(context.Context, string, *ProtocolRunner) error
+	Selection          map[string]string
+	DiscoverNew        func(context.Context, ProtocolReceipt) (sessions.Session, bool, error)
+
 	Dir        string
 	Transport  ProtocolTransport
 	Source     WorkspaceSource
@@ -62,6 +76,7 @@ type ProtocolRunner struct {
 	BeforeStop func(context.Context, string, ProtocolReceipt) error
 	Active     func(context.Context, string, ProtocolReceipt, ManagedProcess) error
 	// Capture freezes native objects locally; Publish performs network IO later.
+	StoppedHistory           func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	CapturedHistory          func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	Capture                  func(context.Context, ProtocolReceipt) (lineage.Checkpoint, error)
 	Publish                  func(context.Context, string, ProtocolReceipt) error
@@ -70,6 +85,7 @@ type ProtocolRunner struct {
 	processes                map[string]ManagedProcess
 	receipts                 map[string]ProtocolReceipt
 	homeLocks                map[string]func()
+	transcriptCache          map[string]transcriptCache
 }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -189,6 +205,15 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		}
 		return lineage.ErrFenced
 	}
+	if p.Prepare != nil {
+		if err = p.Prepare(ctx, token, p); err != nil {
+			return err
+		}
+		snap, err = p.Transport.ProtocolSnapshot(ctx, token)
+		if err != nil {
+			return err
+		}
+	}
 	states := map[string]lineage.State{}
 	copies := map[string]lineage.Copy{}
 	for _, s := range snap.States {
@@ -201,9 +226,41 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		if r.Phase == "acknowledged" && p.processes[id] == nil {
 			continue
 		}
+		// A receipt can outlive the Hub lineage it belonged to, for example
+		// after the Hub database is replaced. Its evidence cannot be replayed,
+		// but it must not block work on every other lineage.
+		if r.Orphaned {
+			if states[r.LineageID].Runs[id].ID == "" && p.processes[id] == nil {
+				continue
+			}
+			r.Orphaned = false
+			if err = p.save(r); err != nil {
+				return err
+			}
+		}
 		s := states[r.LineageID]
 		run := s.Runs[id]
+		if process := p.processes[id]; process != nil {
+			if exit, ok := process.(interface{ Exited() bool }); ok && exit.Exited() {
+				if err = p.stopLocal(ctx, id); err != nil {
+					return err
+				}
+				r = p.receipts[id]
+			}
+		}
+		if r.Copy.ID == "" && p.processes[id] != nil && run.State == "initializing" {
+			if err = p.advanceInitial(ctx, r); err != nil {
+				return err
+			}
+			continue
+		}
 		if run.Evidence != nil {
+			if r.PendingCheckpoint {
+				if err = p.finishCheckpoint(ctx, r); err != nil {
+					log.Printf("Runner 检查点仍待同步：%v", err)
+				}
+				continue
+			}
 			if r.Phase != "acknowledged" {
 				r.Phase = "acknowledged"
 				if err = p.save(r); err != nil {
@@ -237,17 +294,72 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	for _, s := range snap.States {
 		states[s.ID] = s
 	}
+	// A prepared Hub start must not wait behind unrelated history reads.
+	if p.Prepare != nil {
+		for _, s := range snap.States {
+			if s.Reservation != nil && s.Reservation.Runtime == p.runtime && s.Reservation.CopyID != "" {
+				if _, done := p.receipts[s.Reservation.RunID]; done {
+					continue
+				}
+				for _, c := range snap.Copies {
+					if c.ID == s.Reservation.CopyID {
+						if err = p.start(ctx, s, c); err != nil {
+							return err
+						}
+						return nil
+					}
+				}
+			}
+		}
+	}
 	items, _, err := p.Source.Snapshot(ctx, p.device)
 	if err != nil {
 		return err
 	}
-	for _, item := range items {
+	observedAt := time.Now()
+	start := p.observeNext
+	if start >= len(items) {
+		start = 0
+	}
+	p.observationBacklog = false
+	for i := start; i < len(items); i++ {
+		item := items[i]
+		p.observeNext = i + 1
 		if item.File == "" || item.RepoKey == "" || p.Adapters[item.Agent] == nil {
 			continue
+		}
+		if p.Selection != nil {
+			id, e := CandidateID(p.device, item)
+			if e != nil {
+				continue
+			}
+			line, ok := p.Selection[id]
+			if !ok {
+				continue
+			}
+			if copies[id].ID == "" {
+				legacy := false
+				for _, c := range copies {
+					if c.DeviceID == p.device && c.NativeKey == item.Key && c.LineageID == line && (c.HomeID == "" || PhysicalCopyID(p.device, c.HomeID, c.FileInstanceID, c.NativeKey) == id) {
+						legacy = true
+						break
+					}
+				}
+				if !legacy {
+					copies[id] = lineage.Copy{ID: id, DeviceID: p.device, NativeKey: item.Key, LineageID: line}
+				}
+			}
 		}
 		if err = p.observe(ctx, item, states, copies); err != nil {
 			return fmt.Errorf("observe %s: %w", item.Key, err)
 		}
+		if p.ObservationBudget > 0 && time.Since(observedAt) >= p.ObservationBudget && i+1 < len(items) {
+			p.observationBacklog = true
+			break
+		}
+	}
+	if !p.observationBacklog {
+		p.observeNext = 0
 	}
 	// Re-read after uploads. Reservation expectations are checked at commit;
 	// no stale snapshot can manufacture an acquired lease.
@@ -277,7 +389,7 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	if p.Active != nil {
 		for id, process := range p.processes {
 			r := p.receipts[id]
-			if r.Phase == "running" {
+			if r.Phase == "running" || r.Phase == "initializing" {
 				if err = p.Active(ctx, token, r, process); err != nil {
 					return err
 				}
@@ -334,12 +446,7 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 		}
 		copies[copy.ID] = copy
 	}
-	f, err := os.Open(item.File)
-	if err != nil {
-		return err
-	}
-	scan, err := lineage.ReadTranscript(ctx, f, p.Adapters[item.Agent])
-	f.Close()
+	scan, err := p.readObserved(ctx, item, copy.ID)
 	if err != nil {
 		return err
 	}
@@ -352,6 +459,14 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 }
 
 func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript) error {
+	if p.ObservationPaused[s.ID] && (s.Lease == nil || s.Lease.Mode == "observed") {
+		return nil
+	}
+	// An explicit Hub start on another runtime transfers update responsibility.
+	// Leave any local tail untouched until the chosen runtime takes over.
+	if next := s.Runs[s.CurrentRun]; next.Origin == "hub" && next.Runtime != p.runtime && (next.State == "pending" || next.State == "starting" || next.State == "initializing") {
+		return nil
+	}
 	local := scan.Heads[len(scan.Heads)-1]
 	// Find a common record boundary, never compare native offsets to hashes.
 	base := lineage.EmptyHead()
@@ -387,10 +502,22 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 		return lineage.ErrCheckpointLag
 	}
 	if local == base && s.Lease == nil {
-		// A failed managed start retains explicit execution intent. Refresh
-		// its observation after restart so the user can retry that same copy.
+		selected := p.Selection != nil && (p.Selection[c.ID] == s.ID || p.Selection[PhysicalCopyID(p.device, c.HomeID, c.FileInstanceID, c.NativeKey)] == s.ID)
+		if selected && local == s.HistoryHead {
+			res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: base, LocalHead: local, WantLease: true})
+			if err != nil {
+				return err
+			}
+			*s = *res.State
+			return nil
+		}
+		// A Hub start intent chooses its Copy only after checking local files.
+		// When this copy is already at the Hub head, explicitly acquire an
+		// observed lease before reserving its same-copy managed upgrade.
 		for _, run := range s.Runs {
-			if run.CopyID == c.ID && run.Runtime.DeviceID == p.device && (run.State == "not_started" || run.State == "failed" || (run.State == "pending" && run.ID == s.CurrentRun && run.Runtime == p.runtime && local == s.HistoryHead)) {
+			pendingLocal := run.State == "pending" && run.ID == s.CurrentRun && run.Runtime == p.runtime && local == s.HistoryHead
+			sameCopy := run.CopyID == c.ID || (run.CopyID == "" && run.Origin == "hub" && pendingLocal)
+			if sameCopy && run.Runtime.DeviceID == p.device && (run.State == "not_started" || run.State == "failed" || pendingLocal) {
 				res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: base, LocalHead: local, WantLease: true})
 				if err != nil {
 					return err
@@ -520,6 +647,9 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 		_ = p.stopLocal(stopCtx, r.ID)
 		return err
 	}
+	if p.Active != nil {
+		return p.Active(ctx, p.token, receipt, acquired.Process)
+	}
 	return nil
 }
 
@@ -541,10 +671,11 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 	}
 	_ = process.Close()
 	delete(p.processes, id)
-	if p.Capture != nil {
+	if p.Capture != nil && r.Copy.ID != "" {
 		cp, err := p.Capture(ctx, r)
 		if err != nil {
-			return err
+			log.Printf("Runner 进程已停止，检查点捕获未完成：%v", err)
+			return nil
 		}
 		r.Checkpoint = &cp
 		r.Evidence.FinalHistory = cp.CoversThrough
@@ -574,14 +705,36 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			return p.save(r)
 		}
 		if run.ID == "" {
-			return lineage.ErrMissing
+			r.Orphaned = true
+			if err = p.save(r); err != nil {
+				return err
+			}
+			log.Printf("Runner 本地回执对应的 Hub 会话不存在或不可见，已保留本地证据并停止上报：%s", r.LineageID)
+			return nil
 		}
 		// Reconcile a lost activation response without weakening epoch checks.
 		r.Run = run
 		r.Evidence.EpochAtStop = run.Epoch
+		if run.Epoch == 0 {
+			r.Evidence.FinalHistory = state.HistoryHead
+		}
 		if state.Lease != nil && state.Lease.RunID == run.ID {
 			r.Claim = state.Lease.Claim
 			q.Claim = r.Claim
+			r.Evidence.FinalHistory = state.HistoryHead
+		}
+		if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && p.StoppedHistory != nil {
+			scan, err := p.StoppedHistory(ctx, r)
+			if err != nil {
+				return err
+			}
+			if !scan.Complete {
+				return lineage.ErrCheckpointLag
+			}
+			copy := r.Copy
+			if err = p.upload(ctx, &state, &copy, scan); err != nil {
+				return err
+			}
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
 		if r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
@@ -602,22 +755,29 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			cp := *r.Checkpoint
 			cp.Claim = r.Claim
 			if err = p.Publish(ctx, p.token, r); err != nil {
-				return err
+				r.PendingCheckpoint = true
+				log.Printf("Runner 进程已停止，检查点仍待同步：%v", err)
 			}
-			if _, exists := state.Checkpoints[cp.ID]; !exists {
+			if _, exists := state.Checkpoints[cp.ID]; !exists && !r.PendingCheckpoint {
 				cq := q
 				cq.Action = "checkpoint.put"
 				cq.Checkpoint = &cp
 				if _, err = p.action(ctx, cq); err != nil {
-					return err
+					r.PendingCheckpoint = true
+					log.Printf("Runner 进程已停止，检查点待校验：%v", err)
 				}
 			}
-			r.Evidence.CheckpointID = cp.ID
+			if !r.PendingCheckpoint {
+				r.Evidence.CheckpointID = cp.ID
+			}
 		}
 		if err = p.save(r); err != nil {
 			return err
 		}
 		q.Action = "stop.evidence"
+		if r.Copy.ID == "" {
+			q.Action = "init.stop"
+		}
 		if snap.Runtime != run.Runtime {
 			q.Action = "archive.stale"
 		}
@@ -632,6 +792,9 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 	_, err := p.action(ctx, q)
 	if err == nil {
 		r.Phase = "acknowledged"
+		if r.PendingCheckpoint {
+			r.Phase = "stopped_pending_checkpoint"
+		}
 		err = p.save(r)
 	}
 	return err
@@ -688,3 +851,22 @@ func (p *ProtocolRunner) Close() error {
 	}
 	return errors.Join(failures...)
 }
+
+func (p *ProtocolRunner) finishCheckpoint(ctx context.Context, r ProtocolReceipt) error {
+	if r.Checkpoint == nil || p.Publish == nil {
+		return nil
+	}
+	if err := p.Publish(ctx, p.token, r); err != nil {
+		return err
+	}
+	cp := *r.Checkpoint
+	cp.Claim = r.Claim
+	if _, err := p.action(ctx, lineage.Request{Action: "checkpoint.put", LineageID: r.LineageID, Copy: r.Copy, Claim: r.Claim, Checkpoint: &cp, RunID: r.Run.ID, Runtime: r.Run.Runtime, RequestID: digestID(r.Run.ID, "final-checkpoint")}); err != nil {
+		return err
+	}
+	r.PendingCheckpoint = false
+	r.Phase = "acknowledged"
+	return p.save(r)
+}
+
+func (p *ProtocolRunner) HasObservationBacklog() bool { return p.observationBacklog }

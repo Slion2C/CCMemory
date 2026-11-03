@@ -2,6 +2,8 @@ package sessions
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,9 +23,10 @@ type Service struct {
 	repositories RepositorySupport
 	events       *EventBroker
 
-	mu            sync.Mutex
-	legacyChecked bool
-	legacyProblem error
+	mu              sync.Mutex
+	directoryDigest [32]byte
+	legacyChecked   bool
+	legacyProblem   error
 	// beforePersist is invoked with the scanned sessions while mu is held,
 	// before ReplaceDirectory. Nil in production.
 	beforePersist func([]Session)
@@ -126,6 +129,16 @@ func (s *Service) Refresh() ([]string, []WarningDetail, error) {
 		}
 		if err := s.store.ReplaceDirectory(context.Background(), s.deviceID, items, snap.Roots, workspaces); err != nil {
 			return nil, nil, err
+		}
+	}
+	if snap.Scanned {
+		raw, _ := json.Marshal(snap.Sessions)
+		digest := sha256.Sum256(raw)
+		if digest != s.directoryDigest {
+			s.directoryDigest = digest
+			if s.events != nil {
+				s.events.Publish(HubEvent{EventType: "directory_changed"})
+			}
 		}
 	}
 	if s.repositories.Refreshed != nil {

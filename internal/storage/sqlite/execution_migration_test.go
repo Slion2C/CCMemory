@@ -19,12 +19,12 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	for _, table := range []string{"execution_operation_journal", "protocol_entity_ids"} {
+	for _, table := range []string{"protocol_listening", "execution_operation_journal", "protocol_entity_ids"} {
 		if _, err = s.write.ExecContext(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=10`); err != nil {
+	if _, err = s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=10`); err != nil {
 		t.Fatal(err)
 	}
 	migrations, _ := EmbeddedMigrations()

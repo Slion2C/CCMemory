@@ -647,3 +647,15 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 - 直接重写 Agent 原生文件字节（显式 fork-clone 的 UUID 改写是单独能力，不属于普通恢复）。
 - 外部副作用的恰好一次语义。
 - 多 runtime 按 copy 分配所有权的完整方案。
+
+## Hub 会话与显式监听接入修订（2026-11-03）
+
+Hub 的产品列表以 lineage 为稳定会话身份；本地发现只上报候选元数据，用户选中后才注册副本并同步历史。本文的常驻观察规则作用于已纳入管理的副本；受管生成的副本自动纳入监听。Handoff 仍仅是上层操作编排。
+
+会话本身没有并行产品表：标题、Agent 与更新时间属于 lineage 状态，候选与监听选择使用类型化的 `protocol_listening` 记录。管理员启动先写一个 pending Run 作为意图（`origin=hub`），Runner 认领后才转 `initializing`/`starting`；取消启动或准备失败只记录 `not_started` 与失败原因，不产生停止证据。旧执行视图的接力目标同样是 pending Run，但不带 Hub 启动标记，由接力流程导入并注册其副本，两者不能互相准备。
+
+首次新建的 lineage 可以在空历史、无有效租约且无未结束运行时，使用 `init.reserve` 预留初始化 Run；此时没有物理 Copy，也没有写租约。监督者可用 `init.heartbeat` 续期，并在隔离 home 内生成原生文件后通过 `copy.register`、`init.bind_copy` 绑定；随后才允许 `lease.activate`。初始化终端由该 Run/Reservation 围栏保护；到期只能转 `stop_unknown`，不能重放进程。`init.stop` 需要实际监督者的进程树归零证据，不因租约或预留到期伪造停止。
+
+普通停止在最终历史和停止证据确认后可先释放租约。已冻结的最终包可以晚于 stop 上传；只有原 epoch、原 Run/Copy、当前无新租约且包覆盖停止时历史头时，才可补成可恢复检查点，否则仅归档。来自其他 runtime 或旧 epoch 的包不改变新持有者。
+
+Hub 新建、导入选择、目标 Runner 与启动意图位于组装后的产品编排层，不引入另一份历史、运行权或 Handoff 状态模型。

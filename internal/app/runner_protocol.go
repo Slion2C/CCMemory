@@ -29,6 +29,7 @@ type runnerSource struct {
 	roots []sessions.Root
 	dir   string
 	all   bool
+	fast  bool
 }
 
 func (s runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.Session, []sessions.RepoWorkspace, error) {
@@ -56,6 +57,17 @@ func (s runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.S
 			}
 		}
 	}
+	if s.fast {
+		workspaces := []sessions.RepoWorkspace{}
+		for i := range all {
+			w := sessions.ScopeWorkspace(device, sessions.RepoWorkspace{CWD: all[i].CWD})
+			all[i].RepoKey = w.RepoKey
+			all[i].RepoName = w.RepoName
+			all[i].DeviceID = device
+			workspaces = append(workspaces, w)
+		}
+		return all, workspaces, nil
+	}
 	items, workspaces := gitmeta.Enrich(ctx, device, all)
 	return items, workspaces, nil
 }
@@ -63,6 +75,27 @@ func (s runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.S
 func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
 	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters}
 	p.Active = x.MaintainManaged
+	p.StoppedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
+		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
+		if r.Agent == "" {
+			for _, adapter := range agents.Transcripts() {
+				found, _ := sessionfs.New([]sessions.Root{{Agent: adapter.Name(), Home: r.Copy.HomeID}}, adapter).Refresh()
+				items = append(items, found...)
+			}
+		}
+		for _, item := range items {
+			if item.Key == r.Copy.NativeKey {
+				f, err := os.Open(item.File)
+				if err != nil {
+					return lineage.Transcript{}, err
+				}
+				defer f.Close()
+				return lineage.ReadTranscript(ctx, f, adapters[item.Agent])
+			}
+		}
+		return lineage.Transcript{}, fmt.Errorf("停止后的原生会话文件不可用")
+	}
+
 	p.BeforeStop = func(ctx context.Context, token string, r runner.ProtocolReceipt) error {
 		all, err := x.Transport.Executions(ctx, token)
 		if err != nil {
@@ -202,7 +235,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err != nil {
 			return err
 		}
-		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token}
+		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
 			got, err := client.Upload(ctx, objectPath(hash), hubclient.BlobMeta{Project: manifest.SourceCWD, SessionKey: "device:" + r.Run.Runtime.DeviceID + ":" + r.Copy.NativeKey, Kind: kind})
 			if err == nil && got != hash {

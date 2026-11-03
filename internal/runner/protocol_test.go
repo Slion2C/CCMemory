@@ -2,6 +2,7 @@ package runner_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -146,6 +147,48 @@ func TestProtocolRunnerCanRetryRejectedStartAfterRestart(t *testing.T) {
 		t.Fatalf("retry failed: %+v", s)
 	}
 }
+func TestProtocolRunnerSkipsReceiptForVanishedLineage(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	transport := &protocolTransport{store: store, service: lineage.New(store, lineage.Options{})}
+	zero := uint32(0)
+	receipt := runner.ProtocolReceipt{
+		LineageID: "hub-vanished",
+		Run:       lineage.Run{ID: "run-vanished", Runtime: lineage.Runtime{DeviceID: "a", ID: "old-runtime"}},
+		Phase:     "stopped",
+		Evidence:  &lineage.Evidence{ID: "stop-run-vanished", RunID: "run-vanished", Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero},
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "runner", "protocol-runs", "vanished.json")
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &runner.ProtocolRunner{Dir: dir, Transport: transport, Source: protocolSource{}}
+	if err = p.Bind("a", "runtime-orphan"); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for i := range 2 {
+		if err = p.Step(context.Background(), "token"); err != nil {
+			t.Fatalf("vanished receipt blocked step %d: %v", i, err)
+		}
+	}
+	saved, ok := p.Receipt("run-vanished")
+	if !ok || !saved.Orphaned {
+		t.Fatal("vanished receipt was not parked")
+	}
+}
+
 func TestProtocolRunnerStopsAfterLostActivationResponse(t *testing.T) {
 	p, transport, id := protocolSetup(t)
 	defer p.Close()
@@ -308,5 +351,299 @@ func TestProtocolRunnerPendingStartRejectsChangedLocalCopy(t *testing.T) {
 	state, _ = transport.service.Get(ctx, protocolActor(), id)
 	if state.Runs["changed-copy"].State != "not_started" {
 		t.Fatal("pending launch stranded after runtime exit")
+	}
+}
+
+type manyProtocolSource []sessions.Session
+
+func (s manyProtocolSource) Snapshot(context.Context, string) ([]sessions.Session, []sessions.RepoWorkspace, error) {
+	return s, nil, nil
+}
+
+type countedTranscript struct {
+	sessions.TranscriptAdapter
+	count *int
+}
+
+func (a countedTranscript) Decode(raw []byte) ([]sessions.Message, []sessions.Warning) {
+	*a.count++
+	return a.TranscriptAdapter.Decode(raw)
+}
+func TestSelectedCopiesSkipUnselectedAndDecodeOnlyNewRecords(t *testing.T) {
+	p, _, line := protocolSetup(t)
+	defer p.Close()
+	item := p.Source.(protocolSource).item
+	id, err := runner.CandidateID("a", item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Selection = map[string]string{id: line}
+	items := manyProtocolSource{item}
+	for i := 0; i < 78; i++ {
+		other := item
+		other.Key = fmt.Sprintf("unselected-%d", i)
+		other.File = filepath.Join(item.Home, fmt.Sprintf("unselected-%d.jsonl", i))
+		if err = os.WriteFile(other.File, []byte("not valid JSON, must never be decoded\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, other)
+	}
+	p.Source = items
+	count := 0
+	p.Adapters["claude"] = countedTranscript{p.Adapters["claude"], &count}
+	if err = p.Step(context.Background(), "token"); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("unchanged histories decoded %d records", count)
+	}
+	f, _ := os.OpenFile(item.File, os.O_APPEND|os.O_WRONLY, 0600)
+	f.WriteString("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"next\"}}\n")
+	f.Close()
+	if err = p.Step(context.Background(), "token"); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("append decoded %d records, expected only new record", count)
+	}
+	// A truncated prefix must be rebuilt, never treated as a cached append.
+	if err = os.WriteFile(item.File, []byte("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"changed\"}}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Step(context.Background(), "token")
+	if count <= 1 {
+		t.Fatal("rewritten native file was not revalidated")
+	}
+}
+
+func TestHubPendingStartClaimsSyncedLocalCopyWithoutCheckpoint(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	before, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyID := before.Lease.CopyID
+	copy, err := func() (lineage.Copy, error) {
+		snap, e := tr.service.Snapshot(ctx, protocolActor())
+		for _, c := range snap.Copies {
+			if c.ID == copyID {
+				return c, e
+			}
+		}
+		return lineage.Copy{}, e
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "release-for-local-start", LineageID: id, Runtime: p.Runtime(), Copy: copy, Claim: before.Lease.Claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-local-start", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Lease != nil || state.Runs[state.CurrentRun].CopyID != "" || len(state.Checkpoints) != 0 {
+		t.Fatal("fixture must have no lease, no selected run copy and no checkpoint")
+	}
+	item := p.Source.(protocolSource).item
+	ok, err := p.CanResumeLocal(ctx, item, copy, state)
+	if err != nil || !ok {
+		t.Fatalf("local copy is not current: %v", err)
+	}
+	if err = p.ObserveItem(ctx, item, state, map[string]lineage.Copy{copy.ID: copy}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Reserve(ctx, state, copy, "hub-local-start", false); err != nil {
+		t.Fatalf("matching local start incorrectly required a recovery checkpoint: %v", err)
+	}
+	if state.Lease == nil || state.Lease.Mode != "observed" {
+		t.Fatal("explicit local start did not acquire an observed lease")
+	}
+	starts := 0
+	p.Acquire = func(context.Context, sessions.RunView) (runner.AcquiredProcess, error) {
+		starts++
+		return runner.AcquiredProcess{Process: &protocolProcess{}, Handle: "assumed-native-local-start"}, nil
+	}
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	if starts != 1 {
+		t.Fatalf("expected one process, got %d", starts)
+	}
+}
+
+func TestSyncedObservationWithoutStartDoesNotClaimIdleLease(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy := lineage.Copy{ID: s.Lease.CopyID}
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "release-no-start", LineageID: id, Runtime: p.Runtime(), Copy: copy, Claim: s.Lease.Claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil || s.Lease != nil {
+		t.Fatal("idle observation implicitly claimed a lease", err)
+	}
+}
+func TestHubPendingStartDoesNotClaimStaleLocalCopy(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := s.Lease.Claim
+	line := "{\"messages\":[{\"role\":\"user\",\"text\":\"Hub-only record\"}]}\n"
+	head, _ := lineage.Advance(s.HistoryHead, []string{line})
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "history.batch", RequestID: "hub-extra", BatchID: "hub-extra", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim, ExpectedHead: s.HistoryHead, ResultingHead: head, Lines: []string{line}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "release-stale", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-stale-start", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tr.service.Snapshot(ctx, protocolActor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copy lineage.Copy
+	for _, c := range snap.Copies {
+		if c.ID == claim.CopyID {
+			copy = c
+		}
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := p.Source.(protocolSource).item
+	matches, err := p.CanResumeLocal(ctx, item, copy, s)
+	if err != nil || matches {
+		t.Fatal("stale local copy accepted", err)
+	}
+	if err = p.ObserveItem(ctx, item, s, map[string]lineage.Copy{copy.ID: copy}); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil || s.Lease != nil || s.HistoryHead != head {
+		t.Fatal("stale copy changed upload authority or Hub history", err)
+	}
+	if err = p.Reserve(ctx, s, copy, "hub-stale-start", false); !errors.Is(err, lineage.ErrCheckpointLag) {
+		t.Fatalf("stale copy bypassed checkpoint recovery: %v", err)
+	}
+}
+
+func TestSelectedListenerClaimsAndRenewsIdleObservedLease(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := s.Lease.Claim
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "selected-listener-release", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Selection = map[string]string{claim.CopyID: id}
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Lease == nil || s.Lease.Mode != "observed" || s.Lease.CopyID != claim.CopyID || len(s.Runs) != 0 {
+		t.Fatal("selected idle listener did not take update responsibility")
+	}
+	epoch := s.Lease.Epoch
+	expiry := s.Lease.ExpiresAt
+	head := s.HistoryHead
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Lease == nil || s.Lease.Epoch != epoch || s.Lease.ExpiresAt.Before(expiry) || s.HistoryHead != head {
+		t.Fatal("idle lease was not renewed without fabricating new history")
+	}
+	p.Selection = map[string]string{}
+	snap, err := tr.service.Snapshot(ctx, protocolActor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.ReleaseUnselected(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil || s.Lease != nil {
+		t.Fatal("unselected session kept its observed lease", err)
+	}
+}
+func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Selection = map[string]string{s.Lease.CopyID: id}
+	actorB := lineage.Caller{Principal: "device:b", DeviceID: "b", Repos: []string{"*"}}
+	res, err := tr.service.Apply(ctx, actorB, lineage.Request{Version: 1, Action: "runtime.register", RequestID: "register-observer-target", Runtime: lineage.Runtime{DeviceID: "b", ID: "runtime-b", MachineID: "b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "b", "target-b", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tr.service.Snapshot(ctx, protocolActor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.ReleaseUnselected(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Lease != nil || s.Runs[s.CurrentRun].Runtime != *res.Runtime {
+		t.Fatal("old selected listener reclaimed responsibility during target startup")
 	}
 }

@@ -1641,3 +1641,82 @@ code {
 .transfer-input span { color: var(--muted); font-size: 12px; }
 .remote-session > .live-terminal { flex: 1; min-height: 260px; }
 @media (max-width: 600px) { .remote-summary > button { width: 100%; } .remote-session { padding: 8px; } }
+
+.session-lease { margin: 16px 0; padding: 14px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 12px; }
+.session-lease-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.session-lease-heading > span, .session-lease dt, .session-lease p { color: var(--muted); }
+.session-lease-heading button { margin-left: auto; }
+.session-lease dl { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 12px 0; }
+.session-lease dl > div { min-width: 0; max-width: 100%; }
+.session-lease dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.session-lease p { margin: 8px 0; line-height: 1.6; }
+.session-lease summary { cursor: pointer; }
+
+.remote-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+@media (max-width: 600px) { .remote-actions { width: 100%; } .remote-actions > button { width: 100%; } }
+
+.hub-app { display: grid; grid-template-columns: 300px minmax(0,1fr); height: 100dvh; }
+.hub-sidebar { display: flex; flex-direction: column; gap: 16px; padding: 20px 16px; background: var(--sidebar); border-right: 1px solid var(--line); overflow: auto; }
+.hub-sidebar h1 { display: flex; gap: 10px; align-items: center; color: var(--green); font-size: 18px; margin: 0 0 16px; }
+.hub-sidebar nav { display: grid; gap: 6px; }
+.hub-sidebar nav button { justify-content: flex-start; }
+.hub-sidebar nav span { margin-left: auto; }
+.hub-sidebar .selected { background: var(--soft); color: var(--green); }
+.hub-session-list { display: grid; gap: 10px; overflow: auto; }
+.hub-project-group { display: grid; gap: 4px; }
+.hub-project-heading { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 2px; border: 0; background: transparent; color: var(--muted); font-size: 12px; text-align: left; }
+.hub-project-heading:hover { color: var(--ink); }
+.hub-project-heading svg { flex: none; }
+.hub-project-heading .folded { transform: rotate(-90deg); }
+.hub-project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hub-project-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.hub-session-list .hub-session-button { display: grid; justify-content: stretch; gap: 6px; text-align: left; overflow-wrap: anywhere; }
+.hub-list-empty { margin: 0; color: var(--muted); font-size: 12px; }
+.hub-session-list small, .hub-id, .hub-sidebar-note { color: var(--muted); font-size: 12px; }
+.hub-sidebar-note { margin-top: auto; line-height: 1.7; }
+.hub-main { min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--paper); }
+.hub-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+.hub-toolbar span { margin-right: auto; }
+.hub-content { min-width: 0; padding: 20px; overflow: auto; }
+.hub-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hub-title h2 { font-size: 18px; margin: 0; overflow-wrap: anywhere; }
+.hub-id, .hub-copies p { overflow-wrap: anywhere; }
+.hub-run { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px 0; }
+.hub-run > p, .hub-run > details { width: 100%; }
+.hub-run > button, .hub-start { margin-left: auto; }
+.hub-start { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.hub-create { max-width: 520px; display: grid; gap: 16px; }
+.hub-content label { display: grid; gap: 6px; font-size: 12px; }
+.hub-content select, .hub-content input { max-width: 100%; min-width: 0; }
+.hub-candidate-search { margin-top: 10px; }
+.hub-candidates article { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.hub-candidates article > div { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
+.hub-candidates p { margin: 6px 0; color: var(--muted); font-size: 12px; }
+.hub-empty { max-width: 560px; margin: 15vh auto; color: var(--muted); line-height: 1.8; }
+.hub-history article { padding: 16px 0; border-bottom: 1px solid var(--line); }
+.hub-history pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.7; }
+.hub-copies { margin-top: 18px; color: var(--muted); font-size: 12px; }
+.hub-danger { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.hub-danger summary { cursor: pointer; color: var(--error-ink); }
+.hub-danger p { max-width: 640px; line-height: 1.7; }
+.hub-danger-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.hub-danger-actions button:first-child { color: var(--error-ink); border-color: currentColor; }
+@media(max-width:700px){ .hub-app { grid-template-columns: 1fr; grid-template-rows: auto minmax(0,1fr); }.hub-sidebar { padding: 10px; gap: 8px; max-height: 32dvh; border-right: 0; border-bottom: 1px solid var(--line); }.hub-sidebar h1,.hub-sidebar-note { display: none; }.hub-sidebar nav { display: flex; }.hub-content { padding: 12px; }.hub-start { width: 100%; margin-left: 0; }.hub-start > * { flex: 1; }.hub-content .session-lease dl { gap: 12px; }.hub-toolbar { padding: 8px 12px; } }
+
+.hub-app input:not([type="checkbox"]), .hub-app select { font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--paper); padding: 9px 10px; }
+.hub-app input:focus-visible, .hub-app select:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.hub-content .panel-tabs button[aria-pressed="true"] { color: var(--green); border-bottom: 2px solid var(--green); }
+
+.hub-content > .live-terminal { height: min(65dvh, 680px); min-height: 320px; }
+
+/* Lease responsibility uses blue; managed execution uses green. */
+.lease-badge { display: inline-flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; padding: 3px 7px; border-radius: 4px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; text-align: left; }
+.lease-badge.lease-observed { color: #185a9d; background: #eaf3fd; }
+.lease-badge.lease-managed { color: #235a48; background: #e7f2eb; }
+.lease-badge.lease-none { color: #59615c; background: #edf0ed; }
+.lease-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.hub-session-list .hub-session-button.lease-observed { border-color: #bfd5ed; }
+.hub-session-list .hub-session-button.lease-observed.selected { background: #edf5fe; border-color: #185a9d; color: var(--ink); }
+.hub-session-list .hub-session-button.lease-managed { border-color: #bad3c4; }
+.hub-session-list .hub-session-button.lease-managed.selected { background: #e7f2eb; border-color: #235a48; color: var(--ink); }
+.hub-session-list .hub-session-button.lease-none.selected { background: #e5e8e5; border-color: #69716b; color: var(--ink); }

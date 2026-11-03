@@ -110,6 +110,26 @@ func (t *protocolTx) PutState(s lineage.State) error {
 	return nil
 }
 
+func (t *protocolTx) DeleteState(id string) error {
+	// Foreign-key children first, then the lineage itself. Copies are physical
+	// registrations bound to this lineage; discovery rows stay so the native
+	// session can be imported again.
+	for _, query := range []string{
+		`DELETE FROM protocol_history WHERE lineage_id=?`,
+		`DELETE FROM protocol_object_pins WHERE lineage_id=?`,
+		`DELETE FROM protocol_entity_ids WHERE lineage_id=?`,
+		`DELETE FROM execution_operation_journal WHERE lineage_id=?`,
+		`DELETE FROM protocol_copies WHERE lineage_id=?`,
+		`UPDATE protocol_listening SET lineage_id='',copy_id='',selected=0 WHERE lineage_id=?`,
+		`DELETE FROM protocol_lineages WHERE lineage_id=?`,
+	} {
+		if _, err := t.tx.ExecContext(t.ctx, query, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (t *protocolTx) States() ([]lineage.State, error) {
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT state_json FROM protocol_lineages ORDER BY lineage_id`)
 	if err != nil {

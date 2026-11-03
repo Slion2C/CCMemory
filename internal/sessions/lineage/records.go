@@ -30,7 +30,13 @@ type Transcript struct {
 }
 
 func ReadTranscript(ctx context.Context, src io.Reader, adapter sessions.TranscriptAdapter) (Transcript, error) {
-	out := Transcript{Heads: []Head{EmptyHead()}, Cut: NativeCut{Hash: EmptyHead().Hash, AdapterVersion: RecordFormat}, Complete: true}
+	return ExtendTranscript(ctx, src, adapter, Transcript{Heads: []Head{EmptyHead()}, Cut: NativeCut{Hash: EmptyHead().Hash, AdapterVersion: RecordFormat}, Complete: true})
+}
+
+// ExtendTranscript continues a previously validated prefix from its native cut.
+// Callers must verify that src begins immediately after the unchanged prefix.
+func ExtendTranscript(ctx context.Context, src io.Reader, adapter sessions.TranscriptAdapter, out Transcript) (Transcript, error) {
+	out.Complete = true
 	r := bufio.NewReaderSize(src, 64<<10)
 	for {
 		if err := ctx.Err(); err != nil {

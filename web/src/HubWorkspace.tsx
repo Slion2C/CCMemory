@@ -1,0 +1,852 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  Folder,
+  FolderGit2,
+  Plus,
+  RefreshCw,
+  Play,
+  Square,
+  MessageSquare,
+  Monitor,
+} from "lucide-react";
+import {
+  api,
+  agentName,
+  type Agent,
+  type DeviceInfo,
+  type Message,
+} from "./api";
+import { useLiveRefresh } from "./liveRefresh";
+import DeviceDrawer from "./DeviceDrawer";
+import LiveTerminal from "./LiveTerminal";
+type Runtime = { deviceId: string; runtimeId: string; generation: number };
+type Failure = { reason: string; processState: string; message?: string };
+type Run = {
+  id: string;
+  state: string;
+  runtime: Runtime;
+  copyId: string;
+  failure?: Failure;
+  recoveryConfirmed?: boolean;
+};
+type Lease = {
+  leaseId: string;
+  mode: string;
+  epoch: number;
+  runtime: Runtime;
+  expiresAt: string;
+};
+type State = {
+  lineageId: string;
+  currentRun?: string;
+  runs: Record<string, Run>;
+  lease?: Lease;
+  historyHead: { recordCount: number };
+  recoverable: boolean;
+  historyGap?: boolean;
+  parent?: { lineageId: string };
+};
+type Workspace = { deviceId: string; cwd: string };
+type View = {
+  id: string;
+  title: string;
+  agent: Agent;
+  repoKey: string;
+  workspace?: Workspace;
+  updatedAt: string;
+  state: State;
+  copies: { copyId: string; deviceId: string; nativeKey: string }[];
+};
+type Candidate = {
+  id: string;
+  copyId?: string;
+  deviceId: string;
+  lineageId?: string;
+  nativeKey: string;
+  repoKey: string;
+  title: string;
+  agent: Agent;
+  cwd: string;
+  selected: boolean;
+  present: boolean;
+  syncedRecords: number;
+  updatedAt: string;
+};
+function leaseMode(lease?: Lease): "observed" | "managed" | "none" {
+  if (!lease || Date.parse(lease.expiresAt) <= Date.now()) return "none";
+  return lease.mode === "managed"
+    ? "managed"
+    : lease.mode === "observed"
+      ? "observed"
+      : "none";
+}
+function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
+  const mode = leaseMode(lease);
+  return (
+    <span className={`lease-badge lease-${mode}`}>
+      <span className="lease-dot" aria-hidden />
+      {mode === "managed"
+        ? "执行租约"
+        : mode === "observed"
+          ? "观察租约"
+          : "无有效租约"}
+      {holder && mode !== "none" ? ` · ${holder}` : ""}
+    </span>
+  );
+}
+const states: Record<string, string> = {
+  initializing: "初始化中，可在终端输入",
+  pending: "等待 Runner 准备",
+  starting: "正在启动",
+  running: "运行中",
+  stopping: "正在停止",
+  stopped: "已确认停止",
+  stop_unknown: "停止状态未知",
+  failed: "启动失败",
+  not_started: "尚未启动",
+};
+function repoGroupKey(key: string) {
+  return key.startsWith("local:hub:") ? "hub:new" : key || "";
+}
+function workspaceGroupKey(v: View) {
+  const w = v.workspace;
+  return w?.cwd
+    ? `workspace:${w.deviceId}\u0000${w.cwd}`
+    : repoGroupKey(v.repoKey);
+}
+function repoLabel(key: string) {
+  if (key.startsWith("git:")) {
+    const path = key.slice(4).replace(/\.git$/i, "");
+    return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+  }
+  if (key === "hub:new") return "Hub 新建会话";
+  if (key.startsWith("local:")) {
+    const tail = key.split(":").filter(Boolean).at(-1) || "";
+    return tail ? `仅限本机 · ${tail.slice(0, 8)}` : "仅限本机";
+  }
+  return key || "未归属仓库";
+}
+const failure = (e: unknown) => {
+  const text = e instanceof Error ? e.message : String(e);
+  return text.includes("checkpoint_lag")
+    ? "恢复检查点尚未覆盖云端最新历史，请等待补齐或从已有检查点创建分支。"
+    : text.includes("recovery_confirmation_required")
+      ? "旧运行尚无停止证明，需要显式确认异常恢复。"
+      : text.includes("fenced")
+        ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
+        : text.includes("protocol_conflict")
+          ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
+          : text;
+};
+export default function HubWorkspace({
+  admin,
+  onLogout,
+}: {
+  admin: boolean;
+  onLogout: () => void;
+}) {
+  const [views, setViews] = useState<View[]>([]),
+    [devices, setDevices] = useState<DeviceInfo[]>([]),
+    [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [entry, setEntry] = useState<"hub" | "local">("hub"),
+    [selected, setSelected] = useState(""),
+    [device, setDevice] = useState(""),
+    [target, setTarget] = useState(""),
+    [query, setQuery] = useState(""),
+    [candidateQuery, setCandidateQuery] = useState("");
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [loading, setLoading] = useState(true),
+    [drawer, setDrawer] = useState(false),
+    [creating, setCreating] = useState(false),
+    [title, setTitle] = useState(""),
+    [agent, setAgent] = useState<Agent>("claude"),
+    [tab, setTab] = useState<"terminal" | "history">("terminal"),
+    [confirm, setConfirm] = useState(false),
+    [removeArmed, setRemoveArmed] = useState(false),
+    [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const reload = useCallback(
+    async (current: () => boolean) => {
+      try {
+        const v = await api<View[]>("/hub/sessions");
+        if (!current()) return;
+        setViews(v);
+        if (admin) {
+          const [ds, inv] = await Promise.all([
+            api<{ devices: DeviceInfo[] }>("/hub/devices"),
+            api<{ candidates: Candidate[] }>("/hub/candidates"),
+          ]);
+          if (!current()) return;
+          setDevices(ds.devices);
+          setCandidates(inv.candidates);
+        }
+        setError("");
+      } catch (e) {
+        if (current()) setError(failure(e));
+      } finally {
+        if (current()) setLoading(false);
+      }
+    },
+    [admin],
+  );
+  useLiveRefresh(reload, "directory devices executions history");
+  const v = views.find((v) => v.id === selected),
+    run = v?.state.runs[v.state.currentRun ?? ""],
+    lease = v?.state.lease;
+  useEffect(() => {
+    setTarget("");
+    setConfirm(false);
+    setRemoveArmed(false);
+    setTab("terminal");
+  }, [selected]);
+  const createID = useRef(`hub-${crypto.randomUUID()}`);
+  const act = async (action: string, recovery = false) => {
+    if (!v) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ id?: string }>(
+        `/hub/sessions/${encodeURIComponent(v.id)}/commands`,
+        "POST",
+        {
+          action,
+          deviceId: target,
+          requestId:
+            action === "fork"
+              ? `hub-${crypto.randomUUID()}`
+              : crypto.randomUUID(),
+          recoveryConfirmed: recovery,
+        },
+      );
+      if (action === "fork" && result.id) setSelected(result.id);
+      await reload(() => true);
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    if (!v) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/hub/sessions/${encodeURIComponent(v.id)}`, "DELETE");
+      setSelected("");
+      setRemoveArmed(false);
+      await reload(() => true);
+    } catch (e) {
+      setError(
+        `删除失败：${failure(e)}。请先停止运行、取消待启动任务，并删除其分支会话。`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const create = async () => {
+    setBusy(true);
+    try {
+      const id = createID.current;
+      await api("/hub/sessions", "POST", { id, title, agent });
+      setSelected(id);
+      setEntry("hub");
+      setCreating(false);
+      setTitle("");
+      createID.current = `hub-${crypto.randomUUID()}`;
+      await reload(() => true);
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggle = async (c: Candidate) => {
+    setBusy(true);
+    try {
+      await api("/hub/listening", "POST", {
+        deviceId: c.deviceId,
+        id: c.id,
+        selected: !c.selected,
+      });
+      await reload(() => true);
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const unknown = Object.values(v?.state.runs ?? {}).some(
+    (r) => r.state === "stop_unknown",
+  );
+  const live =
+    run &&
+    ["running", "starting", "initializing", "stopping"].includes(run.state);
+  const pending = run?.state === "pending";
+  const failureText = run?.failure?.message
+    ? failure(run.failure.message)
+    : run?.failure
+      ? `启动未完成：${run.failure.reason}`
+      : "";
+  const deviceName = (id?: string) =>
+    devices.find((d) => d.id === id)?.name || id || "未选择";
+  const candidateText = candidateQuery.trim().toLowerCase();
+  const filteredCandidates = candidates.filter((c) => {
+    if (device && c.deviceId !== device) return false;
+    if (!candidateText) return true;
+    return `${c.title} ${c.nativeKey} ${c.cwd} ${c.id} ${deviceName(c.deviceId)} ${agentName(c.agent)}`
+      .toLowerCase()
+      .includes(candidateText);
+  });
+  const filteredViews = views.filter((v) =>
+    `${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
+      .toLowerCase()
+      .includes(query.toLowerCase()),
+  );
+  const viewGroups = new Map<string, View[]>();
+  for (const v of filteredViews) {
+    const key = workspaceGroupKey(v);
+    const bucket = viewGroups.get(key);
+    if (bucket) bucket.push(v);
+    else viewGroups.set(key, [v]);
+  }
+  return (
+    <div className="hub-app">
+      <aside className="hub-sidebar">
+        <h1>
+          <FolderGit2 size={21} />
+          AgentRepo
+        </h1>
+        <nav aria-label="会话来源">
+          <button
+            className={entry === "hub" ? "selected" : ""}
+            onClick={() => setEntry("hub")}
+          >
+            <MessageSquare size={17} />
+            会话 <span>{views.length}</span>
+          </button>
+          {admin && (
+            <button
+              className={entry === "local" ? "selected" : ""}
+              onClick={() => setEntry("local")}
+            >
+              <Monitor size={17} />
+              Runner 本地会话
+            </button>
+          )}
+        </nav>
+        {entry === "hub" && (
+          <>
+            <button onClick={() => setCreating(true)} disabled={!admin}>
+              <Plus size={16} />
+              新建会话
+            </button>
+            <input
+              aria-label="搜索会话"
+              placeholder="搜索标题或会话 ID"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <div className="hub-session-list">
+              {filteredViews.length === 0 && (
+                <p className="hub-list-empty">没有匹配的会话。</p>
+              )}
+              {[...viewGroups.entries()].map(([key, items]) => {
+                const folded = !query && collapsed.has(key);
+                const workspace = items[0].workspace;
+                const label = workspace?.cwd
+                  ? [deviceName(workspace.deviceId), workspace.cwd]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : repoLabel(key);
+                const hint = workspace?.cwd
+                  ? label
+                  : key === "hub:new"
+                    ? label
+                    : key || label;
+                const git = items[0].repoKey.startsWith("git:");
+                return (
+                  <section
+                    className="hub-project-group"
+                    key={key}
+                    aria-label={`仓库 ${label}`}
+                  >
+                    <button
+                      type="button"
+                      className="hub-project-heading"
+                      aria-expanded={!folded}
+                      aria-label={`${folded ? "展开" : "折叠"}仓库 ${label}`}
+                      title={hint}
+                      onClick={() =>
+                        setCollapsed((previous) => {
+                          const next = new Set(previous);
+                          if (next.has(key)) next.delete(key);
+                          else next.add(key);
+                          return next;
+                        })
+                      }
+                    >
+                      <ChevronDown
+                        size={13}
+                        className={folded ? "folded" : ""}
+                        aria-hidden
+                      />
+                      {git ? (
+                        <FolderGit2 size={14} aria-hidden />
+                      ) : (
+                        <Folder size={14} aria-hidden />
+                      )}
+                      <span className="hub-project-name">{label}</span>
+                      <span className="hub-project-count">{items.length}</span>
+                    </button>
+                    {!folded &&
+                      items.map((v) => (
+                        <button
+                          type="button"
+                          className={`hub-session-button lease-${leaseMode(v.state.lease)}${selected === v.id ? " selected" : ""}`}
+                          data-lease-mode={leaseMode(v.state.lease)}
+                          key={v.id}
+                          onClick={() => {
+                            setSelected(v.id);
+                            setCreating(false);
+                          }}
+                        >
+                          <strong>{v.title}</strong>
+                          <LeaseBadge
+                            lease={v.state.lease}
+                            holder={deviceName(v.state.lease?.runtime.deviceId)}
+                          />
+                          <small>
+                            {agentName(v.agent)} ·{" "}
+                            {states[
+                              v.state.runs[v.state.currentRun ?? ""]?.state
+                            ] ?? "未运行"}
+                          </small>
+                        </button>
+                      ))}
+                  </section>
+                );
+              })}
+            </div>
+          </>
+        )}
+        <p className="hub-sidebar-note">
+          Hub 保存会话与历史，Runner 负责目录、原生副本和执行。
+        </p>
+      </aside>
+      <main className="hub-main">
+        <header className="hub-toolbar">
+          <span>Hub</span>
+          {admin && <button onClick={() => setDrawer(true)}>设备</button>}
+          <button onClick={onLogout}>退出</button>
+          <button aria-label="刷新会话" onClick={() => void reload(() => true)}>
+            <RefreshCw size={16} />
+          </button>
+        </header>
+        <div className="hub-content">
+          {error && (
+            <p className="banner error" role="alert">
+              {error}
+            </p>
+          )}
+          {entry === "local" ? (
+            <>
+              <h2>Runner 本地会话</h2>
+              <p className="panel-hint">
+                发现不等于导入。选中会话后，Runner
+                会导入并持续推送后续变化；停止监听会保留Hub 历史和本地文件。
+              </p>
+              <label>
+                Runner
+                <select
+                  value={device}
+                  onChange={(e) => setDevice(e.target.value)}
+                >
+                  <option value="">全部 Runner</option>
+                  {devices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name || d.id}
+                      {d.online ? " · 在线" : " · 离线"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="hub-candidate-search">
+                搜索本地会话
+                <input
+                  aria-label="搜索本地会话"
+                  placeholder="搜索标题、路径或会话 ID"
+                  value={candidateQuery}
+                  onChange={(e) => setCandidateQuery(e.target.value)}
+                />
+              </label>
+              <div className="hub-candidates">
+                {filteredCandidates.map((c) => (
+                  <article key={`${c.deviceId}:${c.id}`}>
+                    <div>
+                      <strong>{c.title || c.nativeKey}</strong>
+                      <p>
+                        {agentName(c.agent)} · {deviceName(c.deviceId)}
+                        {!c.present && " · 本地暂未发现"}
+                      </p>
+                      <p>{c.cwd}</p>
+                      <small>
+                        {c.selected
+                          ? `已选中 · 已同步 ${c.syncedRecords ?? 0} 条记录 · Runner 持续推送`
+                          : "未导入"}
+                      </small>
+                    </div>
+                    <button
+                      disabled={busy || (!c.present && !c.selected)}
+                      onClick={() => void toggle(c)}
+                    >
+                      {c.selected ? "停止监听" : "导入并监听"}
+                    </button>
+                    {c.lineageId && (
+                      <button
+                        onClick={() => {
+                          setSelected(c.lineageId!);
+                          setEntry("hub");
+                        }}
+                      >
+                        查看会话
+                      </button>
+                    )}
+                  </article>
+                ))}
+                {!candidates.length && (
+                  <p className="panel-hint">
+                    Runner 接入并完成发现后，本地候选会话会显示在这里。
+                  </p>
+                )}
+                {candidates.length > 0 && !filteredCandidates.length && (
+                  <p className="panel-hint">没有匹配的本地会话。</p>
+                )}
+              </div>
+            </>
+          ) : creating ? (
+            <form
+              className="hub-create"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void create();
+              }}
+            >
+              <h2>新建会话</h2>
+              <label>
+                标题
+                <input
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  maxLength={200}
+                  placeholder="新会话"
+                />
+              </label>
+              <label>
+                Agent
+                <select
+                  value={agent}
+                  onChange={(e) => setAgent(e.target.value as Agent)}
+                >
+                  <option value="claude">Claude Code</option>
+                  <option value="codex">Codex</option>
+                </select>
+              </label>
+              <p className="panel-hint">
+                先保存到 Hub，随后选择 Runner 执行。工作目录由 Runner 自动准备。
+              </p>
+              <button className="primary" disabled={busy}>
+                创建会话
+              </button>
+              <button type="button" onClick={() => setCreating(false)}>
+                取消
+              </button>
+            </form>
+          ) : v ? (
+            <>
+              <div className="hub-title">
+                <span className={`agent-badge ${v.agent}`}>
+                  {agentName(v.agent)}
+                </span>
+                <h2>{v.title}</h2>
+              </div>
+              <p className="hub-id">{v.id}</p>
+              <div className="panel-tabs">
+                <button
+                  aria-pressed={tab === "terminal"}
+                  onClick={() => setTab("terminal")}
+                >
+                  终端
+                </button>
+                <button
+                  aria-pressed={tab === "history"}
+                  onClick={() => setTab("history")}
+                >
+                  历史
+                </button>
+              </div>
+              <section className="hub-run">
+                <strong>
+                  {run
+                    ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
+                    : "尚未启动"}
+                </strong>
+                {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
+                {failureText && <p className="banner error">{failureText}</p>}
+                {admin && (live || pending) ? (
+                  <button
+                    disabled={busy || run.state === "stopping"}
+                    onClick={() => void act("stop")}
+                  >
+                    <Square size={14} />
+                    {pending ? "取消启动" : "停止运行"}
+                  </button>
+                ) : (
+                  admin && (
+                    <div className="hub-start">
+                      <label>
+                        执行 Runner
+                        <select
+                          aria-label="执行 Runner"
+                          value={target}
+                          onChange={(e) => setTarget(e.target.value)}
+                          disabled={busy}
+                        >
+                          <option value="">选择执行位置</option>
+                          {devices.map((d) => (
+                            <option
+                              key={d.id}
+                              value={d.id}
+                              disabled={
+                                !d.online ||
+                                d.status === "revoked" ||
+                                d.os !== "windows"
+                              }
+                            >
+                              {d.name || d.id}
+                              {!d.online
+                                ? " · 离线"
+                                : d.os !== "windows"
+                                  ? " · 暂不支持受管执行"
+                                  : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        className="primary"
+                        disabled={busy || !target || unknown}
+                        onClick={() => void act("start")}
+                      >
+                        <Play size={15} />
+                        在所选 Runner 启动
+                      </button>
+                    </div>
+                  )
+                )}
+                {run?.state === "stopped" && (
+                  <p className="panel-hint">
+                    运行已停止。可以选择另一台 Runner
+                    继续同一个会话，原副本与历史保留。
+                  </p>
+                )}
+                {unknown && admin && (
+                  <details>
+                    <summary>异常恢复</summary>
+                    <p>
+                      旧 Runner
+                      可能仍在执行。恢复不会证明旧进程已停止；检查点仍必须覆盖
+                      Hub 历史头。
+                    </p>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={confirm}
+                        onChange={(e) => setConfirm(e.target.checked)}
+                      />
+                      我确认接受旧执行者可能仍存在及外部副作用重复的风险
+                    </label>
+                    <button
+                      disabled={busy || !confirm || !target}
+                      onClick={() => void act("start", true)}
+                    >
+                      确认恢复到所选 Runner
+                    </button>
+                  </details>
+                )}
+              </section>
+              {admin && run?.failure?.message?.includes("checkpoint_lag") && (
+                <p className="panel-hint">
+                  原会话及其最新历史会保留。
+                  <button disabled={busy} onClick={() => void act("fork")}>
+                    从最新可恢复检查点创建分支
+                  </button>
+                </p>
+              )}
+              <section className="session-lease" aria-label="会话租约">
+                <strong>会话租约</strong>
+                <p>
+                  <LeaseBadge
+                    lease={lease}
+                    holder={deviceName(lease?.runtime.deviceId)}
+                  />
+                </p>
+                {lease && (
+                  <dl>
+                    <div>
+                      <dt>租约轮次</dt>
+                      <dd>{lease.epoch}</dd>
+                    </div>
+                    <div>
+                      <dt>到期时间（上次同步）</dt>
+                      <dd>
+                        {new Date(lease.expiresAt).toLocaleString("zh-CN")}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>租约 ID</dt>
+                      <dd>{lease.leaseId}</dd>
+                    </div>
+                  </dl>
+                )}
+                <p>
+                  监听中的 Runner
+                  持有观察租约，负责推送更新；受管启动成功后升级为执行租约。租约过期不代表进程已经停止。
+                </p>
+                <p>
+                  跨 Runner 恢复：
+                  {v.state.historyHead.recordCount === 0 &&
+                  v.copies.length === 0
+                    ? "首次执行无需恢复包"
+                    : v.state.recoverable
+                      ? "有覆盖当前历史头的可恢复检查点"
+                      : "恢复材料未齐备；不能用旧包强行续写"}
+                </p>
+                {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
+              </section>
+              {tab === "history" ? (
+                <SessionHistory
+                  id={v.id}
+                  count={v.state.historyHead.recordCount}
+                />
+              ) : run && ["running", "initializing"].includes(run.state) ? (
+                <LiveTerminal
+                  key={`${run.id}:${run.state}`}
+                  launchId={run.id}
+                  remotePath={`/api/hub/executions/${encodeURIComponent(v.id)}/terminal`}
+                />
+              ) : (
+                <p className="panel-hint">
+                  选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
+                </p>
+              )}
+              <details className="hub-copies">
+                <summary>本地副本（{v.copies.length}）</summary>
+                {v.copies.map((c) => (
+                  <p key={c.copyId}>
+                    {deviceName(c.deviceId)} · {c.nativeKey}
+                  </p>
+                ))}
+              </details>
+              {admin && (
+                <details className="hub-danger">
+                  <summary>删除会话</summary>
+                  <p>
+                    删除 Hub 保存的会话、已同步历史和检查点。Runner
+                    上的原生会话文件不受影响，删除后仍可重新导入。
+                  </p>
+                  {removeArmed ? (
+                    <>
+                      <p role="alert">此操作不可撤销。</p>
+                      <div className="hub-danger-actions">
+                        <button disabled={busy} onClick={() => void remove()}>
+                          确认删除
+                        </button>
+                        <button
+                          disabled={busy}
+                          onClick={() => setRemoveArmed(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      disabled={busy || live || pending || unknown}
+                      onClick={() => setRemoveArmed(true)}
+                    >
+                      删除会话
+                    </button>
+                  )}
+                  {(live || pending || unknown) && (
+                    <p>
+                      请先停止运行或取消待启动任务；状态未知的运行需先完成异常恢复。
+                    </p>
+                  )}
+                </details>
+              )}
+            </>
+          ) : (
+            <section className="hub-empty">
+              <MessageSquare size={32} />
+              <h2>{loading ? "正在读取会话" : "选择一个会话"}</h2>
+              <p>
+                新建会话，或从 Runner 本地会话中选择导入。后续可以选择不同的
+                Runner 执行。
+              </p>
+            </section>
+          )}
+        </div>
+      </main>
+      {drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+    </div>
+  );
+}
+function SessionHistory({ id, count }: { id: string; count: number }) {
+  const [messages, setMessages] = useState<Message[]>([]),
+    [error, setError] = useState(""),
+    [limit, setLimit] = useState(128);
+  const load = useCallback(
+    async (current: () => boolean) => {
+      try {
+        const start = Math.max(0, count - limit);
+        const out: Message[] = [];
+        for (let after = start; after < count;) {
+          const page = await api<{ lines: string[] }>(
+            `/hub/protocol/lineages/${encodeURIComponent(id)}/history?after=${after}`,
+          );
+          if (!current()) return;
+          if (!page.lines.length) break;
+          for (const line of page.lines) {
+            const row = JSON.parse(line) as { messages: Message[] };
+            out.push(...row.messages);
+          }
+          after += page.lines.length;
+        }
+        if (current()) {
+          setMessages(out);
+          setError("");
+        }
+      } catch (e) {
+        if (current()) setError(failure(e));
+      }
+    },
+    [id, count, limit],
+  );
+  useLiveRefresh(load, "history");
+  return (
+    <section className="hub-history" aria-label="会话历史">
+      {error && <p role="alert">{error}</p>}
+      {limit < count && (
+        <button onClick={() => setLimit((n) => n + 128)}>加载更早历史</button>
+      )}
+      {messages.map((m, i) => (
+        <article key={i}>
+          <strong>{m.role}</strong>
+          <pre>{m.text}</pre>
+        </article>
+      ))}
+      {!messages.length && <p className="panel-hint">暂无已同步历史。</p>}
+    </section>
+  );
+}

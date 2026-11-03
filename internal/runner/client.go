@@ -179,6 +179,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		}
 		return err
 	}
+	log.Printf("Runner 已连接 Hub（设备：%s，运行实例：%s）", id.DeviceID, runtimeID)
 	syncer.seedHistory(ack.HistoryCursors)
 	if err := syncer.send(ctx, conn, true); err != nil {
 		return err
@@ -297,6 +298,10 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	defer ticker.Stop()
 	scanTicker := time.NewTicker(c.RefreshInterval)
 	defer scanTicker.Stop()
+	// Drain cold-start history in bounded turns so control commands and
+	// heartbeats can run between sessions. Idle pages do not drive this work.
+	workTicker := time.NewTicker(250 * time.Millisecond)
+	defer workTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -309,6 +314,12 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		case frame := <-fencedCh:
 			if c.Executor != nil {
 				if err := c.Executor.FenceRejected(ctx, frame.SessionKey, frame.RunClaim); err != nil {
+					return err
+				}
+			}
+		case <-workTicker.C:
+			if c.Protocol != nil && c.Protocol.HasObservationBacklog() {
+				if err := step(); err != nil {
 					return err
 				}
 			}
@@ -325,6 +336,9 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				}
 			}
 		case <-refreshCh:
+			if err := step(); err != nil {
+				return err
+			}
 			if err := syncer.send(ctx, conn, true); err != nil {
 				return err
 			}

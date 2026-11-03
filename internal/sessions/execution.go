@@ -30,6 +30,8 @@ type RunClaim struct {
 }
 
 type RunView struct {
+	CWD               string `json:"cwd,omitempty"`
+	Agent             string `json:"agent,omitempty"`
 	FailureReason     string `json:"failureReason,omitempty"`
 	RuntimeGeneration int64  `json:"runtimeGeneration,omitempty"`
 	CopyID            string `json:"copyId,omitempty"`
@@ -123,7 +125,7 @@ func (s *Executions) Apply(ctx context.Context, key string, q ExecutionRequest) 
 
 func (e *ExecutionView) Fence(c RunClaim, allowStopping bool) error {
 	r, ok := e.Runs[e.CurrentRun]
-	if !ok || c != r.Claim(e.Key) || (r.State != RunStarting && r.State != RunRunning && !(allowStopping && (r.State == RunStopping || r.State == RunUnknown))) {
+	if !ok || c != r.Claim(e.Key) || (r.State != "initializing" && r.State != RunStarting && r.State != RunRunning && !(allowStopping && (r.State == RunStopping || r.State == RunUnknown))) {
 		return ErrExecutionFenced
 	}
 	return nil
@@ -154,6 +156,9 @@ func (e *ExecutionView) apply(q ExecutionRequest) error {
 	case "prepare", "retry", "transfer_report", "start_failed", "stop_blocked":
 		return e.transfer(q)
 	case "start":
+		if e.Transfer != nil && e.Transfer.Phase != "complete" {
+			return ErrExecutionConflict
+		}
 		if !validRun(q.Run) {
 			return ErrExecutionConflict
 		}
@@ -163,13 +168,15 @@ func (e *ExecutionView) apply(q ExecutionRequest) error {
 			}
 			return ErrExecutionConflict
 		}
-		if e.CurrentRun != "" && r.State != "not_started" && r.State != "failed" {
+		if e.CurrentRun != "" && r.State != "not_started" && r.State != "failed" && r.State != RunStopped {
 			return ErrExecutionConflict
 		}
 		q.Run.OwnerVersion = e.OwnerVersion + 1
 		q.Run.State = RunStarting
 		e.OwnerVersion = q.Run.OwnerVersion
 		e.CurrentRun = q.Run.ID
+		e.Transfer = nil
+		e.ActiveHandoff = ""
 		e.Runs[q.Run.ID] = q.Run
 	case "running":
 		if err := e.Fence(q.Claim, false); err != nil {
@@ -263,7 +270,7 @@ func (e *ExecutionView) apply(q ExecutionRequest) error {
 				return err
 			}
 		}
-		if r.State != RunRunning || q.InputVersion != e.InputVersion {
+		if (r.State != RunRunning && r.State != "initializing") || q.InputVersion != e.InputVersion {
 			return ErrExecutionConflict
 		}
 		if q.InputHolder != e.InputHolder {
@@ -274,7 +281,7 @@ func (e *ExecutionView) apply(q ExecutionRequest) error {
 		if err := e.Fence(q.Claim, false); err != nil {
 			return err
 		}
-		if r.State != RunRunning || q.InputVersion != e.InputVersion || q.InputHolder == "" || q.InputHolder != e.InputHolder {
+		if (r.State != RunRunning && r.State != "initializing") || q.InputVersion != e.InputVersion || q.InputHolder == "" || q.InputHolder != e.InputHolder {
 			return ErrExecutionFenced
 		}
 	case "unknown":

@@ -143,10 +143,16 @@ docs/
 ├── runner/device.json      Runner 的设备身份与令牌
 ├── runner/runs/<sha256(run_id)>.json   旧版启动凭据，保留用于兼容
 ├── runner/protocol-runs/<digest>.json 新协议启动消费与停止证据；重启不重放启动
+├── runner/listening.json             候选监听选择
+├── runner/workspaces/<lineageId>/    Hub 会话自动创建的工作目录
 ├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
 ├── runner/checkpoint-objects/<sha256> 停止后在本地固定的检查点对象
-├── runner/homes/<run-hash>/<agent>/   接力恢复的独立原生 home
+├── runner/homes/<run-hash>/<agent>/   接力恢复或 Hub 启动的独立原生 home
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 
 用户原生会话留在 `--codex-home` / `--claude-home` 指定的目录；Runner 另在每个规范化 home 的 `.agentrepo-runner/server.lock` 持有观察互斥锁。恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。这些临时暂存区不属于上述固定数据目录布局；Runner 的最终恢复目标则位于 `runner/homes/`。
+
+## Hub 会话补充
+
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<runId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。

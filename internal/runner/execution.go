@@ -382,3 +382,11 @@ func (x *Executor) Close() {
 	x.mu.Unlock()
 	x.streamWG.Wait()
 }
+
+// ResetStream changes the fencing claim when an initializing process becomes managed.
+func (x *Executor) ResetStream(id string) {
+	if cancel := x.streams[id]; cancel != nil {
+		cancel()
+		delete(x.streams, id)
+	}
+}

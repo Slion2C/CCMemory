@@ -52,6 +52,7 @@ func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
 		writeHubError(w, err)
 		return
 	}
+	s.notifyChange("devices")
 	response(w, map[string]string{"deviceToken": token, "deviceId": body.DeviceID})
 }
 
@@ -83,6 +84,8 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request) {
 		writeHubError(w, err)
 		return
 	}
+	s.notifyChange("devices")
+	s.notifyChange("directory")
 	response(w, map[string]string{"status": "revoked"})
 }
 
@@ -134,7 +137,7 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		_ = conn.CloseNow()
 		return
 	}
-	defer unregister()
+	defer func() { unregister(); s.notifyChange("devices"); s.notifyChange("executions") }()
 	s.executionMu.Lock()
 	s.nextExecutionConnection++
 	executionConnection := s.nextExecutionConnection
@@ -258,6 +261,12 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		alive, err := s.Devices.Touch(ctx, device.ID, devices.Presence(frame))
 		if err != nil || !alive {
 			return
+		}
+		switch frame.Type {
+		case "hello", "capabilities":
+			s.notifyChange("devices")
+		case "workspaces":
+			s.notifyChange("directory")
 		}
 		ackPayload := map[string]any{"type": frame.Type}
 		if frame.Type == "hello" {

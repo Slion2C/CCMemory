@@ -1,0 +1,420 @@
+import { test, expect, type Page } from "@playwright/test";
+import {
+  buildServerBinary,
+  createWorkspace,
+  startServer,
+  stopServer,
+  removeWorkspace,
+  type Workspace,
+  type ServerHandle,
+} from "./helpers";
+let workspace: Workspace, server: ServerHandle;
+test.beforeAll(async () => {
+  buildServerBinary();
+  workspace = createWorkspace("agentrepo-hub-ui-");
+  server = await startServer({ workspace });
+});
+test.afterAll(async () => {
+  if (server) await stopServer(server);
+  if (workspace) removeWorkspace(workspace);
+});
+async function mount(page: Page) {
+  const counts: Record<string, number> = {};
+  let expiry = "2099-11-03T10:00:00Z";
+  let state = "stopped",
+    selected = false,
+    deleted = false;
+  await page.addInitScript(() => {
+    const streams: EventTarget[] = [];
+    Object.assign(window, { testStreams: streams });
+    class FakeEvents extends EventTarget {
+      constructor(_url: string) {
+        super();
+        streams.push(this);
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      close() {
+        streams.splice(streams.indexOf(this), 1);
+      }
+    }
+    Object.assign(window, { EventSource: FakeEvents });
+  });
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    counts[path] = (counts[path] ?? 0) + 1;
+    const view = {
+      id: "hub-one",
+      title: "Hub 验收会话",
+      agent: "claude",
+      repoKey: "git:github.com/acme/demo",
+      workspace: { deviceId: "a", cwd: "E:/project/demo" },
+      updatedAt: "2026-11-03T10:00:00Z",
+      state: {
+        lineageId: "hub-one",
+        currentRun: "run-one",
+        runs: {
+          "run-one": {
+            id: "run-one",
+            state,
+            runtime: { deviceId: "a", runtimeId: "rt-a", generation: 1 },
+            copyId: "copy-a",
+          },
+        },
+        historyHead: { recordCount: 0 },
+        recoverable: true,
+        lease: {
+          mode: state === "running" ? "managed" : "observed",
+          leaseId: "lease-one",
+          epoch: 3,
+          runtime: { deviceId: "a", runtimeId: "rt-a", generation: 1 },
+          expiresAt: expiry,
+        },
+      },
+      copies: [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }],
+    };
+    const other = {
+      id: "hub-two",
+      title: "另一个仓库会话",
+      agent: "codex",
+      repoKey: "git:github.com/acme/other",
+      workspace: { deviceId: "b", cwd: "E:/project/other" },
+      updatedAt: "2026-11-03T09:00:00Z",
+      state: {
+        lineageId: "hub-two",
+        runs: {},
+        historyHead: { recordCount: 0 },
+        recoverable: false,
+      },
+      copies: [],
+    };
+    const created = {
+      id: "hub-three",
+      title: "新建的空会话",
+      agent: "claude",
+      repoKey: "local:hub:hub-three",
+      updatedAt: "2026-11-03T08:00:00Z",
+      state: {
+        lineageId: "hub-three",
+        runs: {},
+        historyHead: { recordCount: 0 },
+        recoverable: false,
+      },
+      copies: [],
+    };
+    const bodies: Record<string, unknown> = {
+      "/api/auth/status": {
+        mode: "hub",
+        authenticated: true,
+        admin: true,
+        allowedRepos: ["*"],
+      },
+      "/api/hub/sessions": deleted ? [] : [view, other, created],
+      "/api/hub/devices": {
+        devices: [
+          {
+            id: "a",
+            name: "Runner A",
+            online: true,
+            runtimeId: "rt-a",
+            os: "windows",
+          },
+          {
+            id: "b",
+            name: "Runner B",
+            online: true,
+            runtimeId: "rt-b",
+            os: "windows",
+          },
+        ],
+      },
+      "/api/hub/candidates": {
+        candidates: [
+          {
+            id: "candidate-one",
+            deviceId: "a",
+            nativeKey: "native",
+            title: "本地候选会话",
+            agent: "claude",
+            cwd: "E:/repo",
+            selected,
+            present: true,
+            syncedRecords: selected ? 12 : 0,
+            lineageId: selected ? "hub-one" : undefined,
+          },
+        ],
+      },
+      "/api/sessions": { sessions: [], repositories: [] },
+    };
+    if (
+      path === "/api/hub/sessions/hub-one" &&
+      route.request().method() === "DELETE"
+    ) {
+      deleted = true;
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+    if (path === "/api/hub/listening") {
+      selected = route.request().postDataJSON().selected;
+      await route.fulfill({ json: {} });
+      return;
+    }
+    if (path.endsWith("/commands")) {
+      state =
+        route.request().postDataJSON().action === "stop"
+          ? "stopping"
+          : "pending";
+      await route.fulfill({ json: { id: "request-one", phase: "pending" } });
+      return;
+    }
+    await route.fulfill({ json: bodies[path] ?? {} });
+  });
+  await page.goto(server.url);
+  await page
+    .getByRole("button", { name: "Hub 验收会话", exact: false })
+    .click();
+  await expect(
+    page.getByRole("combobox", { name: "执行 Runner" }),
+  ).toBeVisible();
+  await page.waitForTimeout(700);
+  return {
+    counts,
+    expireLease: () => {
+      expiry = "2000-01-01T00:00:00Z";
+    },
+    setRunning: () => {
+      state = "running";
+    },
+    setPending: () => {
+      state = "pending";
+    },
+  };
+}
+async function signal(page: Page, resource: string, times = 1) {
+  await page.evaluate(
+    ({ resource, times }) => {
+      const streams = (window as unknown as { testStreams: EventTarget[] })
+        .testStreams;
+      for (let i = 0; i < times; i++)
+        streams[0].dispatchEvent(
+          new MessageEvent("change", { data: JSON.stringify({ resource }) }),
+        );
+    },
+    { resource, times },
+  );
+}
+test("Hub 页面空闲无高频轮询，执行通知合并刷新", async ({ page }) => {
+  const f = await mount(page),
+    before = { ...f.counts };
+  await page.waitForTimeout(6200);
+  expect(f.counts).toEqual(before);
+  expect(f.counts["/api/status"]).toBeUndefined();
+  expect(f.counts["/api/sessions"]).toBeUndefined();
+  f.setPending();
+  await signal(page, "executions", 30);
+  await expect(
+    page.getByText("Runner A · 等待 Runner 准备", { exact: true }),
+  ).toBeVisible();
+  expect(f.counts["/api/hub/sessions"]).toBe(before["/api/hub/sessions"] + 1);
+});
+test("隐藏页面暂停刷新，恢复与 SSE 重连补同步", async ({ page }) => {
+  const f = await mount(page),
+    before = { ...f.counts };
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(
+      new CustomEvent("agentrepo-change", { detail: "all" }),
+    );
+  });
+  await page.waitForTimeout(700);
+  expect(f.counts).toEqual(before);
+  f.setPending();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: false,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(
+    page.getByText("Runner A · 等待 Runner 准备", { exact: true }),
+  ).toBeVisible();
+  await page.waitForTimeout(250);
+  const after = f.counts["/api/hub/sessions"];
+  await page.evaluate(() =>
+    (
+      window as unknown as { testStreams: EventTarget[] }
+    ).testStreams[0].dispatchEvent(new Event("open")),
+  );
+  await expect.poll(() => f.counts["/api/hub/sessions"]).toBe(after + 1);
+});
+test("本地候选显式导入和停止监听", async ({ page }) => {
+  await mount(page);
+  await page
+    .getByRole("button", { name: "Runner 本地会话", exact: true })
+    .click();
+  await expect(page.getByText("未导入", { exact: true })).toBeVisible();
+  const request = page.waitForRequest(
+    (r) => r.url().endsWith("/listening") && r.method() === "POST",
+  );
+  await page.getByRole("button", { name: "导入并监听", exact: true }).click();
+  expect((await request).postDataJSON()).toEqual({
+    deviceId: "a",
+    id: "candidate-one",
+    selected: true,
+  });
+  await expect(
+    page.getByRole("button", { name: "停止监听", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "停止监听", exact: true }).click();
+  await expect(page.getByText("未导入", { exact: true })).toBeVisible();
+});
+test("Hub 会话按设备和路径分组", async ({ page }) => {
+  await mount(page);
+  await expect(
+    page.getByRole("button", {
+      name: "折叠仓库 Runner A · E:/project/demo",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", {
+      name: "折叠仓库 Runner B · E:/project/other",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "折叠仓库 Hub 新建会话" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "折叠仓库 Runner A · E:/project/demo" })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Hub 验收会话", exact: false }),
+  ).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "另一个仓库会话", exact: false }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "展开仓库 Runner A · E:/project/demo" })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Hub 验收会话", exact: false }),
+  ).toBeVisible();
+  await page.getByLabel("搜索会话").fill("E:/project/other");
+  await expect(
+    page.getByRole("button", { name: "Hub 验收会话", exact: false }),
+  ).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "另一个仓库会话", exact: false }),
+  ).toBeVisible();
+});
+
+test("本地候选支持过滤搜索", async ({ page }) => {
+  await mount(page);
+  await page
+    .getByRole("button", { name: "Runner 本地会话", exact: true })
+    .click();
+  const search = page.getByLabel("搜索本地会话");
+  await search.fill("no-such-session");
+  await expect(page.getByText("没有匹配的本地会话。")).toBeVisible();
+  await expect(
+    page.getByText("本地候选会话", { exact: true }),
+  ).not.toBeVisible();
+  await search.fill("E:/repo");
+  await expect(page.getByText("本地候选会话", { exact: true })).toBeVisible();
+});
+test("删除 Hub 会话需要二次确认", async ({ page }) => {
+  await mount(page);
+  await page.locator("summary").filter({ hasText: "删除会话" }).click();
+  await page.getByRole("button", { name: "删除会话", exact: true }).click();
+  await expect(page.getByText("此操作不可撤销。")).toBeVisible();
+  const request = page.waitForRequest(
+    (r) =>
+      r.url().endsWith("/api/hub/sessions/hub-one") && r.method() === "DELETE",
+  );
+  await page.getByRole("button", { name: "确认删除", exact: true }).click();
+  await request;
+  await expect(page.getByText("选择一个会话", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Hub 验收会话", exact: false }),
+  ).not.toBeVisible();
+});
+test("停止后选择其他 Runner 启动，租约与执行位置分开展示", async ({ page }) => {
+  await mount(page);
+  await expect(
+    page.getByText("Runner A · 已确认停止", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("观察租约 · Runner A", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  const request = page.waitForRequest(
+    (r) =>
+      r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
+  );
+  await page
+    .getByRole("button", { name: "在所选 Runner 启动", exact: true })
+    .click();
+  expect((await request).postDataJSON()).toMatchObject({
+    action: "start",
+    deviceId: "b",
+  });
+  await expect(
+    page.getByRole("button", { name: "停止运行", exact: true }),
+  ).not.toBeVisible();
+});
+test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ page }) => {
+  await mount(page);
+  await page.screenshot({ path: "../work/hub-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByRole("combobox", { name: "执行 Runner" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({ path: "../work/hub-mobile.png" });
+});
+
+test("运行中先停止才能换 Runner，终端保留操作高度", async ({ page }) => {
+  const f = await mount(page);
+  f.setRunning();
+  await signal(page, "executions");
+  await expect(
+    page.getByRole("button", { name: "停止运行", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "执行 Runner" })).toHaveCount(
+    0,
+  );
+  const box = await page.getByTestId("terminal-host").boundingBox();
+  expect(box?.height).toBeGreaterThan(250);
+});
+
+test("观察租约蓝色，执行租约绿色，到期后不显示有效租约", async ({ page }) => {
+  const f = await mount(page);
+  const row = page
+    .locator(".hub-session-button")
+    .filter({ hasText: "Hub 验收会话" });
+  await expect(row).toHaveAttribute("data-lease-mode", "observed");
+  await expect(row.locator(".lease-badge")).toHaveText("观察租约 · Runner A");
+  await expect(row.locator(".lease-badge")).toHaveCSS(
+    "color",
+    "rgb(24, 90, 157)",
+  );
+  f.setRunning();
+  await signal(page, "executions");
+  await expect(row).toHaveAttribute("data-lease-mode", "managed");
+  await expect(row.locator(".lease-badge")).toHaveText("执行租约 · Runner A");
+  await expect(row.locator(".lease-badge")).toHaveCSS(
+    "color",
+    "rgb(35, 90, 72)",
+  );
+  f.expireLease();
+  await signal(page, "executions");
+  await expect(row).toHaveAttribute("data-lease-mode", "none");
+  await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
+});

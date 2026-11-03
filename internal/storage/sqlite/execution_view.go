@@ -41,6 +41,17 @@ func normalizeExecution(e sessions.ExecutionView, previous lineage.State) (linea
 	bindings := map[string]lineage.Copy{}
 	imported := map[string]bool{}
 	put := func(v sessions.RunView, authoritative bool) error {
+		// A protocol Run may legitimately have no physical Copy yet: pending and
+		// initializing Runs before preparation, and Runs whose preparation failed.
+		// Keep the protocol facts and only refresh the presentation state.
+		if old, ok := previous.Runs[v.ID]; ok && old.CopyID == "" && v.CopyID == "" {
+			if old.Runtime.DeviceID != v.DeviceID || old.Runtime.ID != v.RuntimeID || old.Epoch != v.OwnerVersion {
+				return lineage.ErrFenced
+			}
+			old.State = v.State
+			s.Runs[v.ID] = old
+			return nil
+		}
 		if v.ID == "" || v.DeviceID == "" || v.RuntimeID == "" || v.NativeKey == "" {
 			return fmt.Errorf("%w: invalid imported run", lineage.ErrConflict)
 		}
@@ -133,7 +144,11 @@ func executionView(s lineage.State, journal []byte, copyFor func(string) (lineag
 	}
 	views := map[string]sessions.RunView{}
 	for id, r := range s.Runs {
-		c, err := copyFor(r.CopyID)
+		c := lineage.Copy{}
+		var err error
+		if r.CopyID != "" {
+			c, err = copyFor(r.CopyID)
+		}
 		if err != nil {
 			return e, err
 		}

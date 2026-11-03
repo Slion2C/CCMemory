@@ -179,6 +179,14 @@ func Hosts(port string) map[string]bool {
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/hub/sessions", s.hubSessions)
+	mux.HandleFunc("POST /api/hub/sessions", s.hubSessions)
+	mux.HandleFunc("DELETE /api/hub/sessions/{id}", s.hubSessionDelete)
+	mux.HandleFunc("POST /api/hub/sessions/{id}/commands", s.hubSessionCommand)
+	mux.HandleFunc("GET /api/hub/sessions/{id}/objects/{sha}", s.hubSessionPackage)
+	mux.HandleFunc("GET /api/hub/candidates", s.hubCandidates)
+	mux.HandleFunc("POST /api/hub/candidates", s.hubCandidates)
+	mux.HandleFunc("POST /api/hub/listening", s.hubListening)
 	mux.HandleFunc("POST /api/hub/protocol/actions", s.protocolAction)
 	mux.HandleFunc("GET /api/hub/protocol/snapshot", s.protocolSnapshot)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}", s.protocolState)
@@ -432,6 +440,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
+	s.notifyChange("launches")
 	response(w, launch)
 }
 
@@ -467,6 +476,7 @@ func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
 		failLaunch(w, http.StatusConflict, message, err)
 		return
 	}
+	s.notifyChange("launches")
 	response(w, map[string]string{"status": "acknowledged"})
 }
 
@@ -558,6 +568,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
+	s.notifyChange("launches")
 	response(w, launch)
 }
 
@@ -784,6 +795,7 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
 		return
 	}
+	s.notifyChange("directory")
 	response(w, updated)
 }
 

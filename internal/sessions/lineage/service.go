@@ -114,6 +114,9 @@ func allowed(c Caller, repo string) bool {
 	if c.Principal == "" {
 		return false
 	}
+	if c.Admin {
+		return true
+	}
 	for _, grant := range c.Repos {
 		if grant == "*" || grant == repo {
 			return true
@@ -235,9 +238,15 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			if e != nil {
 				return e
 			}
+			// Releasing a runtime does not claim that its processes stopped.
+			// A stop_unknown Run already carries no authority; keeping it
+			// unknown must not block the device from registering a new runtime,
+			// or one ambiguous Run would fence every session on that Runner.
+			// Live Runs still block release, and the unknown lineage continues
+			// to require explicit recovery before it can start again.
 			for _, state := range states {
 				for _, run := range state.Runs {
-					if run.Runtime == q.Runtime && (run.State == "running" || run.State == "starting" || run.State == "stopping" || run.State == "stop_unknown") {
+					if run.Runtime == q.Runtime && (run.State == "initializing" || run.State == "running" || run.State == "starting" || run.State == "stopping") {
 						return ErrConflict
 					}
 				}
@@ -343,7 +352,7 @@ func Expire(tx Transaction, state *State, now time.Time) error {
 		}
 		if !now.Before(p.ExpiresAt) || err != nil {
 			r := state.Runs[p.RunID]
-			if r.State == "starting" {
+			if r.State == "starting" || r.State == "initializing" {
 				r.State = "stop_unknown"
 				state.Runs[r.ID] = r
 			}
@@ -417,6 +426,81 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		return Result{Copy: &c}, tx.PutCopy(c)
 	}
+
+	if q.Action == "init.reserve" {
+		if state.HistoryHead != EmptyHead() || state.Lease != nil || state.Reservation != nil || !validID(q.RunID) {
+			return Result{}, ErrConflict
+		}
+		for _, r := range state.Runs {
+			if r.ID == q.RunID && r.State == "pending" {
+				continue
+			}
+			if r.State == "stop_unknown" {
+				if !s.allowRecovery(state.RepoKey) {
+					return Result{}, ErrForbidden
+				}
+				if !caller.Admin || !q.RecoveryConfirmed {
+					return Result{}, ErrRecoveryConfirmation
+				}
+				continue
+			}
+			if r.State != "stopped" && r.State != "not_started" && r.State != "failed" {
+				return Result{}, ErrConflict
+			}
+		}
+		run, ok := state.Runs[q.RunID]
+		if ok {
+			// An administrator start intent becomes the initialization Run; it is
+			// not a second request record.
+			if run.State != "pending" || run.Runtime != q.Runtime || run.CopyID != "" || run.Epoch != 0 || run.Evidence != nil {
+				return Result{}, ErrConflict
+			}
+			run.State, run.SessionAcquired = "initializing", "unknown"
+		} else {
+			run = Run{ID: q.RunID, Runtime: q.Runtime, State: "initializing", SessionAcquired: "unknown"}
+		}
+		state.Reservation = &Reservation{ID: q.RunID, RunID: q.RunID, Runtime: q.Runtime, ExpectedHead: state.HistoryHead, ExpiresAt: now.Add(reservationDuration)}
+		state.Runs[q.RunID] = run
+		state.CurrentRun = q.RunID
+		state.UpdatedAt = now
+		return Result{}, nil
+	}
+	if q.Action == "init.heartbeat" || q.Action == "init.bind_copy" || q.Action == "init.stop" {
+		p := state.Reservation
+		r, ok := state.Runs[q.RunID]
+		if !ok || r.Runtime != q.Runtime || r.CopyID != "" || (q.Action != "init.stop" && (p == nil || p.RunID != r.ID || p.Runtime != q.Runtime)) {
+			return Result{}, ErrFenced
+		}
+		if q.Action == "init.stop" {
+			e := q.Evidence
+			if e == nil || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || e.Supervisor != "windows-job" || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
+				return Result{}, ErrConflict
+			}
+			r.State = "stopped"
+			r.Evidence = e
+			state.Runs[r.ID] = r
+			state.Reservation = nil
+			return Result{}, nil
+		}
+		if r.State != "initializing" {
+			return Result{}, ErrConflict
+		}
+		p.ExpiresAt = now.Add(reservationDuration)
+		if q.Action == "init.bind_copy" {
+			c, err := boundCopy(tx, state, q)
+			if err != nil {
+				return Result{}, err
+			}
+			r.CopyID = c.ID
+			r.State = "starting"
+			state.Runs[r.ID] = r
+			p.CopyID = c.ID
+		}
+		return Result{}, nil
+	}
+	if q.Action == "run.fail" {
+		return runFail(state, q, now)
+	}
 	c, err := boundCopy(tx, state, q)
 	if err != nil {
 		return Result{}, err
@@ -479,6 +563,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, err
 		}
 		state.HistoryHead = head
+		state.UpdatedAt = now
 		refreshRecoverable(state)
 		result := Result{State: state, Event: event}
 		if err := tx.PutReceipt(key, "history.batch", q.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
@@ -560,8 +645,9 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
 		return Result{}, ErrConflict
 	}
-	if run, exists := state.Runs[q.RunID]; exists {
-		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || run.CopyID != q.Copy.ID || run.Epoch != 0 || run.Evidence != nil {
+	run, exists := state.Runs[q.RunID]
+	if exists {
+		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || (run.CopyID != "" && run.CopyID != q.Copy.ID) || run.Epoch != 0 || run.Evidence != nil {
 			return Result{}, ErrConflict
 		}
 	}
@@ -597,7 +683,14 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 		}
 	}
 	state.Reservation = p
-	state.Runs[q.RunID] = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+	if exists {
+		run.State, run.CopyID, run.SessionAcquired = "starting", q.Copy.ID, "unknown"
+	} else {
+		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+	}
+	state.Runs[q.RunID] = run
+	state.CurrentRun = q.RunID
+	state.UpdatedAt = now
 	return Result{}, nil
 }
 
@@ -689,6 +782,49 @@ func startFailed(state *State, q Request) (Result, error) {
 	return Result{}, nil
 }
 
+// runFail records a preparation failure before any lease or process claim.
+// It fills the gap between start intent and start.reserve/init.reserve.
+func runFail(state *State, q Request, now time.Time) (Result, error) {
+	r, ok := state.Runs[q.RunID]
+	if !ok || r.Runtime != q.Runtime || q.Failure == nil || r.Evidence != nil {
+		return Result{}, ErrFenced
+	}
+	if r.State != "pending" && r.State != "initializing" {
+		return Result{}, ErrConflict
+	}
+	f := *q.Failure
+	switch f.Reason {
+	case "preparation_failed", "native_busy", "auth_required", "version_incompatible", "workspace_invalid", "process_exited", "unknown":
+	default:
+		return Result{}, ErrConflict
+	}
+	if f.SessionAcquired != "yes" && f.SessionAcquired != "never" && f.SessionAcquired != "unknown" {
+		return Result{}, ErrConflict
+	}
+	safe := f.ProcessState == "not_created" || f.ProcessState == "created_exited_tree_zero"
+	if !safe && f.ProcessState != "created_alive_or_unknown" {
+		return Result{}, ErrConflict
+	}
+	if f.ProcessState == "not_created" && f.SessionAcquired != "never" {
+		return Result{}, ErrConflict
+	}
+	r.Failure, r.SessionAcquired = &f, f.SessionAcquired
+	switch {
+	case !safe:
+		r.State = "stop_unknown"
+	case f.SessionAcquired == "never":
+		r.State = "not_started"
+	default:
+		r.State = "failed"
+	}
+	state.Runs[r.ID] = r
+	if safe && state.Reservation != nil && state.Reservation.RunID == r.ID {
+		state.Reservation = nil
+	}
+	state.UpdatedAt = now
+	return Result{}, nil
+}
+
 func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, copy Copy, q Request) (Result, error) {
 	if q.Checkpoint == nil {
 		return Result{}, ErrConflict
@@ -716,6 +852,14 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		return Result{}, ErrFenced
 	}
 	cp.Archived = owns(state, q) != nil
+	// A frozen final package can finish after ordinary stop released the lease.
+	if cp.Archived && state.Lease == nil && state.Epoch == cp.Claim.Epoch && state.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
+		r := state.Runs[state.CurrentRun]
+		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough {
+			cp.Archived = false
+		}
+	}
+
 	if !cp.Archived {
 		ok, err := prefix(tx, state.ID, cp.CoversThrough)
 		if err != nil {
@@ -743,6 +887,14 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		return Result{}, err
 	}
 	state.Checkpoints[cp.ID] = cp
+	if !cp.Archived {
+		r := state.Runs[state.CurrentRun]
+		if r.State == "stopped" && r.Evidence != nil && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough {
+			r.Evidence.CheckpointID = cp.ID
+			state.Runs[r.ID] = r
+		}
+	}
+
 	refreshRecoverable(state)
 	return Result{Archived: cp.Archived}, nil
 }
@@ -844,7 +996,7 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		}
 		return Result{}, ErrConflict
 	}
-	child := State{ID: q.ForkID, RepoKey: state.RepoKey, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Workspace: state.Workspace, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
 	if q.CheckpointID == "" {
 		child.Checkpoints = map[string]Checkpoint{}
 	}

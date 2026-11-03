@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useLiveRefresh } from "./liveRefresh";
 import { X } from "lucide-react";
 import { api, type DeviceInfo, type PairingCode } from "./api";
 
@@ -23,21 +24,19 @@ export default function DeviceDrawer({ onClose }: Props) {
   const [pairing, setPairing] = useState<PairingCode>();
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (isCurrent: () => boolean = () => true) => {
     try {
       const result = await api<{ devices: DeviceInfo[] }>("/hub/devices");
+      if (!isCurrent()) return;
       setDevices(result.devices);
       setError("");
     } catch (cause) {
+      if (!isCurrent()) return;
       setError(cause instanceof Error ? cause.message : "无法读取设备");
     }
   }, []);
 
-  useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(), 3000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+  useLiveRefresh(load, "devices");
 
   const createPairing = async () => {
     setBusy(true);
@@ -87,7 +86,12 @@ export default function DeviceDrawer({ onClose }: Props) {
             <h2 id="devices-title">设备</h2>
             <p>配对码只在这里显示一次，15 分钟内有效，使用后立即失效。</p>
           </div>
-          <button type="button" className="icon" aria-label="关闭" onClick={onClose}>
+          <button
+            type="button"
+            className="icon"
+            aria-label="关闭"
+            onClick={onClose}
+          >
             <X size={18} aria-hidden />
           </button>
         </div>
@@ -132,7 +136,11 @@ export default function DeviceDrawer({ onClose }: Props) {
               <li className="device-card" key={device.id}>
                 <header>
                   <strong>{device.name || device.id}</strong>
-                  <span className={device.online ? "device-online" : "device-offline"}>
+                  <span
+                    className={
+                      device.online ? "device-online" : "device-offline"
+                    }
+                  >
                     {device.status === "revoked"
                       ? "已撤销"
                       : device.online

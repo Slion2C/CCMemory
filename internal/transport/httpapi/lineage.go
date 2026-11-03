@@ -39,13 +39,28 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &q) {
 		return
 	}
-	result, err := s.Protocol.Apply(r.Context(), protocolCaller(r), q)
+	caller := protocolCaller(r)
+	if s.Protocol != nil && q.RecoveryConfirmed && (q.Action == "start.reserve" || q.Action == "init.reserve") && s.Protocol.ApprovedRecovery(r.Context(), caller, q) {
+		caller.Admin = true
+	}
+	result, err := s.Protocol.Apply(r.Context(), caller, q)
 	if err != nil {
 		protocolError(w, err)
 		return
 	}
 	if result.Event != nil && s.Events != nil {
 		s.Events.PublishEvent(*result.Event)
+	}
+	if q.Action == "observer.register" && result.Authority == "claim" {
+		s.notifyChange("executions")
+	}
+	if q.Action == "observer.release" {
+		s.notifyChange("executions")
+		s.wakeHubRunners()
+	}
+	switch q.Action {
+	case "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
+		s.notifyChange("executions")
 	}
 	response(w, result)
 }
