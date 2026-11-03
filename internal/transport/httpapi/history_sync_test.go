@@ -190,6 +190,6 @@ func newHistoryServer(t *testing.T, data string) (*Server, *sqlite.Store, func()
 	svc := sessions.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(data, "metadata.json")}, support)
 	authn := auth.NewAuthenticator(st, "admin-pass")
 	srv := &Server{Sessions: svc, Auth: authn, Devices: dev, Events: svc, AllowedHosts: Hosts("7433")}
-	cleanup := func() { dev.CloseAll(); _ = st.Close() }
+	cleanup := func() { srv.BeginShutdown(); srv.WaitRunners(); srv.WaitHandlers(); _ = st.Close() }
 	return srv, st, cleanup
 }

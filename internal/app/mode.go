@@ -350,6 +350,11 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
+	lock, err := datalock.Acquire(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
 	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
 		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
 		if cfg.Ready != nil {
@@ -403,6 +408,11 @@ func runRunner(ctx context.Context, cfg Config) error {
 		},
 		RedactText: redact.Text,
 	}
+	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), "")
+	if err != nil {
+		return err
+	}
+	client.Executor = executor
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
 		if cfg.Ready != nil {
@@ -467,6 +477,12 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.PublicOrigins = origins
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
+		app.Executions = sessions.NewExecutions(svc.db)
+		app.StateEngine = agents.StateEngine()
+		if err := app.Executions.Recover(ctx, "", ""); err != nil {
+			_ = listener.Close()
+			return err
+		}
 	}
 	// Hub control sockets are hijacked. Cancelling this context ends their
 	// reads, and CloseAll drops the TCP connection. Shutdown alone leaves

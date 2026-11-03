@@ -20,7 +20,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		}
 		// Runner device tokens are accepted only on the blob transfer routes.
 		// Everywhere else they stay unauthenticated.
-		if isBlobPath(r.URL.Path) {
+		if isBlobPath(r.URL.Path) || isExecutionPath(r.URL.Path) {
 			if token, ok := bearerToken(r); ok && strings.HasPrefix(token, "ard_") {
 				if s.Devices == nil {
 					fail(w, http.StatusNotFound, "接口不存在")

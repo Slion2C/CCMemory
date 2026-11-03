@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agentrepo/internal/agentstate"
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
 	terminal "agentrepo/internal/terminal"
@@ -28,6 +30,8 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
+	Executions   *sessions.Executions
+	StateEngine  *agentstate.Engine
 	Sessions     SessionDirectory
 	Blobs        ContentService
 	Terminal     TerminalService
@@ -43,7 +47,10 @@ type Server struct {
 	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
 	// does not track hijacked connections, and their request context is not
 	// cancelled.
-	runners sync.WaitGroup
+	runners                 sync.WaitGroup
+	executionMu             sync.Mutex
+	nextExecutionConnection uint64
+	executionConnections    map[string]uint64
 	// requests includes ordinary HTTP handlers and hijacked terminal proxies.
 	// It is joined even if http.Server.Shutdown reaches its timeout.
 	requests sync.WaitGroup
@@ -138,6 +145,17 @@ func (s *Server) trackRequests(next http.Handler) http.Handler {
 		s.requests.Add(1)
 		s.closeMu.Unlock()
 		defer s.requests.Done()
+		if isExecutionPath(r.URL.Path) {
+			if r.Context().Err() != nil {
+				fail(w, http.StatusRequestTimeout, "请求已取消")
+				return
+			}
+			// Finish admitted execution requests, including token/scope queries.
+			// The pinned SQLite driver's SELECT cancellation race can leak a
+			// statement; shutdown joins this handler before closing the database.
+			// Mutations are idempotent if the caller loses its response.
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -154,6 +172,8 @@ func Hosts(port string) map[string]bool {
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
+	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
