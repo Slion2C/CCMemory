@@ -1,0 +1,259 @@
+{
+  "schema": "recovery-probe/claude/2",
+  "runId": "claude-2026-11-04T07-19-30-052Z",
+  "mode": "live",
+  "generatedAt": "2026-11-04T07:19:30.055Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "2.1.317",
+    "binary": "claude.exe",
+    "binarySha256": "26b01ec22df2c17ac7f5703aa547d36706e8d58412136ced0344a8ced4d86038",
+    "reported": "2.1.317"
+  },
+  "auth": {
+    "status": "logged_in",
+    "method": "oauth_token"
+  },
+  "liveGate": "ok",
+  "model": "haiku",
+  "profiles": {
+    "tooluse": {
+      "profile": "tooluse",
+      "status": "ok",
+      "provenance": "real_cli_only; no fixtures",
+      "generation": {
+        "exitCode": 0,
+        "timedOut": false,
+        "truncated": false,
+        "projectDirCount": 1
+      },
+      "toolEvidence": {
+        "toolUseCounts": {
+          "Write": 2,
+          "Read": 1,
+          "Agent": 1
+        },
+        "toolResultCount": 4,
+        "resultSubtype": "success",
+        "resultIsError": false,
+        "resultSessionIdMatched": true,
+        "nonJsonLines": 0,
+        "writeReadWithResult": true,
+        "subagentToolUses": 1,
+        "accepted": true
+      },
+      "groups": {
+        "main": {
+          "provenance": "real_cli",
+          "files": 1
+        },
+        "companion": {
+          "provenance": "real_cli",
+          "files": 2
+        },
+        "file-history": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "session-env": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "shell-snapshots": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "unrelated-project": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "history": {
+          "provenance": "not_generated",
+          "files": 0
+        }
+      },
+      "sourceTreeUnchanged": true,
+      "variants": [
+        {
+          "id": "tool-full",
+          "note": "every real group",
+          "expectation": "expected-to-pass",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-full-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl",
+              "size": 156499,
+              "sha256": "fc49d217d1e343a9d638c9727256474b9c153b58da4d8d7d352e987ce445d9cd"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-full-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113/subagents/agent-ace219efb04541a7f.jsonl",
+              "size": 87945,
+              "sha256": "23d8bad3249b32980249619203a847850311f5db6ae94a10d524f1f6c96095e4"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-full-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113/subagents/agent-ace219efb04541a7f.meta.json",
+              "size": 264,
+              "sha256": "6ce44a88f60e34dd63150b7c02eee2d477c48c0d5d37a9eac0de77f1aaaebb8f"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 41,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3821,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 156499,
+            "bytesAfter": 219907,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-full-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-full-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "tool-main-only",
+          "note": "main transcript only",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-main-only-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl",
+              "size": 156609,
+              "sha256": "57ebf4f1ff2e76b6f4df6d1dd3bc03459f4e4d45fe042069c11257ec295361f4"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 41,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3814,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 156609,
+            "bytesAfter": 220060,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-main-only-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-main-only-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "tool-omit-companion",
+          "note": "withhold real companion files",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-omit-companion-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl",
+              "size": 156719,
+              "sha256": "5cf874e055725c3972c9e4ea707b75e210a8bf5b9cc017e1bab8fd07e22f6841"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 41,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 4699,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 156719,
+            "bytesAfter": 220210,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-omit-companion-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-KwuNF3-tooluse-variants-tool-omit-companion-Target-Work-v2/4c023154-3f98-4653-b549-3defa8751113.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        }
+      ],
+      "summary": {
+        "variantCount": 3,
+        "outcomes": {
+          "resume_and_new_turn_verified": 3
+        }
+      }
+    }
+  }
+}

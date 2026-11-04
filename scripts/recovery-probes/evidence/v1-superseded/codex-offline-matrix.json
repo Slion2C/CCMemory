@@ -1,0 +1,350 @@
+{
+  "schema": "recovery-probe/codex/1",
+  "runId": "codex-2026-11-04T07-05-37-870Z",
+  "mode": "offline",
+  "generatedAt": "2026-11-04T07:05:37.873Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "codex-cli 0.164.0",
+    "binary": "codex.exe",
+    "reported": null
+  },
+  "auth": {
+    "status": "not_checked",
+    "apiKeyEnvPresent": null
+  },
+  "cases": [
+    {
+      "id": "standalone-rollout",
+      "note": "single rollout in sessions/",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-07afe7e3-acc0-4ae3-8240-f82dce1db9fe.jsonl",
+          "size": 995,
+          "sha256": "2ff0af43f7357f4e5365db76b6ffcad77b50cfc7d2070aa956a998ef66c656b6"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "5cda4a83b65d"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "archived-placement",
+      "note": "same rollout placed flat in archived_sessions/ (placement only)",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "archived_sessions/rollout-2026-11-03T10-00-00-4c1a5825-cfc6-4195-af88-4594a27228fb.jsonl",
+          "size": 995,
+          "sha256": "4271644896e881b2b81d5c7af889a400183578f199aa52f51a41e8f7e03e849a"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "d21e8be0d4ac"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "chain-two-files-exact-prefix",
+      "note": "child history_base points at the first 3 lines of the parent",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-f940367b-2a5e-45e3-a0a5-5673576e0cff.jsonl",
+          "size": 995,
+          "sha256": "09aa8ea720677f678afaf8d02fe14c940b590b24fa36c851304f96de70e37f21"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-e4fb53ff-8e99-4630-a47b-9234598cdb4b.jsonl",
+          "size": 879,
+          "sha256": "8df7662704fc8af876548018c22cc6874cfe2d2c20fafb218efce1ba3c38cc4d"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "8685efa8121f",
+          "91aba7169988"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "chain-parent-with-tail-bytes",
+      "note": "parent keeps unreferenced tail records; prefix still exact",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-a20b2763-bc3f-4cf0-a953-d7155ce89b7c.jsonl",
+          "size": 1233,
+          "sha256": "073dbecf0f94f39c53941d818a84488b77bc4b2eb6b600dfe991990b15ec641a"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-22524b81-2f52-4f7b-8a35-0ce9bdd98511.jsonl",
+          "size": 879,
+          "sha256": "1e1b52820fcdc331a8ff3b55afa6768e6e630de3be1013f1c0991ee401189d20"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "d168ab9e2f96",
+          "e7b965de4c7b"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "negative-offset-off-by-one",
+      "note": "end_byte_offset one byte past the newline",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-7e410dca-a77c-4d63-9fbc-6865a78672ba.jsonl",
+          "size": 995,
+          "sha256": "ca9b9be63bb2acc76c7af06dad0d208e3a95d9ad33d2c9a79560d8be92ccc070"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-c651a085-2517-4350-83c9-7ec8ac0962a2.jsonl",
+          "size": 879,
+          "sha256": "ddef2a496bc36724a60d8894a6525db19c2260d05a9d6843f34d0368344f6d5f"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "prefix_not_line_boundary",
+        "order": [
+          "c952ca5effd4"
+        ]
+      },
+      "outcome": "chain_prefix_not_line_boundary",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "negative-ordinal-mismatch",
+      "note": "ordinal says 4 lines but the offset covers 3",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-ad869e8e-8de8-4320-88f7-e43598716a0f.jsonl",
+          "size": 995,
+          "sha256": "8e20f0c0129def010a124ad1b3ef950b7d2f65eea03768fc73de81d85a6af40e"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-30845863-1d47-4d64-9e89-89312a215300.jsonl",
+          "size": 879,
+          "sha256": "1d3b448824e73b250a61ca927c84134f598fad586dbb85e81647b48068228497"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "prefix_ordinal_mismatch",
+        "order": [
+          "14118ad83357"
+        ]
+      },
+      "outcome": "chain_prefix_ordinal_mismatch",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "negative-missing-base",
+      "note": "parent file omitted from the package",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-a1ace40d-6911-4c55-9f4c-c8ceeaefd72e.jsonl",
+          "size": 879,
+          "sha256": "ae731dcd2464ea07a5460928c5b27376e4f35bf35276476def2176088e805855"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "missing_base",
+        "order": [
+          "8dbe20ae553e"
+        ]
+      },
+      "outcome": "chain_missing_base",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "negative-cycle",
+      "note": "two physical rollouts whose history_base point at each other",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-17b9eaf5-2e07-43f3-b975-752ad05f349e.jsonl",
+          "size": 647,
+          "sha256": "4823ba9cf759a86b2cb64108816fc3453689c8b505d3e49948404fa05b878716"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-2ec5c7b3-e0df-489e-a251-d8ea7f347bf8.jsonl",
+          "size": 647,
+          "sha256": "5cdca1e5992de578cadad1cc1bcbcf7e912556f95e87bcd14b9db0c7ea92b48c"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "cycle",
+        "order": [
+          "def3eb95d694",
+          "feef097f5a88"
+        ]
+      },
+      "outcome": "chain_cycle",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    },
+    {
+      "id": "chain-three-levels",
+      "note": "A <- B <- C, each child's history_base covers the whole parent",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-ed68a2f4-dc6d-4e4f-91da-719dfb1f3ed1.jsonl",
+          "size": 995,
+          "sha256": "a580a489eabcce745bae6e275c5caedb5d9b51913cf9c80d926461be1e1e0c7e"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-35f14dcd-42ba-4ebc-a4a4-515e3c5e6976.jsonl",
+          "size": 879,
+          "sha256": "76cc8a335c99b865403b807a88a13f78a9c4569afbefb377aa88813af4a9b7eb"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-8fbcdcbd-3620-4ed4-9740-6ebd69edf5e7.jsonl",
+          "size": 879,
+          "sha256": "d019758c2503661aa200015d24beca61a5a3a7148cb7e4176d15ac06ae9ad886"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "85da6877cd21",
+          "9cec94b5604f",
+          "ede7b74c023c"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "not_run_offline"
+      },
+      "new_turn": {
+        "status": "not_run_offline"
+      }
+    }
+  ],
+  "notGenerated": [
+    {
+      "item": "compressed or non-JSONL history reference (.zst)",
+      "status": "unsupported",
+      "reason": "ADR-0002 leaves non-JSONL physical dependencies unsupported; no fixture generated"
+    },
+    {
+      "item": "state_*.sqlite native index",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged (ADR-0002); no real sqlite generated"
+    },
+    {
+      "item": "session_index.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged; no fixture generated"
+    },
+    {
+      "item": "history.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "global history not packaged; no fixture generated"
+    },
+    {
+      "item": "config.toml",
+      "status": "excluded_by_design_untested",
+      "reason": "target-local config; never copied"
+    },
+    {
+      "item": "auth.json",
+      "status": "excluded_by_design_untested",
+      "reason": "credentials never copied"
+    }
+  ],
+  "live": null,
+  "summary": {
+    "outcomes": {
+      "chain_verified": 5,
+      "chain_prefix_not_line_boundary": 1,
+      "chain_prefix_ordinal_mismatch": 1,
+      "chain_missing_base": 1,
+      "chain_cycle": 1
+    },
+    "negativeCasesFailedAsExpected": 4,
+    "negativeCaseCount": 4
+  },
+  "liveGate": "not_requested"
+}
