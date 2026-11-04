@@ -927,18 +927,38 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	return Result{Archived: cp.Archived}, nil
 }
 
+// refreshRecoverable names the checkpoint that makes the current head recoverable.
+// Only a verified, unarchived checkpoint whose CoversThrough equals HistoryHead
+// exactly qualifies, comparing offset, record count and chain hash. If several
+// qualify, the smallest ID wins. Without an exact match, nothing is named. A
+// checkpoint covering an older head is never named as the recoverable one.
 func refreshRecoverable(state *State) {
 	state.RecoverableCheckpoint, state.Recoverable = "", false
-	var best int64 = -1
 	for id, cp := range state.Checkpoints {
-		if cp.Archived || cp.Recoverability != "verified" {
+		if cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
 			continue
 		}
-		if cp.CoversThrough.Records > best || (cp.CoversThrough.Records == best && id < state.RecoverableCheckpoint) {
-			state.RecoverableCheckpoint, best = id, cp.CoversThrough.Records
-			state.Recoverable = cp.CoversThrough == state.HistoryHead
+		if state.RecoverableCheckpoint == "" || id < state.RecoverableCheckpoint {
+			state.RecoverableCheckpoint = id
 		}
 	}
+	state.Recoverable = state.RecoverableCheckpoint != ""
+}
+
+// betterBranchCheckpoint orders fork candidates deterministically: more records, then
+// a later offset, then the chain hash, then the smallest ID. Map iteration order never
+// decides the choice.
+func betterBranchCheckpoint(a, b Checkpoint) bool {
+	if a.CoversThrough.Records != b.CoversThrough.Records {
+		return a.CoversThrough.Records > b.CoversThrough.Records
+	}
+	if a.CoversThrough.Offset != b.CoversThrough.Offset {
+		return a.CoversThrough.Offset > b.CoversThrough.Offset
+	}
+	if a.CoversThrough.Hash != b.CoversThrough.Hash {
+		return a.CoversThrough.Hash > b.CoversThrough.Hash
+	}
+	return a.ID < b.ID
 }
 
 func stop(tx Transaction, state *State, q Request) (Result, error) {
