@@ -57,6 +57,9 @@ type growthHub struct {
 	rt        lineage.Runtime
 	copy      lineage.Copy
 	bodyBytes int64
+	receipts  map[string]lineage.State
+	batchIDs  []string
+	loseAck   bool
 }
 
 // snapshot is the Hub's current view, read by the worker for fences.
@@ -68,12 +71,27 @@ func (h *growthHub) snapshot() lineage.Snapshot {
 // stale head is a conflict, so a flush from an old view cannot duplicate bodies.
 func (h *growthHub) ProtocolAction(_ context.Context, _ string, q lineage.Request) (lineage.Result, error) {
 	if q.Action == "history.batch" {
+		h.batchIDs = append(h.batchIDs, q.BatchID)
+		// A batch already committed under this ID returns its receipt, as the Hub
+		// does, and does not move the head or count bytes again.
+		if prev, ok := h.receipts[q.BatchID]; ok {
+			return lineage.Result{State: &prev}, nil
+		}
 		if q.ExpectedHead != h.state.HistoryHead {
 			return lineage.Result{}, lineage.ErrConflict
 		}
 		h.state.HistoryHead = q.ResultingHead
 		for _, line := range q.Lines {
 			h.bodyBytes += int64(len(line))
+		}
+		if h.receipts == nil {
+			h.receipts = map[string]lineage.State{}
+		}
+		h.receipts[q.BatchID] = h.state
+		if h.loseAck {
+			// Committed, but the response is lost on the way back.
+			h.loseAck = false
+			return lineage.Result{}, errors.New("lost committed response")
 		}
 	}
 	st := h.state

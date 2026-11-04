@@ -35,10 +35,14 @@ func (p *ProtocolRunner) deferredMetadata(ctx context.Context, s *lineage.State,
 	return nil
 }
 
-// CanonicalPlanFunc is called with each history.batch before it is sent. The
-// caller persists it so a restart can see which lease, epoch and heads a
-// replay belongs to.
-type CanonicalPlanFunc func(lineage.Request) error
+// CanonicalHooks let the caller make each batch durable. Plan runs before the
+// request is sent, with the full request including its record lines. Acked runs
+// after the Hub confirmed it. A restart replays the Plan-ed request byte for
+// byte, and only Acked may discard it.
+type CanonicalHooks struct {
+	Plan  func(lineage.Request) error
+	Acked func(lineage.Request) error
+}
 
 // FlushCanonical sends the canonical record tail that DeferBodies held back. It
 // runs off the Step path with the token and runtime passed in, so it never reads
@@ -49,7 +53,7 @@ type CanonicalPlanFunc func(lineage.Request) error
 // The next flush rebuilds the same batch, with the same expectedHead and batch
 // ID, and the Hub's receipt makes the retry idempotent. The Hub's lease and epoch
 // checks reject a flush that comes from an old lease.
-func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s *lineage.State, c lineage.Copy, scan lineage.Transcript, charge func(int64) error, plan CanonicalPlanFunc) error {
+func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s *lineage.State, c lineage.Copy, scan lineage.Transcript, charge func(int64) error, hooks *CanonicalHooks) error {
 	if s.Lease == nil || s.Lease.Runtime != runtime || s.Lease.CopyID != c.ID || s.Lease.Mode != "observed" {
 		return lineage.ErrFenced
 	}
@@ -83,8 +87,8 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end], Lines: scan.Lines[start:end],
 		}
 		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
-		if plan != nil {
-			if err := plan(q); err != nil {
+		if hooks != nil && hooks.Plan != nil {
+			if err := hooks.Plan(q); err != nil {
 				return err
 			}
 		}
@@ -96,6 +100,11 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 			return lineage.ErrConflict
 		}
 		*s = *res.State
+		if hooks != nil && hooks.Acked != nil {
+			if err := hooks.Acked(q); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

@@ -219,6 +219,10 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 // (lease, epoch, runtime generation, heads and batch ID) is written before each
 // send, so a replay can be checked against the authority it belongs to.
 func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	// The budget and the persisted request both live here, so the directory must exist.
+	if err := os.MkdirAll(l.dir, 0o700); err != nil {
+		return err
+	}
 	f, err := os.Open(item.File)
 	if err != nil {
 		return err
@@ -238,33 +242,70 @@ func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lin
 		}
 		return nil
 	}
-	plan := func(q lineage.Request) error { return l.savePlan(s.ID, q) }
 	st := s
-	return l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, plan)
+	if err := l.replayCanonical(ctx, token, runtime, &st); err != nil {
+		return err
+	}
+	hooks := &runner.CanonicalHooks{
+		Plan:  func(q lineage.Request) error { return l.saveCanonicalTask(s.ID, q) },
+		Acked: func(lineage.Request) error { return os.Remove(l.canonicalTaskPath(s.ID)) },
+	}
+	return l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, hooks)
 }
 
-// savePlan records the batch that is about to be sent.
-func (l *liveSync) savePlan(lineageID string, q lineage.Request) error {
-	raw, err := json.Marshal(map[string]any{
-		"batchId":      q.BatchID,
-		"leaseId":      q.Claim.LeaseID,
-		"epoch":        q.Claim.Epoch,
-		"runtimeId":    q.Runtime.ID,
-		"generation":   q.Runtime.Generation,
-		"copyId":       q.Copy.ID,
-		"expectedHead": q.ExpectedHead,
-		"resultHead":   q.ResultingHead,
-		"lines":        len(q.Lines),
-	})
+// replayCanonical resends the persisted request byte for byte, with its batch
+// ID, expectedHead and lease. A request whose authority no longer matches the
+// current lease is discarded, never replayed under the new lease.
+func (l *liveSync) replayCanonical(ctx context.Context, token string, runtime lineage.Runtime, s *lineage.State) error {
+	path := l.canonicalTaskPath(s.ID)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(l.dir, "canonical")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	var q lineage.Request
+	if err := json.Unmarshal(raw, &q); err != nil {
+		return fmt.Errorf("规范正文任务损坏：%w", err)
+	}
+	if s.Lease == nil || s.Lease.Claim != q.Claim || runtime != q.Runtime || s.Lease.CopyID != q.Copy.ID {
+		return os.Remove(path)
+	}
+	res, err := l.protocol.Transport.ProtocolAction(ctx, token, q)
+	if errors.Is(err, lineage.ErrConflict) {
+		// The head moved on without this batch. The task no longer describes the chain.
+		return os.Remove(path)
+	}
+	if err != nil {
 		return err
 	}
+	if res.State != nil {
+		*s = *res.State
+	}
+	return os.Remove(path)
+}
+
+// canonicalTaskPath is the one durable request of a lineage. Only one batch is
+// in flight per lineage, so one file per lineage is enough.
+func (l *liveSync) canonicalTaskPath(lineageID string) string {
 	sum := sha256.Sum256([]byte(lineageID))
-	return atomicfile.Write(filepath.Join(dir, hex.EncodeToString(sum[:])+".plan.json"), raw)
+	return filepath.Join(l.dir, "canonical", hex.EncodeToString(sum[:])+".task.json")
+}
+
+// saveCanonicalTask persists the full request, record lines included, before it
+// is sent. The local native file already holds these bytes, so the file is written
+// with private permissions and never leaves the Runner except through the Hub
+// protocol. The lines must stay exact, because the chain hash covers them.
+func (l *liveSync) saveCanonicalTask(lineageID string, q lineage.Request) error {
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(l.dir, "canonical"), 0o700); err != nil {
+		return err
+	}
+	return atomicfile.Write(l.canonicalTaskPath(lineageID), raw)
 }
 
 func (l *liveSync) trackOf(lineageID string) *sourceTrack {

@@ -64,7 +64,8 @@ func ReadRawRecords(ctx context.Context, path string, from int64, lim ReadLimits
 		}
 		rec.Offset = offset
 		rec.EndOffset = offset + n
-		if n <= int64(lim.HeadBytes) && decode != nil {
+		rec.Omitted = n > int64(lim.HeadBytes)
+		if !rec.Omitted && decode != nil {
 			rec.Messages = projectable(decode(rec.Raw))
 		}
 		out = append(out, rec)

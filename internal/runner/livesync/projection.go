@@ -54,6 +54,10 @@ type ProjectionState struct {
 	SourceKey    string `json:"sourceKey"`
 	Generation   int64  `json:"generation"`
 	FileHeadHash string `json:"fileHeadHash"`
+	// Identity is the file identity the position was acknowledged against.
+	Identity string `json:"identity,omitempty"`
+	// PrefixSHA256 is the SHA-256 of the acknowledged bytes [0, Offset).
+	PrefixSHA256 string `json:"prefixSha256,omitempty"`
 	ProjectionHead
 }
 
@@ -67,6 +71,9 @@ type SourceRecord struct {
 	// even when Raw holds only a prefix for decoding. Empty means hash Raw.
 	RawHash string
 	Raw     []byte
+	// Omitted marks a record longer than the decode head. It keeps its offset and
+	// hash, and it carries no text.
+	Omitted bool
 	// Messages are the already filtered, redacted texts to project.
 	Messages []sessions.SyncedMessage
 }
@@ -77,6 +84,7 @@ type ProjectionRecord struct {
 	Offset    int64                    `json:"offset"`
 	EndOffset int64                    `json:"endOffset"`
 	RawHash   string                   `json:"rawHash"`
+	Omitted   bool                     `json:"omitted,omitempty"`
 	Messages  []sessions.SyncedMessage `json:"messages"`
 }
 
@@ -93,6 +101,10 @@ type ProjectionBatch struct {
 	Generation  int64  `json:"generation"`
 	FileHead    string `json:"fileHeadHash"`
 	Rebase      bool   `json:"rebase"`
+	// Identity and PrefixSHA256 describe the source at End. The caller computes
+	// them from the native bytes, so ACK can store them with the position.
+	Identity     string `json:"identity,omitempty"`
+	PrefixSHA256 string `json:"prefixSha256,omitempty"`
 	// Fence is the authority this envelope was planned under. A replay after the
 	// lease, epoch or runtime changed must be discarded, never sent.
 	Fence   Fence              `json:"fence"`
@@ -108,7 +120,15 @@ type ProjectionBatch struct {
 // planning the same input again is idempotent. A batch with no records means
 // there is nothing new to send.
 func PlanProjection(state ProjectionState, fileHead string, size int64, records []SourceRecord, redact func(string) string) (ProjectionBatch, error) {
+	return PlanProjectionChecked(state, fileHead, true, size, records, redact)
+}
+
+// PlanProjectionChecked is PlanProjection with the source identity and the
+// acknowledged prefix verified by the caller. identityOK false forces a rebase:
+// a replaced, truncated or same-size rewritten source restarts at generation+1.
+func PlanProjectionChecked(state ProjectionState, fileHead string, identityOK bool, size int64, records []SourceRecord, redact func(string) string) (ProjectionBatch, error) {
 	rebase := state.Generation == 0 ||
+		!identityOK ||
 		(state.FileHeadHash != "" && fileHead != state.FileHeadHash) ||
 		size < state.Offset
 	base := state
@@ -133,7 +153,10 @@ func PlanProjection(state ProjectionState, fileHead string, size int64, records 
 		if rec.Offset != expected || size <= 0 {
 			return ProjectionBatch{}, ErrProjectionGap
 		}
-		if len(batch.Records) >= MaxProjectionRecords || int64(rawBytes)+size > MaxProjectionBytes {
+		// The first record of a batch is always taken, even when it alone is larger
+		// than the byte limit. Otherwise an oversized line would block the cursor
+		// forever. Such a record is projected as omitted, with its hash intact.
+		if len(batch.Records) >= MaxProjectionRecords || (len(batch.Records) > 0 && int64(rawBytes)+size > MaxProjectionBytes) {
 			break
 		}
 		rawHash := rec.RawHash
@@ -145,6 +168,7 @@ func PlanProjection(state ProjectionState, fileHead string, size int64, records 
 			Offset:    rec.Offset,
 			EndOffset: rec.EndOffset,
 			RawHash:   rawHash,
+			Omitted:   rec.Omitted,
 			Messages:  redactMessages(rec.Messages, redact),
 		}
 		batch.Records = append(batch.Records, out)
@@ -177,7 +201,7 @@ func ApplyAck(state ProjectionState, b ProjectionBatch) (ProjectionState, error)
 	if !fromRebase && !fromStart {
 		return state, ErrProjectionAckMismatch
 	}
-	return ProjectionState{SourceKey: b.SourceKey, Generation: b.Generation, FileHeadHash: b.FileHead, ProjectionHead: b.End}, nil
+	return ProjectionState{SourceKey: b.SourceKey, Generation: b.Generation, FileHeadHash: b.FileHead, Identity: b.Identity, PrefixSHA256: b.PrefixSHA256, ProjectionHead: b.End}, nil
 }
 
 // Marshal returns the canonical bytes of an envelope. Equal batches always
