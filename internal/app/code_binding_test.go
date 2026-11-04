@@ -1,8 +1,6 @@
 package app
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -26,11 +24,6 @@ func writeCAS(t *testing.T, dir string, raw []byte) string {
 		t.Fatal(err)
 	}
 	return sum
-}
-
-func sha256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
 }
 
 // A verified checkpoint needs a code binding that its manifest confirms, with the

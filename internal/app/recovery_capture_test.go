@@ -78,7 +78,19 @@ func newCaptureClaude(t *testing.T) (sessions.Session, string) {
 // captureCheckpoint drives the real Capture closure of runnerProtocol.
 func captureCheckpoint(t *testing.T, cfg Config) lineage.Checkpoint {
 	t.Helper()
+	cp, _ := captureCheckpointIn(t, cfg, "")
+	return cp
+}
+
+// captureCheckpointIn is captureCheckpoint with the session's working directory fixed.
+// An empty cwd keeps the fixture's own directory, which is not a Git repository. It
+// returns the data directory, so tests can inspect the objects the capture wrote.
+func captureCheckpointIn(t *testing.T, cfg Config, cwd string) (lineage.Checkpoint, string) {
+	t.Helper()
 	item, _ := newCaptureClaude(t)
+	if cwd != "" {
+		item.CWD = cwd
+	}
 	cfg.DataDir = t.TempDir()
 	evalHome, err := filepath.EvalSymlinks(item.Home)
 	if err != nil {
@@ -95,7 +107,7 @@ func captureCheckpoint(t *testing.T, cfg Config) lineage.Checkpoint {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cp
+	return cp, cfg.DataDir
 }
 
 // Production default: no probe and no injected verdict. The checkpoint must be
@@ -113,9 +125,14 @@ func TestRealCaptureWithoutProbeIsPartial(t *testing.T) {
 // Protocol-flow check only: with the labelled test fixtures, the same real
 // Capture reaches verified, so the mapping is not stuck at partial.
 func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
-	cp := captureCheckpoint(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}})
+	// verified needs a code binding. The session's working tree is a Git repository, so
+	// the capture produces one. Without it the checkpoint would be downgraded.
+	cp, _ := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
 	if cp.Recoverability != "verified" {
-		t.Fatalf("recoverability = %q, want verified with injected fixtures", cp.Recoverability)
+		t.Fatalf("recoverability = %q, want verified with injected fixtures and a code binding", cp.Recoverability)
+	}
+	if cp.Code == nil {
+		t.Fatal("a verified checkpoint must carry its code binding")
 	}
 }
 

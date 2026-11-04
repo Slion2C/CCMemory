@@ -46,7 +46,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
 	homeA, homeB := t.TempDir(), t.TempDir()
-	cwd := t.TempDir()
+	// A real project is a Git worktree. Verified checkpoints need its code binding.
+	cwd := makeGitRepo(t)
 	path := filepath.Join(homeA, "projects", claude.EncodeProjectDir(cwd), "11111111-1111-4111-8111-111111111111.jsonl")
 	os.MkdirAll(filepath.Dir(path), 0700)
 	encoded, _ := json.Marshal(cwd)
@@ -210,7 +211,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
 			if v.State.ID == "hub-fresh" {
-				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
+				// A fresh workspace is not a Git worktree, so it has no code binding and cannot
+				// reach verified. Its stop evidence and a partial checkpoint are the correct end state.
+				partial := false
+				for _, cp := range v.State.Checkpoints {
+					if cp.Recoverability == "partial" {
+						partial = true
+					}
+				}
+				return v.State.Runs[v.State.CurrentRun].State == "stopped" && !v.State.Recoverable && partial
 			}
 		}
 		return false

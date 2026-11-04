@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"agentrepo/internal/agents"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
@@ -208,6 +210,30 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
+		// Code evidence never blocks the native checkpoint. A failure keeps it partial and
+		// logs the reason. A verified claim needs a code binding, so it is downgraded when
+		// the binding is missing. The checkpoint ID is derived exactly as captureCheckpoint
+		// derives it, so the binding names this checkpoint.
+		cp.ID = runner.CheckpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
+		cp.Code = nil
+		prefix, _, prefixErr := livesync.PrefixDigest(ctx, mainFrozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+		if prefixErr == nil {
+			code, codeErr := captureCodeEvidence(ctx, codeEvidenceInput{
+				sourceRoot: item.CWD, checkpointID: cp.ID, sessionKey: item.Key, nativeFile: item.File,
+				cutOffset: cp.NativeCut.Offset, cutPrefix: prefix,
+				objectDir:      filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
+				adapterVersion: cp.NativeCut.AdapterVersion,
+			})
+			if codeErr != nil {
+				log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, codeErr)
+			}
+			cp.Code = code
+		} else {
+			log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, prefixErr)
+		}
+		if cp.Code == nil && cp.Recoverability == "verified" {
+			cp.Recoverability = "partial"
+		}
 		return cp, nil
 	}
 	p.CapturedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
@@ -251,6 +277,16 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		for _, file := range manifest.Files {
 			if err = upload(file.SHA256, file.Kind); err != nil {
+				return err
+			}
+		}
+		// Code objects travel with the checkpoint. The Hub pins them in the same
+		// transaction as the checkpoint and checks them against the binding.
+		if code := r.Checkpoint.Code; code != nil {
+			if err := upload(code.ManifestSHA256, "code-manifest"); err != nil {
+				return err
+			}
+			if err := upload(code.BundleSHA256, "code-bundle"); err != nil {
 				return err
 			}
 		}
