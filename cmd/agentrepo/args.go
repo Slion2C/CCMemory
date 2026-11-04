@@ -75,7 +75,8 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
 		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 0, "定时保存完整原生检查点的间隔（完整上传，默认关闭）；0 表示关闭（Hub 手动保存不受影响）")
 		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
-		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时增量范围字节上限")
+		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（投影、增量、依赖、重试）")
+		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")

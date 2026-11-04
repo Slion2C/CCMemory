@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/sessions/redact"
 )
 
 const (
@@ -17,7 +18,9 @@ const (
 	DeltaSchema = "event-delta/v1"
 	// DeltaKind is the CAS kind of the delta manifest.
 	DeltaKind = "event-delta"
-	// DeltaScopeKind is the CAS kind of the raw byte range a delta covers.
+	// DependencyKind is the CAS kind of a sanitized companion file.
+	DependencyKind = "event-delta-dep"
+	// DeltaScopeKind is the CAS kind of the sanitized byte range a delta covers.
 	DeltaScopeKind = "event-delta-scope"
 	// DeltaMode is fixed. Deltas are live, partial evidence.
 	DeltaMode = "partial-live"
@@ -54,12 +57,31 @@ var (
 // Baseline is the last full native capture this Runner published. Deltas and
 // the cursor start from it. Identity is the source file identity at capture.
 type Baseline struct {
-	ManifestSHA256 string   `json:"manifestSha256"`
-	FileHeadHash   string   `json:"fileHeadHash"`
-	Identity       string   `json:"identity"`
-	Offset         int64    `json:"offset"`
-	HistoryBase    string   `json:"historyBase,omitempty"`
-	Dependencies   []string `json:"dependencies,omitempty"`
+	ManifestSHA256 string          `json:"manifestSha256"`
+	FileHeadHash   string          `json:"fileHeadHash"`
+	Identity       string          `json:"identity"`
+	Offset         int64           `json:"offset"`
+	HistoryBase    string          `json:"historyBase,omitempty"`
+	Dependencies   []DependencyRef `json:"dependencies,omitempty"`
+}
+
+// DependencyRef names one companion file of a session by its logical path under
+// the Agent home, with the SHA-256 and size of the bytes uploaded for it.
+type DependencyRef struct {
+	Logical string `json:"logical"`
+	// RawSHA256 is the digest of the native file. Changes are detected by it.
+	RawSHA256 string `json:"rawSha256"`
+	// SHA256 is the digest of the object uploaded for it: the sanitized copy for
+	// live companions, or the raw bytes for a checkpoint baseline.
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// SanitizeScope is the only form of a raw native range that leaves the Runner.
+// The local native file keeps its bytes; the cursor and provenance hashes still
+// describe the raw bytes.
+func SanitizeScope(raw []byte) []byte {
+	return []byte(redact.Text(string(raw)))
 }
 
 // DeltaInput is what the native source looks like now.
@@ -213,51 +235,73 @@ func CheckFence(planned, current Fence) error {
 // BatchID binds the lineage, copy, baseline, byte range, scope content,
 // dependencies and fence.
 type DeltaManifest struct {
-	Schema       string   `json:"schema"`
-	Mode         string   `json:"mode"`
-	Canonical    bool     `json:"canonical"`
-	Recoverable  string   `json:"recoverable"`
-	BatchID      string   `json:"batchId"`
-	LineageID    string   `json:"lineageId"`
-	CopyID       string   `json:"copyId"`
-	BaseManifest string   `json:"baseManifest"`
-	BaseOffset   int64    `json:"baseOffset"`
-	FromOffset   int64    `json:"fromOffset"`
-	ToOffset     int64    `json:"toOffset"`
-	FromPrefix   string   `json:"fromPrefixSha256"`
-	FileHeadHash string   `json:"fileHeadHash"`
-	ScopeSHA256  string   `json:"scopeSha256"`
-	ScopeSize    int64    `json:"scopeSize"`
-	Dependencies []string `json:"dependencies,omitempty"`
-	Fence        Fence    `json:"fence"`
+	Schema       string `json:"schema"`
+	Mode         string `json:"mode"`
+	Canonical    bool   `json:"canonical"`
+	Recoverable  string `json:"recoverable"`
+	BatchID      string `json:"batchId"`
+	LineageID    string `json:"lineageId"`
+	CopyID       string `json:"copyId"`
+	BaseManifest string `json:"baseManifest"`
+	BaseOffset   int64  `json:"baseOffset"`
+	FromOffset   int64  `json:"fromOffset"`
+	ToOffset     int64  `json:"toOffset"`
+	FromPrefix   string `json:"fromPrefixSha256"`
+	FileHeadHash string `json:"fileHeadHash"`
+	// RawSHA256 and RawSize describe the native bytes [From, To). They prove the
+	// cursor advance without uploading those bytes.
+	RawSHA256 string `json:"rawSha256"`
+	RawSize   int64  `json:"rawSize"`
+	// ScopeSHA256 and ScopeSize describe the sanitized object actually uploaded.
+	ScopeSHA256       string          `json:"scopeSha256"`
+	ScopeSize         int64           `json:"scopeSize"`
+	DependencyUpdates []DependencyRef `json:"dependencyUpdates,omitempty"`
+	Fence             Fence           `json:"fence"`
 }
 
 // NewDeltaManifest builds the manifest for a delta decision. scope is the exact
 // byte range [From, To) that the caller read, and From must be the cursor.
-func NewDeltaManifest(l Ledger, dec DeltaDecision, scope []byte, fence Fence, lineageID, copyID string) (DeltaManifest, error) {
-	if dec.Kind != DecisionDelta {
-		return DeltaManifest{}, fmt.Errorf("只有增量决策可以生成清单")
+func NewDeltaManifest(l Ledger, dec DeltaDecision, raw []byte, fence Fence, lineageID, copyID string) (DeltaManifest, error) {
+	return NewDeltaManifestWithUpdates(l, dec, raw, nil, fence, lineageID, copyID)
+}
+
+// NewDeltaManifestWithUpdates is NewDeltaManifest for a delta that also publishes
+// changed companion files. raw may be empty only when updates are present, which
+// is a dependency-only delta with From == To.
+func NewDeltaManifestWithUpdates(l Ledger, dec DeltaDecision, raw []byte, updates []DependencyRef, fence Fence, lineageID, copyID string) (DeltaManifest, error) {
+	if dec.Kind != DecisionDelta && !(dec.Kind == DecisionNone && len(updates) > 0) {
+		return DeltaManifest{}, fmt.Errorf("只有增量或依赖变化可以生成清单")
 	}
 	if dec.From != l.Offset {
 		return DeltaManifest{}, fmt.Errorf("增量起点与游标不一致")
 	}
-	if int64(len(scope)) != dec.To-dec.From || len(scope) == 0 {
+	if int64(len(raw)) != dec.To-dec.From {
 		return DeltaManifest{}, fmt.Errorf("范围字节数与决策不一致")
 	}
+	if len(raw) == 0 && len(updates) == 0 {
+		return DeltaManifest{}, fmt.Errorf("空增量必须包含依赖变化")
+	}
+	sanitized := SanitizeScope(raw)
 	base := l.Baseline
-	scopeSHA := sha256Hex(scope)
+	scopeSHA := sha256Hex(sanitized)
 	m := DeltaManifest{
 		Schema: DeltaSchema, Mode: DeltaMode, Canonical: false, Recoverable: DeltaRecoverable,
 		LineageID: lineageID, CopyID: copyID,
 		BaseManifest: base.ManifestSHA256, BaseOffset: base.Offset,
 		FromOffset: dec.From, ToOffset: dec.To, FromPrefix: l.PrefixSHA256,
 		FileHeadHash: base.FileHeadHash,
-		ScopeSHA256:  scopeSHA, ScopeSize: int64(len(scope)),
-		Dependencies: append([]string(nil), base.Dependencies...),
-		Fence:        fence,
+		RawSHA256:    sha256Hex(raw), RawSize: int64(len(raw)),
+		ScopeSHA256: scopeSHA, ScopeSize: int64(len(sanitized)),
+		DependencyUpdates: append([]DependencyRef(nil), updates...),
+		Fence:             fence,
 	}
-	m.BatchID = digest(DeltaSchema, lineageID, copyID, m.BaseManifest, fmt.Sprint(m.FromOffset), fmt.Sprint(m.ToOffset), m.FromPrefix, scopeSHA, fence.LeaseID, fmt.Sprint(fence.ClaimEpoch), fmt.Sprint(fence.RuntimeGeneration), fence.HeadHash, fmt.Sprint(fence.HeadRecords))
+	m.BatchID = digest(DeltaSchema, lineageID, copyID, m.BaseManifest, fmt.Sprint(m.FromOffset), fmt.Sprint(m.ToOffset), m.FromPrefix, m.RawSHA256, scopeSHA, dependencyDigest(updates), fence.LeaseID, fmt.Sprint(fence.ClaimEpoch), fmt.Sprint(fence.RuntimeGeneration), fence.HeadHash, fmt.Sprint(fence.HeadRecords))
 	return m, nil
+}
+
+func dependencyDigest(refs []DependencyRef) string {
+	raw, _ := json.Marshal(refs)
+	return sha256Hex(raw)
 }
 
 // DeltaTask is one persisted delta. Replays use the same files, so a lost ACK
@@ -291,7 +335,8 @@ func NewDeltaTask(dir, sourceKey string, m DeltaManifest, scope []byte) (DeltaTa
 		ScopePath:      filepath.Join(dir, m.BatchID+".scope"),
 		ManifestPath:   filepath.Join(dir, m.BatchID+".manifest"),
 	}
-	if err := atomicfile.Write(t.ScopePath, scope); err != nil {
+	// Only the sanitized bytes are staged. The raw bytes stay in the native file.
+	if err := atomicfile.Write(t.ScopePath, SanitizeScope(scope)); err != nil {
 		return DeltaTask{}, err
 	}
 	if err := atomicfile.Write(t.ManifestPath, raw); err != nil {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
@@ -137,29 +138,31 @@ func LooksCompressed(head []byte) bool {
 // CommitDelta advances the cursor after the manifest upload finished. The
 // ledger is saved before the task is removed, so a crash between the two steps
 // leaves a task that the next call sees as already committed.
-func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask) (Ledger, error) {
+func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask, nativePath string) (Ledger, error) {
 	m := t.Manifest
 	if t.State != StateManifestUploaded {
 		return l, fmt.Errorf("任务尚未完成上传")
 	}
-	if l.Offset == m.ToOffset {
+	if l.Offset == m.ToOffset && m.FromOffset != m.ToOffset {
 		return l, ts.Remove(t)
 	}
 	if l.Offset != m.FromOffset || l.PrefixSHA256 != m.FromPrefix || len(l.Hasher) == 0 {
 		return l, ErrLedgerMismatch
 	}
-	scope, err := os.ReadFile(t.ScopePath)
+	// The cursor advances over the raw native bytes. They are read again from the
+	// native file and checked against the digest the manifest committed to.
+	raw, err := readNativeRange(nativePath, m.FromOffset, m.ToOffset)
 	if err != nil {
 		return l, err
 	}
-	if sha256Hex(scope) != m.ScopeSHA256 || int64(len(scope)) != m.ScopeSize {
+	if sha256Hex(raw) != m.RawSHA256 || int64(len(raw)) != m.RawSize {
 		return l, ErrObjectDigest
 	}
 	h := sha256.New()
 	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(l.Hasher); err != nil {
 		return l, err
 	}
-	h.Write(scope)
+	h.Write(raw)
 	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		return l, err
@@ -168,10 +171,46 @@ func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask
 	next.Offset = m.ToOffset
 	next.PrefixSHA256 = sumHex(h)
 	next.Hasher = state
+	next.Baseline.Dependencies = mergeDependencies(l.Baseline.Dependencies, m.DependencyUpdates)
 	if err := ls.Save(key, next); err != nil {
 		return l, err
 	}
 	return next, ts.Remove(t)
+}
+
+// readNativeRange returns the native bytes [from, to). A shorter or changed file
+// fails, so the cursor never advances over bytes that are no longer present.
+func readNativeRange(path string, from, to int64) ([]byte, error) {
+	if to < from {
+		return nil, ErrLedgerMismatch
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	buf := make([]byte, to-from)
+	if _, err := io.ReadFull(io.NewSectionReader(file, from, to-from), buf); err != nil {
+		return nil, ErrPrefixShort
+	}
+	return buf, nil
+}
+
+// mergeDependencies replaces entries by logical path, keeping the others.
+func mergeDependencies(current, updates []DependencyRef) []DependencyRef {
+	byPath := map[string]DependencyRef{}
+	for _, r := range current {
+		byPath[r.Logical] = r
+	}
+	for _, r := range updates {
+		byPath[r.Logical] = r
+	}
+	out := make([]DependencyRef, 0, len(byPath))
+	for _, r := range byPath {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Logical < out[j].Logical })
+	return out
 }
 
 // BudgetStore persists a byte budget per window across restarts. Every upload

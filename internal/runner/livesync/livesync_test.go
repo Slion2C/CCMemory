@@ -297,13 +297,14 @@ func TestCursorAdvancesAcrossRoundsAndUploadsOnlyNewBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := CommitDelta(ts, ls, testKey, cur, task); err != nil {
+		if _, err := CommitDelta(ts, ls, testKey, cur, task, path); err != nil {
 			t.Fatal(err)
 		}
 		sizes = append(sizes, store.uploadedBytes-before)
 	}
 	for i, n := range sizes {
-		if n > int64(len(`{"round":1,"tool":"exec","exit_code":0}`))+1+600 {
+		// The bound covers the scope plus the fixed manifest overhead (a few hundred bytes of JSON).
+		if n > int64(len(`{"round":1,"tool":"exec","exit_code":0}`))+1+1500 {
 			t.Fatalf("round %d uploaded %d bytes; the whole transcript must not be resent", i+1, n)
 		}
 	}
@@ -382,18 +383,18 @@ func TestCommitIsIdempotentAndRefusesMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	once, err := CommitDelta(ts, ls, testKey, l, task)
+	once, err := CommitDelta(ts, ls, testKey, l, task, path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A crash after the ledger save but before task removal replays the commit.
-	again, err := CommitDelta(ts, ls, testKey, once, task)
+	again, err := CommitDelta(ts, ls, testKey, once, task, path)
 	if err != nil || again.Offset != once.Offset {
 		t.Fatalf("replayed commit must not move the cursor twice: %+v %v", again, err)
 	}
 	stale := l
 	stale.Offset = 3
-	if _, err := CommitDelta(ts, ls, testKey, stale, task); !errors.Is(err, ErrLedgerMismatch) {
+	if _, err := CommitDelta(ts, ls, testKey, stale, task, path); !errors.Is(err, ErrLedgerMismatch) {
 		t.Fatalf("a commit from the wrong cursor must be refused, got %v", err)
 	}
 }

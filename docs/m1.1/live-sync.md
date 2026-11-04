@@ -1,39 +1,46 @@
-# 低带宽实时投影与事件增量（批次 B）
+# 实时投影与事件增量（批次 B）
 
-本文件记录 `internal/runner/livesync`、`internal/app/runner_live.go` 的规则和限制。它不改变 lineage 协议，不推进规范历史头，也不改变 `recoverable` 的判定。
+本文件描述 `internal/runner/livesync` 与 `internal/app/runner_live.go` 当前实际实现，以及仍未完成的部分。它不改变 lineage 协议，不推进规范历史头，也不改变 `recoverable` 的判定。
 
 ## 三类上传对象
 
-- **历史投影（history-only）**：脱敏后的用户/助手文本、每条原始记录的 SHA-256、源偏移、记录 ID、批次 ID 和投影头。CAS kind 为 `history-projection`，信封固定 `mode=history-only`、`canonical=false`、`recoverable=false`。
-- **事件增量（partial-live）**：基线之后的原始 JSONL 字节范围（CAS kind `event-delta-scope`）加一个增量清单（kind `event-delta`，固定 `recoverable=partial`、`canonical=false`）。范围内包含完整工具调用、参数、结果和退出状态，因为是原始记录，没有解析丢失。
-- **完整检查点（checkpoint）**：沿用 `--checkpoint-interval`，默认关闭，显式设置后才按间隔执行完整导出上传。
+- **历史投影（history-only）**：只含 user/assistant 文本。工具调用、工具输出、参数不进入投影。CAS kind `history-projection`，信封固定 `canonical=false`、`recoverable=false`。每个待确认信封持久化规划时的 fence，租约、epoch、runtime generation 变化后丢弃，不在新权限下重放。
+- **事件增量（partial-live）**：从已确认游标起算的原生字节范围，上传前脱敏（`SanitizeScope`，使用 `redact.Text`）。原生文件保持原样，游标与前缀哈希仍按原始字节推进。CAS kind `event-delta-scope`。清单固定 `recoverable=partial`、`canonical=false`。
+- **依赖（companion）**：每轮由 adapter 的 `Collect` 枚举当前依赖闭包，按原始字节摘要比较。仅新增或变更的文件上传脱敏副本（CAS kind `event-delta-dep`），清单记录逻辑路径、原始摘要与对象摘要。依赖变化可以在没有新字节时单独提交，不移动游标。
 
-## 幂等与重放
+## 游标与提交
 
-- 投影头是原始记录哈希的链式哈希。同一输入重新规划得到相同的批次 ID 和相同字节。
-- 待确认的信封和增量任务写入 `runner/live/`。ACK 丢失后，下一次 tick 重放同一文件，CAS 按摘要去重。
-- 投影 ACK 只能从本地位置开始。重复的 ACK 不移动游标。
-- 进程在保存位置后、删除待确认文件前崩溃，下一次只会重复应用同一 ACK，结果不变。
+- `Ledger` 持久保存已确认偏移、`[0, offset)` 的 SHA-256 与哈希状态。增量从游标起算，不再从基线重发尾部。
+- `CommitDelta` 从原生文件重读 `[From, To)`，校验 `RawSHA256`，推进前缀哈希，合并依赖闭包，保存游标后才删除任务。重放提交是幂等的。
+- 清单不含时间戳，同一范围和同一权限生成的字节相同。`BatchID` 绑定 lineage、copy、基线、原始范围摘要、前缀摘要、依赖更新、租约、epoch、runtime generation 与 expectedHead。
+- 改写检测：文件身份、头部哈希、`[0, offset)` 前缀摘要、history_base、依赖缺失任一变化都会要求新基线；压缩或归档源为 `blocked`，游标不动。
 
-## 基线与重写判定
+## 基线与引导（显式授权）
 
-`PlanDelta` 在以下情况强制新基线：文件头哈希变化（重写）、文件变短（截断）、Codex `history_base` 变化、基线依赖对象在本地缺失。投影同样在文件头变化或变短时进入新代际，并要求从偏移 0 重读。
+- 没有已提交基线时，实时上传不会自动整包上传。需要显式设置 `--live-bootstrap` 才允许自动建立基线（包括改写后的新基线）。默认关闭时，增量等待手动完整检查点。
+- 基线整包发布前先按字节预算预留空间。预算不足时不发布。
+- `--checkpoint-interval` 仍是完整检查点的唯一定时整包上传，默认关闭。
 
-## 围栏
+## 调度与预算
 
-每次上传前重新读取 Hub 快照。租约 ID、claim epoch、runtime generation 任一变化即拒绝；规范历史头记录数回退，或记录数相同但哈希不同，也拒绝。变化后的旧任务被删除，不会在新租约上重放。
+- 投影防抖 5 秒，增量防抖默认 60 秒（`--delta-interval`）。MaxWait 按首次未提交变化计时，持续写入的源仍会按时上传。
+- 预算持久化到 `runner/live/budget.json`（`--delta-bytes-per-hour`，默认 256 MiB），重启不重置。每次上传尝试（含重试）和基线发布都计入。
+- 后台 goroutine 与 `client.Run` 共用取消信号，停止时最多等待 5 秒。
 
-## 调度与限流
+## 已验证
 
-- 防抖：文件大小变化后静默 `--delta-interval`（默认 60 秒）才上传；持续变化时最多等待 5 倍间隔。
-- 限流：`--delta-bytes-per-hour`（默认 256 MiB）。超限则本轮跳过，下一轮再试。限额在内存中计数，重启后重新开始。
-- 后台 goroutine 独立运行。`Step` 只把最新快照交给它，不阻塞启动、输入。Runner 停止时最多再等 5 秒。
+- livesync 单元与循环测试：脱敏后的 scope 与原始摘要、依赖-only 提交、超过 8 MiB 的多轮覆盖无重叠、提交幂等、ACK 丢失重放、预算重启持久化、防抖 MaxWait。
+- app 级增长测试：经真实 `Capture` 建立基线后，三轮追加，每轮 scope 与追加字节一致，上传远小于转录大小，投影不含工具输出。
+- 上述测试在 `-race` 下通过。
 
-## 限制（必须知道）
+## 仍未完成
 
-- **Hub 不校验 lease 对 CAS 对象的写入。** 围栏只在 Runner 侧执行。过期 Runner 仍可上传 blob，但这些对象不改变 lineage，也不会成为 READY。
-- **远程查看与搜索的读取接口未实现。** 投影和增量目前只以 CAS 引用形式存在，Hub 没有索引它们的界面。
-- **头哈希只校验文件开头**，与现有历史同步的语义一致。中段改写而开头不变时检测不到。
-- **未对真实 Claude Code 或 Codex 运行恢复验证**，因此没有任何 `passed` 证据。
-- 基线依赖是基线清单中的非主文件对象。它们的存在性只检查本地 `checkpoint-objects`，不检查原生 home 中的伴随文件。
-- 新增代码没有跑 `-race`：本机当前环境未开启 cgo。
+这些条目没有实现，不能视为完成：
+
+1. **canonical 正文通道**：`ProtocolRunner.observe` / `upload` 仍实时通过 `history.batch` 上传全部 tool 正文。投影与增量只是额外上传，没有降低工具实时流量。需要把正文上传与租约注册/心跳分离，并纳入增量调度与预算。
+2. **Hub 原子 live 发布动作**：Hub 还没有 projection/delta/baseline 元数据的发布动作。CAS 对象上传仍只是 staging，Hub 不在事务内校验 lease、epoch、runtime generation、copy、expectedHead。Runner 侧围栏存在 TOCTOU。
+3. **远程读取与搜索**：没有按 lineage 分页读取 projection/delta 的端点，前端也没有 history-only 视图。
+4. **Hub checkpoint 验证**：Hub 仍信任 Runner 上报的 `recoverability` 字符串，没有在 Hub 侧用可信证据重新推导。
+5. **BlobClient 内部重试**：预算按 `PutFile` 调用计量，不统计 `BlobClient` 内部分块重试的实际字节。
+6. **Codex 附件**：Codex 的附件收集没有实现，依赖闭包目前只覆盖 adapter 的 `Collect` 结果。
+7. **集成 seam 测试**：真实 HTTP、Hub、Runner 端到端测试未补齐（多轮 >8 MiB 经 HTTP、lost ACK 各崩溃点、跨 lease 变化等）。

@@ -84,18 +84,21 @@ type ProjectionRecord struct {
 // tell any reader that the object cannot advance canonical history or prove
 // recoverability.
 type ProjectionBatch struct {
-	Schema      string             `json:"schema"`
-	Mode        string             `json:"mode"`
-	Canonical   bool               `json:"canonical"`
-	Recoverable bool               `json:"recoverable"`
-	BatchID     string             `json:"batchId"`
-	SourceKey   string             `json:"sourceKey"`
-	Generation  int64              `json:"generation"`
-	FileHead    string             `json:"fileHeadHash"`
-	Rebase      bool               `json:"rebase"`
-	Start       ProjectionHead     `json:"start"`
-	End         ProjectionHead     `json:"end"`
-	Records     []ProjectionRecord `json:"records"`
+	Schema      string `json:"schema"`
+	Mode        string `json:"mode"`
+	Canonical   bool   `json:"canonical"`
+	Recoverable bool   `json:"recoverable"`
+	BatchID     string `json:"batchId"`
+	SourceKey   string `json:"sourceKey"`
+	Generation  int64  `json:"generation"`
+	FileHead    string `json:"fileHeadHash"`
+	Rebase      bool   `json:"rebase"`
+	// Fence is the authority this envelope was planned under. A replay after the
+	// lease, epoch or runtime changed must be discarded, never sent.
+	Fence   Fence              `json:"fence"`
+	Start   ProjectionHead     `json:"start"`
+	End     ProjectionHead     `json:"end"`
+	Records []ProjectionRecord `json:"records"`
 }
 
 // PlanProjection plans the next envelope after state. records are complete

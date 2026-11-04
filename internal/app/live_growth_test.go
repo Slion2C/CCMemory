@@ -85,7 +85,8 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{DataDir: t.TempDir(), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30}
+	// LiveBootstrap is explicit: the first full baseline is a visible, authorised step.
+	cfg := Config{DataDir: t.TempDir(), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30, LiveBootstrap: true}
 	src := fixedSource{items: []sessions.Session{item}}
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
 	p := runnerProtocol(cfg, src, nil, nil, adapters)

@@ -100,8 +100,12 @@ type Config struct {
 	DeltaInterval time.Duration
 	// DeltaBytesPerHour caps uploaded delta scope bytes per hour.
 	DeltaBytesPerHour int64
-	Assets            fs.FS
-	Ready             func(Info)
+	// LiveBootstrap permits live capture to create the first full baseline, and a
+	// new one after a rewrite, automatically. Off by default: without it the
+	// operator must save a full checkpoint, and live capture waits for it.
+	LiveBootstrap bool
+	Assets        fs.FS
+	Ready         func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
