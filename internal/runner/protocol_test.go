@@ -699,6 +699,8 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	if err := p.Step(ctx, "token"); err != nil {
 		t.Fatal(err)
 	}
+	// Capture runs on the background worker, so the test waits for that pass.
+	p.WaitCaptures()
 	s, err := tr.service.Get(ctx, protocolActor(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -737,6 +739,7 @@ func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
 	if err = p.Step(ctx, "token"); err != nil {
 		t.Fatal(err)
 	}
+	p.WaitCaptures()
 	s, err := tr.service.Get(ctx, protocolActor(), id)
 	if err != nil {
 		t.Fatal(err)

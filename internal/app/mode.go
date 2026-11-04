@@ -533,7 +533,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(cfg.DataDir)})
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifier(cfg.DataDir)})
 		app.StateEngine = agents.StateEngine()
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

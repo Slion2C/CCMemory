@@ -125,3 +125,22 @@ func TestTestProbeWithoutVerifiedDependenciesStaysPartial(t *testing.T) {
 		t.Fatalf("passed resume alone must not verify history, got %q", cp.Recoverability)
 	}
 }
+
+// installSyntheticVerifier is TEST-ONLY and SYNTHETIC. It accepts a checkpoint labelled
+// verified without native resume evidence, so the real-runner protocol flows can reach
+// history. Partial checkpoints still go through the production verifier. Production
+// never installs this, and the previous value is restored when the test ends.
+func installSyntheticVerifier(t *testing.T) {
+	t.Helper()
+	prev := testVerifierFactory
+	testVerifierFactory = func(dataDir string) lineage.CheckpointVerifier {
+		production := protocolCheckpointVerifier(dataDir)
+		return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
+			if cp.Recoverability == "verified" {
+				return nil // SYNTHETIC: not proof of native resume.
+			}
+			return production(ctx, copy, cp)
+		}
+	}
+	t.Cleanup(func() { testVerifierFactory = prev })
+}

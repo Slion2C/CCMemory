@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"agentrepo/internal/sessions/lineage"
@@ -54,7 +55,7 @@ type CanonicalHooks struct {
 // ID, and the Hub's receipt makes the retry idempotent. The Hub's lease and epoch
 // checks reject a flush that comes from an old lease.
 func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s *lineage.State, c lineage.Copy, scan lineage.Transcript, charge func(int64) error, hooks *CanonicalHooks) error {
-	if s.Lease == nil || s.Lease.Runtime != runtime || s.Lease.CopyID != c.ID || s.Lease.Mode != "observed" {
+	if s.Lease == nil || s.Lease.Runtime != runtime || s.Lease.CopyID != c.ID || (s.Lease.Mode != "observed" && s.Lease.Mode != "managed") {
 		return lineage.ErrFenced
 	}
 	if len(scan.Heads) == 0 || !scan.Complete {
@@ -76,17 +77,23 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		if end == start {
 			return fmt.Errorf("protocol record exceeds batch limit")
 		}
-		if charge != nil {
-			if err := charge(int64(size)); err != nil {
-				return err
-			}
-		}
 		q := lineage.Request{
 			Version: lineage.Version, Action: "history.batch", RequestID: protocolID(), LineageID: s.ID,
 			Runtime: runtime, Copy: c, Claim: s.Lease.Claim,
 			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end], Lines: scan.Lines[start:end],
 		}
 		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
+		// Charge the exact bytes the Hub receives: the JSON request body, not just the
+		// record lines. JSON escaping and the envelope both count.
+		if charge != nil {
+			wire, err := json.Marshal(q)
+			if err != nil {
+				return err
+			}
+			if err := charge(int64(len(wire))); err != nil {
+				return err
+			}
+		}
 		if hooks != nil && hooks.Plan != nil {
 			if err := hooks.Plan(q); err != nil {
 				return err

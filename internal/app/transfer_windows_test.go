@@ -27,6 +27,7 @@ import (
 )
 
 func TestRealRunnersRestoreAcrossPathsAndDeliverQueuedInput(t *testing.T) {
+	installSyntheticVerifier(t)
 	dir := t.TempDir()
 	workerBin := filepath.Join(dir, "agentrepo.exe")
 	build := exec.Command("go", "build", "-o", workerBin, "./cmd/agentrepo")

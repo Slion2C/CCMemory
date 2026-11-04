@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,27 @@ func TestIndependentProjectionTruncationRebases(t *testing.T) {
 	}
 	if !next.Rebase || next.Generation != state.Generation+1 || next.Start.Offset != 0 || next.End.Offset != int64(len(shorter)) {
 		t.Fatalf("incorrect replacement rebase: %+v", next)
+	}
+}
+
+// Retries are real outgoing traffic too. A durable canonical batch must remain
+// pending when the hourly budget is exhausted, even if the Hub already applied it.
+func TestIndependentCanonicalReplayHonorsBudget(t *testing.T) {
+	f := newPersistFixture(t, 3)
+	live := f.liveFor(t)
+	f.hub.loseAck = true
+	if err := live.flushCanonical(context.Background(), "tok", f.rt, f.hub.state, f.copy, f.item); err == nil {
+		t.Fatal("fixture must leave a durable lost-ACK request")
+	}
+	sends := len(f.hub.batchIDs)
+	live.budgetMax = 0
+	state := f.hub.state
+	err := live.replayCanonical(context.Background(), "tok", f.rt, &state)
+	if !errors.Is(err, errLiveBudget) || len(f.hub.batchIDs) != sends {
+		t.Fatalf("canonical replay bypassed exhausted budget: err=%v sends=%d -> %d", err, sends, len(f.hub.batchIDs))
+	}
+	if _, err := os.Stat(live.canonicalTaskPath(state.ID)); err != nil {
+		t.Fatalf("budget denial discarded pending request: %v", err)
 	}
 }
 

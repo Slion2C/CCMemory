@@ -16,6 +16,15 @@ import (
 
 func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 	return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
+		// A "verified" label is not proof. Proving it needs a trusted native resume and
+		// a package-bound code identity, and neither exists yet. The production verifier
+		// therefore refuses every verified checkpoint, and never accepts the label from
+		// the request body, a model, or an echoed binding. Partial checkpoints are still
+		// checked below. A test may inject a clearly synthetic verifier, but production
+		// has no fallback.
+		if cp.Recoverability == "verified" {
+			return lineage.ErrUnsupported
+		}
 		// "live" is accepted because Export re-reads the entire closure after
 		// upload and refuses a mixed snapshot. The mode records that no process
 		// stop was proven; the package itself is still byte-consistent.
@@ -90,4 +99,19 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		}
 		return nil
 	}
+}
+
+// testVerifierFactory is the single hook a protocol-flow test may set to replace the
+// checkpoint verifier. Production never sets it, so the Hub always gets the production
+// verifier, which refuses "verified". A test that sets it must label its verifier as
+// synthetic, and must restore the previous value when it finishes.
+var testVerifierFactory func(dataDir string) lineage.CheckpointVerifier
+
+// hubCheckpointVerifier returns the verifier the Hub uses. It is the production
+// verifier unless a test has installed a synthetic one.
+func hubCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
+	if testVerifierFactory != nil {
+		return testVerifierFactory(dataDir)
+	}
+	return protocolCheckpointVerifier(dataDir)
 }

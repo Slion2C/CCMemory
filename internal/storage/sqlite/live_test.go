@@ -58,7 +58,7 @@ func (f *protocolFixture) projectionManifest(claim lineage.Claim, batch string, 
 	head := f.state().HistoryHead
 	m := lineage.LiveProjectionManifest{
 		Schema: lineage.LiveProjectionSchema, Mode: lineage.LiveProjectionMode, BatchID: batch, SourceKey: "codex:session",
-		Generation: gen, FileHead: "file-head", Rebase: rebase, Start: start,
+		Generation: gen, FileHead: digestOf([]byte("file-head")), Rebase: rebase, Start: start,
 		Fence: lineage.LiveFence{LeaseID: claim.LeaseID, ClaimEpoch: claim.Epoch, RuntimeGeneration: claim.Runtime.Generation, HeadRecords: head.Records, HeadHash: head.Hash},
 	}
 	cur := start
@@ -83,7 +83,7 @@ func (f *protocolFixture) deltaManifest(claim lineage.Claim, batch, base string,
 	m := lineage.LiveDeltaManifest{
 		Schema: lineage.LiveDeltaSchema, Mode: lineage.LiveDeltaMode, Recoverable: lineage.LiveDeltaRecoverable, BatchID: batch,
 		LineageID: "x0", CopyID: f.ca.ID, BaseManifest: base, BaseOffset: 0, FromOffset: from, ToOffset: to,
-		FromPrefix: digestOf([]byte("prefix")), FileHeadHash: "file-head", RawSHA256: digestOf([]byte(batch)), RawSize: to - from,
+		FromPrefix: digestOf([]byte("prefix")), FileHeadHash: digestOf([]byte("file-head")), RawSHA256: digestOf([]byte(batch)), RawSize: to - from,
 		ScopeSHA256: digestOf(scope), ScopeSize: int64(len(scope)), DependencyUpdates: deps,
 		Fence: lineage.LiveFence{LeaseID: claim.LeaseID, ClaimEpoch: claim.Epoch, RuntimeGeneration: claim.Runtime.Generation, HeadRecords: head.Records, HeadHash: head.Hash},
 	}

@@ -202,7 +202,7 @@ func e2eProjection(t *testing.T, claim lineage.Claim, batch, text string) []byte
 	raw := e2eDigest([]byte(batch + "\x00" + text))
 	m := lineage.LiveProjectionManifest{
 		Schema: lineage.LiveProjectionSchema, Mode: lineage.LiveProjectionMode, BatchID: batch, SourceKey: "codex:session",
-		Generation: 1, FileHead: "e2e-file-head", Rebase: true,
+		Generation: 1, FileHead: e2eDigest([]byte("e2e-file-head")), Rebase: true,
 		Fence: lineage.LiveFence{LeaseID: claim.LeaseID, ClaimEpoch: claim.Epoch, RuntimeGeneration: claim.Runtime.Generation, HeadRecords: empty.Records, HeadHash: empty.Hash},
 		Records: []lineage.LiveProjectionRecord{{RecordID: "rec-" + raw[:16], Offset: 0, EndOffset: 10, RawHash: raw,
 			Messages: []sessions.SyncedMessage{{Role: "user", Kind: "text", Text: text}}}},
@@ -222,7 +222,7 @@ func e2eDelta(claim lineage.Claim, batch, base string, scope []byte, scopeSHA st
 	m := lineage.LiveDeltaManifest{
 		Schema: lineage.LiveDeltaSchema, Mode: lineage.LiveDeltaMode, Recoverable: lineage.LiveDeltaRecoverable, BatchID: batch,
 		LineageID: "e2e0", CopyID: "e2e-copy", BaseManifest: base, BaseOffset: 0, FromOffset: 0, ToOffset: int64(len(raw)),
-		FromPrefix: e2eDigest(nil), FileHeadHash: "e2e-file-head", RawSHA256: e2eDigest(raw), RawSize: int64(len(raw)),
+		FromPrefix: e2eDigest(nil), FileHeadHash: e2eDigest([]byte("e2e-file-head")), RawSHA256: e2eDigest(raw), RawSize: int64(len(raw)),
 		ScopeSHA256: scopeSHA, ScopeSize: int64(len(scope)), DependencyUpdates: []lineage.LiveDependency{dep},
 		Fence: lineage.LiveFence{LeaseID: claim.LeaseID, ClaimEpoch: claim.Epoch, RuntimeGeneration: claim.Runtime.Generation, HeadRecords: empty.Records, HeadHash: empty.Hash},
 	}

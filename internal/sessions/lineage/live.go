@@ -104,6 +104,9 @@ type LiveHead struct {
 	Hash                 string `json:"hash"`
 	BaseManifest         string `json:"baseManifest,omitempty"`
 	BaselineCheckpointID string `json:"baselineCheckpointId,omitempty"`
+	// BaseOffset is the native cut the baseline starts at. It is set by the rebase
+	// and kept by every later delta, so the cursor chain stays bound to one baseline.
+	BaseOffset int64 `json:"baseOffset,omitempty"`
 }
 
 // LiveItem is one stored projection record or one stored delta. Authority is
@@ -116,6 +119,13 @@ type LiveItem struct {
 	Authority  string                `json:"authority,omitempty"`
 	Projection *LiveProjectionRecord `json:"projection,omitempty"`
 	Delta      *LiveDeltaItem        `json:"delta,omitempty"`
+	// Provenance ties the item to the generation and baseline it was accepted under.
+	// A later rebase starts a new generation, so earlier items stay identifiable
+	// instead of looking like one continuous history.
+	Generation           int64  `json:"generation"`
+	ManifestSHA256       string `json:"manifestSha256"`
+	BaselineCheckpointID string `json:"baselineCheckpointId,omitempty"`
+	BaseOffset           int64  `json:"baseOffset,omitempty"`
 }
 
 // LiveProjectionRecord is the JSON shape of one projected record, both in the
@@ -413,6 +423,10 @@ func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, e
 	if m.Schema != LiveProjectionSchema || m.Mode != LiveProjectionMode || m.Canonical || m.Recoverable || m.BatchID != l.BatchID || m.Rebase != l.Rebase {
 		return LiveHead{}, nil, nil, ErrConflict
 	}
+	// The file-head digest must be a real digest, as a delta's is.
+	if !ValidHash(m.FileHead) {
+		return LiveHead{}, nil, nil, ErrConflict
+	}
 	if err := checkLiveFence(state, m.Fence); err != nil {
 		return LiveHead{}, nil, nil, err
 	}
@@ -457,6 +471,12 @@ func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, e
 		return LiveHead{}, nil, nil, ErrConflict
 	}
 	next.Generation, next.Offset, next.Records, next.Hash = m.Generation, cur.Offset, cur.Records, cur.Head
+	// Every record carries the generation, manifest digest and baseline it belongs to.
+	for i := range items {
+		items[i].Generation = next.Generation
+		items[i].ManifestSHA256 = l.Object.SHA256
+		items[i].BaselineCheckpointID = next.BaselineCheckpointID
+	}
 	return next, items, nil, nil
 }
 
@@ -475,7 +495,10 @@ func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists
 	if err := checkLiveFence(state, m.Fence); err != nil {
 		return LiveHead{}, nil, nil, err
 	}
-	if m.ToOffset < m.FromOffset || m.RawSize != m.ToOffset-m.FromOffset || !ValidHash(m.RawSHA256) || !ValidHash(m.ScopeSHA256) ||
+	// Offsets are native byte positions and cannot be negative. The prefix digest and
+	// the file-head digest must be real digests, so a delta cannot carry placeholders.
+	if m.BaseOffset < 0 || m.FromOffset < 0 || m.ToOffset < m.FromOffset || m.RawSize != m.ToOffset-m.FromOffset ||
+		!ValidHash(m.RawSHA256) || !ValidHash(m.ScopeSHA256) || !ValidHash(m.FromPrefix) || !ValidHash(m.FileHeadHash) ||
 		m.ScopeSize < 0 || m.ScopeSize > maxLiveScope {
 		return LiveHead{}, nil, nil, ErrConflict
 	}
@@ -491,8 +514,11 @@ func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists
 	}
 	next := LiveHead{LineageID: state.ID, CopyID: copy.ID, Kind: KindDelta, BaselineCheckpointID: head.BaselineCheckpointID}
 	if l.Rebase {
-		// A new baseline starts a generation whose first delta begins at the base.
-		if m.FromOffset != m.BaseOffset {
+		// A new baseline starts a generation. It must start at the native cut of the
+		// named checkpoint itself, not at any offset the Runner chooses. The checkpoint
+		// was verified against that cut when it was stored.
+		cp, ok := state.Checkpoints[l.BaselineCheckpointID]
+		if !ok || m.BaseOffset != cp.NativeCut.Offset || m.FromOffset != m.BaseOffset {
 			return LiveHead{}, nil, nil, ErrConflict
 		}
 		if err := checkBaseline(state, copy, l.BaselineCheckpointID, head.BaselineCheckpointID, m.BaseManifest); err != nil {
@@ -502,20 +528,27 @@ func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists
 		next.Records = 1
 		next.Hash = liveChain("", m.BatchID)
 		next.BaseManifest = m.BaseManifest
+		next.BaseOffset = m.BaseOffset
 		next.BaselineCheckpointID = l.BaselineCheckpointID
 		needs = append(needs, objectRef{sha: m.BaseManifest, size: -1})
 	} else {
-		if !exists || m.BaseManifest != head.BaseManifest || m.FromOffset != head.Offset {
+		// A later delta keeps the baseline the head was started from. It may not move
+		// the baseline start, and it must continue exactly at the head offset.
+		if !exists || m.BaseManifest != head.BaseManifest || m.BaseOffset != head.BaseOffset || m.FromOffset != head.Offset {
 			return LiveHead{}, nil, nil, ErrConflict
 		}
 		next.Generation = head.Generation
 		next.Records = head.Records + 1
 		next.Hash = liveChain(head.Hash, m.BatchID)
 		next.BaseManifest = head.BaseManifest
+		next.BaseOffset = head.BaseOffset
 	}
 	next.Offset = m.ToOffset
 	item := LiveDeltaItem{FromOffset: m.FromOffset, ToOffset: m.ToOffset, RawSHA256: m.RawSHA256, RawSize: m.RawSize, ScopeSHA256: m.ScopeSHA256, ScopeSize: m.ScopeSize, Dependencies: append([]LiveDependency(nil), m.DependencyUpdates...)}
-	return next, []LiveItem{{Kind: KindDelta, CopyID: copy.ID, BatchID: l.BatchID, Delta: &item}}, needs, nil
+	// Provenance: the generation, manifest and baseline this delta was accepted under.
+	prov := LiveItem{Kind: KindDelta, CopyID: copy.ID, BatchID: l.BatchID, Delta: &item,
+		Generation: next.Generation, ManifestSHA256: l.Object.SHA256, BaselineCheckpointID: next.BaselineCheckpointID, BaseOffset: next.BaseOffset}
+	return next, []LiveItem{prov}, needs, nil
 }
 
 // LiveItems pages stored items of one kind for an authorized repository.

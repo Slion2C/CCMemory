@@ -19,6 +19,7 @@ import (
 )
 
 func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) {
+	installSyntheticVerifier(t)
 	dir := t.TempDir()
 	worker := filepath.Join(dir, "agentrepo.exe")
 	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")

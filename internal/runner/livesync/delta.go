@@ -14,6 +14,10 @@ import (
 	"agentrepo/internal/sessions/redact"
 )
 
+// ErrRecordTooLarge means one complete native record is larger than the scope cap.
+// Live deltas stop for this source, and nothing is reported as synced.
+var ErrRecordTooLarge = errors.New("完整原生记录超过增量上限：实时增量已阻断，需要人工完整检查点")
+
 // PublishFunc sends one persisted live.publish request and returns nil only
 // after the Hub receipt names that batch. The caller decides how to send it.
 type PublishFunc func(context.Context, lineage.Request) error
@@ -187,6 +191,15 @@ func ReadScope(ctx context.Context, path string, from, maxBytes int64) ([]byte, 
 		}
 	}
 	if last < 0 {
+		// A full window with no newline, followed by more bytes, is one complete record
+		// that is larger than the scope cap. Returning nothing here would look like "no
+		// change" and the source would never advance. The block is explicit and
+		// persistent, and it stays until a manual full checkpoint takes over.
+		if int64(len(buf)) == maxBytes && info.Size()-from > maxBytes {
+			return nil, from, ErrRecordTooLarge
+		}
+		// A shorter tail without a newline is an incomplete record that is still being
+		// written. It waits for its newline.
 		return nil, from, nil
 	}
 	return buf[:last+1], from + int64(last+1), nil

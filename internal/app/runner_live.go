@@ -278,12 +278,14 @@ func (l *liveSync) publishFunc(token string) livesync.PublishFunc {
 		if q.Live == nil {
 			return lineage.ErrLiveReceipt
 		}
-		ok, err := l.budget().Reserve(time.Now(), int64(len(q.Live.Manifest)), l.budgetMax, liveBudgetWindow)
+		// Charge the whole JSON request body, not just the manifest. Base64 and JSON
+		// escaping make the body larger than the manifest bytes.
+		wire, err := json.Marshal(q)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return errLiveBudget
+		if err := l.chargeLive(int64(len(wire))); err != nil {
+			return err
 		}
 		rec, err := l.publisher.ProtocolLivePublish(ctx, token, q)
 		if err != nil {
@@ -363,16 +365,7 @@ func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lin
 	if err != nil {
 		return err
 	}
-	charge := func(n int64) error {
-		ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errLiveBudget
-		}
-		return nil
-	}
+	charge := l.chargeLive
 	st := s
 	if err := l.replayCanonical(ctx, token, runtime, &st); err != nil {
 		return err
@@ -402,6 +395,11 @@ func (l *liveSync) replayCanonical(ctx context.Context, token string, runtime li
 	}
 	if s.Lease == nil || s.Lease.Claim != q.Claim || runtime != q.Runtime || s.Lease.CopyID != q.Copy.ID {
 		return os.Remove(path)
+	}
+	// Every resend is outgoing traffic and is charged. The persisted file is the exact
+	// JSON body that will be sent. A refused charge keeps the task for a later tick.
+	if err := l.chargeLive(int64(len(raw))); err != nil {
+		return err
 	}
 	res, err := l.protocol.Transport.ProtocolAction(ctx, token, q)
 	if errors.Is(err, lineage.ErrConflict) {
@@ -1350,4 +1348,18 @@ func historyBaseOf(path, agent string) (string, error) {
 		return "", err
 	}
 	return buf.String(), nil
+}
+
+// chargeLive reserves n bytes of the persisted hourly budget. The budget lives in the
+// data directory, so a restart cannot reset it. A refused reservation returns
+// errLiveBudget and nothing is sent.
+func (l *liveSync) chargeLive(n int64) error {
+	ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errLiveBudget
+	}
+	return nil
 }

@@ -83,3 +83,19 @@
 7. **真实栈覆盖范围**：`TestLivePublishEndToEndOverHTTP` 经过真实 httpapi 与 sqlite，但 Runner 的 `liveSync` 仍用替身 Hub 驱动。端到端测试没有运行 liveSync 本身，也没有经过独立的 Hub 进程。
 9. **真实 native resume 与 READY**：没有实现。投影与增量都只是 history-only / partial 证据，不证明可恢复，不产生 READY。
 8. **canonical 规范化行的计量**：`ReadTranscript` 产出的行是规范化后的记录，不一定等于原生文件字节；预算按这些行计费。
+
+## 7. 第二组独立审查修复（仍只为 history-only / partial）
+
+- **计量**：canonical 批次按 `json.Marshal(Request)` 的字节计费，不再只计 line 字节。canonical 重放前也计费，且预算不足时任务保留。live.publish 按整个请求体计费，不再只计 manifest 长度。预算持久化在数据目录，重启不重置（`TestLiveBudgetSurvivesRestart`）。重试只有一层持久重试：`ControlClient` 对每次 HTTP 请求只发送一次，没有内部自动重试，因此每次发送恰好计量一次。
+- **增量绑定切点**：Hub 接受 rebase 时，`FromOffset` 与 `BaseOffset` 必须等于所引用 checkpoint 的 `NativeCut.Offset`。后续增量必须保持头上的 `BaseOffset`（LiveHead 新增 `baseOffset`）。负偏移，以及非法或空的 `FromPrefix`、`FileHeadHash`（投影的 `FileHead`）都会被拒绝。Hub 仍无法证明原始字节的祖先关系，因此增量只标 `partial`。
+- **来源关联**：每个 live item 记录 `generation`、`manifestSha256`、`baselineCheckpointId` 与 `baseOffset`，分页和搜索返回这些字段。两次 rebase 的历史由 generation 区分（`TestLiveRebasesKeepGenerationProvenance`）。
+- **托管租约**：`Step` 在 `DeferBodies` 开启时也延迟托管租约的工具正文。`FlushCanonical` 允许 `managed` 租约，并且只在 runtime 与 copy 一致时发送。正文由定时 flush 补齐（`TestManagedTailFlushesThroughFlushCanonical`）。显式手动检查点和停止时的 final checkpoint 仍通过 `captureCheckpoint` 的 `upload` 先发送冻结包的精确切点，然后才提交 checkpoint，这条路径没有改变。
+- **验证器**：生产的 checkpoint 验证器拒绝所有 `verified` 检查点。验证器从不把请求体中的布尔值、模型输出或回显的绑定当作证明。`hubCheckpointVerifier` 只有未导出的测试钩子 `testVerifierFactory`，生产不设置它，默认使用生产验证器。两个真实 runner 的 Windows 测试通过 `installSyntheticVerifier` 注入明确标注为 synthetic 的验证器，该验证器只接受 `verified`，其余交给生产验证器。
+- **捕获不阻塞 Step**：`captureDue` 在一个后台 worker 上运行。`Step` 只排入一个不阻塞的 job，队列满时保留最新的 job。每个 job 使用 runner 的 clone，token 与 runtime 在调度时固定，worker 不读取 `Step` 的可变字段。clone 的 map 是新的。`lastCapture` 只由 worker 写入。`Close` 先停止 worker。`TestStepDoesNotWaitForCheckpointUpload` 证明上传被阻塞时 `Step` 仍能返回。
+- **超大记录**：完整记录超过 4 MiB 上限时，`ReadScope` 返回 `ErrRecordTooLarge`，增量显式阻断，不会静默返回成功。尾部未完成的记录仍会等待换行。此路径没有实现有界大记录上传，它只是明确阻断，需要人工完整检查点（`scope_limit_test.go`）。
+
+### 仍未完成
+
+1. **真实 native resume 与 READY**：仍未实现。本组的所有证据都只是 history-only / partial。
+2. **capture clone 的共享字段**：clone 与 `Step` 共享 `Transport`、`Selection`，以及只由 worker 写入的 `lastCapture`。如果 Transport 或测试替身不是并发安全的，需要在有竞争检测的环境中继续验证。
+3. **显式检查点路径的覆盖**：精确切点的 flush 依赖既有的 `captureCheckpoint` 上传路径，本组没有为停止路径新增专门测试。
