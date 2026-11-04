@@ -18,6 +18,9 @@ var (
 	ErrCheckpointLag        = errors.New("checkpoint_lag")
 	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
 	ErrUnsupported          = errors.New("protocol_capability_unavailable")
+	// ErrLiveReceipt means a live.publish answer was missing or did not match the
+	// batch. The Hub may or may not have applied it, so the request must be replayed.
+	ErrLiveReceipt = errors.New("live_receipt_mismatch")
 )
 
 const Version = 1

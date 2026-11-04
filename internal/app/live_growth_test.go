@@ -64,7 +64,13 @@ type growthHub struct {
 	// live.publish state, kept apart from the canonical head.
 	livePublishes []lineage.Request
 	liveReceipts  map[string]lineage.LiveReceipt
-	loseLiveAck   bool
+	// loseLiveAcks is how many of the next live publishes apply the batch and then
+	// lose the receipt. badReceipt, when set, rewrites each receipt on the way out.
+	loseLiveAcks int
+	// failLiveSends is how many of the next live publishes fail before the Hub
+	// applies anything, as a dropped connection would.
+	failLiveSends int
+	badReceipt    func(*lineage.LiveReceipt)
 	// checkpoints are the checkpoint IDs stored by checkpoint.put.
 	checkpoints map[string]bool
 }
@@ -78,6 +84,10 @@ func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.R
 		return lineage.LiveReceipt{}, lineage.ErrConflict
 	}
 	h.livePublishes = append(h.livePublishes, q)
+	if h.failLiveSends > 0 {
+		h.failLiveSends--
+		return lineage.LiveReceipt{}, errors.New("connection reset before the Hub applied the batch")
+	}
 	if rec, ok := h.liveReceipts[q.Live.BatchID]; ok {
 		return rec, nil
 	}
@@ -99,9 +109,14 @@ func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.R
 	// The batch is applied before the receipt is returned, so a lost receipt still
 	// leaves it stored for the replay.
 	h.liveReceipts[q.Live.BatchID] = rec
-	if h.loseLiveAck {
-		h.loseLiveAck = false
+	if h.loseLiveAcks > 0 {
+		h.loseLiveAcks--
 		return lineage.LiveReceipt{}, errors.New("lost live.publish receipt")
+	}
+	if h.badReceipt != nil {
+		out := rec
+		h.badReceipt(&out)
+		return out, nil
 	}
 	return rec, nil
 }

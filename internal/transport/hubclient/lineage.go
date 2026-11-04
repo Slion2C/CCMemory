@@ -45,7 +45,7 @@ func (c *ControlClient) ProtocolLivePublish(ctx context.Context, token string, q
 		return lineage.LiveReceipt{}, err
 	}
 	if result.Live == nil {
-		return lineage.LiveReceipt{}, lineage.ErrConflict
+		return lineage.LiveReceipt{}, lineage.ErrLiveReceipt
 	}
 	return *result.Live, nil
 }

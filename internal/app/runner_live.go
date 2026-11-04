@@ -206,14 +206,17 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 		}
 	}
 	store := l.objectStore(token, c, s.Lease.Runtime.DeviceID, item.RepoKey, s.ID)
-	if err := l.replayDeltas(ctx, store, token, s, item.File); err != nil {
-		return err
-	}
-	// Delta and projection are independent streams. A failure in one is kept
-	// and the other still runs. Delta runs first, so a baseline it captures is
+	// Delta and projection are independent streams. Each failure is collected and
+	// the other stream still runs. A pending delta that did not finish blocks a new
+	// delta plan, because the plan would start at the same cursor. Projection is not
+	// blocked by it. Delta runs before projection, so a baseline it captures is
 	// available to a projection rebase in the same call.
 	var errs []error
-	if l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
+	replayErr := l.replayDeltas(ctx, store, token, s, item.File)
+	if replayErr != nil {
+		errs = append(errs, replayErr)
+	}
+	if replayErr == nil && l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
 		// Held-back canonical bodies go out on the same budgeted schedule as deltas.
 		err := l.flushCanonical(ctx, token, s.Lease.Runtime, s, c, item)
 		if err == nil {
@@ -270,7 +273,7 @@ func refused(err error) bool {
 func (l *liveSync) publishFunc(token string) livesync.PublishFunc {
 	return func(ctx context.Context, q lineage.Request) error {
 		if q.Live == nil {
-			return lineage.ErrConflict
+			return lineage.ErrLiveReceipt
 		}
 		ok, err := l.budget().Reserve(time.Now(), int64(len(q.Live.Manifest)), l.budgetMax, liveBudgetWindow)
 		if err != nil {
@@ -281,13 +284,30 @@ func (l *liveSync) publishFunc(token string) livesync.PublishFunc {
 		}
 		rec, err := l.publisher.ProtocolLivePublish(ctx, token, q)
 		if err != nil {
+			// A Hub refusal (lineage.ErrConflict, ErrFenced) passes through and the
+			// caller discards the batch. Anything else keeps it for a replay.
 			return err
 		}
-		if rec.BatchID != q.Live.BatchID || rec.Kind != q.Live.Kind {
-			return lineage.ErrConflict
-		}
-		return nil
+		return checkReceipt(q.Live, rec)
 	}
+}
+
+// checkReceipt accepts a receipt only when it names this batch and carries the
+// authority the Runner sent. Projection is history-only, and delta is partial.
+// Neither may claim canonical history or recoverability. A mismatch wraps
+// lineage.ErrLiveReceipt, which is transient: the batch is replayed, not discarded.
+func checkReceipt(l *lineage.LivePublish, rec lineage.LiveReceipt) error {
+	want := lineage.AuthorityHistoryOnly
+	if l.Kind == lineage.KindDelta {
+		want = lineage.AuthorityPartial
+	}
+	if rec.BatchID != l.BatchID || rec.Kind != l.Kind {
+		return fmt.Errorf("%w：批次或类型不符（%s/%s）", lineage.ErrLiveReceipt, rec.Kind, rec.BatchID)
+	}
+	if rec.Authority != want || rec.Canonical || rec.Recoverable {
+		return fmt.Errorf("%w：权限不符（authority=%q canonical=%t recoverable=%t）", lineage.ErrLiveReceipt, rec.Authority, rec.Canonical, rec.Recoverable)
+	}
+	return nil
 }
 
 // liveRequest builds the live.publish request for one uploaded manifest. It
@@ -692,6 +712,17 @@ func (l *liveSync) replayDeltas(ctx context.Context, store livesync.ObjectStore,
 	}
 	for _, task := range tasks {
 		if task.SourceKey != s.ID {
+			continue
+		}
+		if task.Publish == nil {
+			// Written before live.publish was persisted with the task. No publish was
+			// ever attempted for it, so the Hub never saw this batch. Discarding it is
+			// safe. The cursor did not move, so the next plan rebuilds the delta. Without
+			// this, the task would block the lineage forever.
+			log.Printf("丢弃没有发布请求的旧增量任务：%s", task.ID)
+			if err := ts.Remove(task); err != nil {
+				return err
+			}
 			continue
 		}
 		fence := l.fenceCheck(token, s.ID, task.Manifest.Fence)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,8 +64,8 @@ func TestLivePublishWiresClientToHubEndpoint(t *testing.T) {
 
 	// A receipt for another batch is not an acknowledgement of this one.
 	receiptBatch = "some-other-batch"
-	if err := l.publishFunc("device-token")(context.Background(), q); !errors.Is(err, lineage.ErrConflict) {
-		t.Fatalf("mismatched receipt must be a conflict, got %v", err)
+	if err := l.publishFunc("device-token")(context.Background(), q); !errors.Is(err, lineage.ErrLiveReceipt) {
+		t.Fatalf("mismatched receipt must be a receipt mismatch, got %v", err)
 	}
 }
 
@@ -151,7 +152,7 @@ func TestLivePublishLostReceiptReplaysSameBatch(t *testing.T) {
 	baselineOffset := mustLedger(t, live, f).Offset
 
 	appendRecord(t, f, "question whose receipt is lost")
-	f.hub.loseLiveAck = true
+	f.hub.loseLiveAcks = 1
 	now := t0.Add(4 * time.Minute)
 	if err := live.syncLease(ctx, now, "tok", f.hub.snapshot(), f.hub.state); err != nil {
 		t.Fatal(err)
@@ -214,6 +215,242 @@ func appendRecord(t *testing.T, f persistFixture, text string) {
 	defer fh.Close()
 	if _, err := fh.WriteString(line); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A pending delta whose replay fails must not stop projection. The replay error is
+// returned, and the new delta plan waits, because it would start at the same cursor.
+func TestReplayFailureDoesNotBlockProjection(t *testing.T) {
+	f := newPersistFixture(t, 3)
+	f.cfg.LiveBootstrap = true
+	live := f.liveFor(t)
+	live.store = newRecordingStore()
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	captureBaselineFor(t, ctx, live, f, t0)
+	baselineOffset := mustLedger(t, live, f).Offset
+
+	// Round one: the delta publish loses its receipt, so the delta stays pending.
+	appendRecord(t, f, "round one")
+	f.hub.loseLiveAcks = 1
+	if err := live.syncLease(ctx, t0.Add(4*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.syncLease(ctx, t0.Add(6*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err == nil {
+		t.Fatal("the lost delta receipt must be reported")
+	}
+
+	// Round two: the replay of the pending delta fails on the observe tick and again
+	// on the due tick, before the Hub applies it. The projection publish on the due
+	// tick succeeds, because the failures are used up.
+	appendRecord(t, f, "round two")
+	f.hub.failLiveSends = 2
+	if err := live.syncLease(ctx, t0.Add(8*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err == nil {
+		t.Fatal("the failed replay must be reported on the observe tick")
+	}
+	if err := live.syncLease(ctx, t0.Add(10*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err == nil {
+		t.Fatal("the failed replay must be reported on the due tick")
+	}
+
+	proj, err := livesync.ProjectionStore{Dir: live.dir}.LoadState(f.hub.state.ID)
+	if err != nil || proj.Offset != mustSize(t, f.file) {
+		t.Fatalf("projection blocked by the delta replay: offset %d (err %v), file %d", proj.Offset, err, mustSize(t, f.file))
+	}
+	if got := mustLedger(t, live, f).Offset; got != baselineOffset {
+		t.Fatalf("delta cursor moved to %d while its replay was failing", got)
+	}
+	if pending, _ := (livesync.TaskStore{Dir: filepath.Join(live.dir, "deltas")}).Load(); len(pending) == 0 {
+		t.Fatal("the unacknowledged delta must stay pending")
+	}
+}
+
+// A receipt that names the wrong authority or claims canonical history is
+// transient. The projection stays pending with its request, and the next tick
+// replays the same RequestID, batch ID and bytes.
+func TestLiveReceiptMismatchKeepsPendingAndReplays(t *testing.T) {
+	f := newPersistFixture(t, 3)
+	f.cfg.LiveBootstrap = true
+	live := f.liveFor(t)
+	live.store = newRecordingStore()
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	captureBaselineFor(t, ctx, live, f, t0)
+	ps := livesync.ProjectionStore{Dir: live.dir}
+	before, _ := ps.LoadState(f.hub.state.ID)
+
+	appendRecord(t, f, "question with a bad receipt")
+	f.hub.badReceipt = func(r *lineage.LiveReceipt) {
+		if r.Kind == lineage.KindProjection {
+			r.Authority = lineage.AuthorityPartial
+		} else {
+			r.Canonical = true
+		}
+	}
+	err := live.syncLease(ctx, t0.Add(4*time.Minute), "tok", f.hub.snapshot(), f.hub.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = live.syncLease(ctx, t0.Add(6*time.Minute), "tok", f.hub.snapshot(), f.hub.state)
+	if !errors.Is(err, lineage.ErrLiveReceipt) {
+		t.Fatalf("bad receipts must be reported as receipt mismatches, got %v", err)
+	}
+	if errors.Is(err, lineage.ErrConflict) || errors.Is(err, lineage.ErrFenced) {
+		t.Fatal("a receipt mismatch must not look like a Hub refusal")
+	}
+	after, _ := ps.LoadState(f.hub.state.ID)
+	if after.Offset != before.Offset {
+		t.Fatalf("projection cursor moved on a bad receipt: %d -> %d", before.Offset, after.Offset)
+	}
+	if _, _, ok, _ := ps.LoadPending(f.hub.state.ID); !ok {
+		t.Fatal("a bad receipt must keep the pending envelope")
+	}
+	if pending, _ := (livesync.TaskStore{Dir: filepath.Join(live.dir, "deltas")}).Load(); len(pending) != 1 {
+		t.Fatalf("a bad receipt must keep the delta task: %d", len(pending))
+	}
+
+	f.hub.badReceipt = nil
+	if err := live.syncLease(ctx, t0.Add(8*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
+		t.Fatalf("replay with a correct receipt: %v", err)
+	}
+	if err := live.syncLease(ctx, t0.Add(10*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	if got, _ := ps.LoadState(f.hub.state.ID); got.Offset != mustSize(t, f.file) {
+		t.Fatalf("projection offset %d after replay, file %d", got.Offset, mustSize(t, f.file))
+	}
+
+	sends := map[string][]lineage.Request{}
+	for _, q := range f.hub.livePublishes {
+		if q.Live.Kind == lineage.KindProjection {
+			sends[q.Live.BatchID] = append(sends[q.Live.BatchID], q)
+		}
+	}
+	replayed := false
+	for batch, reqs := range sends {
+		if len(reqs) < 2 {
+			continue
+		}
+		replayed = true
+		first, second := reqs[0], reqs[len(reqs)-1]
+		if first.RequestID != second.RequestID || !bytes.Equal(first.Live.Manifest, second.Live.Manifest) {
+			t.Fatalf("replay of %s must reuse the same RequestID and manifest bytes", batch)
+		}
+	}
+	if !replayed {
+		t.Fatal("the projection batch with the bad receipt must be sent again")
+	}
+}
+
+// A delta task written before live.publish was persisted has no request. It is
+// discarded, the cursor stays where it was, and the next plan publishes the delta.
+// The lineage must not stay blocked by it.
+func TestLegacyDeltaTaskWithoutPublishIsDiscarded(t *testing.T) {
+	f := newPersistFixture(t, 3)
+	f.cfg.LiveBootstrap = true
+	live := f.liveFor(t)
+	live.store = newRecordingStore()
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	captureBaselineFor(t, ctx, live, f, t0)
+
+	appendRecord(t, f, "record behind a legacy task")
+	f.hub.loseLiveAcks = 1
+	if err := live.syncLease(ctx, t0.Add(4*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
+		t.Fatal(err)
+	}
+	_ = live.syncLease(ctx, t0.Add(6*time.Minute), "tok", f.hub.snapshot(), f.hub.state)
+
+	ts := livesync.TaskStore{Dir: filepath.Join(live.dir, "deltas")}
+	tasks, err := ts.Load()
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("want one pending delta: %d %v", len(tasks), err)
+	}
+	legacy := tasks[0]
+	legacy.Publish = nil // what a task written before this change looks like
+	if err := ts.Save(legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, minutes := range []int{8, 10} {
+		if err := live.syncLease(ctx, t0.Add(time.Duration(minutes)*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
+			t.Fatalf("tick at +%dm must not stay blocked: %v", minutes, err)
+		}
+	}
+	if got := mustLedger(t, live, f).Offset; got != mustSize(t, f.file) {
+		t.Fatalf("delta cursor %d, file %d: the legacy task blocked the lineage", got, mustSize(t, f.file))
+	}
+	if pending, _ := ts.Load(); len(pending) != 0 {
+		t.Fatalf("no task may stay pending: %d", len(pending))
+	}
+}
+
+// An HTTP 200 without a live receipt is transient. It must not be reported as the
+// Hub's protocol_conflict, because that would discard the batch.
+func TestMissingReceiptIsNotAHubRefusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	l := &liveSync{dir: t.TempDir(), budgetMax: 1 << 30, publisher: &hubclient.ControlClient{HubURL: server.URL}}
+	q := lineage.Request{Version: lineage.Version, Action: "live.publish", RequestID: "req-none", LineageID: "lin",
+		Live: lineage.NewLivePublish(lineage.KindDelta, "batch-none", []byte(`{"x":1}`), false, "")}
+	err := l.publishFunc("tok")(context.Background(), q)
+	if !errors.Is(err, lineage.ErrLiveReceipt) || refused(err) {
+		t.Fatalf("a missing receipt must be transient, got %v (refused=%v)", err, refused(err))
+	}
+}
+
+// Only the Hub's own refusals and fence failures discard a batch. Transport
+// failures, receipt mismatches and budget refusals keep it for a replay.
+func TestRefusedClassification(t *testing.T) {
+	keep := []error{
+		lineage.ErrLiveReceipt,
+		fmt.Errorf("%w：权限不符", lineage.ErrLiveReceipt),
+		errLiveBudget,
+		errors.New("connection reset"),
+	}
+	for _, err := range keep {
+		if refused(err) {
+			t.Fatalf("%v must keep the pending batch", err)
+		}
+	}
+	discard := []error{lineage.ErrConflict, lineage.ErrFenced, livesync.ErrFenceChanged, livesync.ErrHeadRegressed}
+	for _, err := range discard {
+		if !refused(err) {
+			t.Fatalf("%v must discard the pending batch", err)
+		}
+	}
+}
+
+// The receipt must carry the authority the Runner sent, and it may not claim
+// canonical history or recoverability, for either kind.
+func TestCheckReceiptRequiresHistoryOnlyOrPartial(t *testing.T) {
+	proj := lineage.NewLivePublish(lineage.KindProjection, "b1", []byte(`{}`), false, "")
+	delta := lineage.NewLivePublish(lineage.KindDelta, "b2", []byte(`{}`), false, "")
+	cases := []struct {
+		name string
+		l    *lineage.LivePublish
+		rec  lineage.LiveReceipt
+		ok   bool
+	}{
+		{"projection ok", proj, lineage.LiveReceipt{Kind: "projection", BatchID: "b1", Authority: lineage.AuthorityHistoryOnly}, true},
+		{"projection with partial authority", proj, lineage.LiveReceipt{Kind: "projection", BatchID: "b1", Authority: lineage.AuthorityPartial}, false},
+		{"projection claims canonical", proj, lineage.LiveReceipt{Kind: "projection", BatchID: "b1", Authority: lineage.AuthorityHistoryOnly, Canonical: true}, false},
+		{"projection claims recoverable", proj, lineage.LiveReceipt{Kind: "projection", BatchID: "b1", Authority: lineage.AuthorityHistoryOnly, Recoverable: true}, false},
+		{"projection empty receipt", proj, lineage.LiveReceipt{}, false},
+		{"delta ok", delta, lineage.LiveReceipt{Kind: "delta", BatchID: "b2", Authority: lineage.AuthorityPartial}, true},
+		{"delta with history-only authority", delta, lineage.LiveReceipt{Kind: "delta", BatchID: "b2", Authority: lineage.AuthorityHistoryOnly}, false},
+		{"delta claims canonical", delta, lineage.LiveReceipt{Kind: "delta", BatchID: "b2", Authority: lineage.AuthorityPartial, Canonical: true}, false},
+		{"other batch", delta, lineage.LiveReceipt{Kind: "delta", BatchID: "other", Authority: lineage.AuthorityPartial}, false},
+	}
+	for _, c := range cases {
+		err := checkReceipt(c.l, c.rec)
+		if (err == nil) != c.ok {
+			t.Fatalf("%s: err = %v, want ok=%v", c.name, err, c.ok)
+		}
+		if err != nil && !errors.Is(err, lineage.ErrLiveReceipt) {
+			t.Fatalf("%s: a receipt mismatch must wrap ErrLiveReceipt: %v", c.name, err)
+		}
 	}
 }
 
