@@ -66,30 +66,30 @@ async function mount(page: Page) {
             copyId: "copy-a",
           },
         },
-        historyHead: { recordCount: 8 },
+        historyHead: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
         recoverable: true,
         recoverableCheckpoint: "checkpoint-head",
         checkpoints: {
           "checkpoint-head": {
-            coversThrough: { recordCount: 8 },
+            coversThrough: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
             recoverability: "verified",
             captureMode: "live",
             archived: false,
           },
           "checkpoint-old": {
-            coversThrough: { recordCount: 5 },
+            coversThrough: { historyOffset: 500, recordCount: 5, chainHash: "old-5" },
             recoverability: "verified",
             captureMode: "quiesced",
             archived: false,
           },
           "checkpoint-history": {
-            coversThrough: { recordCount: 6 },
+            coversThrough: { historyOffset: 600, recordCount: 6, chainHash: "hist-6" },
             recoverability: "partial",
             captureMode: "live",
             archived: false,
           },
           "checkpoint-archived": {
-            coversThrough: { recordCount: 7 },
+            coversThrough: { historyOffset: 700, recordCount: 7, chainHash: "arch-7" },
             recoverability: "verified",
             captureMode: "quiesced",
             archived: true,
@@ -116,7 +116,7 @@ async function mount(page: Page) {
       state: {
         lineageId: "hub-two",
         runs: {},
-        historyHead: { recordCount: 0 },
+        historyHead: { historyOffset: 0, recordCount: 0, chainHash: "empty" },
         recoverable: false,
       },
       copies: [],
@@ -130,7 +130,7 @@ async function mount(page: Page) {
       state: {
         lineageId: "hub-three",
         runs: {},
-        historyHead: { recordCount: 0 },
+        historyHead: { historyOffset: 0, recordCount: 0, chainHash: "empty" },
         recoverable: false,
       },
       copies: [],
@@ -501,7 +501,7 @@ test("查看检查点并区分可恢复、落后、历史快照与归档", async
   await expect(rows.nth(1)).toContainText("第 7 条记录");
   await expect(rows.nth(1)).toContainText("已归档");
   await expect(rows.nth(2)).toContainText("第 6 条记录");
-  await expect(rows.nth(2)).toContainText("仅历史快照");
+  await expect(rows.nth(2)).toContainText("部分证据");
   await expect(rows.nth(3)).toContainText("第 5 条记录");
   await expect(rows.nth(3)).toContainText("落后历史头");
 });

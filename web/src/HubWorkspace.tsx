@@ -39,8 +39,14 @@ type Lease = {
   runtime: Runtime;
   expiresAt: string;
 };
+// A history position is the full triple. Record count alone does not identify a head.
+type HistoryPosition = {
+  historyOffset: number;
+  recordCount: number;
+  chainHash: string;
+};
 type Checkpoint = {
-  coversThrough: { recordCount: number };
+  coversThrough: HistoryPosition;
   recoverability: string;
   captureMode: string;
   archived: boolean;
@@ -50,7 +56,7 @@ type State = {
   currentRun?: string;
   runs: Record<string, Run>;
   lease?: Lease;
-  historyHead: { recordCount: number };
+  historyHead: HistoryPosition;
   recoverable: boolean;
   recoverableCheckpoint?: string;
   historyGap?: boolean;
@@ -58,16 +64,29 @@ type State = {
   checkpoints?: Record<string, Checkpoint>;
   checkpointRequest?: { id: string; deviceId?: string; createdAt: string };
 };
-type CheckpointStatus = "recoverable" | "behind" | "partial" | "archived";
+// The four statuses mirror the server's derived states. "history-only" is a snapshot
+// without native resume evidence. "partial" is a partial package. "recoverable" needs an
+// exact head match on offset, record count and chain hash, all three at once.
+type CheckpointStatus =
+  | "recoverable"
+  | "behind"
+  | "partial"
+  | "history-only"
+  | "archived";
 function checkpointStatus(
   cp: Checkpoint,
-  head: number,
+  head: HistoryPosition,
 ): { key: CheckpointStatus; label: string } {
   if (cp.archived) return { key: "archived", label: "已归档" };
+  if (cp.recoverability === "partial")
+    return { key: "partial", label: "部分证据" };
   if (cp.recoverability !== "verified")
-    return { key: "partial", label: "仅历史快照" };
-  if (cp.coversThrough.recordCount === head)
-    return { key: "recoverable", label: "可恢复" };
+    return { key: "history-only", label: "仅历史快照" };
+  const exact =
+    cp.coversThrough.historyOffset === head.historyOffset &&
+    cp.coversThrough.recordCount === head.recordCount &&
+    cp.coversThrough.chainHash === head.chainHash;
+  if (exact) return { key: "recoverable", label: "可恢复" };
   return { key: "behind", label: "落后历史头" };
 }
 type View = {
@@ -824,7 +843,7 @@ export default function HubWorkspace({
                         {checkpointList.map((cp) => {
                           const status = checkpointStatus(
                             cp,
-                            v.state.historyHead.recordCount,
+                            v.state.historyHead,
                           );
                           return (
                             <li
