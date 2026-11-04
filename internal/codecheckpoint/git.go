@@ -117,6 +117,7 @@ func gitCommand(ctx context.Context, opt gitOptions, args ...string) (*exec.Cmd,
 		"-c", "maintenance.auto=false",
 		"-c", "advice.detachedHead=false",
 		"-c", "protocol.ext.allow=never",
+		"-c", "core.longpaths=true",
 	)
 	if !opt.InheritTextConfig {
 		full = append(full, "-c", "core.autocrlf=false")

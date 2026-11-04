@@ -60,7 +60,9 @@ var credentialExts = map[string]bool{
 }
 
 var (
-	segmentPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	// A lineage checkpoint ID is "checkpoint-" plus a 64 hex digest, 75 characters. The
+	// binding carries that exact ID, so the segment limit must accept it.
+	segmentPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
 	reservedWinName = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\..*)?$`)
 	shortGitName    = regexp.MustCompile(`(?i)^git~[0-9]+$`)
 )
