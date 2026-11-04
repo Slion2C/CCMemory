@@ -493,3 +493,50 @@ func TestProtocolOldCheckpointArchivesWithoutChangingNewLease(t *testing.T) {
 		t.Fatalf("old checkpoint changed current lineage: %+v", result)
 	}
 }
+
+func TestManualCheckpointRequestTargetsLeaseHolderAndExpires(t *testing.T) {
+	f := newProtocolFixture(t)
+	f.observe(f.a)
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	ctx := context.Background()
+	got, err := f.svc.RequestCheckpoint(ctx, admin, "x0", "save-1")
+	if err != nil || got.DeviceID != "a" {
+		t.Fatalf("request: %+v %v", got, err)
+	}
+	again, err := f.svc.RequestCheckpoint(ctx, admin, "x0", "save-1")
+	if err != nil || again != got {
+		t.Fatalf("idempotent retry: %+v %v", again, err)
+	}
+	if _, err = f.svc.RequestCheckpoint(ctx, admin, "x0", "save-2"); !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("pending request was replaced: %v", err)
+	}
+	if _, err = f.svc.RequestCheckpoint(ctx, actor(f.a), "x0", "save-3"); !errors.Is(err, lineage.ErrForbidden) {
+		t.Fatalf("non-admin request accepted: %v", err)
+	}
+	f.clock.Add(121)
+	if s := f.state(); s.CheckpointRequest != nil {
+		t.Fatal("stale manual request did not expire")
+	}
+	if _, err = f.svc.RequestCheckpoint(ctx, admin, "x0", "save-4"); err != nil {
+		t.Fatalf("expired request blocked a new save: %v", err)
+	}
+}
+
+func TestCheckpointPutAnswersManualRequest(t *testing.T) {
+	f := newProtocolFixture(t)
+	claim := f.observe(f.a)
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	if _, err := f.svc.RequestCheckpoint(context.Background(), admin, "x0", "save-1"); err != nil {
+		t.Fatal(err)
+	}
+	cp := f.checkpoint(claim, f.state().HistoryHead)
+	cp.CheckpointRequestID = "save-1"
+	f.apply(cp)
+	s := f.state()
+	if s.CheckpointRequest != nil {
+		t.Fatal("answered manual request was not cleared")
+	}
+	if _, ok := s.Checkpoints[cp.Checkpoint.ID]; !ok {
+		t.Fatal("checkpoint was not stored")
+	}
+}

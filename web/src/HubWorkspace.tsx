@@ -9,6 +9,7 @@ import {
   Square,
   MessageSquare,
   Monitor,
+  Save,
 } from "lucide-react";
 import {
   api,
@@ -38,6 +39,12 @@ type Lease = {
   runtime: Runtime;
   expiresAt: string;
 };
+type Checkpoint = {
+  coversThrough: { recordCount: number };
+  recoverability: string;
+  captureMode: string;
+  archived: boolean;
+};
 type State = {
   lineageId: string;
   currentRun?: string;
@@ -45,9 +52,24 @@ type State = {
   lease?: Lease;
   historyHead: { recordCount: number };
   recoverable: boolean;
+  recoverableCheckpoint?: string;
   historyGap?: boolean;
   parent?: { lineageId: string };
+  checkpoints?: Record<string, Checkpoint>;
+  checkpointRequest?: { id: string; deviceId?: string; createdAt: string };
 };
+type CheckpointStatus = "recoverable" | "behind" | "partial" | "archived";
+function checkpointStatus(
+  cp: Checkpoint,
+  head: number,
+): { key: CheckpointStatus; label: string } {
+  if (cp.archived) return { key: "archived", label: "已归档" };
+  if (cp.recoverability !== "verified")
+    return { key: "partial", label: "仅历史快照" };
+  if (cp.coversThrough.recordCount === head)
+    return { key: "recoverable", label: "可恢复" };
+  return { key: "behind", label: "落后历史头" };
+}
 type View = {
   id: string;
   title: string;
@@ -276,8 +298,30 @@ export default function HubWorkspace({
       setBusy(false);
     }
   };
+  const refresh = async () => {
+    setBusy(true);
+    try {
+      if (admin) {
+        await api("/hub/scan", "POST", {
+          deviceId: entry === "local" ? device : "",
+        });
+      }
+      await reload(() => true);
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const unknown = Object.values(v?.state.runs ?? {}).some(
     (r) => r.state === "stop_unknown",
+  );
+  const checkpointRequest = v?.state.checkpointRequest;
+  const checkpointList = Object.entries(v?.state.checkpoints ?? {})
+    .map(([id, cp]) => ({ id, ...cp }))
+    .sort((a, b) => b.coversThrough.recordCount - a.coversThrough.recordCount);
+  const latestCheckpoint = checkpointList.find(
+    (cp) => !cp.archived && cp.recoverability === "verified",
   );
   const live =
     run &&
@@ -439,7 +483,11 @@ export default function HubWorkspace({
           <span>Hub</span>
           {admin && <button onClick={() => setDrawer(true)}>设备</button>}
           <button onClick={onLogout}>退出</button>
-          <button aria-label="刷新会话" onClick={() => void reload(() => true)}>
+          <button
+            aria-label="刷新会话"
+            disabled={busy}
+            onClick={() => void refresh()}
+          >
             <RefreshCw size={16} />
           </button>
         </header>
@@ -620,13 +668,13 @@ export default function HubWorkspace({
                               disabled={
                                 !d.online ||
                                 d.status === "revoked" ||
-                                d.os !== "windows"
+                                (d.os !== "windows" && d.os !== "linux")
                               }
                             >
                               {d.name || d.id}
                               {!d.online
                                 ? " · 离线"
-                                : d.os !== "windows"
+                                : d.os !== "windows" && d.os !== "linux"
                                   ? " · 暂不支持受管执行"
                                   : ""}
                             </option>
@@ -724,6 +772,92 @@ export default function HubWorkspace({
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
               </section>
+              {(admin || checkpointList.length > 0) && (
+                <section className="session-checkpoint" aria-label="原生检查点">
+                  <strong>原生检查点</strong>
+                  {admin && (
+                    <>
+                      <p>
+                        手动保存会把当前原生会话文件和已同步历史打包上传，供其他
+                        Runner
+                        恢复。运行中的会话在两次写入之间保存；若此刻正在写入，
+                        Runner 会自动重试。
+                      </p>
+                      <button
+                        disabled={
+                          busy ||
+                          !!checkpointRequest ||
+                          (!v.copies.length &&
+                            v.state.historyHead.recordCount === 0)
+                        }
+                        onClick={() => void act("checkpoint")}
+                      >
+                        <Save size={14} />
+                        {checkpointRequest
+                          ? "等待 Runner 保存"
+                          : "保存原生检查点"}
+                      </button>
+                      {checkpointRequest && (
+                        <p role="status">
+                          已请求保存
+                          {checkpointRequest.deviceId
+                            ? `，等待 ${deviceName(checkpointRequest.deviceId)} 上传`
+                            : "，等待在线 Runner 上传"}
+                          。
+                        </p>
+                      )}
+                    </>
+                  )}
+                  <p>
+                    {latestCheckpoint
+                      ? `最近检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
+                          latestCheckpoint.captureMode === "live"
+                            ? "运行中保存"
+                            : "停止后保存"
+                        }）。`
+                      : "还没有已上传的原生检查点。"}
+                  </p>
+                  {checkpointList.length > 0 && (
+                    <details className="checkpoint-list">
+                      <summary>查看检查点（{checkpointList.length}）</summary>
+                      <ul>
+                        {checkpointList.map((cp) => {
+                          const status = checkpointStatus(
+                            cp,
+                            v.state.historyHead.recordCount,
+                          );
+                          return (
+                            <li
+                              key={cp.id}
+                              className={`checkpoint-${status.key}`}
+                            >
+                              <span>
+                                第 {cp.coversThrough.recordCount} 条记录
+                              </span>
+                              <span>
+                                {cp.captureMode === "live"
+                                  ? "运行中保存"
+                                  : "停止后保存"}
+                              </span>
+                              <span
+                                className={`checkpoint-badge checkpoint-${status.key}`}
+                              >
+                                {status.label}
+                              </span>
+                              {cp.id === v.state.recoverableCheckpoint &&
+                                v.state.recoverable && (
+                                  <span className="checkpoint-current">
+                                    当前恢复点
+                                  </span>
+                                )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </details>
+                  )}
+                </section>
+              )}
               {tab === "history" ? (
                 <SessionHistory
                   id={v.id}

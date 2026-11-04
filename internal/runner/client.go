@@ -181,12 +181,22 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	}
 	log.Printf("Runner 已连接 Hub（设备：%s，运行实例：%s）", id.DeviceID, runtimeID)
 	syncer.seedHistory(ack.HistoryCursors)
+	// hello_ack requests the initial directory; accepting the old ack shape
+	// preserves connections to Hubs predating the explicit flag.
+	if ack.ScanRequested || ack.Type == "hello_ack" || ack.Type == "hello" {
+		if scanner, ok := c.Source.(WorkspaceScanner); ok {
+			if err := scanner.Scan(ctx, id.DeviceID); err != nil {
+				return err
+			}
+		}
+	}
 	if err := syncer.send(ctx, conn, true); err != nil {
 		return err
 	}
 
 	errCh := make(chan error, 1)
 	refreshCh := make(chan struct{}, 1)
+	scanCh := make(chan struct{}, 1)
 	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
 	fencedCh := make(chan devices.Presence, 8)
@@ -216,6 +226,11 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return
 			}
 			switch frame.Type {
+			case "scan":
+				select {
+				case scanCh <- struct{}{}:
+				default:
+				}
 			case "fenced":
 				select {
 				case fencedCh <- frame:
@@ -270,7 +285,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		// An HTTP reply can be lost after its durable transition committed.
 		// Keep the independent control connection alive and query on the next
 		// scan. Receipts prevent re-launch; control EOF/revocation still fences.
-		log.Printf("Runner 执行推进暂未确认：%v；下次扫描重新查询", err)
+		log.Printf("Runner 执行推进暂未确认：%v；下次推进重新查询", err)
 		return nil
 	}
 	sendHistory := func() error {
@@ -296,8 +311,8 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	}
 	ticker := time.NewTicker(c.Heartbeat)
 	defer ticker.Stop()
-	scanTicker := time.NewTicker(c.RefreshInterval)
-	defer scanTicker.Stop()
+	stepTicker := time.NewTicker(c.RefreshInterval)
+	defer stepTicker.Stop()
 	// Drain cold-start history in bounded turns so control commands and
 	// heartbeats can run between sessions. Idle pages do not drive this work.
 	workTicker := time.NewTicker(250 * time.Millisecond)
@@ -323,11 +338,8 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 					return err
 				}
 			}
-		case <-scanTicker.C:
+		case <-stepTicker.C:
 			if err := step(); err != nil {
-				return err
-			}
-			if err := syncer.send(ctx, conn, false); err != nil {
 				return err
 			}
 			if err := sendHistory(); err != nil {
@@ -339,13 +351,26 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			if err := step(); err != nil {
 				return err
 			}
-			if err := syncer.send(ctx, conn, true); err != nil {
-				return err
-			}
 			if err := sendHistory(); err != nil {
 				if !errors.Is(err, sessions.ErrExecutionFenced) {
 					return err
 				}
+			}
+		case <-scanCh:
+			if scanner, ok := c.Source.(WorkspaceScanner); ok {
+				if err := scanner.Scan(ctx, id.DeviceID); err != nil {
+					log.Printf("Runner 目录扫描失败，保留上次发现结果：%v", err)
+					continue
+				}
+			}
+			if err := step(); err != nil {
+				return err
+			}
+			if err := syncer.send(ctx, conn, true); err != nil {
+				return err
+			}
+			if err := sendHistory(); err != nil && !errors.Is(err, sessions.ErrExecutionFenced) {
+				return err
 			}
 		case <-ticker.C:
 			beat := devices.Presence{Type: "heartbeat", RuntimeID: runtimeID}

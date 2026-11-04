@@ -2,6 +2,7 @@ package runner
 
 import (
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"context"
@@ -105,7 +106,7 @@ func (p *ProtocolRunner) Initialize(ctx context.Context, id, run, agent, home, c
 			safe = true
 		}
 		if safe {
-			r.Evidence = &lineage.Evidence{ID: "stop-" + run, RunID: run, Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &z}
+			r.Evidence = &lineage.Evidence{ID: "stop-" + run, RunID: run, Supervisor: processjob.Supervisor(), InputClosed: true, ActiveProcesses: &z}
 			r.Phase = "stopped"
 			_ = p.save(r)
 			return p.report(ctx, r)

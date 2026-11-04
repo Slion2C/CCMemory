@@ -1,0 +1,49 @@
+name: ${E2E_PROJECT:-agentrepo-e2e}
+x-runner: &runner
+  image: agentrepo-runner-e2e:local
+  # Nested unprivileged user/PID namespaces form each Run's stop boundary.
+  # No privileged mode, host PID namespace or host native home is used.
+  security_opt:
+    - seccomp=unconfined
+  stop_grace_period: 30s
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  entrypoint: ["/bin/sh", "-ec"]
+  command:
+    - >-
+      /usr/local/bin/fake-agent seed "$${SEED_COUNT}";
+      exec /usr/local/bin/agentrepo runner
+      --hub-url "$${HUB_URL}"
+      --data-dir /state
+      --claude-home /native/claude
+      --codex-home /native/codex
+      --claude-bin /usr/local/bin/fake-agent
+      --codex-bin /missing-codex
+      --device-name "$${DEVICE_NAME}"
+      --pair-token "$${PAIR_TOKEN}"
+services:
+  runner-a:
+    <<: *runner
+    environment:
+      HUB_URL: ${E2E_HUB_URL}
+      PAIR_TOKEN: ${RUNNER_A_PAIR_TOKEN:-}
+      DEVICE_NAME: E2E Runner A
+      SEED_COUNT: "79"
+    volumes:
+      - runner-a-state:/state
+      - runner-a-native:/native
+  runner-b:
+    <<: *runner
+    environment:
+      HUB_URL: ${E2E_HUB_URL}
+      PAIR_TOKEN: ${RUNNER_B_PAIR_TOKEN:-}
+      DEVICE_NAME: E2E Runner B
+      SEED_COUNT: "0"
+    volumes:
+      - runner-b-state:/state
+      - runner-b-native:/native
+volumes:
+  runner-a-state:
+  runner-a-native:
+  runner-b-state:
+  runner-b-native:

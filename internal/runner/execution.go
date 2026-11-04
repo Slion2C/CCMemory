@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/sessions"
 )
 
@@ -320,7 +321,7 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.ExecutionV
 		}
 		zero := uint32(0)
 		receipt.Phase = "stopped"
-		receipt.Evidence = &sessions.StopBundleView{Supervisor: "windows-job", ActiveProcesses: &zero, InputClosed: true, HistoryOffset: cursor.Offset, HistoryHead: cursor.FileHeadHash, ManifestSHA256: digest}
+		receipt.Evidence = &sessions.StopBundleView{Supervisor: processjob.Supervisor(), ActiveProcesses: &zero, InputClosed: true, HistoryOffset: cursor.Offset, HistoryHead: cursor.FileHeadHash, ManifestSHA256: digest}
 		if err = x.save(receipt); err != nil {
 			return err
 		}

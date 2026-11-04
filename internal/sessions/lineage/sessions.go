@@ -404,6 +404,61 @@ func (s *Service) StopSession(ctx context.Context, caller Caller, id string) err
 	})
 }
 
+// RequestCheckpoint asks the Runner that currently uploads this lineage to
+// freeze a native checkpoint. It records intent only; capture, upload and
+// checkpoint.put remain the Runner's responsibility under its lease.
+func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID string) (CheckpointRequest, error) {
+	var out CheckpointRequest
+	if !caller.Admin || !validID(requestID) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		now := s.now().UTC()
+		if err = Expire(tx, &state, now); err != nil {
+			return err
+		}
+		if old := state.CheckpointRequest; old != nil {
+			if old.ID == requestID {
+				out = *old
+				return tx.PutState(state)
+			}
+			if now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+				return ErrConflict
+			}
+		}
+		out = CheckpointRequest{ID: requestID, CreatedAt: now}
+		if state.Lease != nil {
+			out.DeviceID = state.Lease.Runtime.DeviceID
+		} else {
+			copies, err := tx.Copies()
+			if err != nil {
+				return err
+			}
+			for _, c := range copies {
+				if c.LineageID == state.ID {
+					out.DeviceID = c.DeviceID
+					break
+				}
+			}
+			if out.DeviceID == "" {
+				// No native copy has been registered, so no Runner can freeze a
+				// package for this lineage yet.
+				return ErrConflict
+			}
+		}
+		state.CheckpointRequest = &out
+		return tx.PutState(state)
+	})
+	return out, err
+}
+
 // DeleteSession removes a logical session and the Hub data owned by it. Native
 // files on a Runner are outside this boundary; the discovery row is unlinked so
 // the same native session can be imported again. A live, pending, unknown or

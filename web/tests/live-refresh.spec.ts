@@ -23,7 +23,13 @@ async function mount(page: Page) {
   let expiry = "2099-11-03T10:00:00Z";
   let state = "stopped",
     selected = false,
-    deleted = false;
+    deleted = false,
+    checkpointRequest: {
+      id: string;
+      deviceId: string;
+      createdAt: string;
+    } | null = null;
+  const commands: Record<string, unknown>[] = [];
   await page.addInitScript(() => {
     const streams: EventTarget[] = [];
     Object.assign(window, { testStreams: streams });
@@ -60,8 +66,36 @@ async function mount(page: Page) {
             copyId: "copy-a",
           },
         },
-        historyHead: { recordCount: 0 },
+        historyHead: { recordCount: 8 },
         recoverable: true,
+        recoverableCheckpoint: "checkpoint-head",
+        checkpoints: {
+          "checkpoint-head": {
+            coversThrough: { recordCount: 8 },
+            recoverability: "verified",
+            captureMode: "live",
+            archived: false,
+          },
+          "checkpoint-old": {
+            coversThrough: { recordCount: 5 },
+            recoverability: "verified",
+            captureMode: "quiesced",
+            archived: false,
+          },
+          "checkpoint-history": {
+            coversThrough: { recordCount: 6 },
+            recoverability: "partial",
+            captureMode: "live",
+            archived: false,
+          },
+          "checkpoint-archived": {
+            coversThrough: { recordCount: 7 },
+            recoverability: "verified",
+            captureMode: "quiesced",
+            archived: true,
+          },
+        },
+        checkpointRequest: checkpointRequest ?? undefined,
         lease: {
           mode: state === "running" ? "managed" : "observed",
           leaseId: "lease-one",
@@ -159,10 +193,17 @@ async function mount(page: Page) {
       return;
     }
     if (path.endsWith("/commands")) {
-      state =
-        route.request().postDataJSON().action === "stop"
-          ? "stopping"
-          : "pending";
+      const body = route.request().postDataJSON();
+      commands.push(body);
+      if (body.action === "checkpoint") {
+        checkpointRequest = {
+          id: body.requestId,
+          deviceId: "a",
+          createdAt: "2026-11-03T10:00:00Z",
+        };
+      } else {
+        state = body.action === "stop" ? "stopping" : "pending";
+      }
       await route.fulfill({ json: { id: "request-one", phase: "pending" } });
       return;
     }
@@ -178,6 +219,7 @@ async function mount(page: Page) {
   await page.waitForTimeout(700);
   return {
     counts,
+    commands,
     expireLease: () => {
       expiry = "2000-01-01T00:00:00Z";
     },
@@ -202,6 +244,20 @@ async function signal(page: Page, resource: string, times = 1) {
     { resource, times },
   );
 }
+test("只有手动刷新请求 Runner 扫描，SSE 和页面重载只读缓存", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  expect(f.counts["/api/hub/scan"] ?? 0).toBe(0);
+  await signal(page, "directory", 3);
+  await page.waitForTimeout(700);
+  expect(f.counts["/api/hub/scan"] ?? 0).toBe(0);
+  await page.getByRole("button", { name: "刷新会话", exact: true }).click();
+  await expect.poll(() => f.counts["/api/hub/scan"] ?? 0).toBe(1);
+  await signal(page, "directory", 3);
+  await page.waitForTimeout(700);
+  expect(f.counts["/api/hub/scan"]).toBe(1);
+});
 test("Hub 页面空闲无高频轮询，执行通知合并刷新", async ({ page }) => {
   const f = await mount(page),
     before = { ...f.counts };
@@ -420,4 +476,32 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
   await signal(page, "executions");
   await expect(row).toHaveAttribute("data-lease-mode", "none");
   await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
+});
+
+test("手动保存原生检查点发送请求并显示等待", async ({ page }) => {
+  const f = await mount(page);
+  await page.getByRole("button", { name: "保存原生检查点" }).click();
+  await expect(page.getByRole("status")).toContainText("已请求保存");
+  expect(f.commands).toContainEqual(
+    expect.objectContaining({ action: "checkpoint" }),
+  );
+  await expect(
+    page.getByRole("button", { name: "等待 Runner 保存" }),
+  ).toBeDisabled();
+});
+
+test("查看检查点并区分可恢复、落后、历史快照与归档", async ({ page }) => {
+  await mount(page);
+  await page.locator(".checkpoint-list summary").click();
+  const rows = page.locator(".checkpoint-list li");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0)).toContainText("第 8 条记录");
+  await expect(rows.nth(0)).toContainText("可恢复");
+  await expect(rows.nth(0)).toContainText("当前恢复点");
+  await expect(rows.nth(1)).toContainText("第 7 条记录");
+  await expect(rows.nth(1)).toContainText("已归档");
+  await expect(rows.nth(2)).toContainText("第 6 条记录");
+  await expect(rows.nth(2)).toContainText("仅历史快照");
+  await expect(rows.nth(3)).toContainText("第 5 条记录");
+  await expect(rows.nth(3)).toContainText("落后历史头");
 });

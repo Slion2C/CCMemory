@@ -162,21 +162,40 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	refresh, detachRefresh := s.Devices.SubscribeRefresh()
 	defer detachRefresh()
+	var scans <-chan struct{}
+	if scanner, ok := s.Devices.(interface {
+		SubscribeScan(string) (chan struct{}, func())
+	}); ok {
+		ch, detach := scanner.SubscribeScan(device.ID)
+		scans = ch
+		defer detach()
+	}
 	refreshDone := make(chan struct{})
+	commandReady := make(chan struct{})
+	commandsStarted := false
 	go func() {
 		defer close(refreshDone)
+		select {
+		case <-ctx.Done():
+			return
+		case <-commandReady:
+		}
 		for {
+			kind := "refresh"
 			select {
 			case <-ctx.Done():
 				return
 			case <-refresh:
-				writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-				err := conn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"refresh"}`))
-				stop()
-				if err != nil {
-					_ = conn.CloseNow()
-					return
-				}
+			case <-scans:
+				kind = "scan"
+			}
+			writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+			payload, _ := json.Marshal(map[string]string{"type": kind})
+			err := conn.Write(writeCtx, websocket.MessageText, payload)
+			stop()
+			if err != nil {
+				_ = conn.CloseNow()
+				return
 			}
 		}
 	}()
@@ -270,6 +289,7 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		ackPayload := map[string]any{"type": frame.Type}
 		if frame.Type == "hello" {
+			ackPayload["scanRequested"] = true
 			if cursors, err := s.Devices.SyncCursors(ctx, device.ID); err == nil {
 				ackPayload["type"] = "hello_ack"
 				ackPayload["historyCursors"] = cursors
@@ -281,6 +301,10 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := conn.Write(ctx, websocket.MessageText, ack); err != nil {
 			return
+		}
+		if frame.Type == "hello" && !commandsStarted {
+			close(commandReady)
+			commandsStarted = true
 		}
 	}
 }

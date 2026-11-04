@@ -232,7 +232,7 @@ func (e *ExecutionView) apply(q ExecutionRequest) error {
 			return ErrExecutionConflict
 		}
 		p := q.Evidence
-		if p == nil || !p.InputClosed || p.Supervisor != "windows-job" || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 || p.HistoryOffset < 0 || p.HistoryHead == "" || len(p.ManifestSHA256) != 64 {
+		if p == nil || !p.InputClosed || !ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 || p.HistoryOffset < 0 || p.HistoryHead == "" || len(p.ManifestSHA256) != 64 {
 			return fmt.Errorf("%w：停止证据不完整", ErrExecutionConflict)
 		}
 		h.Evidence = p

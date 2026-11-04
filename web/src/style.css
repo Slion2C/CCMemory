@@ -1651,6 +1651,20 @@ code {
 .session-lease dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .session-lease p { margin: 8px 0; line-height: 1.6; }
 .session-lease summary { cursor: pointer; }
+.session-checkpoint { margin: 16px 0; padding: 14px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.session-checkpoint > p { margin: 8px 0; color: var(--muted); line-height: 1.6; }
+.session-checkpoint > button { display: inline-flex; align-items: center; gap: 6px; }
+.checkpoint-list { margin-top: 10px; color: var(--muted); }
+.checkpoint-list summary { cursor: pointer; color: var(--ink); }
+.checkpoint-list ul { display: grid; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
+.checkpoint-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); overflow-wrap: anywhere; }
+.checkpoint-badge { padding: 2px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; }
+.checkpoint-badge.checkpoint-recoverable { color: #235a48; background: #e7f2eb; }
+.checkpoint-badge.checkpoint-behind { color: #7a5b12; background: #fbf0d4; }
+.checkpoint-badge.checkpoint-partial { color: #185a9d; background: #eaf3fd; }
+.checkpoint-badge.checkpoint-archived { color: #59615c; background: #edf0ed; }
+.checkpoint-current { color: var(--green); font-weight: 600; }
+.checkpoint-list li.checkpoint-recoverable { border-color: #bad3c4; }
 
 .remote-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 @media (max-width: 600px) { .remote-actions { width: 100%; } .remote-actions > button { width: 100%; } }

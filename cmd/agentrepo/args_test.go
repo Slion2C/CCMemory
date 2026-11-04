@@ -59,11 +59,12 @@ func TestHubPasswordAndRunnerPairFlags(t *testing.T) {
 		"--hub-url", "http://127.0.0.1:9",
 		"--pair-token", "arp_once",
 		"--device-name", "笔记本",
+		"--checkpoint-interval", "0",
 	}, output)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HubURL != "http://127.0.0.1:9" || cfg.PairToken != "arp_once" || cfg.DeviceName != "笔记本" {
+	if cfg.HubURL != "http://127.0.0.1:9" || cfg.PairToken != "arp_once" || cfg.DeviceName != "笔记本" || cfg.CheckpointInterval != 0 {
 		t.Fatalf("runner flags = %+v", cfg)
 	}
 	if strings.Contains(output.String(), "from-env") || strings.Contains(output.String(), "from-flag") || strings.Contains(output.String(), "arp_once") {

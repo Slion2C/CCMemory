@@ -30,6 +30,7 @@ Runner 在 `<data-dir>/runner/workspaces/<lineageId>` 管理新工作目录，�
 - `GET /api/hub/sessions/{id}/objects/{sha}`：仅下载该授权 lineage 检查点引用的恢复闭包。
 - `GET/POST /api/hub/candidates`：管理员读取候选，或 Runner 以当前 runtime 上报候选并取回监听选择。
 - `POST /api/hub/listening`：管理员选择导入或停止监听。
+- `POST /api/hub/scan`：管理员异步请求 Runner 重新发现本地目录；`deviceId` 指定单台设备，空值请求全部在线 Runner。读取候选列表不触发扫描。
 
 上传延用内容接口，但用 Lineage/Copy 关联头明确物理副本和授权范围，防止隔离 home 中原生 UUID 重复造成内容归属混淆。物理对象去重仍需保留每份独立授权引用。
 
@@ -37,7 +38,11 @@ Runner 在 `<data-dir>/runner/workspaces/<lineageId>` 管理新工作目录，�
 
 0011 迁移新增 `protocol_listening`，保存候选的设备、原生键、显示字段、监听选择和关联 lineage/copy；它与协议事实共用 SQLite 单写边界，但不复制历史或运行权。已有 Copy 的监听关系在首次候选同步时迁移；未选的新候选不自动导入。会话标题、Agent 和更新时间属于 lineage 状态，不另设元数据表。会话工作区直接复用监听行里已有的来源设备和原生 CWD，读取会话视图时聚合成 `sessions.RepoWorkspace`，不再向 lineage 状态写入重复的设备与路径字段；Hub 侧栏用“设备 · 路径”展示仓库分组。
 
-Runner 本地将选中关系保存到 `runner/listening.json`，受管凭据仍在 `runner/protocol-runs/`。Hub 通过现有控制连接唤醒 Runner，周期扫描作为补偿。准备好的目标启动先于无关历史同步；未选项不进入历史处理。已验证前缀缓存避免重复解码，追加时先重新哈希校验原前缀，再只解码新增记录；替换、截断或前缀不一致回到全量校验。
+Runner 本地将选中关系保存到 `runner/listening.json`，受管凭据仍在 `runner/protocol-runs/`。Hub 通过现有控制连接唤醒 Runner，周期推进用于租约、受管运行和已选文件的历史同步，不重新发现目录。准备好的目标启动先于无关历史同步；未选项不进入历史处理。已验证前缀缓存避免重复解码，追加时先重新哈希校验原前缀，再只解码新增记录；替换、截断或前缀不一致回到全量校验。
+
+目录发现只在连接确认（`hello_ack.scanRequested`）或 Hub 显式 `scan` 消息时执行，重连也会重新请求一次。Runner 复用按 home 保存的 Catalog，并让各条调用链共享内存快照；候选及 Git 信息在扫描后更新。执行启动、停止、监听变更和检查点使用独立的 `refresh` 唤醒，不触发全目录扫描。Hub 页面手动刷新发送扫描请求，SSE、页面重新加载和自动补同步只读取已有结果。旧 `POST /api/refresh` 也为管理员保留显式扫描入口。
+
+受管初始化或恢复已经知道具体新副本，直接登记到同一目录缓存，自动纳入监听；空会话首次绑定仅检查当前 Run 的隔离 home。定时检查点仍可读取已选副本的恢复依赖文件，既不重新发现其他原生会话，也不依赖浏览器在线。
 
 ## 验证边界
 

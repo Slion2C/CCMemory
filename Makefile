@@ -33,6 +33,7 @@ DEVICE_NAME     ?=
 export HUB_DATA_DIR RUNNER_DATA_DIR HUB_URL PAIR_TOKEN DEVICE_NAME
 
 .DEFAULT_GOAL := help
+.PHONY: e2e-containers e2e-containers-up e2e-containers-logs e2e-containers-down
 .PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run run-hub run-runner dev-web clean clean-web tests-entry tests-entry-check
 
 help: ## 显示可用目标
@@ -75,6 +76,18 @@ e2e: ## 运行全部 Playwright 端到端测试（会自行编译测试用二进
 
 e2e-acceptance: ## 仅运行 M1.0 验收用例
 	cd $(WEB_DIR) && $(NPX) playwright test tests/acceptance.spec.ts
+
+e2e-containers: ## 宿主机 Hub + 双 Linux Runner 容器端到端测试（独立端口 17433）
+	node scripts/container-e2e.mjs test
+
+e2e-containers-up: ## 启动双容器测试环境，Hub 保持在宿主机供观察
+	node scripts/container-e2e.mjs up
+
+e2e-containers-logs: ## 查看双 Runner 容器日志
+	node scripts/container-e2e.mjs logs
+
+e2e-containers-down: ## 停止该测试环境，保留测试数据和卷
+	node scripts/container-e2e.mjs down
 
 check: vet test e2e ## 运行静态检查、单元测试与端到端测试
 

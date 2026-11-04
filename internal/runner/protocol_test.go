@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/content"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -645,5 +648,108 @@ func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
 	}
 	if s.Lease != nil || s.Runs[s.CurrentRun].Runtime != *res.Runtime {
 		t.Fatal("old selected listener reclaimed responsibility during target startup")
+	}
+}
+
+func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protocolTransport, item sessions.Session) *[]string {
+	t.Helper()
+	tr.service = lineage.New(tr.store, lineage.Options{VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
+	modes := &[]string{}
+	scan := func(ctx context.Context) (lineage.Transcript, error) {
+		f, err := os.Open(item.File)
+		if err != nil {
+			return lineage.Transcript{}, err
+		}
+		defer f.Close()
+		return lineage.ReadTranscript(ctx, f, claude.Transcript{})
+	}
+	p.StoppedHistory = func(ctx context.Context, _ runner.ProtocolReceipt) (lineage.Transcript, error) {
+		return scan(ctx)
+	}
+	p.CapturedHistory = p.StoppedHistory
+	p.Publish = func(context.Context, string, runner.ProtocolReceipt) error { return nil }
+	p.Capture = func(ctx context.Context, r runner.ProtocolReceipt, mode string) (lineage.Checkpoint, error) {
+		*modes = append(*modes, mode)
+		got, err := scan(ctx)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		return lineage.Checkpoint{Manifest: strings.Repeat("b", 64), NativeCut: got.Cut, CoversThrough: got.Heads[len(got.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}, nil
+	}
+	blob, now := strings.Repeat("b", 64), time.Now()
+	ctx := context.Background()
+	if err := tr.store.CreateBlobUpload(ctx, content.BlobUpload{UploadID: "capture-upload", SHA256: blob, Size: 0, PartSize: 1, OwnerDeviceID: "a", RepoKey: "git:repo", SessionKey: "device:a:native", Kind: "session-manifest", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.store.FinishBlobUpload(ctx, "capture-upload", content.BlobObject{SHA256: blob, Size: 0, CreatedAt: now}, content.BlobRef{SHA256: blob, RepoKey: "git:repo", SessionKey: "device:a:native", OwnerDeviceID: "a", Kind: "session-manifest", CreatedAt: now}, now); err != nil {
+		t.Fatal(err)
+	}
+	return modes
+}
+
+func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	modes := configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CheckpointRequest != nil {
+		t.Fatal("answered manual request was not cleared")
+	}
+	if len(s.Checkpoints) != 1 || !s.Recoverable {
+		t.Fatalf("manual checkpoint missing: %+v", s.Checkpoints)
+	}
+	for _, cp := range s.Checkpoints {
+		if cp.CoversThrough != s.HistoryHead || cp.CaptureMode != "live" {
+			t.Fatalf("checkpoint does not cover head: %+v", cp)
+		}
+	}
+	if len(*modes) != 1 || (*modes)[0] != "live" {
+		t.Fatalf("capture modes: %v", *modes)
+	}
+}
+
+func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	item := p.Source.(protocolSource).item
+	modes := configureProtocolCapture(t, p, tr, item)
+	p.CheckpointInterval = time.Nanosecond
+	f, err := os.OpenFile(item.File, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteString("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"next\"}}\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err = p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Checkpoints) != 1 || !s.Recoverable {
+		t.Fatalf("periodic checkpoint missing: %+v", s.Checkpoints)
+	}
+	for _, cp := range s.Checkpoints {
+		if cp.CoversThrough.Records != 2 {
+			t.Fatalf("periodic checkpoint did not cover the new record: %+v", cp)
+		}
+	}
+	if len(*modes) != 1 || (*modes)[0] != "live" {
+		t.Fatalf("capture modes: %v", *modes)
 	}
 }

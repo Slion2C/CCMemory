@@ -22,9 +22,11 @@ import (
 	"time"
 )
 
-func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSource, transport *hubclient.ControlClient, x *runner.Executor) {
+func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSource, transport *hubclient.ControlClient, x *runner.Executor) {
 	p.OnActivated = x.ResetStream
 	p.ObservationBudget = 100 * time.Millisecond
+	var reportedRevision uint64
+	var savedSelection string
 	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
 		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
 		if len(items) > 1 {
@@ -33,6 +35,7 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSourc
 		if len(items) == 0 {
 			return sessions.Session{}, false, nil
 		}
+		source.Remember(items[0])
 		return items[0], true, nil
 	}
 	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
@@ -64,7 +67,16 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSourc
 			}
 			in = append(in, listening)
 		}
-		inventory, err := transport.ListeningInventory(ctx, token, in, rt)
+		var inventory lineage.Inventory
+		revision := source.ScanRevision()
+		if revision != reportedRevision {
+			inventory, err = transport.ListeningInventory(ctx, token, in, rt)
+			if err == nil {
+				reportedRevision = revision
+			}
+		} else {
+			inventory, err = transport.ListeningSelection(ctx, token, rt.DeviceID)
+		}
 		if err != nil {
 			return err
 		}
@@ -109,8 +121,11 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSourc
 		if err != nil {
 			return err
 		}
-		if err = atomicfile.Write(filepath.Join(cfg.DataDir, "runner", "listening.json"), raw); err != nil {
-			return err
+		if string(raw) != savedSelection {
+			if err = atomicfile.Write(filepath.Join(cfg.DataDir, "runner", "listening.json"), raw); err != nil {
+				return err
+			}
+			savedSelection = string(raw)
 		}
 		if err = p.ReleaseUnselected(ctx, snap); err != nil {
 			return err
@@ -129,7 +144,7 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSourc
 					continue
 				}
 
-				if err = prepareHubStart(ctx, cfg, p, transport, token, st, run, snap, byID); err != nil {
+				if err = prepareHubStart(ctx, cfg, source, p, transport, token, st, run, snap, byID); err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
 						return err
 					}
@@ -143,7 +158,7 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source runnerSourc
 	}
 }
 
-func prepareHubStart(ctx context.Context, cfg Config, p *runner.ProtocolRunner, t *hubclient.ControlClient, token string, state lineage.State, run lineage.Run, snap lineage.Snapshot, items map[string]sessions.Session) error {
+func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *runner.ProtocolRunner, t *hubclient.ControlClient, token string, state lineage.State, run lineage.Run, snap lineage.Snapshot, items map[string]sessions.Session) error {
 	type local struct {
 		copy lineage.Copy
 		item sessions.Session
@@ -273,6 +288,7 @@ func prepareHubStart(ctx context.Context, cfg Config, p *runner.ProtocolRunner, 
 	if item.File == "" {
 		return fmt.Errorf("恢复后未找到目标原生会话")
 	}
+	source.Remember(item)
 	instance, err := fileidentity.ID(item.File)
 	if err != nil {
 		return err

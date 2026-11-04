@@ -84,10 +84,15 @@ type Config struct {
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
-	Assets     fs.FS
-	Ready      func(Info)
+	// CheckpointInterval is how often the runner freezes and uploads a native
+	// checkpoint for a session it observes or manages. Zero disables periodic
+	// capture; explicit Hub save requests still apply.
+	CheckpointInterval time.Duration
+	Assets             fs.FS
+	Ready              func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
+	// Runner uses it for known-session protocol progress, never discovery.
 	RefreshInterval time.Duration
 	// BeforePersist, if set, runs inside each Refresh after the scan and
 	// before the snapshot is written. The service lock is held, so the hook
@@ -352,6 +357,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
+	if cfg.CheckpointInterval < 0 {
+		cfg.CheckpointInterval = 0
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
@@ -384,7 +392,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          runnerSource{roots: roots, dir: cfg.DataDir},
+		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,
@@ -418,8 +426,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	client.Executor = executor
-	protocolSource := runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true}
+	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
+	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
 	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {

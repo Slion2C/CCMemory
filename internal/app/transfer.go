@@ -117,6 +117,9 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, agents.Transcripts()...).Refresh()
 				for _, item := range items {
 					if item.Key == t.Target.NativeKey {
+						if known, ok := source.(interface{ Remember(sessions.Session) }); ok {
+							known.Remember(item)
+						}
 						canonical, e := filepath.EvalSymlinks(item.Home)
 						if e != nil {
 							return report, e

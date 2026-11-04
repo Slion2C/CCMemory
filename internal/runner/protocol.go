@@ -16,6 +16,7 @@ import (
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -59,8 +60,12 @@ type ProtocolReceipt struct {
 // primitive lease lifecycle. Workflow sequencing belongs to its caller.
 type ProtocolRunner struct {
 	// ObservationPaused lets application preparation yield update responsibility.
-	ObservationPaused  map[string]bool
-	ObservationBudget  time.Duration
+	ObservationPaused map[string]bool
+	ObservationBudget time.Duration
+	// CheckpointInterval captures a native checkpoint for each lease this
+	// Runner holds at most this often. Zero disables periodic capture; explicit
+	// Hub requests are still answered.
+	CheckpointInterval time.Duration
 	observeNext        int
 	observationBacklog bool
 	OnActivated        func(string)
@@ -76,9 +81,11 @@ type ProtocolRunner struct {
 	BeforeStop func(context.Context, string, ProtocolReceipt) error
 	Active     func(context.Context, string, ProtocolReceipt, ManagedProcess) error
 	// Capture freezes native objects locally; Publish performs network IO later.
+	// The capture mode is "quiesced" after a managed stop and "live" for a
+	// snapshot of a session whose process the Runner does not own.
 	StoppedHistory           func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	CapturedHistory          func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
-	Capture                  func(context.Context, ProtocolReceipt) (lineage.Checkpoint, error)
+	Capture                  func(context.Context, ProtocolReceipt, string) (lineage.Checkpoint, error)
 	Publish                  func(context.Context, string, ProtocolReceipt) error
 	runtime                  lineage.Runtime
 	device, runtimeID, token string
@@ -86,6 +93,7 @@ type ProtocolRunner struct {
 	receipts                 map[string]ProtocolReceipt
 	homeLocks                map[string]func()
 	transcriptCache          map[string]transcriptCache
+	lastCapture              map[string]time.Time
 }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -105,6 +113,7 @@ func (p *ProtocolRunner) Bind(device, runtime string) error {
 	p.processes = map[string]ManagedProcess{}
 	p.receipts = map[string]ProtocolReceipt{}
 	p.homeLocks = map[string]func(){}
+	p.lastCapture = map[string]time.Time{}
 	paths, err := filepath.Glob(filepath.Join(p.Dir, "runner", "protocol-runs", "*.json"))
 	if err != nil {
 		return err
@@ -396,7 +405,97 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 			}
 		}
 	}
+	p.captureDue(ctx, snap)
 	return nil
+}
+
+func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
+	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
+}
+
+// captureDue answers explicit Hub save requests and periodic captures the
+// Runner's own leases. Capture failures are logged, never fatal: a session
+// being written right now usually makes the next scan succeed.
+func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) {
+	if p.Capture == nil || p.StoppedHistory == nil || p.CapturedHistory == nil || p.Publish == nil {
+		return
+	}
+	copies := map[string]lineage.Copy{}
+	for _, c := range snap.Copies {
+		copies[c.ID] = c
+	}
+	now := time.Now()
+	for _, s := range snap.States {
+		request := s.CheckpointRequest
+		if request != nil && request.DeviceID != "" && request.DeviceID != p.device {
+			continue
+		}
+		if s.Lease == nil || s.Lease.Runtime != p.runtime {
+			continue
+		}
+		if request == nil {
+			if p.CheckpointInterval <= 0 {
+				continue
+			}
+			if last, ok := p.lastCapture[s.ID]; ok && now.Sub(last) < p.CheckpointInterval {
+				continue
+			}
+		}
+		copy, ok := copies[s.Lease.CopyID]
+		if !ok || copy.LineageID != s.ID {
+			continue
+		}
+		if err := p.captureCheckpoint(ctx, s, copy, request); err != nil {
+			log.Printf("Runner 检查点保存未完成（%s）：%v", s.ID, err)
+			if request == nil {
+				// A session written during the whole window must not make every
+				// scan re-read and re-hash its files. Manual requests keep
+				// retrying so they can answer as soon as a stable cut appears.
+				p.lastCapture[s.ID] = now
+			}
+			continue
+		}
+		p.lastCapture[s.ID] = now
+	}
+}
+
+// captureCheckpoint freezes the native package first, uploads the transcript
+// encoded in that frozen package, and only then commits checkpoint.put. That
+// order makes coversThrough a prefix of Hub history at commit time.
+func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, request *lineage.CheckpointRequest) error {
+	r := ProtocolReceipt{
+		LineageID: s.ID,
+		Copy:      c,
+		Claim:     s.Lease.Claim,
+		Run:       lineage.Run{ID: s.Lease.RunID, Runtime: s.Lease.Runtime, CopyID: c.ID},
+	}
+	cp, err := p.Capture(ctx, r, "live")
+	if err != nil {
+		return err
+	}
+	cp.ID = checkpointID(s.ID, c.ID, r.Claim, cp.CoversThrough)
+	r.Checkpoint = &cp
+	scan, err := p.CapturedHistory(ctx, r)
+	if err != nil {
+		return err
+	}
+	state, copy := s, c
+	if err = p.upload(ctx, &state, &copy, scan); err != nil {
+		return err
+	}
+	if state.HistoryHead != cp.CoversThrough {
+		return lineage.ErrCheckpointLag
+	}
+	if err = p.Publish(ctx, p.token, r); err != nil {
+		return err
+	}
+	q := lineage.Request{Action: "checkpoint.put", LineageID: s.ID, Copy: c, Claim: r.Claim, Checkpoint: &cp, RequestID: digestID(s.ID, "checkpoint", cp.ID)}
+	if request != nil {
+		q.CheckpointRequestID = request.ID
+		q.RequestID = digestID(s.ID, "checkpoint", cp.ID, request.ID)
+	}
+	_, err = p.action(ctx, q)
+	return err
 }
 
 func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy) error {
@@ -663,7 +762,7 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 	}
 	r := p.receipts[id]
 	zero := uint32(0)
-	r.Evidence = &lineage.Evidence{ID: "stop-" + id, RunID: id, EpochAtStop: r.Run.Epoch, Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: lineage.EmptyHead()}
+	r.Evidence = &lineage.Evidence{ID: "stop-" + id, RunID: id, EpochAtStop: r.Run.Epoch, Supervisor: processjob.Supervisor(), InputClosed: true, ActiveProcesses: &zero, FinalHistory: lineage.EmptyHead()}
 	r.Phase = "stopped"
 	// Persist the process fact before attempting any export or network call.
 	if err := p.save(r); err != nil {
@@ -672,11 +771,12 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 	_ = process.Close()
 	delete(p.processes, id)
 	if p.Capture != nil && r.Copy.ID != "" {
-		cp, err := p.Capture(ctx, r)
+		cp, err := p.Capture(ctx, r, "quiesced")
 		if err != nil {
 			log.Printf("Runner 进程已停止，检查点捕获未完成：%v", err)
 			return nil
 		}
+		cp.ID = checkpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
 		r.Checkpoint = &cp
 		r.Evidence.FinalHistory = cp.CoversThrough
 		if err = p.save(r); err != nil {

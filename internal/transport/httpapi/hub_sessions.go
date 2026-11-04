@@ -98,6 +98,16 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		response(w, map[string]bool{"ok": true})
 		return
+	case "checkpoint":
+		out, err := s.Protocol.RequestCheckpoint(r.Context(), c, id, q.RequestID)
+		if err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, out)
+		return
 	case "start":
 	default:
 		fail(w, 400, "操作无效")
@@ -129,7 +139,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "目标 Runner 未获该会话范围的授权")
 			return
 		}
-		if d.OS != "windows" {
+		if d.OS != "windows" && d.OS != "linux" {
 			fail(w, 409, "目标 Runner 暂不支持受管执行")
 			return
 		}
@@ -190,7 +200,49 @@ func (s *Server) hubCandidates(w http.ResponseWriter, r *http.Request) {
 		protocolError(w, err)
 		return
 	}
+	if r.Method == "POST" {
+		s.notifyChange("directory")
+	}
 	response(w, out)
+}
+
+// hubScan requests discovery asynchronously. Reading cached candidates and
+// execution wakeups never send this command.
+func (s *Server) hubScan(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var q struct {
+		DeviceID string `json:"deviceId"`
+	}
+	if !readJSON(w, r, &q) {
+		return
+	}
+	scanner, ok := s.Devices.(interface{ RequestScan(string) })
+	if !ok {
+		fail(w, 501, "Runner 目录扫描不可用")
+		return
+	}
+	if q.DeviceID != "" {
+		ds, err := s.Devices.List(r.Context())
+		if err != nil {
+			writeHubError(w, err)
+			return
+		}
+		online := false
+		for _, d := range ds {
+			if d.ID == q.DeviceID && d.Online && d.RevokedAt == nil {
+				online = true
+				break
+			}
+		}
+		if !online {
+			fail(w, 409, "目标 Runner 不在线")
+			return
+		}
+	}
+	scanner.RequestScan(q.DeviceID)
+	response(w, map[string]bool{"requested": true})
 }
 
 func (s *Server) hubListening(w http.ResponseWriter, r *http.Request) {

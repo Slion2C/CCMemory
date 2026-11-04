@@ -1,6 +1,7 @@
 package lineage
 
 import (
+	"agentrepo/internal/sessions"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -35,6 +36,11 @@ func New(store Store, opts Options) *Service {
 
 const leaseDuration = 60 * time.Second
 const reservationDuration = 60 * time.Second
+
+// checkpointRequestDuration bounds how long an unanswered manual save stays
+// visible. Runners scan every few seconds, so this is many retries, and a
+// request left behind by an offline device must not block a later request.
+const checkpointRequestDuration = 2 * time.Minute
 
 func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
 	out := Snapshot{States: []State{}, Copies: []Copy{}}
@@ -359,6 +365,9 @@ func Expire(tx Transaction, state *State, now time.Time) error {
 			state.Reservation = nil
 		}
 	}
+	if r := state.CheckpointRequest; r != nil && !now.Before(r.CreatedAt.Add(checkpointRequestDuration)) {
+		state.CheckpointRequest = nil
+	}
 	return nil
 }
 
@@ -473,7 +482,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		if q.Action == "init.stop" {
 			e := q.Evidence
-			if e == nil || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || e.Supervisor != "windows-job" || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
+			if e == nil || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
 				return Result{}, ErrConflict
 			}
 			r.State = "stopped"
@@ -836,9 +845,6 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	if !validID(cp.ID) || !ValidHash(cp.Manifest) || cp.Claim != q.Claim || cp.Claim.Runtime != q.Runtime || cp.Claim.CopyID != copy.ID {
 		return Result{}, ErrConflict
 	}
-	if _, exists := state.Checkpoints[cp.ID]; exists {
-		return Result{}, ErrConflict
-	}
 	if cp.Recoverability != "partial" && cp.Recoverability != "verified" {
 		return Result{}, ErrConflict
 	}
@@ -850,6 +856,15 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	}
 	if cp.Claim.Epoch <= 0 || cp.Claim.Epoch > state.Epoch {
 		return Result{}, ErrFenced
+	}
+	if existing, exists := state.Checkpoints[cp.ID]; exists {
+		// The checkpoint identity is derived from the lineage, copy, claim and
+		// frozen cut. Re-uploading that exact cut is idempotent: a retry after a
+		// lost ACK, or a manual save of an already-captured cut, must succeed.
+		if q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
+			state.CheckpointRequest = nil
+		}
+		return Result{Archived: existing.Archived}, nil
 	}
 	cp.Archived = owns(state, q) != nil
 	// A frozen final package can finish after ordinary stop released the lease.
@@ -889,6 +904,9 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		return Result{}, err
 	}
 	state.Checkpoints[cp.ID] = cp
+	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
+		state.CheckpointRequest = nil
+	}
 	if !cp.Archived {
 		r := state.Runs[state.CurrentRun]
 		if r.State == "stopped" && r.Evidence != nil && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough {
@@ -917,7 +935,7 @@ func refreshRecoverable(state *State) {
 
 func stop(tx Transaction, state *State, q Request) (Result, error) {
 	p := q.Evidence
-	if p == nil || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || p.Supervisor != "windows-job" || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
+	if p == nil || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
 		return Result{}, ErrConflict
 	}
 	r, ok := state.Runs[q.RunID]

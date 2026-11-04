@@ -667,3 +667,9 @@ Hub 新建、导入选择、目标 Runner 与启动意图位于组装后的产�
 ### 监听责任恢复后的最终检查点补传
 
 普通停止后，同一 Runner/Copy 若已恢复 observed lease，仍允许补齐先前已冻结的最终检查点：必须绑定当前已停止 Run 的原已签发 Claim，且覆盖位置同时等于停止证据和当前 Hub 历史头。新的管理租约、其他持有者或历史头推进均不适用该例外，不得借补传覆盖后续运行。
+
+### Linux 受管运行的停止证明
+
+停止证明接受 `windows-job` 与 `linux-pid-namespace` 两种监督者，均要求输入关闭、对应 Run/epoch 和受管进程树归零；不接受普通进程组、父进程退出或租约过期作为替代。
+
+Linux 在 exec Worker 前创建独立 user/PID namespace，由 Worker 担任 namespace init。内核在 init 退出时终止其余后代，Runner 等待 init 被回收后才报告零；活跃 namespace 只报告保守的非零值。该选择避免依赖容器中通常不可写的 cgroup，也能覆盖脱离进程组的子进程。无法创建 namespace 时拒绝启动，不授予 managed lease。测试容器显式开放所需 namespace 系统调用，具体部署权限与验证边界见 [双容器端到端测试](../m1.1/container-e2e.md)。

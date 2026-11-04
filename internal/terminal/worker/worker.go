@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,9 @@ import (
 // never touches native transcripts; it only inherits the native home via the
 // Agent's environment variable.
 func Run(specPath string) error {
+	if runtime.GOOS == "linux" && (os.Getpid() != 1 || os.Getenv("AGENTREPO_PID_NAMESPACE") != "1") {
+		return fmt.Errorf("Linux Worker 必须由独立 PID namespace 的监督者启动")
+	}
 	return runWorker(specPath, workerIO)
 }
 
@@ -189,7 +193,11 @@ func runAgent(spec terminal.Spec, specPath string, in io.Reader, out io.Writer, 
 		log.printf("Job Object 监督建立失败：%v", err)
 		return false, readable
 	}
-	log.printf("Job Object 监督就绪：Worker 已加入启用 KILL_ON_JOB_CLOSE 的进程树")
+	if runtime.GOOS == "linux" {
+		log.printf("PID namespace 监督就绪：Worker 为 namespace init，退出后内核清理全部后代")
+	} else {
+		log.printf("Job Object 监督就绪：Worker 已加入启用 KILL_ON_JOB_CLOSE 的进程树")
+	}
 
 	terminalPTY, err := pty.New()
 	if err != nil {

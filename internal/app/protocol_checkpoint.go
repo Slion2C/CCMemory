@@ -16,7 +16,10 @@ import (
 
 func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 	return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
-		if cp.CaptureMode != "quiesced" {
+		// "live" is accepted because Export re-reads the entire closure after
+		// upload and refuses a mixed snapshot. The mode records that no process
+		// stop was proven; the package itself is still byte-consistent.
+		if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
 			return lineage.ErrUnsupported
 		}
 		read := func(digest string) ([]byte, error) {

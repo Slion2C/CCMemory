@@ -76,6 +76,14 @@ Hub 与生产 Runner 已切换到新协议：Runner 注册 runtime generation、
 
 Runner 固定对象保存在 `runner/checkpoint-objects/`；恢复目标位于 `runner/homes/<run-hash>/<agent>/`，不覆盖用户原生 home。当前没有这些对象的自动回收；新 home 的认证与版本检查仍由原生引擎执行。
 
+### 手动与定时检查点
+
+除受管停止时的 `quiesced` 检查点外，Runner 还会为当前持有租约的会话捕获 `live` 检查点：先冻结原生包，再把包内主记录的脱敏历史上传到对应 cut，最后提交 `checkpoint.put`。顺序保证 `coversThrough` 在提交时是 Hub 历史的真实前缀；若冻结期间文件仍被写入，导出会因闭包校验失败而跳过，下一次扫描重试。
+
+- **手动保存**：Hub 管理员在会话面板点击“保存原生检查点”，`POST /api/hub/sessions/{id}/commands` 的 `checkpoint` 动作把请求写入 lineage；请求只记录意图和目标设备，由持有租约的 Runner 在下次扫描时执行。请求按 `checkpointRequestId` 清除，2 分钟后过期。
+- **定时上传**：`agentrepo runner --checkpoint-interval=15m` 控制周期，`0` 关闭；手动请求不受该开关影响。每次捕获仍经过完整闭包校验，未变化的文件由 CAS 按摘要去重。
+- `live` 只表示捕获时没有停止证明；包本身经过整包重读校验，可与 `quiesced` 一样标记 `verified`。是否允许某次恢复仍由 Run、租约和 `coversThrough == historyHead` 规则决定。
+
 ## 验证范围
 
 覆盖事务迁移/回滚、重复批次、过期及 runtime fencing、检查点闭包、分叉、启动确认响应丢失后立即停机、离线退出后重放。Windows 双 Runner 集成覆盖停止、独立路径恢复、丢失导入响应、终端桥接与排队输入；使用模拟 Agent 和默认放行策略。真实 CLI 的占用确认及跨物理机器验收仍未完成。

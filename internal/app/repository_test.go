@@ -223,6 +223,9 @@ func TestRunnerReportsHeadAndCleanState(t *testing.T) {
 				}
 			}
 			clean := state == "clean" || state == "restored"
+			if state != "clean" {
+				h.refresh(t)
+			}
 			h.waitRepos(t, func(rs []sessions.RepositorySummary) bool {
 				return len(rs) == 1 && len(rs[0].Workspaces) == 1 && rs[0].Workspaces[0].HeadSHA == head && rs[0].Workspaces[0].StatusKnown && rs[0].Workspaces[0].Clean == clean
 			})

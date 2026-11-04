@@ -2,6 +2,7 @@ package hubclient
 
 import (
 	"context"
+	"net/url"
 
 	"agentrepo/internal/sessions/lineage"
 )
@@ -14,5 +15,11 @@ func (c *ControlClient) ListeningInventory(ctx context.Context, token string, in
 		Runtime    lineage.Runtime     `json:"runtime"`
 		Candidates []lineage.Listening `json:"candidates"`
 	}{rt, in}, &out)
+	return out, err
+}
+
+func (c *ControlClient) ListeningSelection(ctx context.Context, token, device string) (lineage.Inventory, error) {
+	var out lineage.Inventory
+	err := c.executionRequest(ctx, token, "GET", "/api/hub/candidates?deviceId="+url.QueryEscape(device), nil, &out)
 	return out, err
 }

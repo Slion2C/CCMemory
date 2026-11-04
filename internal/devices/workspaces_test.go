@@ -19,6 +19,60 @@ func workspaceFrame() devices.Presence {
 	}, Sessions: []sessions.Session{{Key: "codex:one", CWD: "/a/demo", Project: "legacy-demo", Updated: time.Now()}, {Key: "codex:two", CWD: "/b/other", Project: "legacy-other", Updated: time.Now()}}}
 }
 
+func TestScanRequestsAreTargetedAndSeparateFromExecutionWakeups(t *testing.T) {
+	d := devices.NewDevices(nil, nil)
+	a, detachA := d.SubscribeScan("a")
+	defer detachA()
+	b, detachB := d.SubscribeScan("b")
+	defer detachB()
+	wake, detachWake := d.SubscribeRefresh()
+	defer detachWake()
+	d.BroadcastRefresh()
+	select {
+	case <-wake:
+	default:
+		t.Fatal("execution wakeup missing")
+	}
+	select {
+	case <-a:
+		t.Fatal("execution wakeup requested a scan")
+	default:
+	}
+	d.RequestScan("a")
+	d.RequestScan("a")
+	select {
+	case <-a:
+	default:
+		t.Fatal("targeted scan missing")
+	}
+	select {
+	case <-a:
+		t.Fatal("pending duplicate scans not coalesced")
+	default:
+	}
+	select {
+	case <-b:
+		t.Fatal("targeted scan reached another device")
+	default:
+	}
+	select {
+	case <-wake:
+		t.Fatal("scan sent an execution wakeup")
+	default:
+	}
+	d.RequestScan("")
+	select {
+	case <-a:
+	default:
+		t.Fatal("broadcast scan missed a")
+	}
+	select {
+	case <-b:
+	default:
+		t.Fatal("broadcast scan missed b")
+	}
+}
+
 func TestDeviceSnapshotEnforcesPairingScopesAndSanitizes(t *testing.T) {
 	for _, grant := range []string{"git:github.com/org/demo", "demo", "/a/demo"} {
 		t.Run(grant, func(t *testing.T) {

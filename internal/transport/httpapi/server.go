@@ -186,6 +186,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/sessions/{id}/objects/{sha}", s.hubSessionPackage)
 	mux.HandleFunc("GET /api/hub/candidates", s.hubCandidates)
 	mux.HandleFunc("POST /api/hub/candidates", s.hubCandidates)
+	mux.HandleFunc("POST /api/hub/scan", s.hubScan)
 	mux.HandleFunc("POST /api/hub/listening", s.hubListening)
 	mux.HandleFunc("POST /api/hub/protocol/actions", s.protocolAction)
 	mux.HandleFunc("GET /api/hub/protocol/snapshot", s.protocolSnapshot)
@@ -397,6 +398,13 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if details == nil {
 		details = []sessions.WarningDetail{}
+	}
+	// Preserve the existing explicit refresh endpoint for Hub administrators.
+	// The directory callback only wakes execution; discovery has its own signal.
+	if principal, ok := auth.PrincipalFrom(r.Context()); ok && principal.Admin {
+		if scanner, ok := s.Devices.(interface{ RequestScan(string) }); ok {
+			scanner.RequestScan("")
+		}
 	}
 	// warningDetails carries the same information as a stable machine-readable
 	// kind, so clients do not have to parse Chinese messages.

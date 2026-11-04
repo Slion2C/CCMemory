@@ -101,3 +101,29 @@ func (d *Devices) BroadcastRefresh() {
 		}
 	}
 }
+
+// Scan requests are separate from execution wakeups. A start/stop notification
+// must not trigger native directory discovery on every connected Runner.
+func (d *Devices) SubscribeScan(device string) (chan struct{}, func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ch := make(chan struct{}, 1)
+	if d.scans == nil {
+		d.scans = map[chan struct{}]string{}
+	}
+	d.scans[ch] = device
+	return ch, func() { d.mu.Lock(); delete(d.scans, ch); d.mu.Unlock() }
+}
+func (d *Devices) RequestScan(device string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for ch, id := range d.scans {
+		if device != "" && id != device {
+			continue
+		}
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}

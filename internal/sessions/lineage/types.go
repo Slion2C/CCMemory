@@ -134,6 +134,15 @@ type Parent struct {
 	Head         Head   `json:"head"`
 }
 
+// CheckpointRequest is an explicit administrator save. It carries the device
+// that should capture; an empty DeviceID lets any observing Runner answer.
+// The request expires so a dead Runner cannot pin the UI in "saving" forever.
+type CheckpointRequest struct {
+	ID        string    `json:"id"`
+	DeviceID  string    `json:"deviceId,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
 type State struct {
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
@@ -153,6 +162,7 @@ type State struct {
 	HistoryGap            bool                   `json:"historyGap"`
 	Open                  bool                   `json:"open"`
 	CurrentRun            string                 `json:"currentRun,omitempty"`
+	CheckpointRequest     *CheckpointRequest     `json:"checkpointRequest,omitempty"`
 	Inputs                []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion          int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder           string                 `json:"inputHolder,omitempty"`
@@ -205,35 +215,36 @@ type Caller struct {
 }
 
 type Request struct {
-	Version           int           `json:"version"`
-	Action            string        `json:"action"`
-	RequestID         string        `json:"requestId"`
-	RequestHash       string        `json:"requestHash,omitempty"`
-	LineageID         string        `json:"lineageId,omitempty"`
-	RepoKey           string        `json:"repoKey,omitempty"`
-	Runtime           Runtime       `json:"runtime"`
-	Replace           bool          `json:"replace,omitempty"`
-	Copy              Copy          `json:"copy"`
-	Claim             Claim         `json:"claim"`
-	Base              Head          `json:"base"`
-	LocalHead         Head          `json:"localHead"`
-	ExpectedHead      Head          `json:"expectedHead"`
-	ResultingHead     Head          `json:"resultingHead"`
-	Lines             []string      `json:"lines,omitempty"`
-	BatchID           string        `json:"batchId,omitempty"`
-	WantLease         bool          `json:"wantLease,omitempty"`
-	RunID             string        `json:"runId,omitempty"`
-	ReservationID     string        `json:"reservationId,omitempty"`
-	CheckpointID      string        `json:"checkpointId,omitempty"`
-	SessionAcquired   string        `json:"sessionAcquired,omitempty"`
-	ProcessHandle     string        `json:"processHandle,omitempty"`
-	RecoveryConfirmed bool          `json:"recoveryConfirmed,omitempty"`
-	Failure           *StartFailure `json:"failure,omitempty"`
-	Evidence          *Evidence     `json:"evidence,omitempty"`
-	Checkpoint        *Checkpoint   `json:"checkpoint,omitempty"`
-	ForkID            string        `json:"forkId,omitempty"`
-	ForkCopyID        string        `json:"forkCopyId,omitempty"`
-	HistoryGap        bool          `json:"historyGap,omitempty"`
+	Version             int           `json:"version"`
+	Action              string        `json:"action"`
+	RequestID           string        `json:"requestId"`
+	RequestHash         string        `json:"requestHash,omitempty"`
+	LineageID           string        `json:"lineageId,omitempty"`
+	RepoKey             string        `json:"repoKey,omitempty"`
+	Runtime             Runtime       `json:"runtime"`
+	Replace             bool          `json:"replace,omitempty"`
+	Copy                Copy          `json:"copy"`
+	Claim               Claim         `json:"claim"`
+	Base                Head          `json:"base"`
+	LocalHead           Head          `json:"localHead"`
+	ExpectedHead        Head          `json:"expectedHead"`
+	ResultingHead       Head          `json:"resultingHead"`
+	Lines               []string      `json:"lines,omitempty"`
+	BatchID             string        `json:"batchId,omitempty"`
+	WantLease           bool          `json:"wantLease,omitempty"`
+	RunID               string        `json:"runId,omitempty"`
+	ReservationID       string        `json:"reservationId,omitempty"`
+	CheckpointID        string        `json:"checkpointId,omitempty"`
+	SessionAcquired     string        `json:"sessionAcquired,omitempty"`
+	ProcessHandle       string        `json:"processHandle,omitempty"`
+	RecoveryConfirmed   bool          `json:"recoveryConfirmed,omitempty"`
+	Failure             *StartFailure `json:"failure,omitempty"`
+	Evidence            *Evidence     `json:"evidence,omitempty"`
+	Checkpoint          *Checkpoint   `json:"checkpoint,omitempty"`
+	CheckpointRequestID string        `json:"checkpointRequestId,omitempty"`
+	ForkID              string        `json:"forkId,omitempty"`
+	ForkCopyID          string        `json:"forkCopyId,omitempty"`
+	HistoryGap          bool          `json:"historyGap,omitempty"`
 }
 
 type Result struct {

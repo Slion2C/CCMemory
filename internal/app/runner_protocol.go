@@ -18,73 +18,20 @@ import (
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/storage/gitmeta"
-	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 )
-
-// Each restored copy gets a native home. Discovery scans homes separately so
-// equal native IDs in two homes do not collapse into one physical copy.
-type runnerSource struct {
-	roots []sessions.Root
-	dir   string
-	all   bool
-	fast  bool
-}
-
-func (s runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.Session, []sessions.RepoWorkspace, error) {
-	roots := append([]sessions.Root{}, s.roots...)
-	paths, err := filepath.Glob(filepath.Join(s.dir, "runner", "homes", "*", "*"))
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, path := range paths {
-		agent := filepath.Base(path)
-		if agent == "codex" || agent == "claude" {
-			roots = append(roots, sessions.Root{Agent: agent, Home: path})
-		}
-	}
-	var all []sessions.Session
-	index := map[string]int{}
-	for _, root := range roots {
-		items, _ := sessionfs.New([]sessions.Root{root}, agents.Transcripts()...).Refresh()
-		for _, item := range items {
-			if at, ok := index[item.Key]; ok && !s.all {
-				all[at] = item
-			} else {
-				index[item.Key] = len(all)
-				all = append(all, item)
-			}
-		}
-	}
-	if s.fast {
-		workspaces := []sessions.RepoWorkspace{}
-		for i := range all {
-			w := sessions.ScopeWorkspace(device, sessions.RepoWorkspace{CWD: all[i].CWD})
-			all[i].RepoKey = w.RepoKey
-			all[i].RepoName = w.RepoName
-			all[i].DeviceID = device
-			workspaces = append(workspaces, w)
-		}
-		return all, workspaces, nil
-	}
-	items, workspaces := gitmeta.Enrich(ctx, device, all)
-	return items, workspaces, nil
-}
 
 func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
 	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters}
 	p.Active = x.MaintainManaged
 	p.StoppedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
-		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
-		if r.Agent == "" {
-			for _, adapter := range agents.Transcripts() {
-				found, _ := sessionfs.New([]sessions.Root{{Agent: adapter.Name(), Home: r.Copy.HomeID}}, adapter).Refresh()
-				items = append(items, found...)
-			}
+		items, _, err := source.Snapshot(ctx, r.Run.Runtime.DeviceID)
+		if err != nil {
+			return lineage.Transcript{}, err
 		}
 		for _, item := range items {
-			if item.Key == r.Copy.NativeKey {
+			home, _ := filepath.EvalSymlinks(item.Home)
+			if item.Key == r.Copy.NativeKey && home == r.Copy.HomeID {
 				f, err := os.Open(item.File)
 				if err != nil {
 					return lineage.Transcript{}, err
@@ -145,8 +92,11 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return runner.AcquiredProcess{Process: process, Handle: handle}, nil
 	}
 	objectPath := func(digest string) string { return filepath.Join(cfg.DataDir, "runner", "checkpoint-objects", digest) }
-	p.Capture = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Checkpoint, error) {
-		items, _, err := source.Snapshot(ctx, r.Run.Runtime.DeviceID)
+	p.Capture = func(ctx context.Context, r runner.ProtocolReceipt, mode string) (lineage.Checkpoint, error) {
+		if mode != "live" && mode != "quiesced" {
+			return lineage.Checkpoint{}, fmt.Errorf("无效的检查点捕获模式：%s", mode)
+		}
+		items, _, err := source.Snapshot(ctx, r.Claim.Runtime.DeviceID)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
@@ -197,7 +147,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if len(scan.Heads) == 0 || !scan.Complete {
 			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 		}
-		cp := lineage.Checkpoint{ID: "checkpoint-" + r.Run.ID, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], Recoverability: "verified", CaptureMode: "quiesced", Claim: r.Claim}
+		cp := lineage.Checkpoint{Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}
 		for hash := range objects {
 			cp.Objects = append(cp.Objects, hash)
 		}
@@ -237,7 +187,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
-			got, err := client.Upload(ctx, objectPath(hash), hubclient.BlobMeta{Project: manifest.SourceCWD, SessionKey: "device:" + r.Run.Runtime.DeviceID + ":" + r.Copy.NativeKey, Kind: kind})
+			got, err := client.Upload(ctx, objectPath(hash), hubclient.BlobMeta{Project: manifest.SourceCWD, SessionKey: "device:" + r.Claim.Runtime.DeviceID + ":" + r.Copy.NativeKey, Kind: kind})
 			if err == nil && got != hash {
 				return fmt.Errorf("checkpoint upload hash changed")
 			}
