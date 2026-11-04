@@ -33,3 +33,35 @@ func (c *ControlClient) ProtocolHistory(ctx context.Context, token, id string, a
 	err := c.executionRequest(ctx, token, "GET", "/api/hub/protocol/lineages/"+url.PathEscape(id)+"/history?after="+strconv.FormatInt(after, 10), nil, &result)
 	return result, err
 }
+
+// ProtocolLivePublish sends one live.publish batch and returns its receipt.
+// A receipt is an acknowledgement of a validated batch, not canonical history.
+func (c *ControlClient) ProtocolLivePublish(ctx context.Context, token string, q lineage.Request) (lineage.LiveReceipt, error) {
+	if (q.Action != "live.publish" && q.Action != "history.live.publish") || q.Live == nil {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	result, err := c.ProtocolAction(ctx, token, q)
+	if err != nil {
+		return lineage.LiveReceipt{}, err
+	}
+	if result.Live == nil {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	return *result.Live, nil
+}
+
+func (c *ControlClient) ProtocolLiveItems(ctx context.Context, token, id, kind string, after int64, limit int) (lineage.LivePage, error) {
+	var page lineage.LivePage
+	path := "/api/hub/protocol/lineages/" + url.PathEscape(id) + "/live/" + url.PathEscape(kind) +
+		"?after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(limit)
+	err := c.executionRequest(ctx, token, "GET", path, nil, &page)
+	return page, err
+}
+
+func (c *ControlClient) ProtocolLiveSearch(ctx context.Context, token, id, query string, limit int) (lineage.LiveSearch, error) {
+	var out lineage.LiveSearch
+	path := "/api/hub/protocol/lineages/" + url.PathEscape(id) + "/live/search?q=" + url.QueryEscape(query) +
+		"&limit=" + strconv.Itoa(limit)
+	err := c.executionRequest(ctx, token, "GET", path, nil, &out)
+	return out, err
+}

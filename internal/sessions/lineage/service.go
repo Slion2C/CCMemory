@@ -164,6 +164,10 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if q.Version != Version {
 		return Result{}, ErrUnsupported
 	}
+	// history.live.publish is an alias. Both spellings share one receipt key.
+	if q.Action == "history.live.publish" {
+		q.Action = "live.publish"
+	}
 	if caller.Principal == "" || !validID(q.RequestID) || !validID(q.Action) {
 		return Result{}, ErrForbidden
 	}
@@ -178,7 +182,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		now := s.now().UTC() // sample AFTER entering the serialized transaction
 		if q.Action != "runtime.register" {
-			if caller.DeviceID != q.Runtime.DeviceID && !caller.Admin {
+			// Live publishing is authored by the device itself. Administrators may
+			// manage other protocol actions, but never publish on another device's behalf.
+			if caller.DeviceID != q.Runtime.DeviceID && (!caller.Admin || q.Action == "live.publish") {
 				return ErrForbidden
 			}
 			// Old runtimes may archive evidence for their own Run; they cannot
@@ -210,7 +216,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			if err := Expire(tx, &state, now); err != nil {
 				return err
 			}
-			if q.Action == "history.batch" || q.Action == "observer.heartbeat" {
+			if q.Action == "history.batch" || q.Action == "observer.heartbeat" || q.Action == "live.publish" {
 				if err := owns(&state, q); err != nil {
 					return err
 				}
@@ -579,6 +585,8 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, err
 		}
 		return result, nil
+	case "live.publish":
+		return s.livePublish(tx, state, c, q)
 	case "start.reserve":
 		return s.reserve(tx, caller, state, q, now)
 	case "lease.upgrade", "lease.activate":

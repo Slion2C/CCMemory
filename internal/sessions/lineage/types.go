@@ -245,6 +245,7 @@ type Request struct {
 	ForkID              string        `json:"forkId,omitempty"`
 	ForkCopyID          string        `json:"forkCopyId,omitempty"`
 	HistoryGap          bool          `json:"historyGap,omitempty"`
+	Live                *LivePublish  `json:"live,omitempty"`
 }
 
 type Result struct {
@@ -255,6 +256,7 @@ type Result struct {
 	Content   string             `json:"content,omitempty"`
 	Authority string             `json:"authority,omitempty"`
 	Archived  bool               `json:"archived,omitempty"`
+	Live      *LiveReceipt       `json:"live,omitempty"`
 }
 
 type Receipt struct {
@@ -302,6 +304,24 @@ type Transaction interface {
 	// Pin checks object ownership in the same transaction and retains the CAS
 	// references. A missing closure fails the entire checkpoint/fork operation.
 	Pin(State, Copy, Checkpoint) error
+	// LiveHead returns the independent projection or delta head of one copy.
+	// It never reads or writes the canonical HistoryHead.
+	LiveHead(lineage, copy, kind string) (LiveHead, error)
+	PutLiveHead(LiveHead) error
+	// LiveBatch returns the durable receipt of an accepted live batch by its ID.
+	LiveBatch(lineage, kind, batch string) (Receipt, error)
+	PutLiveBatch(lineage, kind, batch string, r Receipt) error
+	// AppendLive stores accepted live items in acceptance order.
+	AppendLive(lineage string, items []LiveItem) error
+	// LiveItems returns up to limit items with Seq greater than after.
+	LiveItems(lineage, kind string, after int64, limit int) ([]LiveItem, error)
+	// SearchLive returns projection items whose message text contains query,
+	// newest first. Delta items carry no searchable text.
+	SearchLive(lineage, query string, limit int) ([]LiveItem, error)
+	// ObjectOwned reports whether the CAS object is referenced by this copy's
+	// device session inside the lineage repository. An empty kind matches any
+	// kind; a negative size skips the size check.
+	ObjectOwned(state State, copy Copy, sha string, size int64, kind string) (bool, error)
 }
 
 type Store interface {

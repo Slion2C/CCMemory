@@ -116,6 +116,9 @@ func (t *protocolTx) DeleteState(id string) error {
 	// session can be imported again.
 	for _, query := range []string{
 		`DELETE FROM protocol_history WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_items WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_batches WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_heads WHERE lineage_id=?`,
 		`DELETE FROM protocol_object_pins WHERE lineage_id=?`,
 		`DELETE FROM protocol_entity_ids WHERE lineage_id=?`,
 		`DELETE FROM execution_operation_journal WHERE lineage_id=?`,

@@ -101,6 +101,71 @@ func protocolError(w http.ResponseWriter, err error) {
 	fail(w, status, code)
 }
 
+// protocolLiveItems pages projection or delta items. Each page names its
+// authority, so a live view is never mistaken for canonical /history.
+func (s *Server) protocolLiveItems(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	kind := r.PathValue("kind")
+	if kind != lineage.KindProjection && kind != lineage.KindDelta {
+		fail(w, http.StatusBadRequest, "invalid_live_kind")
+		return
+	}
+	after, limit, ok := livePaging(w, r, 128)
+	if !ok {
+		return
+	}
+	page, err := s.Protocol.LiveItems(r.Context(), protocolCaller(r), r.PathValue("id"), kind, after, int(limit))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, page)
+}
+
+func (s *Server) protocolLiveSearch(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	_, limit, ok := livePaging(w, r, 32)
+	if !ok {
+		return
+	}
+	out, err := s.Protocol.LiveSearch(r.Context(), protocolCaller(r), r.PathValue("id"), r.URL.Query().Get("q"), int(limit))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, out)
+}
+
+// livePaging reads after and limit. Out-of-range values are rejected by the
+// service, so this only parses the numbers.
+func livePaging(w http.ResponseWriter, r *http.Request, defaultLimit int64) (int64, int64, bool) {
+	after := int64(0)
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		var err error
+		after, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			fail(w, http.StatusBadRequest, "invalid_live_cursor")
+			return 0, 0, false
+		}
+	}
+	limit := defaultLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		var err error
+		limit, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			fail(w, http.StatusBadRequest, "invalid_live_limit")
+			return 0, 0, false
+		}
+	}
+	return after, limit, true
+}
+
 func (s *Server) protocolHistory(w http.ResponseWriter, r *http.Request) {
 	if s.Protocol == nil {
 		fail(w, 404, "接口不存在")

@@ -192,6 +192,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/protocol/snapshot", s.protocolSnapshot)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}", s.protocolState)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/history", s.protocolHistory)
+	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/search", s.protocolLiveSearch)
+	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/{kind}", s.protocolLiveItems)
 	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
 	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
