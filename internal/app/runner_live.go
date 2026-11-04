@@ -104,6 +104,9 @@ type sourceTrack struct {
 	sig                      string
 	deltaChanged, deltaDirty time.Time
 	projChanged, projDirty   time.Time
+	// deltaMore and projMore report that the last pass left work for the next tick:
+	// a truncated scope, chunked dependencies, or a partial projection batch.
+	deltaMore, projMore bool
 }
 
 // newLiveSync wires the worker to the protocol runner's capture and publish hooks.
@@ -229,13 +232,23 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 			errs = append(errs, err)
 		} else {
 			tr.deltaDirty = time.Time{}
+			// Nothing left to send clears the change time too. Otherwise Due stays true on
+			// every idle tick and each tick re-enters the pass. A pass that left work keeps
+			// its change time, so the next tick continues it.
+			if !tr.deltaMore {
+				tr.deltaChanged = time.Time{}
+			}
 		}
 	}
 	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
+		tr.projMore = false
 		if err := l.sendProjection(ctx, store, token, s, c, item, info.Size()); err != nil {
 			errs = append(errs, err)
 		} else {
 			tr.projDirty = time.Time{}
+			if !tr.projMore {
+				tr.projChanged = time.Time{}
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -581,6 +594,11 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 		if refused(err) {
 			_ = ps.ClearPending(sourceKey)
 		}
+		if err == nil {
+			// A sent batch may leave records behind. The next tick plans again and sends
+			// nothing if there are none.
+			l.trackOf(sourceKey).projMore = true
+		}
 		return err
 	}
 	adapter := l.adapters[item.Agent]
@@ -618,6 +636,9 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 	_, err = livesync.SendProjection(ctx, store, l.fenceCheck(token, sourceKey, batch.Fence), l.publishFunc(token), ps, state, batch, path, q)
 	if refused(err) {
 		_ = ps.ClearPending(sourceKey)
+	}
+	if err == nil {
+		l.trackOf(sourceKey).projMore = true
 	}
 	return err
 }
@@ -912,6 +933,8 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	}
 	s = cur
 	planned := fenceOf(s)
+	tr := l.trackOf(s.ID)
+	tr.deltaMore = false
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
 	ls := livesync.LedgerStore{Dir: l.dir}
 	ledger, ok, err := ls.Load(s.ID)
@@ -963,12 +986,17 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	if len(updates) > maxDependencyUpdatesPerDelta {
 		updates = updates[:maxDependencyUpdatesPerDelta]
 		dec = livesync.DeltaDecision{Kind: livesync.DecisionNone, From: ledger.Offset, To: ledger.Offset}
+		tr.deltaMore = true
 	}
 	var raw []byte
 	if dec.Kind == livesync.DecisionDelta {
 		raw, dec.To, err = livesync.ReadScope(ctx, item.File, dec.From, livesync.MaxScopeBytes)
 		if err != nil {
 			return err
+		}
+		// A scope cut at the cap leaves the rest of the file for the next tick.
+		if info, statErr := os.Stat(item.File); statErr == nil && dec.To < info.Size() {
+			tr.deltaMore = true
 		}
 	} else {
 		dec.To = dec.From
