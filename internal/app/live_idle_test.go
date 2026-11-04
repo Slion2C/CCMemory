@@ -38,6 +38,7 @@ func TestIdleTicksDoNotResendUnchangedSource(t *testing.T) {
 		return len(f.hub.batchIDs), len(f.hub.livePublishes), len(store.objects)
 	}
 	b0, p0, o0 := sends()
+	r0 := live.transcriptReads.Load()
 	for i := 6; i <= 12; i += 2 {
 		if err := live.syncLease(ctx, now.Add(time.Duration(i)*time.Minute), "tok", f.hub.snapshot(), f.hub.state); err != nil {
 			t.Fatalf("idle tick +%dm: %v", i, err)
@@ -46,5 +47,10 @@ func TestIdleTicksDoNotResendUnchangedSource(t *testing.T) {
 	b1, p1, o1 := sends()
 	if b1 != b0 || p1 != p0 || o1 != o0 {
 		t.Fatalf("idle ticks sent again: batches %d->%d publishes %d->%d objects %d->%d", b0, b1, p0, p1, o0, o1)
+	}
+	// The stronger check: an idle tick must not start a transcript read at all. Sending
+	// nothing is not enough, because the old defect re-entered the pass and re-read.
+	if r1 := live.transcriptReads.Load(); r1 != r0 {
+		t.Fatalf("idle ticks read the transcript %d times", r1-r0)
 	}
 }

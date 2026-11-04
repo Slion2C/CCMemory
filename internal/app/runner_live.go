@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentrepo/internal/agentstate"
@@ -73,19 +74,22 @@ type liveHub interface {
 // its own goroutine. Step only hands over the latest snapshot, so startup,
 // input and shutdown never wait for these uploads.
 type liveSync struct {
-	dir       string
-	hubURL    string
-	adapters  map[string]sessions.TranscriptAdapter
-	engine    *agentstate.Engine
-	source    runner.WorkspaceSource
-	snapshots snapshotSource
-	publisher livePublisher
-	protocol  *runner.ProtocolRunner
-	objectDir string
-	budgetMax int64
-	bootstrap bool
-	deltaDB   livesync.Debounce
-	projDB    livesync.Debounce
+	dir string
+	// transcriptReads counts native transcript reads started by a tick. Tests read it
+	// to prove that an idle tick does not read the source at all.
+	transcriptReads atomic.Int64
+	hubURL          string
+	adapters        map[string]sessions.TranscriptAdapter
+	engine          *agentstate.Engine
+	source          runner.WorkspaceSource
+	snapshots       snapshotSource
+	publisher       livePublisher
+	protocol        *runner.ProtocolRunner
+	objectDir       string
+	budgetMax       int64
+	bootstrap       bool
+	deltaDB         livesync.Debounce
+	projDB          livesync.Debounce
 
 	// store overrides the blob uploader. Only tests set it.
 	store livesync.ObjectStore
@@ -374,6 +378,7 @@ func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lin
 		return err
 	}
 	defer f.Close()
+	l.transcriptReads.Add(1)
 	scan, err := lineage.ReadTranscript(ctx, f, l.adapters[item.Agent])
 	if err != nil {
 		return err
@@ -667,6 +672,7 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	if !identityOK {
 		from = 0
 	}
+	l.transcriptReads.Add(1)
 	recs, err := livesync.ReadRawRecords(ctx, item.File, from, lim, decode)
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
