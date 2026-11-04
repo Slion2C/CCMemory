@@ -57,6 +57,7 @@ func TestStagedScopeIsSanitizedButCursorUsesRawBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	task = publishDelta(t, ts, task)
 	next, err := CommitDelta(ts, ls, testKey, l, task, path)
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +87,7 @@ func TestDependencyUpdatesCommitIntoClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	task.State = StateManifestUploaded
+	task = publishDelta(t, ts, task)
 	next, err := CommitDelta(ts, ls, testKey, l, task, path)
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +138,7 @@ func TestRangesCoverLargeGrowthOnceWithoutOverlap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			task = publishDelta(t, ts, task)
 			cur, err = CommitDelta(ts, ls, testKey, cur, task, path)
 			if err != nil {
 				t.Fatal(err)

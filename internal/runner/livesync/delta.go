@@ -10,8 +10,13 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 )
+
+// PublishFunc sends one persisted live.publish request and returns nil only
+// after the Hub receipt names that batch. The caller decides how to send it.
+type PublishFunc func(context.Context, lineage.Request) error
 
 const (
 	// DeltaSchema versions the delta manifest.
@@ -41,6 +46,9 @@ const (
 	StatePlanned          = "planned"
 	StateScopeUploaded    = "scope-uploaded"
 	StateManifestUploaded = "manifest-uploaded"
+	// StatePublished means the Hub receipt for the live.publish request arrived.
+	// Only this state lets CommitDelta move the cursor.
+	StatePublished = "published"
 )
 
 var (
@@ -63,6 +71,9 @@ type Baseline struct {
 	Offset         int64           `json:"offset"`
 	HistoryBase    string          `json:"historyBase,omitempty"`
 	Dependencies   []DependencyRef `json:"dependencies,omitempty"`
+	// CheckpointID is the Hub checkpoint that stored this baseline. A live
+	// rebase names it, so the Hub can check that it belongs to this copy.
+	CheckpointID string `json:"checkpointId,omitempty"`
 }
 
 // DependencyRef names one companion file of a session by its logical path under
@@ -314,6 +325,35 @@ type DeltaTask struct {
 	ManifestSHA256 string        `json:"manifestSha256"`
 	ScopePath      string        `json:"scopePath"`
 	ManifestPath   string        `json:"manifestPath"`
+	// Publish is the live.publish request for the manifest. It is saved with the
+	// task before any upload, so a replay sends the same request bytes.
+	Publish *lineage.Request `json:"publish,omitempty"`
+}
+
+// PublishDelta sends the task's live.publish request after its manifest is
+// uploaded, then records StatePublished. A failed publish keeps the task at
+// manifest-uploaded, so the next call resends the same request.
+func PublishDelta(ctx context.Context, publish PublishFunc, ts TaskStore, t DeltaTask) (DeltaTask, error) {
+	if t.State == StatePublished {
+		return t, nil
+	}
+	if t.State != StateManifestUploaded {
+		return t, fmt.Errorf("任务尚未完成上传")
+	}
+	if t.Publish == nil || t.Publish.Live == nil {
+		return t, fmt.Errorf("增量任务缺少发布请求")
+	}
+	if t.Publish.Live.BatchID != t.Manifest.BatchID || t.Publish.Live.Kind != lineage.KindDelta || t.Publish.Live.Object.SHA256 != t.ManifestSHA256 {
+		return t, fmt.Errorf("发布请求与增量清单不一致")
+	}
+	if err := publish(ctx, *t.Publish); err != nil {
+		return t, err
+	}
+	t.State = StatePublished
+	if err := ts.Save(t); err != nil {
+		return t, err
+	}
+	return t, nil
 }
 
 // ObjectStore uploads a local file as a content-addressed object and returns

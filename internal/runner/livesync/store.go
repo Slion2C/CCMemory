@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/sessions/lineage"
 )
 
 // FileDigest returns the SHA-256 of a file's bytes, the CAS address of the file.
@@ -171,19 +172,58 @@ func (s ProjectionStore) LoadPending(sourceKey string) (ProjectionBatch, string,
 	return b, path, true, nil
 }
 
-// ClearPending removes the pending envelope after its ACK is durable.
-func (s ProjectionStore) ClearPending(sourceKey string) error {
-	err := os.Remove(s.stem(sourceKey) + ".pending.json")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+// SavePublish stores the live.publish request of a pending envelope. Callers
+// save it before the envelope, so a pending file always has its request. The
+// request is kept byte for byte, so a replay after a lost ACK sends it again.
+func (s ProjectionStore) SavePublish(sourceKey string, q lineage.Request) error {
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return err
 	}
-	return err
+	return atomicfile.Write(s.stem(sourceKey)+".publish.json", raw)
 }
 
-// SendProjection uploads a pending envelope and applies its ACK. The state is
-// saved before the pending file is removed, so a crash between the two steps
-// makes the next call see an already-applied ACK and do nothing.
-func SendProjection(ctx context.Context, store ObjectStore, fence func(context.Context) error, ps ProjectionStore, state ProjectionState, b ProjectionBatch, pendingPath string) (ProjectionState, error) {
+// LoadPublish returns the saved live.publish request, if one exists.
+func (s ProjectionStore) LoadPublish(sourceKey string) (lineage.Request, bool, error) {
+	raw, err := os.ReadFile(s.stem(sourceKey) + ".publish.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return lineage.Request{}, false, nil
+	}
+	if err != nil {
+		return lineage.Request{}, false, err
+	}
+	var q lineage.Request
+	if err := json.Unmarshal(raw, &q); err != nil {
+		return lineage.Request{}, false, fmt.Errorf("待发布投影请求损坏：%w", err)
+	}
+	return q, true, nil
+}
+
+// ClearPending removes the pending envelope and its publish request after the
+// ACK is durable, or when the envelope is discarded.
+func (s ProjectionStore) ClearPending(sourceKey string) error {
+	var errs []error
+	for _, path := range []string{s.stem(sourceKey) + ".pending.json", s.stem(sourceKey) + ".publish.json"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ErrPublishMismatch means a publish request does not describe the envelope it
+// is sent with.
+var ErrPublishMismatch = errors.New("发布请求与投影信封不一致")
+
+// SendProjection uploads a pending envelope, publishes the live batch that names
+// it, and applies the ACK. The cursor moves only after publish returns nil. If
+// publish fails after the upload, the pending file and request stay, and the
+// next call resends the same request. The state is saved before the pending
+// file is removed, so a crash between the two steps sees an applied ACK.
+func SendProjection(ctx context.Context, store ObjectStore, fence func(context.Context) error, publish PublishFunc, ps ProjectionStore, state ProjectionState, b ProjectionBatch, pendingPath string, q lineage.Request) (ProjectionState, error) {
+	if q.Live == nil || q.Live.BatchID != b.BatchID || q.Live.Kind != lineage.KindProjection {
+		return state, ErrPublishMismatch
+	}
 	if err := fence(ctx); err != nil {
 		return state, err
 	}
@@ -191,12 +231,18 @@ func SendProjection(ctx context.Context, store ObjectStore, fence func(context.C
 	if err != nil {
 		return state, err
 	}
+	if q.Live.Object.SHA256 != want {
+		return state, ErrPublishMismatch
+	}
 	got, err := store.PutFile(ctx, ProjectionKind, pendingPath)
 	if err != nil {
 		return state, err
 	}
 	if got != want {
 		return state, ErrObjectDigest
+	}
+	if err := publish(ctx, q); err != nil {
+		return state, err
 	}
 	next, err := ApplyAck(state, b)
 	if err != nil {

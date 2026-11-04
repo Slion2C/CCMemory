@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -53,6 +54,18 @@ type snapshotSource interface {
 	ProtocolSnapshot(ctx context.Context, token string) (lineage.Snapshot, error)
 }
 
+// livePublisher sends one live.publish request and returns its receipt. Only a
+// receipt makes an uploaded batch count as published.
+type livePublisher interface {
+	ProtocolLivePublish(ctx context.Context, token string, q lineage.Request) (lineage.LiveReceipt, error)
+}
+
+// liveHub is the Hub surface the live worker needs. The control client has both.
+type liveHub interface {
+	snapshotSource
+	livePublisher
+}
+
 // liveSync runs low-bandwidth uploads for leases this Runner holds. It runs on
 // its own goroutine. Step only hands over the latest snapshot, so startup,
 // input and shutdown never wait for these uploads.
@@ -63,6 +76,7 @@ type liveSync struct {
 	engine    *agentstate.Engine
 	source    runner.WorkspaceSource
 	snapshots snapshotSource
+	publisher livePublisher
 	protocol  *runner.ProtocolRunner
 	objectDir string
 	budgetMax int64
@@ -90,14 +104,15 @@ type sourceTrack struct {
 }
 
 // newLiveSync wires the worker to the protocol runner's capture and publish hooks.
-func newLiveSync(cfg Config, p *runner.ProtocolRunner, source runner.WorkspaceSource, snapshots snapshotSource, adapters map[string]sessions.TranscriptAdapter) *liveSync {
+func newLiveSync(cfg Config, p *runner.ProtocolRunner, source runner.WorkspaceSource, hub liveHub, adapters map[string]sessions.TranscriptAdapter) *liveSync {
 	return &liveSync{
 		dir:       filepath.Join(cfg.DataDir, "runner", "live"),
 		hubURL:    cfg.HubURL,
 		adapters:  adapters,
 		engine:    cfg.recoveryEngine(),
 		source:    source,
-		snapshots: snapshots,
+		snapshots: hub,
+		publisher: hub,
 		protocol:  p,
 		objectDir: filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
 		budgetMax: cfg.DeltaBytesPerHour,
@@ -190,28 +205,121 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 			tr.deltaDirty = now
 		}
 	}
-	planned := fenceOf(s)
 	store := l.objectStore(token, c, s.Lease.Runtime.DeviceID, item.RepoKey, s.ID)
 	if err := l.replayDeltas(ctx, store, token, s, item.File); err != nil {
 		return err
 	}
-	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
-		if err := l.sendProjection(ctx, store, token, s.ID, planned, item, info.Size()); err != nil {
-			return err
-		}
-		tr.projDirty = time.Time{}
-	}
+	// Delta and projection are independent streams. A failure in one is kept
+	// and the other still runs. Delta runs first, so a baseline it captures is
+	// available to a projection rebase in the same call.
+	var errs []error
 	if l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
 		// Held-back canonical bodies go out on the same budgeted schedule as deltas.
-		if err := l.flushCanonical(ctx, token, s.Lease.Runtime, s, c, item); err != nil {
-			return err
+		err := l.flushCanonical(ctx, token, s.Lease.Runtime, s, c, item)
+		if err == nil {
+			err = l.sendDelta(ctx, token, store, s, c, item)
 		}
-		if err := l.sendDelta(ctx, token, store, planned, s, c, item); err != nil {
-			return err
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			tr.deltaDirty = time.Time{}
 		}
-		tr.deltaDirty = time.Time{}
 	}
-	return nil
+	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
+		if err := l.sendProjection(ctx, store, token, s, c, item, info.Size()); err != nil {
+			errs = append(errs, err)
+		} else {
+			tr.projDirty = time.Time{}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// currentLease reads this lineage from the Hub now. A live request carries the
+// canonical head and the lease the Hub compares it with. A snapshot from earlier
+// in the tick is stale once a canonical flush has moved the head, so the request
+// is built from this read. A lease that is no longer this Runner's is refused.
+func (l *liveSync) currentLease(ctx context.Context, token string, s lineage.State, c lineage.Copy) (lineage.State, error) {
+	snap, err := l.snapshots.ProtocolSnapshot(ctx, token)
+	if err != nil {
+		return lineage.State{}, err
+	}
+	for _, cur := range snap.States {
+		if cur.ID != s.ID {
+			continue
+		}
+		if cur.Lease == nil || cur.Lease.Runtime != s.Lease.Runtime || cur.Lease.CopyID != c.ID || cur.Lease.Claim != s.Lease.Claim {
+			return lineage.State{}, livesync.ErrFenceChanged
+		}
+		return cur, nil
+	}
+	return lineage.State{}, livesync.ErrFenceChanged
+}
+
+// refused reports whether the Hub or the fence rejected a planned batch for
+// good. Its pending state is then discarded, and the next plan starts from the
+// local cursor. A transient error keeps the state, so the same request is sent.
+func refused(err error) bool {
+	return errors.Is(err, livesync.ErrFenceChanged) || errors.Is(err, livesync.ErrHeadRegressed) ||
+		errors.Is(err, lineage.ErrConflict) || errors.Is(err, lineage.ErrFenced)
+}
+
+// publishFunc sends a persisted live.publish request through the Hub client.
+// The request body is charged to the hourly budget, like each upload attempt. A
+// receipt for another batch or kind is not an acknowledgement.
+func (l *liveSync) publishFunc(token string) livesync.PublishFunc {
+	return func(ctx context.Context, q lineage.Request) error {
+		if q.Live == nil {
+			return lineage.ErrConflict
+		}
+		ok, err := l.budget().Reserve(time.Now(), int64(len(q.Live.Manifest)), l.budgetMax, liveBudgetWindow)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errLiveBudget
+		}
+		rec, err := l.publisher.ProtocolLivePublish(ctx, token, q)
+		if err != nil {
+			return err
+		}
+		if rec.BatchID != q.Live.BatchID || rec.Kind != q.Live.Kind {
+			return lineage.ErrConflict
+		}
+		return nil
+	}
+}
+
+// liveRequest builds the live.publish request for one uploaded manifest. It
+// carries the lease, copy, run and expected canonical head that the Hub checks.
+// The request is persisted before the first upload and replayed unchanged.
+func liveRequest(s lineage.State, c lineage.Copy, kind, batchID string, manifest []byte, rebase bool, baseline string) lineage.Request {
+	return lineage.Request{
+		Version: lineage.Version, Action: "live.publish", RequestID: newRequestID(), LineageID: s.ID,
+		Runtime: s.Lease.Runtime, Copy: c, Claim: s.Lease.Claim, RunID: s.Lease.RunID, ExpectedHead: s.HistoryHead,
+		Live: lineage.NewLivePublish(kind, batchID, manifest, rebase, baseline),
+	}
+}
+
+// newRequestID returns a random request ID for one persisted request.
+func newRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// baselineCheckpoint returns the checkpoint of this source's baseline. A live
+// rebase must name a checkpoint the Hub stored for this copy. Without one, nothing
+// is uploaded and the caller waits for a baseline.
+func (l *liveSync) baselineCheckpoint(sourceKey string) (string, error) {
+	ledger, ok, err := livesync.LedgerStore{Dir: l.dir}.Load(sourceKey)
+	if err != nil {
+		return "", err
+	}
+	if !ok || ledger.Baseline.CheckpointID == "" {
+		return "", errNeedBaseline
+	}
+	return ledger.Baseline.CheckpointID, nil
 }
 
 // flushCanonical sends the canonical tail that the Step path held back. Each
@@ -419,8 +527,9 @@ func (b *liveBlobStore) PutFile(ctx context.Context, kind, path string) (string,
 // sendProjection plans, persists and sends one envelope. A pending envelope is
 // replayed byte for byte, but only under the fence it was planned with. If that
 // authority is gone, the envelope is discarded and never sent under new authority.
-func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStore, token, sourceKey string, planned livesync.Fence, item sessions.Session, size int64) error {
+func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStore, token string, s lineage.State, c lineage.Copy, item sessions.Session, size int64) error {
 	ps := livesync.ProjectionStore{Dir: l.dir}
+	sourceKey := s.ID
 	state, err := ps.LoadState(sourceKey)
 	if err != nil {
 		return err
@@ -430,14 +539,27 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 		return err
 	}
 	if ok {
+		q, saved, err := ps.LoadPublish(sourceKey)
+		if err != nil {
+			return err
+		}
+		if !saved {
+			// The request is written before the envelope, so this means the store was
+			// damaged. Nothing was published under it, so the envelope is discarded.
+			_ = ps.ClearPending(sourceKey)
+			return fmt.Errorf("待发布投影请求缺失，已丢弃待确认信封")
+		}
 		check := l.fenceCheck(token, sourceKey, batch.Fence)
 		if err := check(ctx); err != nil {
-			if errors.Is(err, livesync.ErrFenceChanged) || errors.Is(err, livesync.ErrHeadRegressed) {
+			if refused(err) {
 				_ = ps.ClearPending(sourceKey)
 			}
 			return err
 		}
-		_, err = livesync.SendProjection(ctx, store, check, ps, state, batch, path)
+		_, err = livesync.SendProjection(ctx, store, check, l.publishFunc(token), ps, state, batch, path, q)
+		if refused(err) {
+			_ = ps.ClearPending(sourceKey)
+		}
 		return err
 	}
 	adapter := l.adapters[item.Agent]
@@ -451,11 +573,35 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 	if batch.Empty() {
 		return nil
 	}
-	batch.Fence = planned
+	cur, err := l.currentLease(ctx, token, s, c)
+	if err != nil {
+		return err
+	}
+	batch.Fence = fenceOf(cur)
+	baseline := ""
+	if batch.Rebase {
+		// A projection rebase must name the baseline checkpoint. Without one, the
+		// Hub refuses it, so nothing is uploaded and the next tick tries again.
+		if baseline, err = l.baselineCheckpoint(sourceKey); err != nil {
+			return err
+		}
+	}
+	manifest, err := batch.Marshal()
+	if err != nil {
+		return err
+	}
+	q := liveRequest(cur, c, lineage.KindProjection, batch.BatchID, manifest, batch.Rebase, baseline)
+	// The request is saved first, so a pending envelope always has its request.
+	if err := ps.SavePublish(sourceKey, q); err != nil {
+		return err
+	}
 	if path, err = ps.SavePending(batch); err != nil {
 		return err
 	}
-	_, err = livesync.SendProjection(ctx, store, l.fenceCheck(token, sourceKey, planned), ps, state, batch, path)
+	_, err = livesync.SendProjection(ctx, store, l.fenceCheck(token, sourceKey, batch.Fence), l.publishFunc(token), ps, state, batch, path, q)
+	if refused(err) {
+		_ = ps.ClearPending(sourceKey)
+	}
 	return err
 }
 
@@ -551,7 +697,15 @@ func (l *liveSync) replayDeltas(ctx context.Context, store livesync.ObjectStore,
 		fence := l.fenceCheck(token, s.ID, task.Manifest.Fence)
 		task, err = livesync.ExecuteDelta(ctx, store, fence, ts, task)
 		if err != nil {
-			if errors.Is(err, livesync.ErrFenceChanged) || errors.Is(err, livesync.ErrHeadRegressed) {
+			if refused(err) {
+				_ = ts.Remove(task)
+			}
+			return err
+		}
+		// The same persisted request is resent until its receipt arrives.
+		task, err = livesync.PublishDelta(ctx, l.publishFunc(token), ts, task)
+		if err != nil {
+			if refused(err) {
 				_ = ts.Remove(task)
 			}
 			return err
@@ -664,7 +818,15 @@ func (l *liveSync) uploadDependencies(ctx context.Context, store livesync.Object
 // with any changed companions. Without a committed baseline, or when the planner
 // needs a new one, nothing automatic happens unless the operator enabled
 // bootstrap. Dependency-only changes move the closure without moving the cursor.
-func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.ObjectStore, planned livesync.Fence, s lineage.State, c lineage.Copy, item sessions.Session) error {
+func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	// The fence and expected head are read from the Hub now, after any canonical
+	// flush in this tick, so they match what the Hub will compare.
+	cur, err := l.currentLease(ctx, token, s, c)
+	if err != nil {
+		return err
+	}
+	s = cur
+	planned := fenceOf(s)
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
 	ls := livesync.LedgerStore{Dir: l.dir}
 	ledger, ok, err := ls.Load(s.ID)
@@ -724,10 +886,33 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	if err != nil {
 		return err
 	}
+	manifest, err := os.ReadFile(task.ManifestPath)
+	if err != nil {
+		return err
+	}
+	// A delta after a new baseline is a rebase. The Hub accepts it only with the
+	// checkpoint of that baseline, so the request names it.
+	checkpoint, err := l.baselineCheckpoint(s.ID)
+	if err != nil {
+		return err
+	}
+	rebase := ledger.LivePublished != checkpoint
+	named := ""
+	if rebase {
+		named = checkpoint
+	}
+	// The request is persisted with the task before any upload, so a replay
+	// after a crash sends the same bytes and the same batch ID.
+	req := liveRequest(s, c, lineage.KindDelta, m.BatchID, manifest, rebase, named)
+	task.Publish = &req
 	if err := ts.Save(task); err != nil {
 		return err
 	}
 	task, err = livesync.ExecuteDelta(ctx, store, l.fenceCheck(token, s.ID, planned), ts, task)
+	if err != nil {
+		return err
+	}
+	task, err = livesync.PublishDelta(ctx, l.publishFunc(token), ts, task)
 	if err != nil {
 		return err
 	}
@@ -794,6 +979,9 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if err != nil {
 		return err
 	}
+	// Capture does not name the cut. A live baseline needs the same ID as a manual
+	// save, because the Hub resolves a rebase by checkpoint ID.
+	cp.ID = runner.CheckpointID(s.ID, c.ID, r.Claim, cp.CoversThrough)
 	r.Checkpoint = &cp
 	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
 	if err != nil {
@@ -835,6 +1023,15 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if err := l.protocol.Publish(ctx, token, r); err != nil {
 		return err
 	}
+	// The Hub learns a checkpoint only from checkpoint.put. Until it has this one,
+	// it refuses every rebase that names it, so the ledger is saved after the put.
+	put := lineage.Request{
+		Version: lineage.Version, Action: "checkpoint.put", RequestID: newRequestID(), LineageID: s.ID,
+		Runtime: s.Lease.Runtime, Copy: c, Claim: r.Claim, Checkpoint: &cp,
+	}
+	if _, err := l.protocol.Transport.ProtocolAction(ctx, token, put); err != nil {
+		return err
+	}
 	identity, err := fileidentity.ID(item.File)
 	if err != nil {
 		return err
@@ -856,6 +1053,7 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 		Baseline: livesync.Baseline{
 			ManifestSHA256: cp.Manifest, FileHeadHash: head.FileHeadHash, Identity: identity,
 			Offset: cp.NativeCut.Offset, HistoryBase: historyBase, Dependencies: deps,
+			CheckpointID: cp.ID,
 		},
 		Offset: cp.NativeCut.Offset, PrefixSHA256: prefix, Hasher: hasher,
 	}

@@ -426,6 +426,12 @@ func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.He
 	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
 }
 
+// CheckpointID is the identity of one checkpoint cut. Manual saves and live
+// baselines both use it, so one cut has one checkpoint ID.
+func CheckpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
+	return checkpointID(lineageID, copyID, claim, head)
+}
+
 // captureDue answers explicit Hub save requests and periodic captures the
 // Runner's own leases. Capture failures are logged, never fatal: a session
 // being written right now usually makes the next scan succeed.

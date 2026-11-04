@@ -297,6 +297,7 @@ func TestCursorAdvancesAcrossRoundsAndUploadsOnlyNewBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		task = publishDelta(t, ts, task)
 		if _, err := CommitDelta(ts, ls, testKey, cur, task, path); err != nil {
 			t.Fatal(err)
 		}
@@ -383,6 +384,7 @@ func TestCommitIsIdempotentAndRefusesMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	task = publishDelta(t, ts, task)
 	once, err := CommitDelta(ts, ls, testKey, l, task, path)
 	if err != nil {
 		t.Fatal(err)
@@ -528,14 +530,15 @@ func TestProjectionReplaysPendingEnvelopeByteForByte(t *testing.T) {
 	}
 	store := newFakeStore()
 	store.ackLost = []bool{true}
-	if _, err := SendProjection(context.Background(), store, okFence, ps, state, batch, path); err == nil {
+	pub := &recordingPublisher{}
+	if _, err := SendProjection(context.Background(), store, okFence, pub.publish, ps, state, batch, path, projectionRequest(t, batch)); err == nil {
 		t.Fatal("lost ACK must surface")
 	}
 	pending, gotPath, ok, err := ps.LoadPending(srcKey)
 	if err != nil || !ok || gotPath != path || pending.BatchID != batch.BatchID {
 		t.Fatalf("pending envelope lost: ok=%v err=%v", ok, err)
 	}
-	next, err := SendProjection(context.Background(), store, okFence, ps, state, pending, path)
+	next, err := SendProjection(context.Background(), store, okFence, pub.publish, ps, state, pending, path, projectionRequest(t, pending))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +561,8 @@ func TestProjectionCrashAfterStateSaveDoesNotDoubleApply(t *testing.T) {
 	if err := ps.SaveState(applied); err != nil {
 		t.Fatal(err)
 	}
-	next, err := SendProjection(context.Background(), newFakeStore(), okFence, ps, applied, batch, path)
+	pub := &recordingPublisher{}
+	next, err := SendProjection(context.Background(), newFakeStore(), okFence, pub.publish, ps, applied, batch, path, projectionRequest(t, batch))
 	if err != nil || next != applied {
 		t.Fatalf("second apply moved the cursor: %+v %v", next, err)
 	}

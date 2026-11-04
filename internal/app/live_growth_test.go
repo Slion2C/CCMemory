@@ -60,6 +60,50 @@ type growthHub struct {
 	receipts  map[string]lineage.State
 	batchIDs  []string
 	loseAck   bool
+
+	// live.publish state, kept apart from the canonical head.
+	livePublishes []lineage.Request
+	liveReceipts  map[string]lineage.LiveReceipt
+	loseLiveAck   bool
+	// checkpoints are the checkpoint IDs stored by checkpoint.put.
+	checkpoints map[string]bool
+}
+
+// ProtocolLivePublish stands in for the Hub's live.publish. It refuses a batch that
+// carries canonical lines or moves the canonical head, and it checks the
+// expected head. A batch ID that was already accepted gets its stored receipt.
+// The canonical head is never changed here.
+func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.Request) (lineage.LiveReceipt, error) {
+	if q.Action != "live.publish" || q.Live == nil || len(q.Lines) != 0 || q.ResultingHead != (lineage.Head{}) {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	h.livePublishes = append(h.livePublishes, q)
+	if rec, ok := h.liveReceipts[q.Live.BatchID]; ok {
+		return rec, nil
+	}
+	if q.ExpectedHead != h.state.HistoryHead {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	// A rebase must name a checkpoint this copy stored, as the Hub checks.
+	if q.Live.Rebase && !h.checkpoints[q.Live.BaselineCheckpointID] {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	authority := lineage.AuthorityHistoryOnly
+	if q.Live.Kind == lineage.KindDelta {
+		authority = lineage.AuthorityPartial
+	}
+	rec := lineage.LiveReceipt{Kind: q.Live.Kind, BatchID: q.Live.BatchID, Authority: authority}
+	if h.liveReceipts == nil {
+		h.liveReceipts = map[string]lineage.LiveReceipt{}
+	}
+	// The batch is applied before the receipt is returned, so a lost receipt still
+	// leaves it stored for the replay.
+	h.liveReceipts[q.Live.BatchID] = rec
+	if h.loseLiveAck {
+		h.loseLiveAck = false
+		return lineage.LiveReceipt{}, errors.New("lost live.publish receipt")
+	}
+	return rec, nil
 }
 
 // snapshot is the Hub's current view, read by the worker for fences.
@@ -70,6 +114,12 @@ func (h *growthHub) snapshot() lineage.Snapshot {
 // ProtocolAction enforces the expectedHead compare-and-swap, as the Hub does. A
 // stale head is a conflict, so a flush from an old view cannot duplicate bodies.
 func (h *growthHub) ProtocolAction(_ context.Context, _ string, q lineage.Request) (lineage.Result, error) {
+	if q.Action == "checkpoint.put" && q.Checkpoint != nil {
+		if h.checkpoints == nil {
+			h.checkpoints = map[string]bool{}
+		}
+		h.checkpoints[q.Checkpoint.ID] = true
+	}
 	if q.Action == "history.batch" {
 		h.batchIDs = append(h.batchIDs, q.BatchID)
 		// A batch already committed under this ID returns its receipt, as the Hub

@@ -37,6 +37,9 @@ type Ledger struct {
 	Offset       int64    `json:"offset"`
 	PrefixSHA256 string   `json:"prefixSha256"`
 	Hasher       []byte   `json:"hasher"`
+	// LivePublished is the baseline checkpoint whose delta chain the Hub has
+	// accepted. A baseline that differs from it needs a rebase delta.
+	LivePublished string `json:"livePublished,omitempty"`
 }
 
 // LedgerStore keeps one ledger file per lineage key.
@@ -140,8 +143,9 @@ func LooksCompressed(head []byte) bool {
 // leaves a task that the next call sees as already committed.
 func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask, nativePath string) (Ledger, error) {
 	m := t.Manifest
-	if t.State != StateManifestUploaded {
-		return l, fmt.Errorf("任务尚未完成上传")
+	// The cursor moves only after the Hub receipt for this delta (StatePublished).
+	if t.State != StatePublished {
+		return l, fmt.Errorf("任务尚未发布，游标保持不变")
 	}
 	if l.Offset == m.ToOffset && m.FromOffset != m.ToOffset {
 		return l, ts.Remove(t)
@@ -172,6 +176,9 @@ func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask
 	next.PrefixSHA256 = sumHex(h)
 	next.Hasher = state
 	next.Baseline.Dependencies = mergeDependencies(l.Baseline.Dependencies, m.DependencyUpdates)
+	if t.Publish != nil && t.Publish.Live != nil && t.Publish.Live.Rebase {
+		next.LivePublished = t.Publish.Live.BaselineCheckpointID
+	}
 	if err := ls.Save(key, next); err != nil {
 		return l, err
 	}
