@@ -443,10 +443,12 @@ func runRunner(ctx context.Context, cfg Config) error {
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
 	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	var live *liveSync
+	liveCtx, cancelLive := context.WithCancel(ctx)
+	defer cancelLive()
 	if cfg.DeltaInterval > 0 {
 		live = newLiveSync(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), adapterMap)
 		client.Protocol.Live = live.Offer
-		go live.Run(ctx)
+		go live.Run(liveCtx)
 	}
 	log.Print("Runner 正在连接 Hub")
 	err = client.Run(ctx, func() {
@@ -454,8 +456,10 @@ func runRunner(ctx context.Context, cfg Config) error {
 			cfg.Ready(Info{Kind: Runner})
 		}
 	})
+	// Client.Run can return on its own error, not only on ctx. Either way the
+	// uploads stop now, and the wait is bounded so shutdown never hangs.
+	cancelLive()
 	if live != nil {
-		// Give an in-flight upload a short grace period. Stop never waits longer.
 		select {
 		case <-live.Done():
 		case <-time.After(5 * time.Second):

@@ -62,8 +62,13 @@ type ProjectionState struct {
 type SourceRecord struct {
 	Offset    int64
 	EndOffset int64
-	Raw       []byte
-	Messages  []sessions.SyncedMessage
+	// RawHash is the SHA-256 of the complete record bytes, newline included.
+	// The reader computes it while streaming, so a huge record is hashed in full
+	// even when Raw holds only a prefix for decoding. Empty means hash Raw.
+	RawHash string
+	Raw     []byte
+	// Messages are the already filtered, redacted texts to project.
+	Messages []sessions.SyncedMessage
 }
 
 // ProjectionRecord is one record in an envelope.
@@ -121,13 +126,17 @@ func PlanProjection(state ProjectionState, fileHead string, size int64, records 
 		if !rebase && rec.Offset < base.Offset {
 			continue
 		}
-		if rec.Offset != expected || rec.EndOffset <= rec.Offset || len(rec.Raw) == 0 {
+		size := rec.EndOffset - rec.Offset
+		if rec.Offset != expected || size <= 0 {
 			return ProjectionBatch{}, ErrProjectionGap
 		}
-		if len(batch.Records) >= MaxProjectionRecords || rawBytes+len(rec.Raw) > MaxProjectionBytes {
+		if len(batch.Records) >= MaxProjectionRecords || int64(rawBytes)+size > MaxProjectionBytes {
 			break
 		}
-		rawHash := sha256Hex(rec.Raw)
+		rawHash := rec.RawHash
+		if rawHash == "" {
+			rawHash = sha256Hex(rec.Raw)
+		}
 		out := ProjectionRecord{
 			RecordID:  digest(base.SourceKey, fmt.Sprint(base.Generation), fmt.Sprint(rec.Offset), rawHash),
 			Offset:    rec.Offset,
@@ -136,7 +145,7 @@ func PlanProjection(state ProjectionState, fileHead string, size int64, records 
 			Messages:  redactMessages(rec.Messages, redact),
 		}
 		batch.Records = append(batch.Records, out)
-		rawBytes += len(rec.Raw)
+		rawBytes += int(size)
 		expected = rec.EndOffset
 		batch.End = ProjectionHead{Offset: rec.EndOffset, Records: batch.End.Records + 1, Head: chain(batch.End.Head, rawHash)}
 	}

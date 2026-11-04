@@ -1,0 +1,189 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/runner"
+	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+)
+
+// recordingStore is an in-memory CAS. It keeps each digest once, as the Hub
+// does, and records the bytes of every new object so tests can inspect them.
+type recordingStore struct {
+	seen          map[string]bool
+	objects       []storedObject
+	uploadedBytes int64
+}
+
+type storedObject struct {
+	kind string
+	data []byte
+}
+
+func newRecordingStore() *recordingStore { return &recordingStore{seen: map[string]bool{}} }
+
+func (s *recordingStore) PutFile(_ context.Context, kind, path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	digest, err := livesync.FileDigest(path)
+	if err != nil {
+		return "", err
+	}
+	if !s.seen[digest] {
+		s.seen[digest] = true
+		s.objects = append(s.objects, storedObject{kind: kind, data: data})
+		s.uploadedBytes += int64(len(data))
+	}
+	return digest, nil
+}
+
+type fakeSnapshots struct{ snap lineage.Snapshot }
+
+func (f fakeSnapshots) ProtocolSnapshot(context.Context, string) (lineage.Snapshot, error) {
+	return f.snap, nil
+}
+
+// claudeLine is one Claude-shaped record with the given message content.
+func claudeLine(t *testing.T, cwd, role string, content any) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"type": role, "sessionId": captureSessionID, "cwd": cwd, "version": "2.1.316",
+		"message": map[string]any{"role": role, "content": content},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// The end-to-end growth check. A baseline is captured through the real Capture
+// closure. Three rounds then append records. Each round must upload only its
+// new bytes and must not project tool output.
+func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
+	item, home := newCaptureClaude(t)
+	cwd := filepath.Join(home, "work")
+	var lines []string
+	for i := 0; i < 200; i++ {
+		lines = append(lines, claudeLine(t, cwd, "user", fmt.Sprintf("background message %03d with some padding text", i)))
+	}
+	if err := os.WriteFile(item.File, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evalHome, err := filepath.EvalSymlinks(item.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{DataDir: t.TempDir(), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30}
+	src := fixedSource{items: []sessions.Session{item}}
+	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
+	p := runnerProtocol(cfg, src, nil, nil, adapters)
+	p.Publish = func(context.Context, string, runner.ProtocolReceipt) error { return nil }
+
+	rt := lineage.Runtime{DeviceID: "dev-growth", ID: "rt-growth", Generation: 1}
+	c := lineage.Copy{ID: "copy-growth", DeviceID: rt.DeviceID, NativeKey: item.Key, HomeID: evalHome, LineageID: "lin-growth"}
+	state := lineage.State{ID: "lin-growth", Lease: &lineage.Lease{
+		Claim: lineage.Claim{LeaseID: "L-growth", Epoch: 1, Runtime: rt, CopyID: c.ID}, Mode: "observed", RunID: "run-growth",
+	}}
+	snap := lineage.Snapshot{Runtime: rt, States: []lineage.State{state}, Copies: []lineage.Copy{c}}
+
+	store := newRecordingStore()
+	live := newLiveSync(cfg, p, src, fakeSnapshots{snap: snap}, adapters)
+	live.store = store
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+
+	// Observe the file, then let the quiet periods pass. The first round captures
+	// the baseline and projects the existing transcript.
+	if err := live.syncLease(ctx, t0, "tok", snap, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.syncLease(ctx, t0.Add(2*time.Minute), "tok", snap, state); err != nil {
+		t.Fatalf("baseline round: %v", err)
+	}
+	ledger, ok, err := livesync.LedgerStore{Dir: live.dir}.Load(state.ID)
+	if err != nil || !ok {
+		t.Fatalf("baseline must write a ledger: %v %v", ok, err)
+	}
+	fileSize := mustSize(t, item.File)
+	if ledger.Offset != fileSize {
+		t.Fatalf("baseline cursor %d, file %d", ledger.Offset, fileSize)
+	}
+
+	now := t0.Add(2 * time.Minute)
+	for round := 1; round <= 3; round++ {
+		question := fmt.Sprintf("round %d question about the build", round)
+		toolOutput := claudeLine(t, cwd, "user", []any{map[string]any{"type": "tool_result", "content": "TOOL-STDOUT-SECRET"}})
+		appended := claudeLine(t, cwd, "user", question) + "\n" + toolOutput + "\n"
+		f, err := os.OpenFile(item.File, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(appended); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+
+		before := len(store.objects)
+		beforeBytes := store.uploadedBytes
+		now = now.Add(2 * time.Minute)
+		if err := live.syncLease(ctx, now, "tok", snap, state); err != nil { // observe the change
+			t.Fatal(err)
+		}
+		now = now.Add(2 * time.Minute)
+		if err := live.syncLease(ctx, now, "tok", snap, state); err != nil { // quiet period passed: upload
+			t.Fatalf("round %d: %v", round, err)
+		}
+		roundBytes := store.uploadedBytes - beforeBytes
+		if roundBytes >= fileSize/4 {
+			t.Fatalf("round %d uploaded %d bytes against a %d byte transcript; the whole file was resent", round, roundBytes, fileSize)
+		}
+		var scope, projection []byte
+		for _, obj := range store.objects[before:] {
+			switch obj.kind {
+			case livesync.DeltaScopeKind:
+				scope = obj.data
+			case livesync.ProjectionKind:
+				projection = obj.data
+			}
+		}
+		if string(scope) != appended {
+			t.Fatalf("round %d scope = %q, want exactly the appended records", round, scope)
+		}
+		if strings.Contains(string(projection), "TOOL-STDOUT-SECRET") {
+			t.Fatalf("round %d projection leaked tool output", round)
+		}
+		if !strings.Contains(string(projection), question) {
+			t.Fatalf("round %d projection must carry the user text", round)
+		}
+		t.Logf("round %d uploaded %d bytes (transcript %d bytes)", round, roundBytes, fileSize)
+	}
+
+	final, _, _ := livesync.LedgerStore{Dir: live.dir}.Load(state.ID)
+	if final.Offset != mustSize(t, item.File) {
+		t.Fatalf("cursor %d did not reach the file end %d", final.Offset, mustSize(t, item.File))
+	}
+	if pending, _ := (livesync.TaskStore{Dir: filepath.Join(live.dir, "deltas")}).Load(); len(pending) != 0 {
+		t.Fatalf("committed deltas must not stay pending: %d", len(pending))
+	}
+}
+
+func mustSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}

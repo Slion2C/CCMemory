@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"agentrepo/internal/agents"
-	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -24,49 +24,74 @@ import (
 	"agentrepo/internal/transport/hubclient"
 )
 
-// liveSync runs low-bandwidth uploads for leases this Runner holds: a redacted
-// history projection and byte-range event deltas on top of a full baseline. It
-// runs on its own goroutine. Step only hands over the latest snapshot, so
-// startup, input and shutdown never wait for these uploads.
+const (
+	// maxPrefixVerifyBytes bounds how much acknowledged prefix one tick rehashes.
+	// Beyond it the source is not verified, so live capture stops for that source.
+	maxPrefixVerifyBytes int64 = 512 << 20
+	// liveTick is how often the worker looks at leases. Projection is due after
+	// its own quiet period, so this only bounds reaction time.
+	liveTick = livesync.DefaultProjectionQuiet
+	// liveBudgetWindow is the window of the persisted upload budget.
+	liveBudgetWindow = time.Hour
+)
+
+var errLiveBudget = errors.New("实时上传流量已达每小时上限，稍后重试")
+
+// snapshotSource reads the Hub's current protocol snapshot. The control client
+// implements it. Tests substitute a fake.
+type snapshotSource interface {
+	ProtocolSnapshot(ctx context.Context, token string) (lineage.Snapshot, error)
+}
+
+// liveSync runs low-bandwidth uploads for leases this Runner holds. It runs on
+// its own goroutine. Step only hands over the latest snapshot, so startup,
+// input and shutdown never wait for these uploads.
 type liveSync struct {
 	dir       string
 	hubURL    string
 	adapters  map[string]sessions.TranscriptAdapter
 	source    runner.WorkspaceSource
-	transport *hubclient.ControlClient
+	snapshots snapshotSource
 	protocol  *runner.ProtocolRunner
 	objectDir string
-	debounce  livesync.Debounce
-	budget    livesync.ByteBudget
-	interval  time.Duration
+	budgetMax int64
+	deltaDB   livesync.Debounce
+	projDB    livesync.Debounce
 
-	mu       sync.Mutex
-	token    string
-	snap     lineage.Snapshot
-	hasSnap  bool
-	changed  map[string]time.Time
-	sizes    map[string]int64
-	lastSent map[string]time.Time
-	done     chan struct{}
+	// store overrides the blob uploader. Only tests set it.
+	store livesync.ObjectStore
+
+	mu      sync.Mutex
+	token   string
+	snap    lineage.Snapshot
+	hasSnap bool
+	track   map[string]*sourceTrack
+	done    chan struct{}
+}
+
+// sourceTrack holds the change observations of one lineage. dirtySince is the
+// first change not yet committed. It resets only after a successful commit, so
+// a busy source still reaches MaxWait.
+type sourceTrack struct {
+	sig                      string
+	deltaChanged, deltaDirty time.Time
+	projChanged, projDirty   time.Time
 }
 
 // newLiveSync wires the worker to the protocol runner's capture and publish hooks.
-// The runner must already have Capture and Publish set.
-func newLiveSync(cfg Config, p *runner.ProtocolRunner, source runner.WorkspaceSource, transport *hubclient.ControlClient, adapters map[string]sessions.TranscriptAdapter) *liveSync {
+func newLiveSync(cfg Config, p *runner.ProtocolRunner, source runner.WorkspaceSource, snapshots snapshotSource, adapters map[string]sessions.TranscriptAdapter) *liveSync {
 	return &liveSync{
 		dir:       filepath.Join(cfg.DataDir, "runner", "live"),
 		hubURL:    cfg.HubURL,
 		adapters:  adapters,
 		source:    source,
-		transport: transport,
+		snapshots: snapshots,
 		protocol:  p,
 		objectDir: filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
-		debounce:  livesync.NewDebounce(cfg.DeltaInterval),
-		budget:    livesync.ByteBudget{Max: cfg.DeltaBytesPerHour, Window: time.Hour},
-		interval:  cfg.DeltaInterval,
-		changed:   map[string]time.Time{},
-		sizes:     map[string]int64{},
-		lastSent:  map[string]time.Time{},
+		budgetMax: cfg.DeltaBytesPerHour,
+		deltaDB:   livesync.NewDebounce(cfg.DeltaInterval),
+		projDB:    livesync.NewDebounce(livesync.DefaultProjectionQuiet),
+		track:     map[string]*sourceTrack{},
 		done:      make(chan struct{}),
 	}
 }
@@ -84,10 +109,7 @@ func (l *liveSync) Done() <-chan struct{} { return l.done }
 // Run ticks until ctx ends. A failed item is logged and retried on a later tick.
 func (l *liveSync) Run(ctx context.Context) {
 	defer close(l.done)
-	if l.interval <= 0 {
-		return
-	}
-	ticker := time.NewTicker(l.interval)
+	ticker := time.NewTicker(liveTick)
 	defer ticker.Stop()
 	for {
 		select {
@@ -120,6 +142,72 @@ func (l *liveSync) tick(ctx context.Context) {
 	}
 }
 
+// syncLease observes one leased source, then runs whichever of projection and
+// delta is due. Pending delta tasks are replayed first, with the same bytes.
+func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
+	if err := os.MkdirAll(filepath.Join(l.dir, "deltas"), 0o700); err != nil {
+		return err
+	}
+	var c lineage.Copy
+	for _, v := range snap.Copies {
+		if v.ID == s.Lease.CopyID {
+			c = v
+		}
+	}
+	if c.ID == "" {
+		return nil
+	}
+	item, err := l.findSource(ctx, s.Lease.Runtime.DeviceID, c)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(item.File)
+	if err != nil {
+		return err
+	}
+	tr := l.trackOf(s.ID)
+	sig := fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
+	if sig != tr.sig {
+		tr.sig = sig
+		tr.projChanged, tr.deltaChanged = now, now
+		if tr.projDirty.IsZero() {
+			tr.projDirty = now
+		}
+		if tr.deltaDirty.IsZero() {
+			tr.deltaDirty = now
+		}
+	}
+	check := l.fenceCheck(token, s.ID, fenceOf(s))
+	store := l.objectStore(token, c, s.Lease.Runtime.DeviceID, item.RepoKey, s.ID)
+	if err := l.replayDeltas(ctx, store, token, s); err != nil {
+		return err
+	}
+	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
+		if err := l.sendProjection(ctx, store, check, s.ID, item, info.Size()); err != nil {
+			return err
+		}
+		tr.projDirty = time.Time{}
+	}
+	if l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
+		if err := l.sendDelta(ctx, token, store, check, s, c, item); err != nil {
+			return err
+		}
+		tr.deltaDirty = time.Time{}
+	}
+	return nil
+}
+
+func (l *liveSync) trackOf(lineageID string) *sourceTrack {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tr := l.track[lineageID]
+	if tr == nil {
+		tr = &sourceTrack{}
+		l.track[lineageID] = tr
+	}
+	return tr
+}
+
 // findSource returns the native file that backs a copy on this Runner.
 func (l *liveSync) findSource(ctx context.Context, device string, c lineage.Copy) (sessions.Session, error) {
 	items, _, err := l.source.Snapshot(ctx, device)
@@ -146,10 +234,11 @@ func fenceOf(s lineage.State) livesync.Fence {
 }
 
 // fenceCheck re-reads the Hub before each upload. Work planned under an older
-// lease, epoch or runtime generation is refused.
+// lease, epoch or runtime generation is refused, and so is a head that moved
+// backwards.
 func (l *liveSync) fenceCheck(token, lineageID string, planned livesync.Fence) func(context.Context) error {
 	return func(ctx context.Context) error {
-		snap, err := l.transport.ProtocolSnapshot(ctx, token)
+		snap, err := l.snapshots.ProtocolSnapshot(ctx, token)
 		if err != nil {
 			return err
 		}
@@ -165,8 +254,39 @@ func (l *liveSync) fenceCheck(token, lineageID string, planned livesync.Fence) f
 	}
 }
 
-func (l *liveSync) store(token string, c lineage.Copy, device string, project string, lineageID string) livesync.ObjectStore {
-	return &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project}, sessionKey: "device:" + device + ":" + c.NativeKey}
+// objectStore charges every upload attempt to the persisted hourly budget, so
+// retries and baseline objects count too.
+func (l *liveSync) objectStore(token string, c lineage.Copy, device, project, lineageID string) livesync.ObjectStore {
+	inner := l.store
+	if inner == nil {
+		inner = &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project}, sessionKey: "device:" + device + ":" + c.NativeKey}
+	}
+	return &budgetedStore{inner: inner, budget: l.budget(), max: l.budgetMax}
+}
+
+func (l *liveSync) budget() livesync.BudgetStore {
+	return livesync.BudgetStore{Path: filepath.Join(l.dir, "budget.json")}
+}
+
+type budgetedStore struct {
+	inner  livesync.ObjectStore
+	budget livesync.BudgetStore
+	max    int64
+}
+
+func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	ok, err := b.budget.Reserve(time.Now(), info.Size(), b.max, liveBudgetWindow)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errLiveBudget
+	}
+	return b.inner.PutFile(ctx, kind, path)
 }
 
 type liveBlobStore struct {
@@ -178,54 +298,15 @@ func (b *liveBlobStore) PutFile(ctx context.Context, kind, path string) (string,
 	return b.client.Upload(ctx, path, hubclient.BlobMeta{Project: b.client.Project, SessionKey: b.sessionKey, Kind: kind})
 }
 
-func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
-	var copy lineage.Copy
-	for _, c := range snap.Copies {
-		if c.ID == s.Lease.CopyID {
-			copy = c
-		}
-	}
-	if copy.ID == "" {
-		return nil
-	}
-	item, err := l.findSource(ctx, s.Lease.Runtime.DeviceID, copy)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(item.File)
-	if err != nil {
-		return err
-	}
-	if l.sizes[s.ID] != info.Size() || l.changed[s.ID].IsZero() {
-		l.sizes[s.ID] = info.Size()
-		l.changed[s.ID] = now
-	}
-	if !l.debounce.Due(now, l.changed[s.ID], l.lastSent[s.ID]) {
-		return nil
-	}
-	planned := fenceOf(s)
-	check := l.fenceCheck(token, s.ID, planned)
-	device := s.Lease.Runtime.DeviceID
-	store := l.store(token, copy, device, item.RepoKey, s.ID)
-	if err := l.sendProjection(ctx, store, check, s.ID, item, info.Size()); err != nil {
-		return err
-	}
-	if err := l.sendDelta(ctx, now, token, store, check, s, copy, item); err != nil {
-		return err
-	}
-	l.lastSent[s.ID] = now
-	return nil
-}
-
 // sendProjection plans, persists and sends one envelope. A pending envelope from
 // an earlier attempt is replayed byte for byte.
 func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStore, check func(context.Context) error, sourceKey string, item sessions.Session, size int64) error {
 	ps := livesync.ProjectionStore{Dir: l.dir}
-	batch, path, ok, err := ps.LoadPending(sourceKey)
+	state, err := ps.LoadState(sourceKey)
 	if err != nil {
 		return err
 	}
-	state, err := ps.LoadState(sourceKey)
+	batch, path, ok, err := ps.LoadPending(sourceKey)
 	if err != nil {
 		return err
 	}
@@ -234,29 +315,8 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 		if adapter == nil {
 			return fmt.Errorf("缺少 %s 适配器", item.Agent)
 		}
-		read, err := sessionfs.ReadIncrementalLines(item.File, state.Offset)
+		batch, err = l.planProjection(ctx, adapter, item, state, size)
 		if err != nil {
-			return err
-		}
-		records, err := l.records(adapter, read.Lines)
-		if err != nil {
-			return err
-		}
-		batch, err = livesync.PlanProjection(state, read.FileHeadHash, size, records, redact.Text)
-		if errors.Is(err, livesync.ErrNeedFullRead) {
-			full, err := sessionfs.ReadIncrementalLines(item.File, 0)
-			if err != nil {
-				return err
-			}
-			records, err = l.records(adapter, full.Lines)
-			if err != nil {
-				return err
-			}
-			batch, err = livesync.PlanProjection(state, full.FileHeadHash, size, records, redact.Text)
-			if err != nil {
-				return err
-			}
-		} else if err != nil {
 			return err
 		}
 		if batch.Empty() {
@@ -270,76 +330,98 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 	return err
 }
 
-// records decodes complete lines one by one, as the history sync does, so each
-// record keeps its own offsets and messages.
-func (l *liveSync) records(adapter sessions.TranscriptAdapter, lines []sessionfs.IncrementalLine) ([]livesync.SourceRecord, error) {
-	out := make([]livesync.SourceRecord, 0, len(lines))
-	for _, line := range lines {
-		msgs, _ := sessionfs.DecodeIncremental(adapter, []sessionfs.IncrementalLine{line})
-		out = append(out, livesync.SourceRecord{Offset: line.Offset, EndOffset: line.EndOffset, Raw: line.Data, Messages: msgs})
+// planProjection reads complete records from the acknowledged position. When the
+// source was rewritten, it restarts from offset 0 as the planner requires.
+func (l *liveSync) planProjection(ctx context.Context, adapter sessions.TranscriptAdapter, item sessions.Session, state livesync.ProjectionState, size int64) (livesync.ProjectionBatch, error) {
+	lim := livesync.ReadLimits{MaxRecords: livesync.MaxProjectionRecords, MaxBytes: livesync.MaxProjectionBytes, HeadBytes: 1 << 20}
+	decode := func(head []byte) []sessions.Message {
+		msgs, _ := adapter.Decode(head)
+		return msgs
 	}
-	return out, nil
+	head, err := sessionfs.ReadIncrementalLines(item.File, size)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	recs, err := livesync.ReadRawRecords(ctx, item.File, state.Offset, lim, decode)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	batch, err := livesync.PlanProjection(state, head.FileHeadHash, size, recs, redact.Text)
+	if errors.Is(err, livesync.ErrNeedFullRead) {
+		recs, err = livesync.ReadRawRecords(ctx, item.File, 0, lim, decode)
+		if err != nil {
+			return livesync.ProjectionBatch{}, err
+		}
+		return livesync.PlanProjection(state, head.FileHeadHash, size, recs, redact.Text)
+	}
+	return batch, err
 }
 
-// sendDelta uploads pending deltas first, then plans a new one from the baseline.
-// A changed baseline captures a full checkpoint, which is the only full upload
-// the live path performs.
-func (l *liveSync) sendDelta(ctx context.Context, now time.Time, token string, store livesync.ObjectStore, check func(context.Context) error, s lineage.State, copy lineage.Copy, item sessions.Session) error {
+// replayDeltas uploads and commits every pending delta of this lineage. A task
+// bound to an older lease, epoch, head or cursor is discarded, never replayed.
+func (l *liveSync) replayDeltas(ctx context.Context, store livesync.ObjectStore, token string, s lineage.State) error {
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
-	if err := os.MkdirAll(ts.Dir, 0o700); err != nil {
-		return err
-	}
-	pending, err := ts.Load()
+	ls := livesync.LedgerStore{Dir: l.dir}
+	tasks, err := ts.Load()
 	if err != nil {
 		return err
 	}
-	for _, task := range pending {
+	for _, task := range tasks {
 		if task.SourceKey != s.ID {
 			continue
 		}
 		fence := l.fenceCheck(token, s.ID, task.Manifest.Fence)
-		if _, err := livesync.ExecuteDelta(ctx, store, fence, ts, task); err != nil {
+		task, err = livesync.ExecuteDelta(ctx, store, fence, ts, task)
+		if err != nil {
 			if errors.Is(err, livesync.ErrFenceChanged) || errors.Is(err, livesync.ErrHeadRegressed) {
-				// Work bound to an old lease is discarded, never replayed on a new one.
+				_ = ts.Remove(task)
+			}
+			return err
+		}
+		ledger, ok, err := ls.Load(s.ID)
+		if err != nil || !ok {
+			return errors.Join(err, errors.New("增量游标缺失"))
+		}
+		if _, err := livesync.CommitDelta(ts, ls, s.ID, ledger, task); err != nil {
+			if errors.Is(err, livesync.ErrLedgerMismatch) {
 				_ = ts.Remove(task)
 			}
 			return err
 		}
 	}
-	base, ok, err := l.loadBaseline(s.ID)
+	return nil
+}
+
+// sendDelta plans one byte-range delta from the acknowledged cursor. A changed
+// baseline captures a full checkpoint, which is the only full upload here.
+func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.ObjectStore, check func(context.Context) error, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
+	ls := livesync.LedgerStore{Dir: l.dir}
+	if err := os.MkdirAll(ts.Dir, 0o700); err != nil {
+		return err
+	}
+	ledger, ok, err := ls.Load(s.ID)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return l.captureBaseline(ctx, token, s, copy, item)
+		return l.captureBaseline(ctx, token, s, c, item)
 	}
-	info, err := os.Stat(item.File)
+	in, err := l.deltaInput(ctx, item, ledger)
 	if err != nil {
 		return err
 	}
-	head, err := sessionfs.ReadIncrementalLines(item.File, info.Size())
-	if err != nil {
-		return err
-	}
-	historyBase, err := historyBaseOf(item.File, item.Agent)
-	if err != nil {
-		return err
-	}
-	var missing []string
-	for _, dep := range base.Dependencies {
-		if _, err := os.Stat(filepath.Join(l.objectDir, dep)); err != nil {
-			missing = append(missing, dep)
-		}
-	}
-	dec := livesync.PlanDelta(base, livesync.DeltaInput{FileHeadHash: head.FileHeadHash, Size: info.Size(), HistoryBase: historyBase, MissingDependencies: missing})
+	dec := livesync.PlanDelta(ledger, in)
 	switch dec.Kind {
 	case livesync.DecisionNone:
 		return nil
+	case livesync.DecisionBlocked:
+		return fmt.Errorf("原生源不支持增量（%s），游标保持不变", dec.Reason)
 	case livesync.DecisionBaseline:
 		log.Printf("实时增量转为新基线（%s）：%s", dec.Reason, s.ID)
-		return l.captureBaseline(ctx, token, s, copy, item)
+		return l.captureBaseline(ctx, token, s, c, item)
 	}
-	scope, to, err := livesync.ReadScope(item.File, dec.From, livesync.MaxScopeBytes)
+	scope, to, err := livesync.ReadScope(ctx, item.File, dec.From, livesync.MaxScopeBytes)
 	if err != nil {
 		return err
 	}
@@ -347,37 +429,92 @@ func (l *liveSync) sendDelta(ctx context.Context, now time.Time, token string, s
 		return nil
 	}
 	dec.To = to
-	if !l.budget.Reserve(now, int64(len(scope))) {
-		return fmt.Errorf("增量流量已达每小时上限，稍后重试")
-	}
-	manifest, err := livesync.NewDeltaManifest(base, dec, scope, fenceOf(s), now)
+	m, err := livesync.NewDeltaManifest(ledger, dec, scope, fenceOf(s), s.ID, c.ID)
 	if err != nil {
 		return err
 	}
-	task, err := livesync.NewDeltaTask(ts.Dir, s.ID, manifest, scope)
+	task, err := livesync.NewDeltaTask(ts.Dir, s.ID, m, scope)
 	if err != nil {
 		return err
 	}
 	if err := ts.Save(task); err != nil {
 		return err
 	}
-	_, err = livesync.ExecuteDelta(ctx, store, check, ts, task)
+	task, err = livesync.ExecuteDelta(ctx, store, check, ts, task)
+	if err != nil {
+		return err
+	}
+	_, err = livesync.CommitDelta(ts, ls, s.ID, ledger, task)
 	return err
 }
 
-// captureBaseline freezes a full native checkpoint, publishes it, and records it
-// as the baseline future deltas are measured from. Publish runs only after the
-// frozen objects exist locally.
-func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.State, copy lineage.Copy, item sessions.Session) error {
-	r := runner.ProtocolReceipt{LineageID: s.ID, Copy: copy, Claim: s.Lease.Claim, Run: lineage.Run{ID: s.Lease.RunID, Runtime: s.Lease.Runtime, CopyID: copy.ID}}
+// deltaInput describes the native source now. The prefix digest is recomputed
+// over the acknowledged bytes, so a same-size rewrite in the middle is detected.
+func (l *liveSync) deltaInput(ctx context.Context, item sessions.Session, ledger livesync.Ledger) (livesync.DeltaInput, error) {
+	info, err := os.Stat(item.File)
+	if err != nil {
+		return livesync.DeltaInput{}, err
+	}
+	head, err := sessionfs.ReadIncrementalLines(item.File, info.Size())
+	if err != nil {
+		return livesync.DeltaInput{}, err
+	}
+	identity, err := fileidentity.ID(item.File)
+	if err != nil {
+		return livesync.DeltaInput{}, err
+	}
+	historyBase, err := historyBaseOf(item.File, item.Agent)
+	if err != nil {
+		return livesync.DeltaInput{}, err
+	}
+	compressed, err := isCompressed(item.File)
+	if err != nil {
+		return livesync.DeltaInput{}, err
+	}
+	var missing []string
+	for _, dep := range ledger.Baseline.Dependencies {
+		if _, err := os.Stat(filepath.Join(l.objectDir, dep)); err != nil {
+			missing = append(missing, dep)
+		}
+	}
+	prefix := ""
+	if ledger.Offset <= info.Size() {
+		prefix, _, err = livesync.PrefixDigest(ctx, item.File, ledger.Offset, maxPrefixVerifyBytes)
+		if err != nil {
+			return livesync.DeltaInput{}, fmt.Errorf("已确认前缀无法校验：%w", err)
+		}
+	}
+	return livesync.DeltaInput{
+		FileHeadHash: head.FileHeadHash, Identity: identity, Size: info.Size(),
+		HistoryBase: historyBase, PrefixSHA256: prefix, Compressed: compressed,
+		MissingDependencies: missing,
+	}, nil
+}
+
+func isCompressed(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	head := make([]byte, 16)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return livesync.LooksCompressed(head[:n]), nil
+}
+
+// captureBaseline freezes a full native checkpoint, publishes it, and records a
+// ledger at its cut. The publish is charged to the budget first. The cursor
+// starts at the frozen cut, and its prefix digest comes from the frozen bytes.
+func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	r := runner.ProtocolReceipt{LineageID: s.ID, Copy: c, Claim: s.Lease.Claim, Run: lineage.Run{ID: s.Lease.RunID, Runtime: s.Lease.Runtime, CopyID: c.ID}}
 	cp, err := l.protocol.Capture(ctx, r, "live")
 	if err != nil {
 		return err
 	}
 	r.Checkpoint = &cp
-	if err := l.protocol.Publish(ctx, token, r); err != nil {
-		return err
-	}
 	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
 	if err != nil {
 		return err
@@ -393,7 +530,11 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	}
 	var frozen string
 	var deps []string
+	var total int64 = int64(len(raw))
 	for _, f := range manifest.Files {
+		if info, err := os.Stat(filepath.Join(l.objectDir, f.SHA256)); err == nil {
+			total += info.Size()
+		}
 		if f.Kind == adapter.MainKind() {
 			frozen = filepath.Join(l.objectDir, f.SHA256)
 		} else {
@@ -403,6 +544,20 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if frozen == "" {
 		return fmt.Errorf("基线缺少主会话文件")
 	}
+	ok, err = l.budget().Reserve(time.Now(), total, l.budgetMax, liveBudgetWindow)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errLiveBudget
+	}
+	if err := l.protocol.Publish(ctx, token, r); err != nil {
+		return err
+	}
+	identity, err := fileidentity.ID(item.File)
+	if err != nil {
+		return err
+	}
 	head, err := sessionfs.ReadIncrementalLines(frozen, cp.NativeCut.Offset)
 	if err != nil {
 		return err
@@ -411,38 +566,19 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if err != nil {
 		return err
 	}
-	base := livesync.Baseline{ManifestSHA256: cp.Manifest, FileHeadHash: head.FileHeadHash, Offset: cp.NativeCut.Offset, HistoryBase: historyBase, Dependencies: deps}
-	return l.saveBaseline(s.ID, base)
-}
-
-func (l *liveSync) baselinePath(lineageID string) string {
-	return filepath.Join(l.dir, "baseline-"+lineageID+".json")
-}
-
-func (l *liveSync) loadBaseline(lineageID string) (livesync.Baseline, bool, error) {
-	raw, err := os.ReadFile(l.baselinePath(lineageID))
-	if errors.Is(err, os.ErrNotExist) {
-		return livesync.Baseline{}, false, nil
-	}
-	if err != nil {
-		return livesync.Baseline{}, false, err
-	}
-	var b livesync.Baseline
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return livesync.Baseline{}, false, fmt.Errorf("基线记录损坏：%w", err)
-	}
-	return b, true, nil
-}
-
-func (l *liveSync) saveBaseline(lineageID string, b livesync.Baseline) error {
-	if err := os.MkdirAll(l.dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(b)
+	prefix, hasher, err := livesync.PrefixDigest(ctx, frozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(l.baselinePath(lineageID), raw)
+	ledger := livesync.Ledger{
+		SourceKey: s.ID,
+		Baseline: livesync.Baseline{
+			ManifestSHA256: cp.Manifest, FileHeadHash: head.FileHeadHash, Identity: identity,
+			Offset: cp.NativeCut.Offset, HistoryBase: historyBase, Dependencies: deps,
+		},
+		Offset: cp.NativeCut.Offset, PrefixSHA256: prefix, Hasher: hasher,
+	}
+	return livesync.LedgerStore{Dir: l.dir}.Save(s.ID, ledger)
 }
 
 // historyBaseOf returns the canonical JSON of a Codex rollout's history_base, or

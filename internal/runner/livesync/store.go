@@ -103,12 +103,7 @@ func ExecuteDelta(ctx context.Context, store ObjectStore, fence func(context.Con
 			return t, err
 		}
 	}
-	if t.State == StateManifestUploaded {
-		t.State = StateAcked
-		if err := ts.Remove(t); err != nil {
-			return t, err
-		}
-	}
+	// The task stays at manifest-uploaded until CommitDelta advances the cursor.
 	return t, nil
 }
 

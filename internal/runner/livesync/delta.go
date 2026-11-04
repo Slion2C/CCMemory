@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"agentrepo/internal/platform/atomicfile"
 )
@@ -31,12 +30,14 @@ const (
 	DecisionNone     = "none"
 	DecisionDelta    = "delta"
 	DecisionBaseline = "new-baseline"
+	// DecisionBlocked stops live capture for this source. Nothing is uploaded
+	// and the cursor stays where it is. Only a human or a new Agent format fixes it.
+	DecisionBlocked = "blocked"
 
 	// Task states. A task moves forward only; a replay resumes at its state.
 	StatePlanned          = "planned"
 	StateScopeUploaded    = "scope-uploaded"
 	StateManifestUploaded = "manifest-uploaded"
-	StateAcked            = "acked"
 )
 
 var (
@@ -50,11 +51,12 @@ var (
 	ErrObjectDigest = errors.New("上传对象摘要与本地内容不一致")
 )
 
-// Baseline is the last full native capture this Runner published. Deltas are
-// byte ranges that follow it. Every field is compared on each tick.
+// Baseline is the last full native capture this Runner published. Deltas and
+// the cursor start from it. Identity is the source file identity at capture.
 type Baseline struct {
 	ManifestSHA256 string   `json:"manifestSha256"`
 	FileHeadHash   string   `json:"fileHeadHash"`
+	Identity       string   `json:"identity"`
 	Offset         int64    `json:"offset"`
 	HistoryBase    string   `json:"historyBase,omitempty"`
 	Dependencies   []string `json:"dependencies,omitempty"`
@@ -63,10 +65,15 @@ type Baseline struct {
 // DeltaInput is what the native source looks like now.
 type DeltaInput struct {
 	FileHeadHash string
+	Identity     string
 	Size         int64
 	HistoryBase  string
+	// PrefixSHA256 is the SHA-256 of the bytes now at [0, ledger.Offset).
+	PrefixSHA256 string
+	// Compressed is true when the source is an archive or compressed stream.
+	Compressed bool
 	// MissingDependencies lists baseline dependency objects that are no longer
-	// available locally. Any entry forces a new baseline.
+	// available. Any entry forces a new baseline.
 	MissingDependencies []string
 }
 
@@ -78,31 +85,39 @@ type DeltaDecision struct {
 	To     int64
 }
 
-// PlanDelta decides between no work, a byte-range delta and a new full baseline.
-// A changed file head, a shorter file, a changed Codex history_base or a missing
-// dependency means the baseline no longer describes the source, so it is replaced.
-func PlanDelta(base Baseline, in DeltaInput) DeltaDecision {
+// PlanDelta compares the source with the acknowledged cursor. A change to the
+// file identity, head, prefix bytes, history_base or a dependency replaces the
+// baseline. A shorter file also replaces it. A compressed source blocks.
+func PlanDelta(l Ledger, in DeltaInput) DeltaDecision {
+	base := l.Baseline
 	switch {
 	case base.ManifestSHA256 == "":
 		return DeltaDecision{Kind: DecisionBaseline, Reason: "no-baseline"}
+	case in.Compressed:
+		return DeltaDecision{Kind: DecisionBlocked, Reason: "compressed-source-unsupported"}
+	case in.Identity != base.Identity:
+		return DeltaDecision{Kind: DecisionBaseline, Reason: "file-replaced"}
 	case in.FileHeadHash != base.FileHeadHash:
 		return DeltaDecision{Kind: DecisionBaseline, Reason: "file-rewritten"}
-	case in.Size < base.Offset:
+	case in.Size < l.Offset:
 		return DeltaDecision{Kind: DecisionBaseline, Reason: "file-truncated"}
+	case in.PrefixSHA256 != l.PrefixSHA256:
+		return DeltaDecision{Kind: DecisionBaseline, Reason: "prefix-rewritten"}
 	case in.HistoryBase != base.HistoryBase:
 		return DeltaDecision{Kind: DecisionBaseline, Reason: "history-base-changed"}
 	case len(in.MissingDependencies) > 0:
 		return DeltaDecision{Kind: DecisionBaseline, Reason: "dependency-missing"}
-	case in.Size == base.Offset:
-		return DeltaDecision{Kind: DecisionNone, From: base.Offset, To: base.Offset}
+	case in.Size == l.Offset:
+		return DeltaDecision{Kind: DecisionNone, From: l.Offset, To: l.Offset}
 	}
-	return DeltaDecision{Kind: DecisionDelta, From: base.Offset, To: in.Size}
+	return DeltaDecision{Kind: DecisionDelta, From: l.Offset, To: in.Size}
 }
 
 // ReadScope returns the complete JSONL records in [from, from+maxBytes) of path,
-// cut at the last newline. The returned end offset is the first byte not
-// covered. A range with no complete record returns empty data and end == from.
-func ReadScope(path string, from, maxBytes int64) ([]byte, int64, error) {
+// cut at the last newline. The end offset is the first byte not covered. A
+// range with no complete record returns empty data and end == from. The read
+// honours ctx between chunks.
+func ReadScope(ctx context.Context, path string, from, maxBytes int64) ([]byte, int64, error) {
 	if from < 0 || maxBytes <= 0 {
 		return nil, from, fmt.Errorf("范围参数无效")
 	}
@@ -126,11 +141,10 @@ func ReadScope(path string, from, maxBytes int64) ([]byte, int64, error) {
 		n = maxBytes
 	}
 	buf := make([]byte, n)
-	read, err := file.ReadAt(buf, from)
-	if err != nil && !errors.Is(err, io.EOF) {
+	read, err := readFullAt(ctx, file, buf, from)
+	if err != nil {
 		return nil, from, err
 	}
-	// The file can shrink between Stat and ReadAt. Only bytes actually read count.
 	buf = buf[:read]
 	last := -1
 	for i := len(buf) - 1; i >= 0; i-- {
@@ -143,6 +157,30 @@ func ReadScope(path string, from, maxBytes int64) ([]byte, int64, error) {
 		return nil, from, nil
 	}
 	return buf[:last+1], from + int64(last+1), nil
+}
+
+// readFullAt fills buf from offset, checking ctx between chunks so a large read
+// can be cancelled. The file can shrink, so only bytes actually read count.
+func readFullAt(ctx context.Context, file *os.File, buf []byte, offset int64) (int, error) {
+	total := 0
+	for total < len(buf) {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		end := total + 1<<20
+		if end > len(buf) {
+			end = len(buf)
+		}
+		n, err := file.ReadAt(buf[total:end], offset+int64(total))
+		total += n
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 // Fence captures the authority a unit of live work was planned under.
@@ -170,46 +208,55 @@ func CheckFence(planned, current Fence) error {
 	return nil
 }
 
-// DeltaManifest is the CAS object that describes one delta. Its fields tie the
-// scope to a baseline, a byte range, a lease and the canonical head observed
-// when the delta was planned.
+// DeltaManifest is the CAS object that describes one delta. It contains no
+// timestamps, so the same range and authority always give the same bytes. Its
+// BatchID binds the lineage, copy, baseline, byte range, scope content,
+// dependencies and fence.
 type DeltaManifest struct {
-	Schema       string    `json:"schema"`
-	Mode         string    `json:"mode"`
-	Canonical    bool      `json:"canonical"`
-	Recoverable  string    `json:"recoverable"`
-	BatchID      string    `json:"batchId"`
-	BaseManifest string    `json:"baseManifest"`
-	BaseOffset   int64     `json:"baseOffset"`
-	FromOffset   int64     `json:"fromOffset"`
-	ToOffset     int64     `json:"toOffset"`
-	FileHeadHash string    `json:"fileHeadHash"`
-	ScopeSHA256  string    `json:"scopeSha256"`
-	ScopeSize    int64     `json:"scopeSize"`
-	Dependencies []string  `json:"dependencies,omitempty"`
-	Fence        Fence     `json:"fence"`
-	CreatedAt    time.Time `json:"createdAt"`
+	Schema       string   `json:"schema"`
+	Mode         string   `json:"mode"`
+	Canonical    bool     `json:"canonical"`
+	Recoverable  string   `json:"recoverable"`
+	BatchID      string   `json:"batchId"`
+	LineageID    string   `json:"lineageId"`
+	CopyID       string   `json:"copyId"`
+	BaseManifest string   `json:"baseManifest"`
+	BaseOffset   int64    `json:"baseOffset"`
+	FromOffset   int64    `json:"fromOffset"`
+	ToOffset     int64    `json:"toOffset"`
+	FromPrefix   string   `json:"fromPrefixSha256"`
+	FileHeadHash string   `json:"fileHeadHash"`
+	ScopeSHA256  string   `json:"scopeSha256"`
+	ScopeSize    int64    `json:"scopeSize"`
+	Dependencies []string `json:"dependencies,omitempty"`
+	Fence        Fence    `json:"fence"`
 }
 
 // NewDeltaManifest builds the manifest for a delta decision. scope is the exact
-// byte range [From, To) that the caller read.
-func NewDeltaManifest(base Baseline, dec DeltaDecision, scope []byte, fence Fence, now time.Time) (DeltaManifest, error) {
+// byte range [From, To) that the caller read, and From must be the cursor.
+func NewDeltaManifest(l Ledger, dec DeltaDecision, scope []byte, fence Fence, lineageID, copyID string) (DeltaManifest, error) {
 	if dec.Kind != DecisionDelta {
 		return DeltaManifest{}, fmt.Errorf("只有增量决策可以生成清单")
+	}
+	if dec.From != l.Offset {
+		return DeltaManifest{}, fmt.Errorf("增量起点与游标不一致")
 	}
 	if int64(len(scope)) != dec.To-dec.From || len(scope) == 0 {
 		return DeltaManifest{}, fmt.Errorf("范围字节数与决策不一致")
 	}
+	base := l.Baseline
 	scopeSHA := sha256Hex(scope)
 	m := DeltaManifest{
 		Schema: DeltaSchema, Mode: DeltaMode, Canonical: false, Recoverable: DeltaRecoverable,
+		LineageID: lineageID, CopyID: copyID,
 		BaseManifest: base.ManifestSHA256, BaseOffset: base.Offset,
-		FromOffset: dec.From, ToOffset: dec.To, FileHeadHash: base.FileHeadHash,
-		ScopeSHA256: scopeSHA, ScopeSize: int64(len(scope)),
+		FromOffset: dec.From, ToOffset: dec.To, FromPrefix: l.PrefixSHA256,
+		FileHeadHash: base.FileHeadHash,
+		ScopeSHA256:  scopeSHA, ScopeSize: int64(len(scope)),
 		Dependencies: append([]string(nil), base.Dependencies...),
-		Fence:        fence, CreatedAt: now.UTC(),
+		Fence:        fence,
 	}
-	m.BatchID = digest(DeltaSchema, m.BaseManifest, fmt.Sprint(m.FromOffset), fmt.Sprint(m.ToOffset), scopeSHA, fmt.Sprint(fence.ClaimEpoch), fmt.Sprint(fence.RuntimeGeneration))
+	m.BatchID = digest(DeltaSchema, lineageID, copyID, m.BaseManifest, fmt.Sprint(m.FromOffset), fmt.Sprint(m.ToOffset), m.FromPrefix, scopeSHA, fence.LeaseID, fmt.Sprint(fence.ClaimEpoch), fmt.Sprint(fence.RuntimeGeneration), fence.HeadHash, fmt.Sprint(fence.HeadRecords))
 	return m, nil
 }
 
