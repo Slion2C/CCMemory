@@ -44,6 +44,8 @@ func testRemoteHistoryBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	disconnected := make(chan struct{})
+	srv.afterRunner = func() { close(disconnected) }
 	conn := dialRunner(t, srv, token)
 	send := func(frame hubwire.RunnerFrame) {
 		t.Helper()
@@ -102,6 +104,13 @@ func testRemoteHistoryBatch(t *testing.T) {
 		t.Fatalf("sync state = %+v", history.SyncState)
 	}
 	_ = conn.CloseNow()
+	// Closing the client socket is not an acknowledgement that the Hub has
+	// unregistered it. Wait for that event before asserting offline history.
+	select {
+	case <-disconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Hub did not finish unregistering the disconnected Runner")
+	}
 	page = hubCall(t, srv, http.MethodGet, "/api/sessions/"+remoteKey+"/history", "", "", "", headerCookie(admin))
 	if page.Code != http.StatusOK {
 		t.Fatalf("offline history = %d %s", page.Code, page.Body.String())

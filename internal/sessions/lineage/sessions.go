@@ -1,0 +1,700 @@
+package lineage
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+
+	"agentrepo/internal/sessions"
+)
+
+// Sessions lists logical sessions. A lineage is the session; product metadata
+// lives in its state so there is no parallel session table.
+func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, error) {
+	out := []SessionView{}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		if caller.Principal == "" {
+			return ErrForbidden
+		}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		copies, err := tx.Copies()
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Listening("")
+		if err != nil {
+			return err
+		}
+		for _, state := range states {
+			if !visible(caller, state.RepoKey) {
+				continue
+			}
+			if err = Expire(tx, &state, s.now().UTC()); err != nil {
+				return err
+			}
+			if err = tx.PutState(state); err != nil {
+				return err
+			}
+			view := SessionView{State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
+			view.ID = state.ID
+			view.Title, view.Agent = sessionMetadata(state)
+			view.UpdatedAt = state.UpdatedAt
+			for _, copy := range copies {
+				if copy.LineageID == state.ID {
+					view.Copies = append(view.Copies, copy)
+				}
+			}
+			out = append(out, view)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+				return out[i].UpdatedAt.After(out[j].UpdatedAt)
+			}
+			return out[i].ID < out[j].ID
+		})
+		return nil
+	})
+	return out, err
+}
+
+func (s *Service) Session(ctx context.Context, caller Caller, id string) (SessionView, error) {
+	var view SessionView
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if err = Expire(tx, &state, s.now().UTC()); err != nil {
+			return err
+		}
+		if err = tx.PutState(state); err != nil {
+			return err
+		}
+		copies, err := tx.Copies()
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Listening("")
+		if err != nil {
+			return err
+		}
+		view = SessionView{ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
+		view.Title, view.Agent = sessionMetadata(state)
+		view.UpdatedAt = state.UpdatedAt
+		for _, copy := range copies {
+			if copy.LineageID == state.ID {
+				view.Copies = append(view.Copies, copy)
+			}
+		}
+		return nil
+	})
+	return view, err
+}
+
+// CreateSession creates an empty logical session. It does not start anything.
+func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string) (SessionView, error) {
+	if !caller.Admin || !productID(id) || (agent != "claude" && agent != "codex") {
+		return SessionView{}, ErrForbidden
+	}
+	if title == "" {
+		title = "新会话"
+	}
+	var state State
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		old, err := tx.State(id)
+		if err == nil {
+			wantTitle, wantAgent := sessionMetadata(old)
+			if wantAgent != agent || wantTitle != title {
+				return ErrConflict
+			}
+			state = old
+			return nil
+		}
+		if !errors.Is(err, ErrMissing) {
+			return err
+		}
+		now := s.now().UTC()
+		state = State{ID: id, RepoKey: "local:hub:" + id, Title: title, Agent: agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+		return tx.PutState(state)
+	})
+	if err != nil {
+		return SessionView{}, err
+	}
+	return s.Session(ctx, caller, state.ID)
+}
+
+// Inventory records Runner discovery and returns the authorized selection. The
+// full session directory stays on the Runner; only display fields cross the
+// wire. replace is true for a Runner report, false for a Hub read.
+func (s *Service) Inventory(ctx context.Context, caller Caller, device string, incoming []Listening, replace bool, expected ...Runtime) (Inventory, error) {
+	out := Inventory{Candidates: []Listening{}}
+	if caller.Principal == "" || (!caller.Admin && caller.DeviceID != device) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		if replace {
+			if len(expected) != 1 || caller.DeviceID != device {
+				return ErrForbidden
+			}
+			rt, err := tx.Runtime(device)
+			if err != nil || !runtimeEqual(rt, expected[0]) {
+				return ErrFenced
+			}
+			if err = s.replaceListening(tx, caller, device, incoming); err != nil {
+				return err
+			}
+		}
+		all, err := tx.Listening(device)
+		if err != nil {
+			return err
+		}
+		for _, v := range all {
+			if !visible(caller, v.RepoKey) {
+				continue
+			}
+			if v.LineageID != "" {
+				if state, e := tx.State(v.LineageID); e == nil {
+					v.SyncedRecords = state.HistoryHead.Records
+				} else if !errors.Is(e, ErrMissing) {
+					return e
+				}
+			}
+			out.Candidates = append(out.Candidates, v)
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Service) replaceListening(tx Transaction, caller Caller, device string, incoming []Listening) error {
+	now := s.now().UTC()
+	copies, err := tx.Copies()
+	if err != nil {
+		return err
+	}
+	old, err := tx.Listening(device)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, v := range incoming {
+		if !validID(v.ID) || len(v.ID) > 128 || !sessionsNativeKey(v.NativeKey) || !visible(caller, v.RepoKey) {
+			continue
+		}
+		if v.Agent != "claude" && v.Agent != "codex" {
+			continue
+		}
+		seen[v.ID] = true
+		row := Listening{ID: v.ID, DeviceID: device, NativeKey: v.NativeKey, RepoKey: v.RepoKey, Title: v.Title, Agent: v.Agent, CWD: v.CWD, Present: true, UpdatedAt: now}
+		for _, previous := range old {
+			if previous.ID != v.ID {
+				continue
+			}
+			row.Selected, row.LineageID, row.CopyID = previous.Selected, previous.LineageID, previous.CopyID
+			break
+		}
+		if v.CopyID != "" {
+			row.CopyID = v.CopyID
+		}
+		for _, copy := range copies {
+			if copy.DeviceID != device {
+				continue
+			}
+			if copy.ID == v.ID || (row.CopyID != "" && copy.ID == row.CopyID) {
+				if row.CopyID == "" {
+					row.CopyID = copy.ID
+				}
+				if copy.LineageID != "" {
+					row.LineageID = copy.LineageID
+					state, e := tx.State(copy.LineageID)
+					if e != nil {
+						return e
+					}
+					for _, run := range state.Runs {
+						if run.CopyID == copy.ID && (run.State == "running" || run.State == "starting" || run.State == "initializing") {
+							row.Selected = true
+						}
+					}
+				}
+			}
+		}
+		if row.LineageID != "" {
+			state, err := tx.State(row.LineageID)
+			if err != nil {
+				return err
+			}
+			if state.Title == "" {
+				state.Title = v.Title
+			}
+			if state.Agent == "" {
+				state.Agent = v.Agent
+			}
+			if v.UpdatedAt.After(state.UpdatedAt) {
+				state.UpdatedAt = v.UpdatedAt
+			}
+			if err = tx.PutState(state); err != nil {
+				return err
+			}
+		}
+		if err = tx.PutListening(row); err != nil {
+			return err
+		}
+	}
+	for _, previous := range old {
+		if seen[previous.ID] || !previous.Present {
+			continue
+		}
+		previous.Present = false
+		previous.UpdatedAt = now
+		if err = tx.PutListening(previous); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SelectListening explicitly imports or stops listening to a discovered native
+// session. Discovery alone never creates a lineage.
+func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id string, selected bool) (Listening, error) {
+	var out Listening
+	if !caller.Admin {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		rows, err := tx.Listening(device)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.ID == id {
+				out = row
+				break
+			}
+		}
+		if out.ID == "" {
+			return ErrMissing
+		}
+		if !visible(caller, out.RepoKey) {
+			return ErrForbidden
+		}
+		if out.LineageID != "" {
+			state, err := tx.State(out.LineageID)
+			if err != nil {
+				return err
+			}
+			if !selected && live(state) {
+				return ErrConflict
+			}
+		}
+		if selected && out.LineageID == "" {
+			out.LineageID = "hub-" + newID()
+			now := s.now().UTC()
+			state := State{ID: out.LineageID, RepoKey: out.RepoKey, Title: out.Title, Agent: out.Agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+			if err = tx.PutState(state); err != nil {
+				return err
+			}
+		}
+		out.Selected = selected
+		if selected && out.CopyID != "" {
+			if copy, err := tx.Copy(out.CopyID); err == nil {
+				copy.LineageID = out.LineageID
+				if err = tx.PutCopy(copy); err != nil {
+					return err
+				}
+			}
+		}
+		out.UpdatedAt = s.now().UTC()
+		return tx.PutListening(out)
+	})
+	return out, err
+}
+
+// RequestStart records an administrator start intent as a pending Run. The Run
+// is the order: no parallel request record exists.
+func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime ...string) (Run, error) {
+	var out Run
+	if !caller.Admin || !productID(runID) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(lineageID)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if err = Expire(tx, &state, s.now().UTC()); err != nil {
+			return err
+		}
+		if old, ok := state.Runs[runID]; ok {
+			if old.Runtime.DeviceID != device || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
+				return ErrConflict
+			}
+			out = old
+			return tx.PutState(state)
+		}
+		if live(state) || state.Reservation != nil {
+			return ErrConflict
+		}
+		for _, run := range state.Runs {
+			if run.State == "stop_unknown" && !recovery {
+				return ErrRecoveryConfirmation
+			}
+			if run.State == "pending" {
+				return ErrConflict
+			}
+		}
+		rt, err := tx.Runtime(device)
+		if err != nil || rt.ID == "" {
+			return ErrFenced
+		}
+		if len(expectedRuntime) > 0 && rt.ID != expectedRuntime[0] {
+			return ErrFenced
+		}
+		now := s.now().UTC()
+		out = Run{ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		state.Runs[runID] = out
+		state.CurrentRun = runID
+		state.UpdatedAt = now
+		return tx.PutState(state)
+	})
+	return out, err
+}
+
+// StopSession requests a managed stop. Pending, unstarted intents are cancelled
+// without inventing process evidence.
+func (s *Service) StopSession(ctx context.Context, caller Caller, id string) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		run, ok := state.Runs[state.CurrentRun]
+		if !ok {
+			return ErrMissing
+		}
+		switch run.State {
+		case "running", "starting", "initializing":
+			run.State = "stopping"
+			state.Runs[run.ID] = run
+			state.InputHolder = ""
+			state.InputVersion++
+		case "pending":
+			run.State = "not_started"
+			run.SessionAcquired = "never"
+			run.Failure = &StartFailure{Reason: "cancelled", ProcessState: "not_created", SessionAcquired: "never", Message: "启动请求已取消"}
+			state.Runs[run.ID] = run
+			if state.Reservation != nil && state.Reservation.RunID == run.ID {
+				state.Reservation = nil
+			}
+		}
+		state.UpdatedAt = s.now().UTC()
+		return tx.PutState(state)
+	})
+}
+
+// RequestCheckpoint asks the Runner that currently uploads this lineage to
+// freeze a native checkpoint. It records intent only; capture, upload and
+// checkpoint.put remain the Runner's responsibility under its lease.
+func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID string) (CheckpointRequest, error) {
+	var out CheckpointRequest
+	if !caller.Admin || !validID(requestID) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		now := s.now().UTC()
+		if err = Expire(tx, &state, now); err != nil {
+			return err
+		}
+		if old := state.CheckpointRequest; old != nil {
+			if old.ID == requestID {
+				out = *old
+				return tx.PutState(state)
+			}
+			if now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+				return ErrConflict
+			}
+		}
+		out = CheckpointRequest{ID: requestID, CreatedAt: now}
+		if state.Lease != nil {
+			out.DeviceID = state.Lease.Runtime.DeviceID
+		} else {
+			copies, err := tx.Copies()
+			if err != nil {
+				return err
+			}
+			for _, c := range copies {
+				if c.LineageID == state.ID {
+					out.DeviceID = c.DeviceID
+					break
+				}
+			}
+			if out.DeviceID == "" {
+				// No native copy has been registered, so no Runner can freeze a
+				// package for this lineage yet.
+				return ErrConflict
+			}
+		}
+		state.CheckpointRequest = &out
+		return tx.PutState(state)
+	})
+	return out, err
+}
+
+// DeleteSession removes a logical session and the Hub data owned by it. Native
+// files on a Runner are outside this boundary; the discovery row is unlinked so
+// the same native session can be imported again. A live, pending, unknown or
+// parent lineage is refused rather than cascaded.
+func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if err = Expire(tx, &state, s.now().UTC()); err != nil {
+			return err
+		}
+		blocked := live(state) || state.Reservation != nil || state.Lease != nil
+		for _, run := range state.Runs {
+			if run.State == "pending" || run.State == "stop_unknown" {
+				blocked = true
+			}
+		}
+		if !blocked {
+			states, err := tx.States()
+			if err != nil {
+				return err
+			}
+			for _, other := range states {
+				if other.Parent != nil && other.Parent.LineageID == id {
+					blocked = true
+					break
+				}
+			}
+		}
+		if blocked {
+			if err = tx.PutState(state); err != nil {
+				return err
+			}
+			return ErrConflict
+		}
+		return tx.DeleteState(id)
+	})
+}
+
+// ApprovedRecovery proves an exact administrator-created start intent. It never
+// turns an arbitrary request into recovery authority.
+func (s *Service) ApprovedRecovery(ctx context.Context, caller Caller, q Request) bool {
+	approved := false
+	_ = s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(q.LineageID)
+		if err != nil {
+			return err
+		}
+		run, ok := state.Runs[q.RunID]
+		approved = ok && run.State == "pending" && run.RecoveryConfirmed && run.Runtime == q.Runtime && caller.DeviceID == run.Runtime.DeviceID
+		return nil
+	})
+	return approved
+}
+
+func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id string) (SessionView, error) {
+	if !caller.Admin || !productID(id) {
+		return SessionView{}, ErrForbidden
+	}
+	var child State
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(parent)
+		if err != nil {
+			return err
+		}
+		if old, e := tx.State(id); e == nil {
+			if old.Parent == nil || old.Parent.LineageID != parent {
+				return ErrConflict
+			}
+			child = old
+			return nil
+		} else if !errors.Is(e, ErrMissing) {
+			return e
+		}
+		var cp Checkpoint
+		for _, v := range state.Checkpoints {
+			if v.Recoverability == "verified" && !v.Archived && v.CoversThrough.Records >= cp.CoversThrough.Records {
+				cp = v
+			}
+		}
+		if cp.ID == "" {
+			return ErrCheckpointLag
+		}
+		copy, err := tx.Copy(cp.Claim.CopyID)
+		if err != nil {
+			return err
+		}
+		title, agent := sessionMetadata(state)
+		now := s.now().UTC()
+		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead, Recoverable: true, RecoverableCheckpoint: cp.ID}
+		if err = tx.PutState(child); err != nil {
+			return err
+		}
+		if err = tx.ForkHistory(parent, id, cp.CoversThrough); err != nil {
+			return err
+		}
+		return tx.Pin(child, copy, cp)
+	})
+	if err != nil {
+		return SessionView{}, err
+	}
+	return s.Session(ctx, caller, child.ID)
+}
+
+// ImportLegacy links one already-discovered native session to an explicit old
+// start key. It is enrollment, never discovery by side effect.
+func (s *Service) ImportLegacy(ctx context.Context, caller Caller, device, native, id string) error {
+	if !caller.Admin || !productID(id) {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		rows, err := tx.Listening(device)
+		if err != nil {
+			return err
+		}
+		var match Listening
+		count := 0
+		for _, row := range rows {
+			if row.NativeKey == native && row.Present {
+				match = row
+				count++
+			}
+		}
+		if count != 1 {
+			return ErrConflict
+		}
+		if match.LineageID != "" && match.LineageID != id {
+			return ErrConflict
+		}
+		state, err := tx.State(id)
+		if errors.Is(err, ErrMissing) {
+			state = State{ID: id, RepoKey: match.RepoKey, Title: match.Title, Agent: match.Agent, UpdatedAt: s.now().UTC(), HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+			if err = tx.PutState(state); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		match.LineageID = id
+		match.Selected = true
+		match.UpdatedAt = s.now().UTC()
+		return tx.PutListening(match)
+	})
+}
+
+// workspaceFor reuses the Runner's discovery row for display metadata. The
+// stored CWD already identifies the imported session's workspace, so the
+// lineage does not persist a second copy of the device and path. Forked
+// sessions fall back to their parent's workspace.
+func workspaceFor(state State, rows []Listening) *sessions.RepoWorkspace {
+	ids := []string{state.ID}
+	if state.Parent != nil {
+		ids = append(ids, state.Parent.LineageID)
+	}
+	for _, id := range ids {
+		for i := range rows {
+			row := &rows[i]
+			if row.LineageID != id || row.CWD == "" {
+				continue
+			}
+			return &sessions.RepoWorkspace{
+				DeviceID:  row.DeviceID,
+				CWD:       row.CWD,
+				Project:   sessions.ProjectFromCWD(row.CWD),
+				RepoKey:   row.RepoKey,
+				RepoName:  sessions.LocalRepoName(row.CWD),
+				LocalOnly: strings.HasPrefix(row.RepoKey, "local:"),
+				IsGit:     strings.HasPrefix(row.RepoKey, "git:"),
+				UpdatedAt: row.UpdatedAt,
+			}
+		}
+	}
+	return nil
+}
+
+func sessionMetadata(state State) (title, agent string) {
+	title, agent = state.Title, state.Agent
+	if title == "" {
+		title = state.ID
+	}
+	if agent == "" {
+		switch {
+		case strings.HasPrefix(state.ID, "platform-claude-"), strings.Contains(state.ID, "claude"):
+			agent = "claude"
+		default:
+			agent = "codex"
+		}
+	}
+	return title, agent
+}
+
+func productID(id string) bool {
+	if len(id) < 1 || len(id) > 128 {
+		return false
+	}
+	for _, v := range id {
+		if !(v >= 'a' && v <= 'z' || v >= 'A' && v <= 'Z' || v >= '0' && v <= '9' || v == '-' || v == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func visible(c Caller, repo string) bool {
+	if c.Principal == "" {
+		return false
+	}
+	if c.Admin {
+		return true
+	}
+	for _, grant := range c.Repos {
+		if grant == "*" || grant == repo {
+			return true
+		}
+	}
+	return false
+}
+
+func live(s State) bool {
+	for _, r := range s.Runs {
+		switch r.State {
+		case "running", "starting", "initializing", "stopping":
+			return true
+		}
+	}
+	return false
+}
+
+func sessionsNativeKey(key string) bool {
+	return key != "" && !strings.HasPrefix(key, "device:") && len(key) <= 256
+}

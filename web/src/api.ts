@@ -41,6 +41,10 @@ export type RepoWorkspace = {
   deviceName: string;
   online: boolean;
   cwd: string;
+  project: string;
+  repoKey: string;
+  repoName: string;
+  localOnly: boolean;
   worktreeRoot: string;
   commonDir: string;
   remoteUrl: string;

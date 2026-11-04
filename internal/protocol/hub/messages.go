@@ -24,6 +24,7 @@ type RunnerFrame struct {
 	Workspaces      []sessions.RepoWorkspace          `json:"workspaces,omitempty"`
 	Sessions        []sessions.Session                `json:"sessions,omitempty"`
 	Type            string                            `json:"type"`
+	ScanRequested   bool                              `json:"scanRequested,omitempty"`
 	DeviceID        string                            `json:"deviceId,omitempty"`
 	RuntimeID       string                            `json:"runtimeId,omitempty"`
 	OS              string                            `json:"os,omitempty"`

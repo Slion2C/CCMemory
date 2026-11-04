@@ -13,11 +13,11 @@ func TestHandoffPreflightFailureLeavesSourceRunning(t *testing.T) {
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
 	admin := loginAdmin(t, srv)
-	source := sessions.Run{ID: "source", DeviceID: "dev_source25", RuntimeID: "rt-dev_source25", NativeKey: "claude:test"}
+	source := sessions.RunView{ID: "source", DeviceID: "dev_source25", RuntimeID: "rt-dev_source25", NativeKey: "claude:test"}
 	sourceToken := pairBlobDevice(t, srv, source.DeviceID, []string{"*"})
 	sourceConn := dialRunner(t, srv, sourceToken)
 	defer sourceConn.CloseNow()
-	target := sessions.Run{ID: "target", DeviceID: "dev_target25", RuntimeID: "rt-dev_target25", NativeKey: source.NativeKey}
+	target := sessions.RunView{ID: "target", DeviceID: "dev_target25", RuntimeID: "rt-dev_target25", NativeKey: source.NativeKey}
 	token := pairBlobDevice(t, srv, target.DeviceID, []string{"*"})
 	conn := dialRunner(t, srv, token)
 	defer conn.CloseNow()
@@ -33,7 +33,7 @@ func TestHandoffPreflightFailureLeavesSourceRunning(t *testing.T) {
 	if res.Code != 200 {
 		t.Fatalf("prepare: %d %s", res.Code, res.Body.String())
 	}
-	var got sessions.Execution
+	var got sessions.ExecutionView
 	if err = json.Unmarshal(res.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}

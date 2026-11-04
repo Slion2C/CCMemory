@@ -338,7 +338,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 			ref.OwnerDeviceID != owner || ref.Kind != normalized.Kind {
 			continue
 		}
-		if !caller.Admin && !caller.Local && !auth.FullAccess(caller.Repos) && ref.RepoKey != repoKey {
+		if ref.RepoKey != repoKey {
 			continue
 		}
 		object, ok, err := b.store.GetBlobObject(ctx, normalized.SHA256)

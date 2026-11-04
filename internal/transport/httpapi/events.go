@@ -65,6 +65,12 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "SSE 不受支持")
 		return
 	}
+	if r.URL.Query().Get("once") != "1" {
+		if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
 	writeEvent := func(event sessions.HubEvent) bool {
 		allowed, err := svc.AuthorizeEvent(repos, event)
 		if err != nil || !allowed {
@@ -106,6 +112,15 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		case event, ok := <-stream:
 			if !ok {
 				return
+			}
+			if event.Seq == 0 {
+				if resource := changeResource(event.EventType); resource != "" {
+					if _, err := fmt.Fprintf(w, "event: change\ndata: {\"resource\":%q}\n\n", resource); err != nil {
+						return
+					}
+					flusher.Flush()
+				}
+				continue
 			}
 			if event.Seq <= after {
 				continue

@@ -68,6 +68,7 @@ type Presence struct {
 	Workspaces      []sessions.RepoWorkspace
 	Sessions        []sessions.Session
 	Type            string
+	ScanRequested   bool
 	DeviceID        string
 	RuntimeID       string
 	OS              string

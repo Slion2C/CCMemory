@@ -28,6 +28,7 @@ internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
+│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
@@ -68,6 +69,8 @@ internal/
     └── legacyjson/       旧版 metadata.json 格式，用于兼容性测试
 ```
 
+`internal/sessions` 的类型关系与职责边界见 [sessions-package.md](sessions-package.md)。
+
 依赖规则要点：
 
 - 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
@@ -107,7 +110,13 @@ docs/
 ├── architecture.md         总体目标架构（含尚未实现的部分）
 ├── technology-stack.md     技术栈选择与验证门槛
 ├── directory-structure.md  本文档
+├── sessions-package.md     internal/sessions 的类型关系与职责边界
+├── execution-protocol.md   总体协议说明：结论、术语、不变量与状态模型
 ├── adr/                    架构决策记录
+│   ├── 0001-first-agent-combination.md
+│   ├── 0002-codex-native-state.md
+│   ├── 0003-session-execution-protocol-details.md   协议细节：时序、特例、动作与验收
+│   └── discussions/        协议讨论与审查记录
 ├── m1.1/                   M1.1 切片的实现说明，如跨设备仓库身份
 ├── research/               外部方案调研
 └── agents/                 供 AI Agent 使用的协作约定（Issue、分诊标签、领域文档）
@@ -132,8 +141,18 @@ docs/
 │   └── <session-key>.lock     Worker 持有的会话锁
 ├── logs/<id>.log           Worker 日志
 ├── runner/device.json      Runner 的设备身份与令牌
-├── runner/runs/<sha256(run_id)>.json   消费过的启动许可与最终停止证据；重启不重放启动
+├── runner/runs/<sha256(run_id)>.json   旧版启动凭据，保留用于兼容
+├── runner/protocol-runs/<digest>.json 新协议启动消费与停止证据；重启不重放启动
+├── runner/listening.json             候选监听选择
+├── runner/workspaces/<lineageId>/    Hub 会话自动创建的工作目录
+├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
+├── runner/checkpoint-objects/<sha256> 停止后在本地固定的检查点对象
+├── runner/homes/<run-hash>/<agent>/   接力恢复或 Hub 启动的独立原生 home
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 
-原生会话留在 `--codex-home` / `--claude-home` 指定的目录；恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。它们不属于上述固定数据目录布局。
+用户原生会话留在 `--codex-home` / `--claude-home` 指定的目录；Runner 另在每个规范化 home 的 `.agentrepo-runner/server.lock` 持有观察互斥锁。恢复引擎在调用方指定目录（默认系统临时目录）创建 `agentstate-stage-*` 暂存区，再按计划写入目标 Agent home。这些临时暂存区不属于上述固定数据目录布局；Runner 的最终恢复目标则位于 `runner/homes/`。
+
+## Hub 会话补充
+
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<runId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。

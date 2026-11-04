@@ -19,6 +19,7 @@ import (
 	"agentrepo/internal/agentstate"
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	terminal "agentrepo/internal/terminal"
 )
 
@@ -35,6 +36,7 @@ type Server struct {
 	relays        map[string]*remoteRun
 	remoteSockets map[*websocket.Conn]bool
 	Executions    *sessions.Executions
+	Protocol      *lineage.Service
 	StateEngine   *agentstate.Engine
 	Sessions      SessionDirectory
 	Blobs         ContentService
@@ -177,6 +179,19 @@ func Hosts(port string) map[string]bool {
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/hub/sessions", s.hubSessions)
+	mux.HandleFunc("POST /api/hub/sessions", s.hubSessions)
+	mux.HandleFunc("DELETE /api/hub/sessions/{id}", s.hubSessionDelete)
+	mux.HandleFunc("POST /api/hub/sessions/{id}/commands", s.hubSessionCommand)
+	mux.HandleFunc("GET /api/hub/sessions/{id}/objects/{sha}", s.hubSessionPackage)
+	mux.HandleFunc("GET /api/hub/candidates", s.hubCandidates)
+	mux.HandleFunc("POST /api/hub/candidates", s.hubCandidates)
+	mux.HandleFunc("POST /api/hub/scan", s.hubScan)
+	mux.HandleFunc("POST /api/hub/listening", s.hubListening)
+	mux.HandleFunc("POST /api/hub/protocol/actions", s.protocolAction)
+	mux.HandleFunc("GET /api/hub/protocol/snapshot", s.protocolSnapshot)
+	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}", s.protocolState)
+	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/history", s.protocolHistory)
 	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
 	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
@@ -384,6 +399,13 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	if details == nil {
 		details = []sessions.WarningDetail{}
 	}
+	// Preserve the existing explicit refresh endpoint for Hub administrators.
+	// The directory callback only wakes execution; discovery has its own signal.
+	if principal, ok := auth.PrincipalFrom(r.Context()); ok && principal.Admin {
+		if scanner, ok := s.Devices.(interface{ RequestScan(string) }); ok {
+			scanner.RequestScan("")
+		}
+	}
 	// warningDetails carries the same information as a stable machine-readable
 	// kind, so clients do not have to parse Chinese messages.
 	response(w, map[string]any{
@@ -426,6 +448,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
+	s.notifyChange("launches")
 	response(w, launch)
 }
 
@@ -461,6 +484,7 @@ func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
 		failLaunch(w, http.StatusConflict, message, err)
 		return
 	}
+	s.notifyChange("launches")
 	response(w, map[string]string{"status": "acknowledged"})
 }
 
@@ -552,6 +576,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
+	s.notifyChange("launches")
 	response(w, launch)
 }
 
@@ -778,6 +803,7 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
 		return
 	}
+	s.notifyChange("directory")
 	response(w, updated)
 }
 

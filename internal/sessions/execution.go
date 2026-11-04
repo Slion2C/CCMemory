@@ -29,22 +29,28 @@ type RunClaim struct {
 	OwnerVersion int64  `json:"ownerVersion"`
 }
 
-type Run struct {
-	ID           string `json:"id"`
-	DeviceID     string `json:"deviceId"`
-	RuntimeID    string `json:"runtimeId"`
-	NativeKey    string `json:"nativeKey"`
-	OwnerVersion int64  `json:"ownerVersion"`
-	State        string `json:"state"`
+type RunView struct {
+	CWD               string `json:"cwd,omitempty"`
+	Agent             string `json:"agent,omitempty"`
+	FailureReason     string `json:"failureReason,omitempty"`
+	RuntimeGeneration int64  `json:"runtimeGeneration,omitempty"`
+	CopyID            string `json:"copyId,omitempty"`
+	Home              string `json:"home,omitempty"`
+	ID                string `json:"id"`
+	DeviceID          string `json:"deviceId"`
+	RuntimeID         string `json:"runtimeId"`
+	NativeKey         string `json:"nativeKey"`
+	OwnerVersion      int64  `json:"ownerVersion"`
+	State             string `json:"state"`
 }
 
-func (r Run) Claim(key string) RunClaim {
+func (r RunView) Claim(key string) RunClaim {
 	return RunClaim{key, r.ID, r.DeviceID, r.RuntimeID, r.OwnerVersion}
 }
 
-// StopEvidence is emitted only after input closure, OS job termination/zero
+// StopBundleView is emitted only after input closure, OS job termination/zero
 // verification, durable history acknowledgement and native package upload.
-type StopEvidence struct {
+type StopBundleView struct {
 	Supervisor      string  `json:"supervisor"`
 	ActiveProcesses *uint32 `json:"activeProcesses"`
 	InputClosed     bool    `json:"inputClosed"`
@@ -53,27 +59,28 @@ type StopEvidence struct {
 	ManifestSHA256  string  `json:"manifestSha256"`
 }
 
-type Handoff struct {
-	ID        string        `json:"id"`
-	SourceRun string        `json:"sourceRun"`
-	Target    Run           `json:"target"`
-	State     string        `json:"state"`
-	Evidence  *StopEvidence `json:"evidence,omitempty"`
+type HandoffView struct {
+	ID        string          `json:"id"`
+	SourceRun string          `json:"sourceRun"`
+	Target    RunView         `json:"target"`
+	State     string          `json:"state"`
+	Evidence  *StopBundleView `json:"evidence,omitempty"`
 }
 
-// Execution is a durable platform identity. Native bindings and prior runs
-// survive ownership transfers and are never inferred from browser input locks.
-type Execution struct {
-	Inputs        []QueuedInput      `json:"inputs,omitempty"`
-	Transfer      *Transfer          `json:"transfer,omitempty"`
-	Key           string             `json:"key"`
-	OwnerVersion  int64              `json:"ownerVersion"`
-	CurrentRun    string             `json:"currentRun"`
-	Runs          map[string]Run     `json:"runs"`
-	Handoffs      map[string]Handoff `json:"handoffs"`
-	ActiveHandoff string             `json:"activeHandoff,omitempty"`
-	InputVersion  int64              `json:"inputLockVersion"`
-	InputHolder   string             `json:"inputHolder,omitempty"`
+// ExecutionView is the compatibility presentation for existing terminals and
+// UI. The sole durable facts are protocol lineage/Run/Copy records; operation
+// progress is coordinated above that framework.
+type ExecutionView struct {
+	Inputs        []QueuedInput          `json:"inputs,omitempty"`
+	Transfer      *TransferView          `json:"transfer,omitempty"`
+	Key           string                 `json:"key"`
+	OwnerVersion  int64                  `json:"ownerVersion"`
+	CurrentRun    string                 `json:"currentRun"`
+	Runs          map[string]RunView     `json:"runs"`
+	Handoffs      map[string]HandoffView `json:"handoffs"`
+	ActiveHandoff string                 `json:"activeHandoff,omitempty"`
+	InputVersion  int64                  `json:"inputLockVersion"`
+	InputHolder   string                 `json:"inputHolder,omitempty"`
 }
 
 type ExecutionRequest struct {
@@ -83,10 +90,10 @@ type ExecutionRequest struct {
 	TargetCWD      string          `json:"targetCwd,omitempty"`
 	Report         *TransferReport `json:"report,omitempty"`
 	Action         string          `json:"action"`
-	Run            Run             `json:"run,omitempty"`
+	Run            RunView         `json:"run,omitempty"`
 	Claim          RunClaim        `json:"claim,omitempty"`
 	HandoffID      string          `json:"handoffId,omitempty"`
-	Evidence       *StopEvidence   `json:"evidence,omitempty"`
+	Evidence       *StopBundleView `json:"evidence,omitempty"`
 	InputHolder    string          `json:"inputHolder,omitempty"`
 	InputVersion   int64           `json:"inputLockVersion,omitempty"`
 }
@@ -94,55 +101,64 @@ type ExecutionRequest struct {
 // ExecutionStore serializes the transition and its durable write in one
 // transaction. History fencing must use the same writer transaction boundary.
 type ExecutionStore interface {
-	ChangeExecution(context.Context, string, func(*Execution) error) (Execution, error)
-	ReadExecution(context.Context, string) (Execution, error)
-	ListExecutions(context.Context) ([]Execution, error)
+	ChangeExecution(context.Context, string, func(*ExecutionView) error) (ExecutionView, error)
+	ReadExecution(context.Context, string) (ExecutionView, error)
+	ListExecutions(context.Context) ([]ExecutionView, error)
 }
 
 type Executions struct{ store ExecutionStore }
 
 func NewExecutions(store ExecutionStore) *Executions { return &Executions{store: store} }
-func (s *Executions) Get(ctx context.Context, key string) (Execution, error) {
+func (s *Executions) Get(ctx context.Context, key string) (ExecutionView, error) {
 	return s.store.ReadExecution(ctx, key)
 }
-func (s *Executions) List(ctx context.Context) ([]Execution, error) {
+func (s *Executions) List(ctx context.Context) ([]ExecutionView, error) {
 	return s.store.ListExecutions(ctx)
 }
 
-func (s *Executions) Apply(ctx context.Context, key string, q ExecutionRequest) (Execution, error) {
+func (s *Executions) Apply(ctx context.Context, key string, q ExecutionRequest) (ExecutionView, error) {
 	if key == "" || len(key) > 256 {
-		return Execution{}, ErrExecutionConflict
+		return ExecutionView{}, ErrExecutionConflict
 	}
-	return s.store.ChangeExecution(ctx, key, func(e *Execution) error { return e.apply(q) })
+	return s.store.ChangeExecution(ctx, key, func(e *ExecutionView) error { return e.apply(q) })
 }
 
-func (e *Execution) Fence(c RunClaim, allowStopping bool) error {
+func (e *ExecutionView) Fence(c RunClaim, allowStopping bool) error {
 	r, ok := e.Runs[e.CurrentRun]
-	if !ok || c != r.Claim(e.Key) || (r.State != RunStarting && r.State != RunRunning && !(allowStopping && (r.State == RunStopping || r.State == RunUnknown))) {
+	if !ok || c != r.Claim(e.Key) || (r.State != "initializing" && r.State != RunStarting && r.State != RunRunning && !(allowStopping && (r.State == RunStopping || r.State == RunUnknown))) {
 		return ErrExecutionFenced
 	}
 	return nil
 }
 
-func validRun(r Run) bool {
+func validRun(r RunView) bool {
 	return r.ID != "" && len(r.ID) <= 128 && r.DeviceID != "" && r.RuntimeID != "" && r.NativeKey != ""
 }
-func sameRun(a, b Run) bool {
+func sameRun(a, b RunView) bool {
 	return a.ID == b.ID && a.DeviceID == b.DeviceID && a.RuntimeID == b.RuntimeID && a.NativeKey == b.NativeKey
 }
 
-func (e *Execution) apply(q ExecutionRequest) error {
+func (e *ExecutionView) apply(q ExecutionRequest) error {
 	if e.Runs == nil {
-		e.Runs = map[string]Run{}
-		e.Handoffs = map[string]Handoff{}
+		e.Runs = map[string]RunView{}
+		e.Handoffs = map[string]HandoffView{}
 	}
 	r := e.Runs[e.CurrentRun]
+	if r.RuntimeGeneration > 0 {
+		switch q.Action {
+		case "permit", "running", "stopped", "start_failed", "unknown":
+			return ErrExecutionConflict
+		}
+	}
 	switch q.Action {
 	case "queue_input", "reserve_input", "ack_input":
 		return e.queueInput(q)
 	case "prepare", "retry", "transfer_report", "start_failed", "stop_blocked":
 		return e.transfer(q)
 	case "start":
+		if e.Transfer != nil && e.Transfer.Phase != "complete" {
+			return ErrExecutionConflict
+		}
 		if !validRun(q.Run) {
 			return ErrExecutionConflict
 		}
@@ -152,13 +168,15 @@ func (e *Execution) apply(q ExecutionRequest) error {
 			}
 			return ErrExecutionConflict
 		}
-		if e.CurrentRun != "" {
+		if e.CurrentRun != "" && r.State != "not_started" && r.State != "failed" && r.State != RunStopped {
 			return ErrExecutionConflict
 		}
-		q.Run.OwnerVersion = 1
+		q.Run.OwnerVersion = e.OwnerVersion + 1
 		q.Run.State = RunStarting
-		e.OwnerVersion = 1
+		e.OwnerVersion = q.Run.OwnerVersion
 		e.CurrentRun = q.Run.ID
+		e.Transfer = nil
+		e.ActiveHandoff = ""
 		e.Runs[q.Run.ID] = q.Run
 	case "running":
 		if err := e.Fence(q.Claim, false); err != nil {
@@ -197,7 +215,7 @@ func (e *Execution) apply(q ExecutionRequest) error {
 		}
 		q.Run.State = "pending"
 		q.Run.OwnerVersion = 0
-		e.Handoffs[q.HandoffID] = Handoff{ID: q.HandoffID, SourceRun: r.ID, Target: q.Run, State: "stopping"}
+		e.Handoffs[q.HandoffID] = HandoffView{ID: q.HandoffID, SourceRun: r.ID, Target: q.Run, State: "stopping"}
 		e.ActiveHandoff = q.HandoffID
 		r.State = RunStopping
 		e.Runs[r.ID] = r
@@ -214,7 +232,7 @@ func (e *Execution) apply(q ExecutionRequest) error {
 			return ErrExecutionConflict
 		}
 		p := q.Evidence
-		if p == nil || !p.InputClosed || p.Supervisor != "windows-job" || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 || p.HistoryOffset < 0 || p.HistoryHead == "" || len(p.ManifestSHA256) != 64 {
+		if p == nil || !p.InputClosed || !ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 || p.HistoryOffset < 0 || p.HistoryHead == "" || len(p.ManifestSHA256) != 64 {
 			return fmt.Errorf("%w：停止证据不完整", ErrExecutionConflict)
 		}
 		h.Evidence = p
@@ -252,7 +270,7 @@ func (e *Execution) apply(q ExecutionRequest) error {
 				return err
 			}
 		}
-		if r.State != RunRunning || q.InputVersion != e.InputVersion {
+		if (r.State != RunRunning && r.State != "initializing") || q.InputVersion != e.InputVersion {
 			return ErrExecutionConflict
 		}
 		if q.InputHolder != e.InputHolder {
@@ -263,7 +281,7 @@ func (e *Execution) apply(q ExecutionRequest) error {
 		if err := e.Fence(q.Claim, false); err != nil {
 			return err
 		}
-		if r.State != RunRunning || q.InputVersion != e.InputVersion || q.InputHolder == "" || q.InputHolder != e.InputHolder {
+		if (r.State != RunRunning && r.State != "initializing") || q.InputVersion != e.InputVersion || q.InputHolder == "" || q.InputHolder != e.InputHolder {
 			return ErrExecutionFenced
 		}
 	case "unknown":
@@ -280,7 +298,7 @@ func (e *Execution) apply(q ExecutionRequest) error {
 
 // Control serializes a bounded terminal write with ownership/input changes.
 func (s *Executions) Control(ctx context.Context, key string, q ExecutionRequest, send func() error) error {
-	_, err := s.store.ChangeExecution(ctx, key, func(e *Execution) error {
+	_, err := s.store.ChangeExecution(ctx, key, func(e *ExecutionView) error {
 		q.Action = "control"
 		if err := e.apply(q); err != nil {
 			return err
@@ -290,7 +308,7 @@ func (s *Executions) Control(ctx context.Context, key string, q ExecutionRequest
 	return err
 }
 
-func (e *Execution) clearInput() { e.InputVersion++; e.InputHolder = "" }
+func (e *ExecutionView) clearInput() { e.InputVersion++; e.InputHolder = "" }
 
 // Recover never treats a service restart, disconnect or changed runtime as a
 // stop acknowledgement. Ready handoffs keep their already durable evidence.
@@ -300,8 +318,11 @@ func (s *Executions) Recover(ctx context.Context, deviceID, runtimeID string) er
 		return err
 	}
 	for _, e := range all {
-		_, err = s.store.ChangeExecution(ctx, e.Key, func(current *Execution) error {
+		_, err = s.store.ChangeExecution(ctx, e.Key, func(current *ExecutionView) error {
 			r := current.Runs[current.CurrentRun]
+			if r.RuntimeGeneration > 0 {
+				return nil
+			}
 			if t := current.Transfer; t != nil && (t.Phase == "target" || t.Phase == "importing") && (deviceID == "" || (t.Target.DeviceID == deviceID && (runtimeID == "" || t.Target.RuntimeID != runtimeID))) {
 				t.Phase = "failed"
 				t.Error = "目标 Runner 连接中断，请上线后按原交接重试"

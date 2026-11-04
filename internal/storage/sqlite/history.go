@@ -136,6 +136,12 @@ func (s *Store) ReadPersistedHistory(ctx context.Context, deviceID, sessionKey s
 		}
 		return history, false, err
 	}
+	if state, ok, err := s.displayLineage(ctx, deviceID, sessionKey, repoKey); err != nil {
+		return history, false, err
+	} else if ok {
+		h, err := s.readProtocolHistory(ctx, state, before)
+		return h, true, err
+	}
 	var warningJSON string
 	if err := s.read.QueryRowContext(ctx, `SELECT warnings_json FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&warningJSON); err == nil && warningJSON != "" {
 		var details []sessions.WarningDetail
@@ -195,6 +201,15 @@ func (s *Store) SyncBoundary(ctx context.Context, deviceID, sessionKey string, o
 	var name string
 	_ = s.read.QueryRowContext(ctx, `SELECT name FROM devices WHERE id=?`, deviceID).Scan(&name)
 	b.DeviceName = name
+	var repo string
+	if err := s.read.QueryRowContext(ctx, `SELECT repo_key FROM sessions WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&repo); err == nil {
+		if state, ok, err := s.displayLineage(ctx, deviceID, sessionKey, repo); err != nil {
+			return b, err
+		} else if ok {
+			b.CommittedOffset, b.SyncedRecords = state.HistoryHead.Offset, state.HistoryHead.Records
+			return b, nil
+		}
+	}
 	var offset, records int64
 	var at string
 	err := s.read.QueryRowContext(ctx, `SELECT committed_offset,synced_records,synced_at FROM session_sync_cursors WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&offset, &records, &at)
@@ -352,7 +367,8 @@ var requiredBackupTables = []string{
 	"pairing_tokens", "auth_sessions", "blob_objects", "blob_refs", "blob_uploads",
 	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
 	"session_messages", "hub_events", "schema_migrations",
-	"executions", "execution_bindings", "execution_ids",
+	"protocol_runtimes", "protocol_lineages", "protocol_copies", "protocol_receipts",
+	"protocol_history", "protocol_object_pins", "protocol_entity_ids", "execution_operation_journal",
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {

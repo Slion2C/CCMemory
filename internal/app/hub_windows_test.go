@@ -1,0 +1,217 @@
+//go:build windows
+
+package app
+
+import (
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/devices"
+	"agentrepo/internal/sessions/lineage"
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/coder/websocket"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) {
+	dir := t.TempDir()
+	worker := filepath.Join(dir, "agentrepo.exe")
+	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")
+	cmd.Dir = filepath.Join("..", "..")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("worker %v %s", err, out)
+	}
+	fakeSource := filepath.Join(dir, "fake.go")
+	fake := filepath.Join(dir, "fake.exe")
+	code := `package main
+import("fmt";"os";"strings";"bufio";"path/filepath";"encoding/json")
+func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){fmt.Println("2.1.316 (Claude Code)");return};if a=="auth status"{fmt.Println("{\"loggedIn\":true,\"authMethod\":\"test\"}");return};cwd,_:=os.Getwd();home:=os.Getenv("CLAUDE_CONFIG_DIR");enc:=strings.Map(func(r rune)rune{if (r>='a'&&r<='z')||(r>='A'&&r<='Z')||(r>='0'&&r<='9'){return r};return '-'},cwd);path:=filepath.Join(home,"projects",enc,"11111111-1111-4111-8111-111111111111.jsonl");os.MkdirAll(filepath.Dir(path),0700);s:=bufio.NewScanner(os.Stdin);fmt.Println("READY");if filepath.Base(cwd)=="hub-fresh"{s.Scan()};if _,err:=os.Stat(path);err!=nil{c,_:=json.Marshal(cwd);os.WriteFile(path,[]byte("{\"type\":\"user\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":"+string(c)+",\"version\":\"2.1.316\",\"message\":{\"role\":\"user\",\"content\":\"fresh history\"}}\n"),0600)};for s.Scan(){fmt.Println("ECHO:"+s.Text())}}
+`
+	if err := os.WriteFile(fakeSource, []byte(code), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", fake, fakeSource).CombinedOutput(); err != nil {
+		t.Fatalf("fake %v %s", err, out)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), AdminPassword: hubPassword, Assets: testAssets()})
+	defer func() { cancel(); hub.wait(t) }()
+	addr := hub.info.Addr
+	cookie := loginAdmin(t, addr)
+	homeA, homeB := t.TempDir(), t.TempDir()
+	cwd := t.TempDir()
+	path := filepath.Join(homeA, "projects", claude.EncodeProjectDir(cwd), "11111111-1111-4111-8111-111111111111.jsonl")
+	os.MkdirAll(filepath.Dir(path), 0700)
+	encoded, _ := json.Marshal(cwd)
+	record := fmt.Sprintf("{\"type\":\"user\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"user\",\"content\":\"imported\"}}\n", encoded)
+	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stops := []context.CancelFunc{}
+	for _, spec := range []struct{ name, home string }{{"A", homeA}, {"B", homeB}} {
+		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
+		var pair struct{ Token string }
+		json.Unmarshal(raw, &pair)
+		rc, stop := context.WithCancel(context.Background())
+		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		stops = append(stops, stop)
+		defer func() { stop(); p.wait(t) }()
+	}
+	_ = stops
+	wait := func(f func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if f() {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+		t.Fatalf("hub session condition timed out: %s", raw)
+	}
+	var inv lineage.Inventory
+	wait(func() bool {
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/candidates", cookie, "")
+		json.Unmarshal(raw, &inv)
+		return len(inv.Candidates) == 1
+	})
+	if inv.Candidates[0].Selected {
+		t.Fatal("discovery auto imported")
+	}
+	_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+	var views []lineage.SessionView
+	views = nil
+	json.Unmarshal(raw, &views)
+	if len(views) != 0 {
+		t.Fatal("discovery created hub sessions")
+	}
+	c := inv.Candidates[0]
+	body, _ := json.Marshal(map[string]any{"deviceId": c.DeviceID, "id": c.ID, "selected": true})
+	status, raw := hubJSON(t, addr, "POST", "/api/hub/listening", cookie, string(body))
+	if status != 200 {
+		t.Fatalf("select %d %s", status, raw)
+	}
+	json.Unmarshal(raw, &c)
+	get := func() lineage.SessionView {
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+		views = nil
+		json.Unmarshal(raw, &views)
+		for _, v := range views {
+			if v.State.ID == c.LineageID {
+				return v
+			}
+		}
+		return lineage.SessionView{}
+	}
+	wait(func() bool { return get().State.HistoryHead.Records > 0 })
+	command := func(id, action, device, request string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"action": action, "deviceId": device, "requestId": request})
+		status, raw := hubJSON(t, addr, "POST", "/api/hub/sessions/"+id+"/commands", cookie, string(body))
+		if status != 200 {
+			t.Fatalf("%s %d %s", action, status, raw)
+		}
+	}
+	command(c.LineageID, "start", c.DeviceID, "hub-run-a")
+	wait(func() bool { v := get(); return v.State.Runs[v.State.CurrentRun].State == "running" })
+	command(c.LineageID, "stop", "", "")
+	wait(func() bool {
+		v := get()
+		return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
+	})
+	stops[0]()
+	var ds struct{ Devices []devices.Device }
+	_, raw = hubJSON(t, addr, "GET", "/api/hub/devices", cookie, "")
+	json.Unmarshal(raw, &ds)
+	target := ""
+	for _, d := range ds.Devices {
+		if d.Name == "B" {
+			target = d.ID
+		}
+	}
+	command(c.LineageID, "start", target, "hub-run-b")
+	wait(func() bool {
+		v := get()
+		return v.State.Runs[v.State.CurrentRun].State == "running" && v.State.Runs[v.State.CurrentRun].Runtime.DeviceID == target
+	})
+	// A fresh hub session must initialize without a physical copy and bind exactly once.
+	status, raw = hubJSON(t, addr, "POST", "/api/hub/sessions", cookie, `{"id":"hub-fresh","title":"fresh","agent":"claude"}`)
+	if status != 200 {
+		t.Fatalf("create %d %s", status, raw)
+	}
+	command("hub-fresh", "start", target, "fresh-run")
+	wait(func() bool {
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+		views = nil
+		json.Unmarshal(raw, &views)
+		for _, v := range views {
+			if v.State.ID == "hub-fresh" {
+				return v.State.Runs[v.State.CurrentRun].State == "initializing" && v.State.Lease == nil && len(v.Copies) == 0
+			}
+		}
+		return false
+	})
+	var terminal *websocket.Conn
+	wait(func() bool {
+		var err error
+		terminal, _, err = websocket.Dial(ctx, "ws://"+addr+"/api/hub/executions/hub-fresh/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{"agentrepo_session=" + cookie}}})
+		return err == nil
+	})
+	defer terminal.CloseNow()
+	if err := terminal.Write(ctx, websocket.MessageText, []byte(`{"type":"mode","writable":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	inputCtx, stopInput := context.WithTimeout(ctx, 5*time.Second)
+	defer stopInput()
+	for {
+		kind, raw, err := terminal.Read(inputCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == websocket.MessageText {
+			var mode struct {
+				Type     string
+				Writable bool
+			}
+			json.Unmarshal(raw, &mode)
+			if mode.Type == "mode" && mode.Writable {
+				break
+			}
+		}
+	}
+	if err := terminal.Write(ctx, websocket.MessageBinary, []byte("first-input\r")); err != nil {
+		t.Fatal(err)
+	}
+
+	wait(func() bool {
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+		views = nil
+		json.Unmarshal(raw, &views)
+		for _, v := range views {
+			if v.State.ID == "hub-fresh" {
+				return v.State.Runs[v.State.CurrentRun].State == "running" && len(v.Copies) == 1
+			}
+		}
+		return false
+	})
+	command("hub-fresh", "stop", "", "")
+	wait(func() bool {
+		_, raw := hubJSON(t, addr, "GET", "/api/hub/sessions", cookie, "")
+		views = nil
+		json.Unmarshal(raw, &views)
+		for _, v := range views {
+			if v.State.ID == "hub-fresh" {
+				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
+			}
+		}
+		return false
+	})
+
+}

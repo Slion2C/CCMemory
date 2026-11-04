@@ -21,3 +21,9 @@ type Control interface {
 type WorkspaceSource interface {
 	Snapshot(context.Context, string) ([]sessions.Session, []sessions.RepoWorkspace, error)
 }
+
+// WorkspaceScanner discovers files only when the Hub requests a new directory.
+// Periodic protocol work uses WorkspaceSource's already discovered sessions.
+type WorkspaceScanner interface {
+	Scan(context.Context, string) error
+}

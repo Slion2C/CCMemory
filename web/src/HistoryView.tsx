@@ -1,5 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, api, type History, type Message, type Session, type SyncState } from "./api";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  ApiError,
+  api,
+  type History,
+  type Message,
+  type Session,
+  type SyncState,
+} from "./api";
 
 const roleNames: Record<Message["role"], string> = {
   user: "你",
@@ -49,6 +62,8 @@ export default function HistoryView({ session }: Props) {
   const [syncState, setSyncState] = useState<SyncState>();
 
   const bodyRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const keepScroll = useRef<{ height: number; top: number } | null>(null);
   const scrollToEnd = useRef(true);
   const request = useRef(0);
@@ -88,7 +103,39 @@ export default function HistoryView({ session }: Props) {
   }, [loadLatest]);
 
   useEffect(() => {
-    const reload = () => void loadLatest();
+    // Foreground/reconnect invalidations must not discard already loaded older
+    // pages when the native history has not changed.
+    const reload = async () => {
+      const id = request.current;
+      try {
+        const page = await api<History>(`/sessions/${session.key}/history`);
+        if (request.current !== id || keyRef.current !== session.key) return;
+        setSyncState(page.syncState ?? page.syncBoundary);
+        const current = messagesRef.current;
+        if (!current.length) return;
+        const tail = current.slice(
+          Math.max(0, current.length - page.messages.length),
+        );
+        if (JSON.stringify(tail) === JSON.stringify(page.messages)) return;
+        for (
+          let overlap = Math.min(current.length, page.messages.length);
+          overlap > 0;
+          overlap--
+        ) {
+          if (
+            JSON.stringify(current.slice(-overlap)) ===
+            JSON.stringify(page.messages.slice(0, overlap))
+          ) {
+            setMessages([...current, ...page.messages.slice(overlap)]);
+            return;
+          }
+        }
+        // Replacement/truncation must retain the visible pagination control;
+        // the next explicit page load performs the cursor reset and notice.
+      } catch {
+        /* Keep the current page; explicit loads report errors. */
+      }
+    };
     window.addEventListener("agentrepo-history-event", reload);
     return () => window.removeEventListener("agentrepo-history-event", reload);
   }, [loadLatest]);
@@ -150,7 +197,11 @@ export default function HistoryView({ session }: Props) {
       aria-label="对话历史"
     >
       {notice && (
-        <p className="history-notice" role="status" data-testid="history-notice">
+        <p
+          className="history-notice"
+          role="status"
+          data-testid="history-notice"
+        >
           {notice}
         </p>
       )}
@@ -168,8 +219,13 @@ export default function HistoryView({ session }: Props) {
         </details>
       )}
       {syncState && (
-        <div className="sync-boundary" data-testid="sync-boundary" role="status">
-          {syncState.deviceOnline ? "源设备在线" : "源设备已离线"} · 已同步至第 {syncState.syncedRecords} 条记录
+        <div
+          className="sync-boundary"
+          data-testid="sync-boundary"
+          role="status"
+        >
+          {syncState.deviceOnline ? "源设备在线" : "源设备已离线"} · 已同步至第{" "}
+          {syncState.syncedRecords} 条记录
           {syncState.syncedAt ? ` · ${formatStamp(syncState.syncedAt)}` : ""}
         </div>
       )}
@@ -213,7 +269,9 @@ export default function HistoryView({ session }: Props) {
                         {roleNames[message.role] ?? message.role}
                       </span>
                       {message.time && (
-                        <time dateTime={message.time}>{formatStamp(message.time)}</time>
+                        <time dateTime={message.time}>
+                          {formatStamp(message.time)}
+                        </time>
                       )}
                     </div>
                     {message.role === "tool" ? (

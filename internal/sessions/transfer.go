@@ -2,12 +2,12 @@ package sessions
 
 import "fmt"
 
-// Transfer records the user workflow separately from the execution authority.
+// TransferView records the user workflow separately from the execution authority.
 // Preflight never changes the current run; only #24 stop evidence can release it.
-type Transfer struct {
+type TransferView struct {
 	ID              string        `json:"id"`
-	Source          Run           `json:"source"`
-	Target          Run           `json:"target"`
+	Source          RunView       `json:"source"`
+	Target          RunView       `json:"target"`
 	TargetCWD       string        `json:"targetCwd"`
 	Phase           string        `json:"phase"`
 	Error           string        `json:"error,omitempty"`
@@ -16,6 +16,7 @@ type Transfer struct {
 	SourceWorkspace RepoWorkspace `json:"sourceWorkspace"`
 }
 type TransferReport struct {
+	CopyID      string        `json:"copyId,omitempty"`
 	Attempt     int           `json:"attempt"`
 	Phase       string        `json:"phase"`
 	Error       string        `json:"error,omitempty"`
@@ -36,7 +37,7 @@ func CheckTransferWorkspace(w RepoWorkspace) error {
 	return nil
 }
 
-func (e *Execution) transfer(q ExecutionRequest) error {
+func (e *ExecutionView) transfer(q ExecutionRequest) error {
 	r := e.Runs[e.CurrentRun]
 	t := e.Transfer
 	switch q.Action {
@@ -98,7 +99,7 @@ func (e *Execution) transfer(q ExecutionRequest) error {
 		if _, exists := e.Handoffs[q.HandoffID]; exists {
 			return ErrExecutionConflict
 		}
-		next := &Transfer{ID: q.HandoffID, Source: r, Target: q.Run, TargetCWD: q.TargetCWD, Phase: "source", Attempt: 1}
+		next := &TransferView{ID: q.HandoffID, Source: r, Target: q.Run, TargetCWD: q.TargetCWD, Phase: "source", Attempt: 1}
 		next.Target.OwnerVersion = 0
 		next.Target.State = "pending"
 		if r.State == RunStopped {
@@ -116,7 +117,7 @@ func (e *Execution) transfer(q ExecutionRequest) error {
 			next.PreviewSHA = h.Evidence.ManifestSHA256
 			next.Phase = "target"
 			e.CurrentRun = h.SourceRun
-			e.Handoffs[next.ID] = Handoff{ID: next.ID, SourceRun: h.SourceRun, Target: next.Target, State: "ready", Evidence: h.Evidence}
+			e.Handoffs[next.ID] = HandoffView{ID: next.ID, SourceRun: h.SourceRun, Target: next.Target, State: "ready", Evidence: h.Evidence}
 			e.ActiveHandoff = next.ID
 		}
 		e.Transfer = next
@@ -222,6 +223,12 @@ func (e *Execution) transfer(q ExecutionRequest) error {
 				}
 				t.Phase = "stopping"
 			} else {
+				if p.CopyID != "" {
+					t.Target.CopyID = p.CopyID
+					h := e.Handoffs[t.ID]
+					h.Target.CopyID = p.CopyID
+					e.Handoffs[t.ID] = h
+				}
 				if err := e.apply(ExecutionRequest{Action: "activate", HandoffID: t.ID}); err != nil {
 					return err
 				}

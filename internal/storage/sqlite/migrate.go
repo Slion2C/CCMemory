@@ -163,6 +163,11 @@ func (s *Store) applyOne(ctx context.Context, m Migration) error {
 			return fmt.Errorf("执行迁移 %s 失败：%w", m.Name, err)
 		}
 	}
+	if m.Version == 10 {
+		if err := migrateExecutionEntities(ctx, tx); err != nil {
+			return fmt.Errorf("迁移执行实体失败：%w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO schema_migrations (version, name, checksum, applied_at)
 		VALUES (?, ?, ?, ?)

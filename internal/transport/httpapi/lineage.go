@@ -1,0 +1,124 @@
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+
+	"agentrepo/internal/auth"
+	"agentrepo/internal/sessions/lineage"
+)
+
+func protocolCaller(r *http.Request) lineage.Caller {
+	p, _ := auth.PrincipalFrom(r.Context())
+	if !p.Authenticated {
+		return lineage.Caller{}
+	}
+	return lineage.Caller{Principal: p.ID, DeviceID: p.DeviceID, Admin: p.Admin, Repos: p.AllowedRepos}
+}
+
+func (s *Server) protocolSnapshot(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	out, err := s.Protocol.Snapshot(r.Context(), protocolCaller(r))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, out)
+}
+
+func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	var q lineage.Request
+	if !readJSON(w, r, &q) {
+		return
+	}
+	caller := protocolCaller(r)
+	if s.Protocol != nil && q.RecoveryConfirmed && (q.Action == "start.reserve" || q.Action == "init.reserve") && s.Protocol.ApprovedRecovery(r.Context(), caller, q) {
+		caller.Admin = true
+	}
+	result, err := s.Protocol.Apply(r.Context(), caller, q)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	if result.Event != nil && s.Events != nil {
+		s.Events.PublishEvent(*result.Event)
+	}
+	if q.Action == "observer.register" && result.Authority == "claim" {
+		s.notifyChange("executions")
+	}
+	if q.Action == "observer.release" {
+		s.notifyChange("executions")
+		s.wakeHubRunners()
+	}
+	switch q.Action {
+	case "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
+		s.notifyChange("executions")
+	}
+	response(w, result)
+}
+
+func (s *Server) protocolState(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	result, err := s.Protocol.Get(r.Context(), protocolCaller(r), r.PathValue("id"))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, result)
+}
+
+func protocolError(w http.ResponseWriter, err error) {
+	status := http.StatusConflict
+	code := "protocol_conflict"
+	switch {
+	case errors.Is(err, lineage.ErrFenced):
+		w.Header().Set("X-AgentRepo-Fenced", "stop")
+		code = lineage.ErrFenced.Error()
+	case errors.Is(err, lineage.ErrMissing), errors.Is(err, lineage.ErrForbidden):
+		// Identical responses prevent probing another repository's identities.
+		status, code = http.StatusNotFound, "protocol_not_found"
+	case errors.Is(err, lineage.ErrCheckpointLag):
+		code = lineage.ErrCheckpointLag.Error()
+	case errors.Is(err, lineage.ErrRecoveryConfirmation):
+		code = lineage.ErrRecoveryConfirmation.Error()
+	case errors.Is(err, lineage.ErrUnsupported):
+		status, code = http.StatusNotImplemented, lineage.ErrUnsupported.Error()
+	case errors.Is(err, lineage.ErrConflict):
+	default:
+		status, code = http.StatusInternalServerError, "protocol_storage_error"
+	}
+	fail(w, status, code)
+}
+
+func (s *Server) protocolHistory(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	after := int64(0)
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		var err error
+		after, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			fail(w, 400, "invalid_history_cursor")
+			return
+		}
+	}
+	page, err := s.Protocol.History(r.Context(), protocolCaller(r), r.PathValue("id"), after, 128)
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, page)
+}

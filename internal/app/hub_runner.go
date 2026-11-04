@@ -1,0 +1,369 @@
+package app
+
+import (
+	"agentrepo/internal/agents"
+	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/transport/hubclient"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSource, transport *hubclient.ControlClient, x *runner.Executor) {
+	p.OnActivated = x.ResetStream
+	p.ObservationBudget = 100 * time.Millisecond
+	var reportedRevision uint64
+	var savedSelection string
+	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
+		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
+		if len(items) > 1 {
+			return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
+		}
+		if len(items) == 0 {
+			return sessions.Session{}, false, nil
+		}
+		source.Remember(items[0])
+		return items[0], true, nil
+	}
+	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
+		rt := p.Runtime()
+		items, _, err := source.Snapshot(ctx, rt.DeviceID)
+		if err != nil {
+			return err
+		}
+		snap, err := transport.ProtocolSnapshot(ctx, token)
+		if err != nil {
+			return err
+		}
+		in := []lineage.Listening{}
+		byID := map[string]sessions.Session{}
+		for _, item := range items {
+			id, e := runner.CandidateID(rt.DeviceID, item)
+			if e != nil {
+				continue
+			}
+			byID[id] = item
+			listening := lineage.Listening{ID: id, NativeKey: item.Key, RepoKey: item.RepoKey, Title: redact.Text(item.Title), Agent: item.Agent, CWD: item.CWD, UpdatedAt: item.Updated}
+			for _, c := range snap.Copies {
+				if c.DeviceID != rt.DeviceID {
+					continue
+				}
+				if c.ID == id || (c.HomeID != "" && runner.PhysicalCopyID(rt.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey) == id) {
+					listening.CopyID = c.ID
+				}
+			}
+			in = append(in, listening)
+		}
+		var inventory lineage.Inventory
+		revision := source.ScanRevision()
+		if revision != reportedRevision {
+			inventory, err = transport.ListeningInventory(ctx, token, in, rt)
+			if err == nil {
+				reportedRevision = revision
+			}
+		} else {
+			inventory, err = transport.ListeningSelection(ctx, token, rt.DeviceID)
+		}
+		if err != nil {
+			return err
+		}
+		selected := map[string]string{}
+		for _, c := range inventory.Candidates {
+			if c.Selected && c.LineageID != "" {
+				selected[c.ID] = c.LineageID
+				if c.CopyID != "" {
+					selected[c.CopyID] = c.LineageID
+				}
+			}
+		}
+		// A legacy transfer target is an explicit Hub operation. Its original
+		// and restored copies must stay observable even though discovery did
+		// not select them, or the restored copy is never registered.
+		for id, item := range byID {
+			for _, st := range snap.States {
+				for _, run := range st.Runs {
+					if run.Runtime != rt || run.State != "pending" || run.Origin == "hub" {
+						continue
+					}
+					for _, cp := range snap.Copies {
+						if cp.ID == run.CopyID && cp.NativeKey == item.Key {
+							selected[id] = st.ID
+						}
+					}
+				}
+			}
+		}
+		p.ObservationPaused = map[string]bool{}
+		executions, err := transport.Executions(ctx, token)
+		if err != nil {
+			return err
+		}
+		for _, e := range executions {
+			if operation := e.Transfer; operation != nil && operation.Phase != "complete" && operation.Phase != "failed" {
+				p.ObservationPaused[e.Key] = true
+			}
+		}
+		p.Selection = selected
+		raw, err := json.Marshal(selected)
+		if err != nil {
+			return err
+		}
+		if string(raw) != savedSelection {
+			if err = atomicfile.Write(filepath.Join(cfg.DataDir, "runner", "listening.json"), raw); err != nil {
+				return err
+			}
+			savedSelection = string(raw)
+		}
+		if err = p.ReleaseUnselected(ctx, snap); err != nil {
+			return err
+		}
+		for _, st := range snap.States {
+			for _, run := range st.Runs {
+				if run.Runtime != rt || run.State != "pending" || run.Origin != "hub" {
+					continue
+				}
+				if _, done := p.Receipt(run.ID); done {
+					continue
+				}
+				// The selected runtime waits for the previous observer to
+				// release responsibility. Its pending Run remains retryable.
+				if l := st.Lease; l != nil && l.Mode == "observed" && l.Runtime != rt {
+					continue
+				}
+
+				if err = prepareHubStart(ctx, cfg, source, p, transport, token, st, run, snap, byID); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
+						return err
+					}
+					if err = p.Fail(ctx, st.ID, run, err); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *runner.ProtocolRunner, t *hubclient.ControlClient, token string, state lineage.State, run lineage.Run, snap lineage.Snapshot, items map[string]sessions.Session) error {
+	type local struct {
+		copy lineage.Copy
+		item sessions.Session
+	}
+	candidates := []local{}
+	known := map[string]bool{}
+	for _, c := range snap.Copies {
+		if c.LineageID != state.ID || c.DeviceID != run.Runtime.DeviceID {
+			continue
+		}
+		id := c.ID
+		if c.HomeID != "" {
+			id = runner.PhysicalCopyID(c.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey)
+		}
+		if v, ok := items[id]; ok {
+			candidates = append(candidates, local{c, v})
+			known[id] = true
+		}
+	}
+	for id, line := range p.Selection {
+		if line != state.ID || known[id] {
+			continue
+		}
+		if v, ok := items[id]; ok {
+			candidates = append(candidates, local{lineage.Copy{ID: id, DeviceID: run.Runtime.DeviceID, NativeKey: v.Key, LineageID: state.ID}, v})
+		}
+	}
+	for _, candidate := range candidates {
+		matches, err := p.CanResumeLocal(ctx, candidate.item, candidate.copy, state)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			continue
+		}
+		if err = p.ObserveItem(ctx, candidate.item, state, map[string]lineage.Copy{candidate.copy.ID: candidate.copy}); err != nil {
+			return err
+		}
+		fresh, err := t.ProtocolSnapshot(ctx, token)
+		if err != nil {
+			return err
+		}
+		for _, s := range fresh.States {
+			if s.ID == state.ID {
+				state = s
+				break
+			}
+		}
+		return p.Reserve(ctx, state, candidate.copy, run.ID, run.RecoveryConfirmed)
+	}
+	agent := hubAgent(state)
+	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", managedDirectoryKey(state.ID))
+	home := filepath.Join(cfg.DataDir, "runner", "homes", managedDirectoryKey(run.ID), agent)
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return err
+	}
+	if err := prepareNativeHome(cfg, agent, home); err != nil {
+		return err
+	}
+
+	hasCopy := false
+	for _, c := range snap.Copies {
+		if c.LineageID == state.ID {
+			hasCopy = true
+		}
+	}
+	if state.HistoryHead == lineage.EmptyHead() && !hasCopy {
+		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
+	}
+	cp, ok := state.Checkpoints[state.RecoverableCheckpoint]
+	if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+		return lineage.ErrCheckpointLag
+	}
+	scratch, err := os.MkdirTemp(filepath.Join(cfg.DataDir, "runner"), "hub-restore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, DownloadPrefix: "/api/hub/sessions/" + state.ID + "/objects/"}
+	manifestPath := filepath.Join(scratch, "manifest.json")
+	if err = client.Download(ctx, cp.Manifest, manifestPath); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return err
+	}
+	engine := agents.StateEngine()
+	manifest, err := engine.ReadManifest(raw)
+	if err != nil {
+		return err
+	}
+	if manifest.Agent != agent {
+		return fmt.Errorf("检查点 Agent 类型不匹配")
+	}
+	bin := cfg.CodexBin
+	if agent == "claude" {
+		bin = cfg.ClaudeBin
+	}
+	target, err := engine.ProbeTargetFor(ctx, agent, bin, home)
+	if err != nil {
+		return err
+	}
+	target.CWD = cwd
+	staged, err := engine.Stage(ctx, manifest, scratch, client.Download)
+	if err != nil {
+		return err
+	}
+	plan, err := engine.PlanRestore(manifest, staged, target)
+	if err != nil {
+		return err
+	}
+	if err = engine.ApplyRestore(ctx, plan); err != nil {
+		return err
+	}
+	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, agents.Transcripts()...).Refresh()
+	var item sessions.Session
+	for _, v := range restored {
+		if v.ID == manifest.NativeSessionID {
+			item = v
+			break
+		}
+	}
+	if item.File == "" {
+		return fmt.Errorf("恢复后未找到目标原生会话")
+	}
+	source.Remember(item)
+	instance, err := fileidentity.ID(item.File)
+	if err != nil {
+		return err
+	}
+	canonical, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return err
+	}
+	c := lineage.Copy{ID: runner.PhysicalCopyID(run.Runtime.DeviceID, canonical, instance, item.Key), DeviceID: run.Runtime.DeviceID, HomeID: canonical, FileInstanceID: instance, NativeKey: item.Key, LineageID: state.ID}
+	if err = p.RegisterCopy(ctx, c); err != nil {
+		return err
+	}
+	p.Selection[c.ID] = state.ID
+	return p.Reserve(ctx, state, c, run.ID, run.RecoveryConfirmed)
+}
+
+func hubAgent(state lineage.State) string {
+	if state.Agent != "" {
+		return state.Agent
+	}
+	if strings.Contains(state.ID, "claude") {
+		return "claude"
+	}
+	return "codex"
+}
+
+// Only this Runner's own configuration is reused. These files never enter CAS.
+func prepareNativeHome(cfg Config, agent, home string) error {
+	source := cfg.CodexHome
+	names := []string{"auth.json", "config.toml"}
+	if agent == "claude" {
+		source = cfg.ClaudeHome
+		names = []string{".credentials.json", "settings.json", "settings.local.json"}
+	}
+	if source == "" {
+		return nil
+	}
+	for _, name := range names {
+		src := filepath.Join(source, name)
+		info, err := os.Lstat(src)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() > 16<<20 {
+			continue
+		}
+		dst := filepath.Join(home, name)
+		if _, err = os.Stat(dst); err == nil {
+			continue
+		}
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		if err = atomicfile.Write(dst, raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func managedDirectoryKey(id string) string {
+	safe := len(id) > 0 && len(id) <= 128
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return id
+	}
+	hash := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(hash[:])
+}

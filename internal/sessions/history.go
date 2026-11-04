@@ -76,7 +76,8 @@ type SyncBoundary struct {
 // SyncState is kept as an alias-friendly response shape for the web API.
 type SyncState = SyncBoundary
 
-// HubEvent is the append-only event delivered by the SSE endpoint.
+// HubEvent carries durable history events (Seq>0) or identity-free transient
+// resource invalidations (Seq=0). Only durable events enter the replay log.
 type HubEvent struct {
 	Seq             int64  `json:"seq"`
 	EventType       string `json:"eventType"`

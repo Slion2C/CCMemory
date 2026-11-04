@@ -25,8 +25,8 @@ import (
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	sessions "agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
-	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
@@ -59,16 +59,19 @@ type Info struct {
 type Config struct {
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
-	Kind             Kind
-	Port             int
-	DataDir          string
-	CodexHome        string
-	ClaudeHome       string
-	CodexBin         string
-	ClaudeBin        string
-	WebDir           string
-	NativeTerminal   bool
-	HiddenTerminal   bool
+	// SessionAcquisition overrides the temporary default of accepting worker
+	// readiness as native acquisition. A configured verifier must still succeed.
+	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
+	Kind               Kind
+	Port               int
+	DataDir            string
+	CodexHome          string
+	ClaudeHome         string
+	CodexBin           string
+	ClaudeBin          string
+	WebDir             string
+	NativeTerminal     bool
+	HiddenTerminal     bool
 	// HubURL is the runner's hub. It is dialed only when a pairing code or a
 	// saved device token is present.
 	HubURL string
@@ -81,10 +84,15 @@ type Config struct {
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
-	Assets     fs.FS
-	Ready      func(Info)
+	// CheckpointInterval is how often the runner freezes and uploads a native
+	// checkpoint for a session it observes or manages. Zero disables periodic
+	// capture; explicit Hub save requests still apply.
+	CheckpointInterval time.Duration
+	Assets             fs.FS
+	Ready              func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
+	// Runner uses it for known-session protocol progress, never discovery.
 	RefreshInterval time.Duration
 	// BeforePersist, if set, runs inside each Refresh after the scan and
 	// before the snapshot is written. The service lock is held, so the hook
@@ -349,6 +357,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
+	if cfg.CheckpointInterval < 0 {
+		cfg.CheckpointInterval = 0
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("无法创建数据目录：%w", err)
 	}
@@ -381,7 +392,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          sessionfs.WorkspaceScanner{Catalog: sessionfs.New(roots, agents.Transcripts()...), Enrich: gitmeta.Enrich},
+		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,
@@ -415,6 +426,10 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	client.Executor = executor
+	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
+	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
+	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
 		if cfg.Ready != nil {
@@ -480,6 +495,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(cfg.DataDir)})
 		app.StateEngine = agents.StateEngine()
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

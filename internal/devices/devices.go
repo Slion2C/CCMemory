@@ -148,6 +148,7 @@ type Devices struct {
 	mu         sync.Mutex
 	stopped    bool
 	refresh    map[chan struct{}]bool
+	scans      map[chan struct{}]string
 	generation map[string]uint64
 }
 

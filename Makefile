@@ -4,6 +4,8 @@
 #   make            # 显示可用目标
 #   make build      # 构建前端资源并编译二进制到 bin/
 #   make check      # go vet + go test + Playwright 端到端测试
+#   make run-hub    # 启动 Hub；管理员密码通过 AGENTREPO_ADMIN_PASSWORD 环境变量设置
+#   make run-runner PAIR_TOKEN=arp_... DEVICE_NAME=laptop  # 首次配对；后续可省略配对码
 
 ifeq ($(OS),Windows_NT)
 SHELL   := sh
@@ -21,8 +23,18 @@ BIN     := $(BIN_DIR)/agentrepo$(EXE)
 WEB_DIR := web
 PORT    ?= 7433
 
+# 分离数据目录，允许 Hub 与 Runner 在同一台机器同时运行；work/ 已被 Git 忽略。
+HUB_DATA_DIR    ?= work/hub
+RUNNER_DATA_DIR ?= work/runner
+HUB_URL         ?= http://127.0.0.1:$(PORT)
+PAIR_TOKEN      ?=
+DEVICE_NAME     ?=
+# 通过环境传值，在 shell 中引用，保留路径空格和设备名中的特殊字符。
+export HUB_DATA_DIR RUNNER_DATA_DIR HUB_URL PAIR_TOKEN DEVICE_NAME
+
 .DEFAULT_GOAL := help
-.PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run dev-web clean clean-web tests-entry tests-entry-check
+.PHONY: e2e-containers e2e-containers-up e2e-containers-logs e2e-containers-down
+.PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run run-hub run-runner dev-web clean clean-web tests-entry tests-entry-check
 
 help: ## 显示可用目标
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -65,6 +77,18 @@ e2e: ## 运行全部 Playwright 端到端测试（会自行编译测试用二进
 e2e-acceptance: ## 仅运行 M1.0 验收用例
 	cd $(WEB_DIR) && $(NPX) playwright test tests/acceptance.spec.ts
 
+e2e-containers: ## 宿主机 Hub + 双 Linux Runner 容器端到端测试（独立端口 17433）
+	node scripts/container-e2e.mjs test
+
+e2e-containers-up: ## 启动双容器测试环境，Hub 保持在宿主机供观察
+	node scripts/container-e2e.mjs up
+
+e2e-containers-logs: ## 查看双 Runner 容器日志
+	node scripts/container-e2e.mjs logs
+
+e2e-containers-down: ## 停止该测试环境，保留测试数据和卷
+	node scripts/container-e2e.mjs down
+
 check: vet test e2e ## 运行静态检查、单元测试与端到端测试
 
 fmt: ## 格式化 Go 代码
@@ -75,6 +99,12 @@ fmt-web: ## 格式化前端代码（Prettier）
 
 run: go-build ## 在 127.0.0.1 启动服务（端口由 PORT 决定，默认 7433）
 	$(BIN) --port $(PORT)
+
+run-hub: go-build ## 启动 Hub（PORT、HUB_DATA_DIR 可覆盖；密码使用 AGENTREPO_ADMIN_PASSWORD）
+	@"$(BIN)" hub --port $(PORT) --data-dir "$$HUB_DATA_DIR"
+
+run-runner: go-build ## 启动 Runner（HUB_URL、RUNNER_DATA_DIR、PAIR_TOKEN、DEVICE_NAME 可覆盖）
+	@"$(BIN)" runner --hub-url "$$HUB_URL" --data-dir "$$RUNNER_DATA_DIR" --pair-token "$$PAIR_TOKEN" --device-name "$$DEVICE_NAME"
 
 dev-web: ## 启动 Vite 开发服务器（/api 代理到 127.0.0.1:7433）
 	cd $(WEB_DIR) && $(NPM) run dev

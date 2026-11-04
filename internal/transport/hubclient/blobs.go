@@ -38,6 +38,9 @@ type BlobMeta struct {
 // independent of the control websocket, so a large transfer never delays
 // heartbeats.
 type BlobClient struct {
+	LineageID string
+	CopyID    string
+	Project   string
 	// DownloadPrefix scopes a restore to the Hub-authorized handoff package.
 	DownloadPrefix string
 	HubURL         string
@@ -358,6 +361,11 @@ func (c *BlobClient) request(ctx context.Context, method, path string, body io.R
 	}
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
+		if c.CopyID != "" {
+			req.Header.Set("X-AgentRepo-Copy", c.CopyID)
+			req.Header.Set("X-AgentRepo-Lineage", c.LineageID)
+			req.Header.Set("X-AgentRepo-Project", c.Project)
+		}
 	}
 	return req, nil
 }

@@ -10,7 +10,7 @@ import (
 )
 
 func isExecutionPath(path string) bool {
-	return path == "/api/hub/executions" || strings.HasPrefix(path, "/api/hub/executions/")
+	return path == "/api/hub/executions" || strings.HasPrefix(path, "/api/hub/executions/") || strings.HasPrefix(path, "/api/hub/protocol/") || strings.HasPrefix(path, "/api/hub/sessions/") || strings.HasPrefix(path, "/api/hub/candidates") || strings.HasPrefix(path, "/api/hub/listening")
 }
 
 func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +66,24 @@ func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
 	}
 	if (q.Action == "transfer_report" || q.Action == "start_failed" || q.Action == "stop_blocked") && principal.DeviceID == "" {
 		fail(w, 403, "预检结果必须由对应 Runner 提交")
+		return
+	}
+	if s.Protocol != nil && q.Action == "start" && principal.Admin {
+		if err := s.Protocol.ImportLegacy(r.Context(), protocolCaller(r), q.Run.DeviceID, q.Run.NativeKey, r.PathValue("key")); err != nil {
+			protocolError(w, err)
+			return
+		}
+		intent, err := s.Protocol.RequestStart(r.Context(), protocolCaller(r), r.PathValue("key"), q.Run.DeviceID, q.Run.ID, false, q.Run.RuntimeID)
+		if err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		run := q.Run
+		run.RuntimeID = intent.Runtime.ID
+		run.State = "pending"
+		response(w, sessions.ExecutionView{Key: r.PathValue("key"), CurrentRun: run.ID, Runs: map[string]sessions.RunView{run.ID: run}})
 		return
 	}
 	if q.Action == "prepare" || q.Action == "retry" {
@@ -135,6 +153,7 @@ func (s *Server) execution(w http.ResponseWriter, r *http.Request) {
 		executionError(w, err)
 		return
 	}
+	s.notifyChange("executions")
 	response(w, e)
 }
 
@@ -169,7 +188,7 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 		executionError(w, err)
 		return
 	}
-	out := []sessions.Execution{}
+	out := []sessions.ExecutionView{}
 	for _, e := range all {
 		if (p.DeviceID == "" && s.remoteAllowed(e, p)) || (p.DeviceID != "" && executionVisible(e, p, scope)) {
 			out = append(out, e)
@@ -202,11 +221,11 @@ func (s *Server) executionScope(p auth.AuthPrincipal) (map[string]bool, error) {
 	return scope, nil
 }
 
-func executionVisible(e sessions.Execution, p auth.AuthPrincipal, scope map[string]bool) bool {
+func executionVisible(e sessions.ExecutionView, p auth.AuthPrincipal, scope map[string]bool) bool {
 	if p.Admin {
 		return true
 	}
-	allowed := func(r sessions.Run) bool { return r.DeviceID == p.DeviceID && (scope == nil || scope[r.NativeKey]) }
+	allowed := func(r sessions.RunView) bool { return r.DeviceID == p.DeviceID && (scope == nil || scope[r.NativeKey]) }
 	for _, r := range e.Runs {
 		if allowed(r) {
 			return true

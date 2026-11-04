@@ -1,0 +1,205 @@
+package runner
+
+import (
+	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/processjob"
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+	"context"
+	"errors"
+	"fmt"
+
+	"path/filepath"
+)
+
+func CandidateID(device string, item sessions.Session) (string, error) {
+	home, err := filepath.EvalSymlinks(item.Home)
+	if err != nil {
+		return "", err
+	}
+	home, err = filepath.Abs(home)
+	if err != nil {
+		return "", err
+	}
+	instance, err := fileidentity.ID(item.File)
+	if err != nil {
+		return "", err
+	}
+	return PhysicalCopyID(device, home, instance, item.Key), nil
+}
+func (p *ProtocolRunner) Runtime() lineage.Runtime { return p.runtime }
+
+// Receipt reports whether this Runner already consumed a start intent.
+func (p *ProtocolRunner) Receipt(id string) (ProtocolReceipt, bool) {
+	r, ok := p.receipts[id]
+	return r, ok
+}
+
+// Fail records a preparation failure before a lease or process exists. Safe
+// acquisition failures become not_started/failed; an ambiguous process leaves
+// the Run stop_unknown and is never reported as stopped.
+func (p *ProtocolRunner) Fail(ctx context.Context, lineageID string, run lineage.Run, cause error) error {
+	f := lineage.StartFailure{Reason: "preparation_failed", ProcessState: "not_created", SessionAcquired: "never", Message: cause.Error()}
+	var acquisition *AcquisitionError
+	if errors.As(cause, &acquisition) {
+		f = acquisition.Failure
+		f.Message = cause.Error()
+	}
+	_, err := p.action(ctx, lineage.Request{Action: "run.fail", LineageID: lineageID, RunID: run.ID, Failure: &f, RequestID: digestID(run.ID, "run.fail")})
+	return err
+}
+func (p *ProtocolRunner) Reserve(ctx context.Context, s lineage.State, c lineage.Copy, run string, recovery bool) error {
+	q := lineage.Request{Action: "start.reserve", LineageID: s.ID, Copy: c, RunID: run, ReservationID: "start-" + run, ExpectedHead: s.HistoryHead, CheckpointID: s.RecoverableCheckpoint, RecoveryConfirmed: recovery}
+	if s.Lease != nil {
+		q.Claim = s.Lease.Claim
+	}
+	_, err := p.action(ctx, q)
+	return err
+}
+func (p *ProtocolRunner) RegisterCopy(ctx context.Context, c lineage.Copy) error {
+	_, err := p.action(ctx, lineage.Request{Action: "copy.register", LineageID: c.LineageID, Copy: c})
+	return err
+}
+func (p *ProtocolRunner) ObserveItem(ctx context.Context, item sessions.Session, s lineage.State, copies map[string]lineage.Copy) error {
+	return p.observe(ctx, item, map[string]lineage.State{s.ID: s}, copies)
+}
+func (p *ProtocolRunner) ReleaseUnselected(ctx context.Context, snap lineage.Snapshot) error {
+	if p.Selection == nil {
+		return nil
+	}
+	for _, s := range snap.States {
+		l := s.Lease
+		if l != nil && l.Runtime == p.runtime && l.Mode == "observed" {
+			next := s.Runs[s.CurrentRun]
+			yielding := next.Origin == "hub" && next.State == "pending" && next.Runtime != p.runtime
+			if _, ok := p.Selection[l.CopyID]; !ok || yielding || p.ObservationPaused[s.ID] {
+				if _, err := p.action(ctx, lineage.Request{Action: "observer.release", LineageID: s.ID, Copy: lineage.Copy{ID: l.CopyID}, Claim: l.Claim}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+func (p *ProtocolRunner) Initialize(ctx context.Context, id, run, agent, home, cwd string, recovery bool) error {
+	if _, ok := p.receipts[run]; ok {
+		return nil
+	}
+	res, err := p.action(ctx, lineage.Request{Action: "init.reserve", RequestID: digestID(run, "init.reserve"), LineageID: id, RunID: run, RecoveryConfirmed: recovery})
+	if err != nil {
+		return err
+	}
+	r := ProtocolReceipt{LineageID: id, Run: res.State.Runs[run], Agent: agent, CWD: cwd, Copy: lineage.Copy{HomeID: home}, Phase: "starting"}
+	if err = p.save(r); err != nil {
+		return err
+	}
+	a, err := p.Acquire(ctx, sessions.RunView{ID: run, DeviceID: p.device, RuntimeID: p.runtime.ID, Agent: agent, Home: home, CWD: cwd})
+	if err != nil {
+		z := uint32(0)
+		var acquisition *AcquisitionError
+		safe := false
+		if errors.As(err, &acquisition) {
+			safe = acquisition.Failure.ProcessState == "not_created" || acquisition.Failure.ProcessState == "created_exited_tree_zero"
+		}
+		var noProcess *SafeStartError
+		if errors.As(err, &noProcess) {
+			safe = true
+		}
+		if safe {
+			r.Evidence = &lineage.Evidence{ID: "stop-" + run, RunID: run, Supervisor: processjob.Supervisor(), InputClosed: true, ActiveProcesses: &z}
+			r.Phase = "stopped"
+			_ = p.save(r)
+			return p.report(ctx, r)
+		}
+		return err
+	}
+	if a.Process == nil || a.Handle == "" {
+		return fmt.Errorf("invalid initialization process")
+	}
+	p.processes[run] = a.Process
+	r.Run.ProcessHandle = a.Handle
+	r.Phase = "initializing"
+	if err = p.save(r); err != nil {
+		_ = p.stopLocal(ctx, run)
+		return err
+	}
+	if p.Active != nil {
+		return p.Active(ctx, p.token, r, a.Process)
+	}
+	return nil
+}
+func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) error {
+	if _, err := p.action(ctx, lineage.Request{Action: "init.heartbeat", LineageID: r.LineageID, RunID: r.Run.ID}); err != nil {
+		return err
+	}
+	item, found, err := p.DiscoverNew(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	home, err := filepath.EvalSymlinks(item.Home)
+	if err != nil {
+		return err
+	}
+	instance, err := fileidentity.ID(item.File)
+	if err != nil {
+		return err
+	}
+	c := lineage.Copy{ID: PhysicalCopyID(p.device, home, instance, item.Key), DeviceID: p.device, HomeID: home, FileInstanceID: instance, NativeKey: item.Key, LineageID: r.LineageID}
+	if err = p.RegisterCopy(ctx, c); err != nil {
+		return err
+	}
+	bound, err := p.action(ctx, lineage.Request{Action: "init.bind_copy", LineageID: r.LineageID, RunID: r.Run.ID, Copy: c})
+	if err != nil {
+		return err
+	}
+	r.Copy = c
+	handle := r.Run.ProcessHandle
+	r.Run = bound.State.Runs[r.Run.ID]
+	r.Run.ProcessHandle = handle
+	r.Phase = "bound"
+	if err = p.save(r); err != nil {
+		_ = p.stopLocal(ctx, r.Run.ID)
+		return err
+	}
+	res, err := p.action(ctx, lineage.Request{Action: "lease.activate", LineageID: r.LineageID, RunID: r.Run.ID, ReservationID: r.Run.ID, Copy: c, SessionAcquired: "yes", ProcessHandle: r.Run.ProcessHandle})
+	if err != nil {
+		_ = p.stopLocal(ctx, r.Run.ID)
+		return err
+	}
+	if p.OnActivated != nil {
+		p.OnActivated(r.Run.ID)
+	}
+	r.Copy = c
+	r.Run = res.State.Runs[r.Run.ID]
+	r.Claim = res.State.Lease.Claim
+	r.Phase = "running"
+	if err = p.save(r); err != nil {
+		return err
+	}
+	if p.Selection != nil {
+		p.Selection[c.ID] = r.LineageID
+	}
+	if p.Active != nil {
+		return p.Active(ctx, p.token, r, p.processes[r.Run.ID])
+	}
+	return nil
+}
+
+// CanResumeLocal checks the target before observation is allowed to mutate a
+// lineage. A stale or divergent local copy must be preserved and restored aside.
+func (p *ProtocolRunner) CanResumeLocal(ctx context.Context, item sessions.Session, c lineage.Copy, s lineage.State) (bool, error) {
+	scan, err := p.readObserved(ctx, item, c.ID)
+	if err != nil {
+		return false, err
+	}
+	if s.HistoryHead.Records >= int64(len(scan.Heads)) || scan.Heads[s.HistoryHead.Records] != s.HistoryHead {
+		return false, nil
+	}
+	if scan.Heads[len(scan.Heads)-1] == s.HistoryHead {
+		return true, nil
+	}
+	return s.Lease == nil || (s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID), nil
+}
