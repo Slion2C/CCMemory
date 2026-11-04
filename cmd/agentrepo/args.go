@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	app "agentrepo/internal/app"
+	"agentrepo/internal/runner/livesync"
 )
 
 func parseArgs(args []string) (app.Config, error) {
@@ -73,7 +73,9 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
-		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 15*time.Minute, "定时保存原生检查点的间隔；0 表示关闭（Hub 手动保存不受影响）")
+		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 0, "定时保存完整原生检查点的间隔（完整上传，默认关闭）；0 表示关闭（Hub 手动保存不受影响）")
+		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
+		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时增量范围字节上限")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")

@@ -88,8 +88,13 @@ type Config struct {
 	// checkpoint for a session it observes or manages. Zero disables periodic
 	// capture; explicit Hub save requests still apply.
 	CheckpointInterval time.Duration
-	Assets             fs.FS
-	Ready              func(Info)
+	// DeltaInterval is the quiet period before a changed live session is
+	// uploaded as a delta. Zero disables live projection and deltas.
+	DeltaInterval time.Duration
+	// DeltaBytesPerHour caps uploaded delta scope bytes per hour.
+	DeltaBytesPerHour int64
+	Assets            fs.FS
+	Ready             func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
@@ -430,12 +435,27 @@ func runRunner(ctx context.Context, cfg Config) error {
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
 	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
+	var live *liveSync
+	if cfg.DeltaInterval > 0 {
+		live = newLiveSync(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), adapterMap)
+		client.Protocol.Live = live.Offer
+		go live.Run(ctx)
+	}
 	log.Print("Runner 正在连接 Hub")
-	return client.Run(ctx, func() {
+	err = client.Run(ctx, func() {
 		if cfg.Ready != nil {
 			cfg.Ready(Info{Kind: Runner})
 		}
 	})
+	if live != nil {
+		// Give an in-flight upload a short grace period. Stop never waits longer.
+		select {
+		case <-live.Done():
+		case <-time.After(5 * time.Second):
+			log.Print("实时上传未在 5 秒内结束，随进程退出")
+		}
+	}
+	return err
 }
 
 func refreshLoop(ctx context.Context, svc *sessions.Service, every time.Duration) {

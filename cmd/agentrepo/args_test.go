@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	app "agentrepo/internal/app"
+	"agentrepo/internal/runner/livesync"
 )
 
 func TestLegacyFlagsSelectLocalMode(t *testing.T) {
@@ -69,6 +70,19 @@ func TestHubPasswordAndRunnerPairFlags(t *testing.T) {
 	}
 	if strings.Contains(output.String(), "from-env") || strings.Contains(output.String(), "from-flag") || strings.Contains(output.String(), "arp_once") {
 		t.Fatal("parser wrote a secret to its output")
+	}
+}
+
+func TestRunnerLiveDefaults(t *testing.T) {
+	cfg, err := parseArgsOutput([]string{"runner", "--data-dir", t.TempDir(), "--hub-url", "http://127.0.0.1:9"}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CheckpointInterval != 0 {
+		t.Fatalf("full checkpoints must be off by default, got %s", cfg.CheckpointInterval)
+	}
+	if cfg.DeltaInterval != livesync.DefaultDeltaInterval || cfg.DeltaBytesPerHour != 256<<20 {
+		t.Fatalf("delta defaults = %s / %d", cfg.DeltaInterval, cfg.DeltaBytesPerHour)
 	}
 }
 

@@ -66,6 +66,9 @@ type ProtocolRunner struct {
 	// Runner holds at most this often. Zero disables periodic capture; explicit
 	// Hub requests are still answered.
 	CheckpointInterval time.Duration
+	// Live receives the latest snapshot after each Step. It must return
+	// immediately; the live-sync worker runs its uploads on its own goroutine.
+	Live               func(token string, snap lineage.Snapshot)
 	observeNext        int
 	observationBacklog bool
 	OnActivated        func(string)
@@ -406,6 +409,10 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		}
 	}
 	p.captureDue(ctx, snap)
+	if p.Live != nil {
+		// Live must not block: it only records the latest snapshot for a background worker.
+		p.Live(token, snap)
+	}
 	return nil
 }
 
