@@ -269,6 +269,9 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
+			if testCheckpointUpload != nil {
+				return testCheckpointUpload(hash, kind)
+			}
 			got, err := client.Upload(ctx, objectPath(hash), hubclient.BlobMeta{Project: manifest.SourceCWD, SessionKey: "device:" + r.Claim.Runtime.DeviceID + ":" + r.Copy.NativeKey, Kind: kind})
 			if err == nil && got != hash {
 				return fmt.Errorf("checkpoint upload hash changed")
@@ -282,15 +285,28 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		// Code objects travel with the checkpoint. The Hub pins them in the same
 		// transaction as the checkpoint and checks them against the binding.
+		// A code upload failure never costs the native checkpoint. The binding is dropped,
+		// the checkpoint is downgraded to partial, and the reason is logged. The native
+		// manifest is still uploaded, so checkpoint.put can land.
 		if code := r.Checkpoint.Code; code != nil {
-			if err := upload(code.ManifestSHA256, "code-manifest"); err != nil {
-				return err
+			codeErr := upload(code.ManifestSHA256, "code-manifest")
+			if codeErr == nil {
+				codeErr = upload(code.BundleSHA256, "code-bundle")
 			}
-			if err := upload(code.BundleSHA256, "code-bundle"); err != nil {
-				return err
+			if codeErr != nil {
+				log.Printf("代码对象上传失败，检查点降级为部分证据（%s）：%v", r.Checkpoint.ID, codeErr)
+				r.Checkpoint.Code = nil
+				if r.Checkpoint.Recoverability == "verified" {
+					r.Checkpoint.Recoverability = "partial"
+				}
 			}
 		}
 		return upload(r.Checkpoint.Manifest, agentstate.KindManifest)
 	}
 	return p
 }
+
+// testCheckpointUpload replaces the blob uploader of the checkpoint Publish hook. It is
+// nil in production, so every upload goes to the Hub. A test that sets it must restore
+// the previous value when it finishes.
+var testCheckpointUpload func(hash, kind string) error

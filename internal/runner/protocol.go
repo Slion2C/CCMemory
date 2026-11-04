@@ -982,12 +982,14 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 				}
 				r.Evidence.FinalHistory = state.HistoryHead
 			}
-			cp := *r.Checkpoint
-			cp.Claim = r.Claim
 			if err = p.Publish(ctx, p.token, r); err != nil {
 				r.PendingCheckpoint = true
 				log.Printf("Runner 进程已停止，检查点仍待同步：%v", err)
 			}
+			// Copy after Publish. Publish may downgrade the checkpoint (for example drop a
+			// failed code binding), and the copy must carry that result to checkpoint.put.
+			cp := *r.Checkpoint
+			cp.Claim = r.Claim
 			if _, exists := state.Checkpoints[cp.ID]; !exists && !r.PendingCheckpoint {
 				cq := q
 				cq.Action = "checkpoint.put"
