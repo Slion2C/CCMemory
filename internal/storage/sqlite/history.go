@@ -368,7 +368,7 @@ var requiredBackupTables = []string{
 	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
 	"session_messages", "hub_events", "schema_migrations",
 	"protocol_runtimes", "protocol_lineages", "protocol_copies", "protocol_receipts",
-	"protocol_history", "protocol_object_pins", "protocol_entity_ids", "execution_operation_journal",
+	"protocol_history", "protocol_object_pins", "protocol_live_pins", "protocol_entity_ids", "execution_operation_journal",
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {

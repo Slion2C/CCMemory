@@ -105,3 +105,17 @@ func (t *protocolTx) ObjectOwned(state lineage.State, copy lineage.Copy, sha str
 	}
 	return err == nil, err
 }
+
+// PinLive records the objects of an accepted live batch. The rows are removed with
+// the lineage. A referenced object cannot be deleted while they exist.
+func (t *protocolTx) PinLive(state lineage.State, kind, batch string, shas []string) error {
+	for _, sha := range shas {
+		if !lineage.ValidHash(sha) {
+			return lineage.ErrConflict
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO protocol_live_pins(lineage_id,kind,batch_id,sha256) VALUES(?,?,?,?)`, state.ID, kind, batch, sha); err != nil {
+			return err
+		}
+	}
+	return nil
+}

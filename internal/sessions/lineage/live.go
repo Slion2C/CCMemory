@@ -310,7 +310,10 @@ func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request
 	if sum := sha256.Sum256(l.Manifest); hex.EncodeToString(sum[:]) != l.Object.SHA256 {
 		return Result{}, ErrConflict
 	}
-	if l.Rebase != (l.BaselineCheckpointID != "") {
+	// A baseline ID belongs only to a rebase. A delta rebase must name one: deltas
+	// are native-byte ranges. A projection rebase needs none, because the projection
+	// is history-only text and never depends on a native checkpoint.
+	if (!l.Rebase && l.BaselineCheckpointID != "") || (l.Rebase && l.BaselineCheckpointID == "" && l.Kind == KindDelta) {
 		return Result{}, ErrConflict
 	}
 	// A lost ACK can arrive after the canonical head moved on. The batch was
@@ -376,6 +379,14 @@ func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request
 			return Result{}, ErrConflict
 		}
 	}
+	shas := make([]string, 0, len(needs))
+	for _, ref := range needs {
+		shas = append(shas, ref.sha)
+	}
+	// Pins are written with the batch, so no accepted object can be deleted later.
+	if err := tx.PinLive(*state, l.Kind, l.BatchID, shas); err != nil {
+		return Result{}, err
+	}
 	if err := tx.AppendLive(state.ID, items); err != nil {
 		return Result{}, err
 	}
@@ -412,8 +423,10 @@ func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, e
 		if m.Generation != head.Generation+1 || start != (LiveCursor{}) {
 			return LiveHead{}, nil, nil, ErrConflict
 		}
-		if err := checkBaseline(state, copy, l.BaselineCheckpointID, head.BaselineCheckpointID, ""); err != nil {
-			return LiveHead{}, nil, nil, err
+		if l.BaselineCheckpointID != "" {
+			if err := checkBaseline(state, copy, l.BaselineCheckpointID, head.BaselineCheckpointID, ""); err != nil {
+				return LiveHead{}, nil, nil, err
+			}
 		}
 		next.BaselineCheckpointID = l.BaselineCheckpointID
 	} else {

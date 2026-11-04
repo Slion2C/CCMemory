@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -34,6 +35,8 @@ const (
 	maxPrefixVerifyBytes int64 = 512 << 20
 	// maxCompanionBytes bounds one companion file uploaded by a delta.
 	maxCompanionBytes int64 = 64 << 20
+	// maxDependencyUpdatesPerDelta bounds the companion updates in one delta manifest.
+	maxDependencyUpdatesPerDelta = 256
 	// liveTick is how often the worker looks at leases. Projection is due after
 	// its own quiet period, so this only bounds reaction time.
 	liveTick = livesync.DefaultProjectionQuiet
@@ -598,14 +601,10 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 		return err
 	}
 	batch.Fence = fenceOf(cur)
+	// A projection rebase names no baseline. The projection is history-only text. It
+	// starts its own generation and never uploads native JSONL, so it does not wait
+	// for a native checkpoint.
 	baseline := ""
-	if batch.Rebase {
-		// A projection rebase must name the baseline checkpoint. Without one, the
-		// Hub refuses it, so nothing is uploaded and the next tick tries again.
-		if baseline, err = l.baselineCheckpoint(sourceKey); err != nil {
-			return err
-		}
-	}
 	manifest, err := batch.Marshal()
 	if err != nil {
 		return err
@@ -637,21 +636,29 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
 	}
-	recs, err := livesync.ReadRawRecords(ctx, item.File, state.Offset, lim, decode)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
+	// Identity is checked before anything is read. A position that no longer
+	// matches the file (replaced, truncated, or shorter than the acknowledged
+	// offset) restarts at offset 0 in a new generation. It is never read at the old
+	// offset, because the file may be shorter than that offset now.
 	identityOK, err := projectionSourceOK(ctx, item.File, state)
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
 	}
-	batch, err := livesync.PlanProjectionChecked(state, head.FileHeadHash, identityOK, size, recs, redact.Text)
+	from := state.Offset
+	if !identityOK {
+		from = 0
+	}
+	recs, err := livesync.ReadRawRecords(ctx, item.File, from, lim, decode)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	batch, err := planBoundedProjection(state, head.FileHeadHash, identityOK, size, recs)
 	if errors.Is(err, livesync.ErrNeedFullRead) {
 		recs, err = livesync.ReadRawRecords(ctx, item.File, 0, lim, decode)
 		if err != nil {
 			return livesync.ProjectionBatch{}, err
 		}
-		batch, err = livesync.PlanProjectionChecked(state, head.FileHeadHash, identityOK, size, recs, redact.Text)
+		batch, err = planBoundedProjection(state, head.FileHeadHash, identityOK, size, recs)
 	}
 	if err != nil || batch.Empty() {
 		return batch, err
@@ -668,6 +675,41 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	}
 	batch.Identity, batch.PrefixSHA256 = id, prefix
 	return batch, nil
+}
+
+// maxProjectionManifestBytes bounds one projection manifest by its serialized size.
+// The manifest travels base64 encoded inside a JSON request, and the Hub reads
+// requests up to 1 MiB. 640 KiB encodes to about 853 KiB, which leaves room for the
+// request fields around it. Raw record limits alone do not bound the serialized size,
+// because JSON escaping can expand text.
+const maxProjectionManifestBytes = 640 << 10
+
+// planBoundedProjection plans the envelope and makes sure its serialized size fits.
+// When it does not fit, the record span is halved. A single record that is still
+// too large is sent with its offset and hash but without its text. The cursor
+// still advances over it, so the projection cannot stall on one long record.
+func planBoundedProjection(state livesync.ProjectionState, fileHead string, identityOK bool, size int64, recs []livesync.SourceRecord) (livesync.ProjectionBatch, error) {
+	for {
+		batch, err := livesync.PlanProjectionChecked(state, fileHead, identityOK, size, recs, redact.Text)
+		if err != nil || batch.Empty() {
+			return batch, err
+		}
+		raw, err := batch.Marshal()
+		if err != nil {
+			return livesync.ProjectionBatch{}, err
+		}
+		if len(raw) <= maxProjectionManifestBytes {
+			return batch, nil
+		}
+		if len(recs) > 1 {
+			recs = recs[:len(recs)/2]
+			continue
+		}
+		if recs[0].Omitted {
+			return livesync.ProjectionBatch{}, fmt.Errorf("投影记录省略后仍超过信封上限")
+		}
+		recs[0].Messages, recs[0].Omitted = nil, true
+	}
 }
 
 // projectionSourceOK reports whether the acknowledged position still describes
@@ -827,19 +869,33 @@ func (l *liveSync) uploadDependencies(ctx context.Context, store livesync.Object
 		if err != nil {
 			return nil, err
 		}
+		// The file was planned with this digest and size. If it changed between the
+		// closure scan and this read, the bytes no longer match the plan, so fail closed.
+		rawSum := sha256.Sum256(raw)
+		if hex.EncodeToString(rawSum[:]) != u.ref.RawSHA256 || int64(len(raw)) != u.ref.Size {
+			return nil, fmt.Errorf("依赖文件在读取时已改变：%s", u.ref.Logical)
+		}
+		sanitized := livesync.SanitizeScope(raw)
 		staged := filepath.Join(l.dir, "deps", u.ref.RawSHA256+".staged")
 		if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
 			return nil, err
 		}
-		if err := atomicfile.Write(staged, livesync.SanitizeScope(raw)); err != nil {
+		if err := atomicfile.Write(staged, sanitized); err != nil {
 			return nil, err
 		}
 		digest, err := store.PutFile(ctx, livesync.DependencyKind, staged)
 		if err != nil {
 			return nil, err
 		}
+		if want, err := livesync.FileDigest(staged); err != nil || want != digest {
+			return nil, errors.Join(livesync.ErrObjectDigest, err)
+		}
+		// The Hub checks the dependency size against the stored object, which holds
+		// the sanitized bytes. Its length can differ from the raw file, so the size
+		// in the manifest is the uploaded length. RawSHA256 stays the raw digest.
 		ref := u.ref
 		ref.SHA256 = digest
+		ref.Size = int64(len(sanitized))
 		out = append(out, ref)
 	}
 	return out, nil
@@ -865,10 +921,22 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 		return err
 	}
 	if !ok {
-		if !l.bootstrap {
-			return errNeedBaseline
+		// A checkpoint the Hub already stores for this copy can start the ledger, whether
+		// it was made by hand or by live capture. Only a checkpoint this Runner verifies
+		// locally is accepted. Without one, live capture needs bootstrap.
+		adopted, err := l.adoptCheckpoint(ctx, s, c, item)
+		if err != nil {
+			return err
 		}
-		return l.captureBaseline(ctx, token, s, c, item)
+		if !adopted {
+			if !l.bootstrap {
+				return errNeedBaseline
+			}
+			return l.captureBaseline(ctx, token, s, c, item)
+		}
+		if ledger, ok, err = ls.Load(s.ID); err != nil || !ok {
+			return errors.Join(err, errors.New("已采纳检查点但基线记录缺失"))
+		}
 	}
 	in, err := l.deltaInput(ctx, item, ledger)
 	if err != nil {
@@ -889,6 +957,14 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 		}
 		log.Printf("实时增量转为新基线（%s）：%s", dec.Reason, s.ID)
 		return l.captureBaseline(ctx, token, s, c, item)
+	}
+	// Many changed companions go out in pieces. Each piece is a dependency-only delta,
+	// so the manifest stays bounded. The rest of the changes, and any native bytes,
+	// still differ from the committed closure. The next tick sends them, because the
+	// change time is kept until a commit.
+	if len(updates) > maxDependencyUpdatesPerDelta {
+		updates = updates[:maxDependencyUpdatesPerDelta]
+		dec = livesync.DeltaDecision{Kind: livesync.DecisionNone, From: ledger.Offset, To: ledger.Offset}
 	}
 	var raw []byte
 	if dec.Kind == livesync.DecisionDelta {
@@ -1063,32 +1139,178 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if _, err := l.protocol.Transport.ProtocolAction(ctx, token, put); err != nil {
 		return err
 	}
-	identity, err := fileidentity.ID(item.File)
+	ledger, err := l.baselineLedger(ctx, s.ID, cp, manifest, item)
 	if err != nil {
 		return err
+	}
+	return livesync.LedgerStore{Dir: l.dir}.Save(s.ID, ledger)
+}
+
+// baselineLedger builds the live ledger of a checkpoint. The frozen main session
+// supplies the head, the history base and the prefix digest at the cut. The current
+// native file supplies the identity, so a file replaced after the cut is detected
+// later by the planner.
+func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp lineage.Checkpoint, manifest agentstate.Manifest, item sessions.Session) (livesync.Ledger, error) {
+	adapter, ok := l.engine.For(manifest.Agent)
+	if !ok {
+		return livesync.Ledger{}, fmt.Errorf("缺少 %s 适配器", manifest.Agent)
+	}
+	var frozen string
+	var deps []livesync.DependencyRef
+	for _, f := range manifest.Files {
+		if f.Kind == adapter.MainKind() {
+			frozen = filepath.Join(l.objectDir, f.SHA256)
+			continue
+		}
+		var size int64
+		if info, err := os.Stat(filepath.Join(l.objectDir, f.SHA256)); err == nil {
+			size = info.Size()
+		}
+		deps = append(deps, livesync.DependencyRef{Logical: f.Path, RawSHA256: f.SHA256, SHA256: f.SHA256, Size: size})
+	}
+	if frozen == "" {
+		return livesync.Ledger{}, fmt.Errorf("基线缺少主会话文件")
+	}
+	identity, err := fileidentity.ID(item.File)
+	if err != nil {
+		return livesync.Ledger{}, err
 	}
 	head, err := sessionfs.ReadIncrementalLines(frozen, cp.NativeCut.Offset)
 	if err != nil {
-		return err
+		return livesync.Ledger{}, err
 	}
 	historyBase, err := historyBaseOf(frozen, item.Agent)
 	if err != nil {
-		return err
+		return livesync.Ledger{}, err
 	}
 	prefix, hasher, err := livesync.PrefixDigest(ctx, frozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
 	if err != nil {
-		return err
+		return livesync.Ledger{}, err
 	}
-	ledger := livesync.Ledger{
-		SourceKey: s.ID,
+	return livesync.Ledger{
+		SourceKey: lineageID,
 		Baseline: livesync.Baseline{
 			ManifestSHA256: cp.Manifest, FileHeadHash: head.FileHeadHash, Identity: identity,
 			Offset: cp.NativeCut.Offset, HistoryBase: historyBase, Dependencies: deps,
 			CheckpointID: cp.ID,
 		},
 		Offset: cp.NativeCut.Offset, PrefixSHA256: prefix, Hasher: hasher,
+	}, nil
+}
+
+// adoptCheckpoint starts the live ledger from a checkpoint the Hub already stores for
+// this copy. A manual full checkpoint qualifies, and so does a live baseline. The
+// Runner accepts one only after it verifies the checkpoint locally. The manifest
+// must match its digest. The frozen main session must match the manifest. The
+// current native file must start with the same bytes up to the cut. The cut must
+// re-derive to the same native cut. It returns false when no checkpoint verifies.
+func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, item sessions.Session) (bool, error) {
+	var candidates []lineage.Checkpoint
+	for _, cp := range s.Checkpoints {
+		if !cp.Archived && cp.Claim.CopyID == c.ID && cp.Claim.Runtime.DeviceID == c.DeviceID && cp.NativeCut.Offset > 0 {
+			candidates = append(candidates, cp)
+		}
 	}
-	return livesync.LedgerStore{Dir: l.dir}.Save(s.ID, ledger)
+	// The furthest verified cut wins. Ties break by ID, so the choice is stable.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].NativeCut.Offset != candidates[j].NativeCut.Offset {
+			return candidates[i].NativeCut.Offset > candidates[j].NativeCut.Offset
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+	for _, cp := range candidates {
+		manifest, ok, err := l.verifyCheckpoint(ctx, cp, item)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+		ledger, err := l.baselineLedger(ctx, s.ID, cp, manifest, item)
+		if err != nil {
+			return false, err
+		}
+		if err := (livesync.LedgerStore{Dir: l.dir}).Save(s.ID, ledger); err != nil {
+			return false, err
+		}
+		log.Printf("实时增量从已验证的检查点建立基线：%s（%s）", s.ID, cp.ID)
+		return true, nil
+	}
+	return false, nil
+}
+
+// verifyCheckpoint checks one checkpoint against this Runner's own bytes. It returns
+// the parsed manifest and true only when every check passes. A missing local copy is
+// not an error, because another machine may have made the checkpoint.
+func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, item sessions.Session) (agentstate.Manifest, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
+	if errors.Is(err, os.ErrNotExist) {
+		return agentstate.Manifest{}, false, nil
+	}
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != cp.Manifest {
+		return agentstate.Manifest{}, false, nil
+	}
+	manifest, err := l.engine.ReadManifest(raw)
+	if err != nil || manifest.Agent != item.Agent {
+		return agentstate.Manifest{}, false, nil
+	}
+	adapter, ok := l.engine.For(manifest.Agent)
+	if !ok {
+		return agentstate.Manifest{}, false, nil
+	}
+	var frozen string
+	for _, f := range manifest.Files {
+		if f.Kind == adapter.MainKind() {
+			frozen = filepath.Join(l.objectDir, f.SHA256)
+		}
+	}
+	if frozen == "" {
+		return agentstate.Manifest{}, false, nil
+	}
+	// The frozen file must still be the object the manifest names.
+	frozenDigest, err := livesync.FileDigest(frozen)
+	if errors.Is(err, os.ErrNotExist) {
+		return agentstate.Manifest{}, false, nil
+	}
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	if frozenDigest != filepath.Base(frozen) {
+		return agentstate.Manifest{}, false, nil
+	}
+	// The native bytes before the cut must equal the frozen bytes before the cut.
+	nativePrefix, _, err := livesync.PrefixDigest(ctx, item.File, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+	if errors.Is(err, livesync.ErrPrefixShort) {
+		return agentstate.Manifest{}, false, nil
+	}
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	frozenPrefix, _, err := livesync.PrefixDigest(ctx, frozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	if nativePrefix != frozenPrefix {
+		return agentstate.Manifest{}, false, nil
+	}
+	// The cut itself must re-derive from those bytes, so the offset and records agree.
+	f, err := os.Open(frozen)
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	defer f.Close()
+	tr, err := lineage.ReadTranscript(ctx, io.LimitReader(f, cp.NativeCut.Offset), l.adapters[item.Agent])
+	if err != nil {
+		return agentstate.Manifest{}, false, nil
+	}
+	if tr.Cut != cp.NativeCut {
+		return agentstate.Manifest{}, false, nil
+	}
+	return manifest, true, nil
 }
 
 // historyBaseOf returns the canonical JSON of a Codex rollout's history_base, or

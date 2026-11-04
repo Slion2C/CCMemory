@@ -19,7 +19,7 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	for _, table := range []string{"protocol_listening", "execution_operation_journal", "protocol_entity_ids", "protocol_live_items", "protocol_live_batches", "protocol_live_heads"} {
+	for _, table := range []string{"protocol_listening", "execution_operation_journal", "protocol_entity_ids", "protocol_live_items", "protocol_live_batches", "protocol_live_heads", "protocol_live_pins"} {
 		if _, err = s.write.ExecContext(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatal(err)
 		}

@@ -325,6 +325,9 @@ type Transaction interface {
 	// device session inside the lineage repository. An empty kind matches any
 	// kind; a negative size skips the size check.
 	ObjectOwned(state State, copy Copy, sha string, size int64, kind string) (bool, error)
+	// PinLive retains the CAS objects an accepted live batch names, in the same
+	// transaction as the batch. Its rows block object deletion while the batch exists.
+	PinLive(state State, kind, batch string, shas []string) error
 }
 
 type Store interface {

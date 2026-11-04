@@ -94,8 +94,12 @@ func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.R
 	if q.ExpectedHead != h.state.HistoryHead {
 		return lineage.LiveReceipt{}, lineage.ErrConflict
 	}
-	// A rebase must name a checkpoint this copy stored, as the Hub checks.
-	if q.Live.Rebase && !h.checkpoints[q.Live.BaselineCheckpointID] {
+	// A delta rebase must name a checkpoint this copy stored. A projection names none.
+	// A named checkpoint must be stored, as the Hub checks.
+	if q.Live.Kind == lineage.KindDelta && q.Live.Rebase && !h.checkpoints[q.Live.BaselineCheckpointID] {
+		return lineage.LiveReceipt{}, lineage.ErrConflict
+	}
+	if q.Live.BaselineCheckpointID != "" && !h.checkpoints[q.Live.BaselineCheckpointID] {
 		return lineage.LiveReceipt{}, lineage.ErrConflict
 	}
 	authority := lineage.AuthorityHistoryOnly

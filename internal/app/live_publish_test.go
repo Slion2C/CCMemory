@@ -70,8 +70,11 @@ func TestLivePublishWiresClientToHubEndpoint(t *testing.T) {
 }
 
 // Without a baseline checkpoint the projection cannot be published, and nothing is
-// uploaded or sent. Live capture waits for the baseline.
-func TestLiveProjectionWaitsForBaselineBeforeUpload(t *testing.T) {
+// The projection is an independent history-only channel. Its first envelope is
+// published with no native checkpoint and no bootstrap, so text reaches the Hub
+// within the projection window. Only projection objects are uploaded. The native
+// JSONL is never uploaded by the projection.
+func TestLiveProjectionStartsWithoutNativeBaseline(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
 	store := newRecordingStore()
@@ -82,12 +85,30 @@ func TestLiveProjectionWaitsForBaselineBeforeUpload(t *testing.T) {
 	if err := live.syncLease(ctx, t0, "tok", f.hub.snapshot(), f.hub.state); err != nil {
 		t.Fatal(err)
 	}
+	// The delta step still needs a baseline and reports it, but the projection runs.
 	err := live.syncLease(ctx, t0.Add(2*time.Minute), "tok", f.hub.snapshot(), f.hub.state)
 	if !errors.Is(err, errNeedBaseline) {
-		t.Fatalf("want errNeedBaseline, got %v", err)
+		t.Fatalf("delta should still report the missing baseline, got %v", err)
 	}
-	if len(store.objects) != 0 || len(f.hub.livePublishes) != 0 {
-		t.Fatalf("nothing may be uploaded or published before a baseline: objects=%d publishes=%d", len(store.objects), len(f.hub.livePublishes))
+	proj, err := livesync.ProjectionStore{Dir: live.dir}.LoadState(f.hub.state.ID)
+	if err != nil || proj.Offset != mustSize(t, f.file) {
+		t.Fatalf("projection did not start without a baseline: offset %d err %v file %d", proj.Offset, err, mustSize(t, f.file))
+	}
+	if len(f.hub.livePublishes) == 0 {
+		t.Fatal("projection must publish without a baseline")
+	}
+	for _, q := range f.hub.livePublishes {
+		if q.Live.Kind != lineage.KindProjection || q.Live.BaselineCheckpointID != "" {
+			t.Fatalf("only a baseline-free projection may be published: %+v", q.Live)
+		}
+	}
+	if len(f.hub.checkpoints) != 0 {
+		t.Fatal("projection must not create a native checkpoint")
+	}
+	for _, obj := range store.objects {
+		if obj.kind != livesync.ProjectionKind {
+			t.Fatalf("projection uploaded a %s object; native bytes must not travel", obj.kind)
+		}
 	}
 }
 

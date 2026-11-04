@@ -229,7 +229,6 @@ func TestLivePublishFailsClosedWithoutPartialWrites(t *testing.T) {
 			q.Live.Manifest = []byte("never staged")
 			q.Live.Object.Size = int64(len(q.Live.Manifest))
 		},
-		"rebase without checkpoint":      func(q *lineage.Request) { q.Live.BaselineCheckpointID = ""; q.Live.Rebase = true },
 		"rebase with unknown checkpoint": func(q *lineage.Request) { q.Live.BaselineCheckpointID = "missing" },
 		"runtime generation changed":     func(q *lineage.Request) { q.Runtime.Generation++ },
 		"run id without managed run":     func(q *lineage.Request) { q.RunID = "run-x" },

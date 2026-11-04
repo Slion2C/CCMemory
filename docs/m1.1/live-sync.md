@@ -22,14 +22,20 @@
 - 只有 Hub 明确返回 `lineage.ErrConflict` 或 `lineage.ErrFenced`，或者本地 fence 失效（`ErrFenceChanged`、`ErrHeadRegressed`），才丢弃待确认状态，下一拍从本地游标重新规划。网络错误、预算不足同样保留状态。
 - 没有发布请求的旧增量任务（在请求随任务持久化之前写入的）会被安全丢弃。Hub 从未见过该批次，游标没有移动，下一次规划会重建增量。这样旧任务不会永久阻塞该源。
 - 投影与增量重放相互独立：增量重放失败时，本拍仍然执行投影。新的增量规划在重放未完成时等待，因为它会从同一游标开始。
-- 规划基线相关的发布（投影 rebase、增量 rebase）需要本源基线的 checkpoint。没有 checkpoint 时不上传任何对象，返回 `errNeedBaseline`。增量的 rebase 由 ledger 中记录的 `livePublished` 与基线 checkpoint 比较得出。
+- 投影 rebase 不需要任何 native checkpoint。投影是 history-only 文本，首次启动或文件替换时只建立新的 projection generation，不上传 native JSONL，也不需要 `--live-bootstrap`。Hub 对投影 rebase 不要求 `baselineCheckpointId`。
+- 增量 rebase 需要本源基线的 checkpoint。没有 checkpoint 时不上传任何对象，返回 `errNeedBaseline`。增量的 rebase 由 ledger 中记录的 `livePublished` 与基线 checkpoint 比较得出。Hub 拒绝没有 checkpoint 的增量 rebase。
+- 发布接受后，Hub 把请求涉及的对象写入 `protocol_live_pins`（迁移 0013，外键 `ON DELETE RESTRICT`）。被钉住的对象不能从 `blob_objects` 删除。删除 lineage 时会清理其 pin。live pin 与 checkpoint pin 使用不同的表，批次 ID 与 checkpoint ID 不会冲突。
 - 发布前重新读取 Hub 的 lineage 状态，因为同一拍中的 canonical flush 可能已经移动头。请求的 `expectedHead` 与 fence 取自这次读取。
 - 增量（partial-live）：从已确认游标起算的原生字节范围，上传前脱敏（`SanitizeScope`，`redact.Text`）。游标与前缀哈希仍按原始字节推进，提交时从原生文件重读并校验 `RawSHA256`。
-- 依赖：每轮由 adapter 的 `Collect` 枚举当前伴随文件闭包，按原始摘要比较。只上传新增或变化的文件的脱敏副本（kind `event-delta-dep`），清单记录逻辑路径与摘要。
+- 依赖：每轮由 adapter 的 `Collect` 枚举当前伴随文件闭包，按原始摘要比较。只上传新增或变化的文件的脱敏副本（kind `event-delta-dep`）。清单的 `RawSHA256` 是原始摘要，`Size` 是实际上传的脱敏对象字节数，Hub 会按此校验对象。上传前若原始文件已变化（摘要或长度与计划不符），则失败关闭，不上传。
+- 单个增量最多携带 256 个依赖更新。更多的变化分拍发送，每拍一个仅依赖的增量（`From == To`），剩余变化在后续拍发送。
+- 投影信封有界：序列化后的清单不超过 640 KiB（base64 后约 853 KiB，留出请求其余字段的空间，低于 Hub 读取请求的 1 MiB 上限）。超出时对记录范围减半；单条记录仍超出时保留 offset 与哈希、省略文本（`Omitted`），游标照常前进，不会因单条长记录永远卡住。
 
 ## 3. 引导与预算
 
-- 没有已提交基线时不会自动整包上传。`--live-bootstrap` 才允许自动建立基线（包括改写后的新基线），默认关闭。
+- 没有已提交基线时不会自动整包上传。`--live-bootstrap` 才允许 Runner 自己捕获新的基线（包括改写后的新基线），默认关闭。
+- 不开启 bootstrap 时，增量可以采纳一个已存在的 checkpoint 作为基线。候选必须属于当前 copy，未归档，并由本机验证：清单字节的摘要与 checkpoint 的 `manifest` 相符；冻结的主会话文件与清单摘要相符；原生文件在切点之前的字节与冻结文件相同；从冻结前缀重新推导出的 `NativeCut` 与 Hub 记录的相同。所有候选都不通过时返回 `errNeedBaseline`，不写 ledger，也不上传。手动完整检查点因此可以直接建立增量 ledger。
+- 投影不依赖这些检查，它在默认设置下即可开始。
 - 基线发布前按字节预留预算。基线发布的顺序是：生成 checkpoint（ID 与手动保存使用同一派生规则）、上传 blob、`checkpoint.put`、写入 ledger。Hub 只通过 `checkpoint.put` 学习 checkpoint。`checkpoint.put` 失败（例如 `ErrCheckpointLag`）时不写 ledger，下一拍重试。
 - `live.publish` 的请求体字节计入同一个预算。
 - 预算在 `runner/live/budget.json` 中持久化，重启不重置。
@@ -55,10 +61,16 @@
 - 投影与增量的 publish 语义（`livesync/publish_test.go`）：投影与增量在 receipt 之前都不移动游标；丢 receipt 后重放同一 batchId 与同一字节；清单与请求不一致时在上传前拒绝；rebase 增量提交后记录 `livePublished`。
 - 进程内增长（`TestLivePublishAdvancesCursorsOnlyAfterReceipt`）：每轮的投影与增量发布后游标到达文件末尾；发布请求不含规范行，不移动规范头，清单声明 `canonical=false`。
 - 丢 receipt 重放（`TestLivePublishLostReceiptReplaysSameBatch`）：增量 receipt 丢失后游标不动，下一拍以相同 batchId 与字节重放，然后提交。
-- 无基线（`TestLiveProjectionWaitsForBaselineBeforeUpload`）：没有 checkpoint 时不上传、不发布。
+- 无基线（`TestLiveProjectionStartsWithoutNativeBaseline`）：投影在没有 checkpoint 时即可发布，只上传投影对象，不创建 checkpoint；增量仍报告 `errNeedBaseline`。
+- 手动 checkpoint 采纳（`TestManualCheckpointStartsLiveLedgerWithoutBootstrap`）：不开启 bootstrap 时，已存储且本机验证通过的 checkpoint 建立 ledger，随后的增量是指向该 checkpoint 的 rebase。前缀不一致（`TestCheckpointWithChangedNativePrefixIsNotAdopted`）与其他 copy 的 checkpoint（`TestCheckpointOfAnotherCopyIsNotAdopted`）都不会被采纳。
+- 依赖改变（`TestDependencyChangedAfterPlanIsRefused`）：计划之后原始文件变化，上传失败关闭，不上传任何对象。
+- 独立审查的测试（`internal/app/independent_live_review_test.go`、`internal/storage/sqlite/independent_live_review_test.go`）：截断后从 0 重读并进入新 generation；脱敏依赖的 Size 等于 CAS 字节数；投影 wire 大小低于 1 MiB；被接受的 live 清单有 GC 屏障。
+- 真实栈端到端（`internal/transport/httpapi/live_e2e_test.go`，`TestLivePublishEndToEndOverHTTP`）：真实 `httpapi.Server`、sqlite、`BlobClient` 上传、`ControlClient` 发布。覆盖 `checkpoint.put`，投影 rebase（无 checkpoint），增量 rebase（指向该 checkpoint），CAS 对象的 hash 与 size，依赖 size 不符被拒绝，丢 receipt 后用同一请求重放得到相同 receipt，分页读取和搜索，以及每次发布后规范头不变。这证明 Hub 的 live 头与 receipt 经过真实 HTTP 与 sqlite 得到，但不证明真实 native resume。
+- Hub pin（sqlite）：`TestAcceptedDeltaObjectsCannotBeDeleted`、`TestLineageDeleteReleasesLivePins`、`TestProjectionRebaseNeedsNoNativeCheckpoint`、`TestDeltaRebaseWithoutCheckpointIsRefused`。
 - 上述测试使用的 Hub 替身会检查 rebase 引用的 checkpoint 是否由 `checkpoint.put` 存过，并拒绝携带 lines 或改变规范头的发布。规范头不前进这一点，在 sqlite 测试 `TestLivePublishProjectionChainsWithoutMovingCanonicalHead` 中由真实 Hub 实现验证。
 - 返工测试：回执 authority 与 canonical/recoverable 不符时保留待确认状态并以同一请求重放（`TestLiveReceiptMismatchKeepsPendingAndReplays`）；HTTP 200 无回执是瞬时错误（`TestMissingReceiptIsNotAHubRefusal`）；增量重放失败不阻塞投影（`TestReplayFailureDoesNotBlockProjection`）；旧的无发布请求增量任务被丢弃且源能继续前进（`TestLegacyDeltaTaskWithoutPublishIsDiscarded`）；只有 Hub 明确拒绝才丢弃（`TestRefusedClassification`）。
-- 本批次没有运行 `-race`。在具备 cgo 的环境中可执行 `CGO_ENABLED=1 go test -race ./internal/runner/livesync/ ./internal/app/`，以获得并发检查证据。
+- `-race`：`internal/runner/livesync`、`internal/app`（live 与检查点相关测试）、`internal/storage/sqlite`（live、pin、投影、增量相关测试）、`internal/transport/httpapi`（端到端与 live 协议测试）已使用便携 GCC 在 `CGO_ENABLED=1` 下运行通过。
+- 全量：`gofmt -l internal cmd` 无输出。`go test ./...` 全部通过，但 `internal/terminal/worker` 的 `TestWorkerCtrlCReachesAgentAsInterrupt` 失败，该失败在 HEAD 上同样存在，与本变更无关。
 
 ## 6. 仍未完成
 
@@ -68,5 +80,6 @@
 4. **远程读取与前端**：Hub 已提供按 lineage 分页读取和搜索 live 头的端点（`GET /api/hub/protocol/lineages/{id}/live/{kind}` 与 `GET /api/hub/protocol/lineages/{id}/live/search`，客户端方法 `ProtocolLiveItems` 与 `ProtocolLiveSearch`，实现于 33cb41c）。Runner 不读取这些端点。前端仍没有 history-only 视图。
 5. **Hub 侧 checkpoint 验证**：Hub 仍信任 Runner 上报的 `recoverability` 字符串。
 6. **Codex 附件**：未实现。
-7. **真实 HTTP 集成**：发布接线只在 httptest 中经过 HTTP。增长与重放测试使用替身 Hub，没有经过真实 Hub 进程，因此没有端到端地证明 Hub 的 live 头与 receipt。
+7. **真实栈覆盖范围**：`TestLivePublishEndToEndOverHTTP` 经过真实 httpapi 与 sqlite，但 Runner 的 `liveSync` 仍用替身 Hub 驱动。端到端测试没有运行 liveSync 本身，也没有经过独立的 Hub 进程。
+9. **真实 native resume 与 READY**：没有实现。投影与增量都只是 history-only / partial 证据，不证明可恢复，不产生 READY。
 8. **canonical 规范化行的计量**：`ReadTranscript` 产出的行是规范化后的记录，不一定等于原生文件字节；预算按这些行计费。
