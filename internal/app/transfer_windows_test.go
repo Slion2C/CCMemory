@@ -113,7 +113,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 			hubURL = "http://" + addr
 		}
 		runnerCtx, stop := context.WithCancel(context.Background())
-		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: hubURL, PairToken: pairing.Token, DeviceName: spec.name, DataDir: t.TempDir(), ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: interval})
+		// Test-only fixtures: protocol flow with a simulated CLI, not real resume evidence.
+		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: hubURL, PairToken: pairing.Token, DeviceName: spec.name, DataDir: t.TempDir(), ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: interval, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}})
 		defer func() { stop(); p.wait(t) }()
 	}
 	var ds struct{ Devices []devices.Device }

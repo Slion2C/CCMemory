@@ -59,7 +59,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		var pair struct{ Token string }
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())
-		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		// Test-only fixtures: protocol flow with a simulated CLI, not real resume evidence.
+		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}

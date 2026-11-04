@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,11 +48,12 @@ type Dependency struct {
 // RecoveryEvidence is everything the rules need. Each field must come from a
 // probe or a collection step, never from help text or version output.
 type RecoveryEvidence struct {
-	// FileReadable means every collected file opened as a regular file.
+	// FileReadable means every collected file opened and read as a regular file.
 	FileReadable bool
 	Dependencies []Dependency
 	Resume       ResumeOutcome
 	ResumeDetail string
+	Binding      string
 }
 
 // RecoveryReport separates the three facts the operator needs: the files can
@@ -63,6 +65,9 @@ type RecoveryReport struct {
 	Recoverability  string
 	Ready           bool
 	Blockers        []string
+	// Binding names the exact package the report describes. A probe result
+	// counts only when it echoes this value.
+	Binding string
 }
 
 // DeriveRecovery applies the recovery rules. It is pure, so tests can cover
@@ -81,6 +86,7 @@ func DeriveRecovery(ev RecoveryEvidence) RecoveryReport {
 	report := RecoveryReport{
 		Readable: ev.FileReadable,
 		Resume:   resume,
+		Binding:  ev.Binding,
 	}
 	if !ev.FileReadable {
 		report.HistoryComplete = DependencyUnavailable
@@ -90,6 +96,11 @@ func DeriveRecovery(ev RecoveryEvidence) RecoveryReport {
 	}
 
 	history := DependencyVerified
+	if len(ev.Dependencies) == 0 {
+		// No declaration means completeness is unknown, never complete by default.
+		history = DependencyPartial
+		report.Blockers = append(report.Blockers, "适配器未声明任何依赖，历史完整性未证明")
+	}
 	for _, dep := range ev.Dependencies {
 		switch dep.Status {
 		case DependencyVerified:
@@ -138,12 +149,17 @@ type ResumeRequest struct {
 	Home      string // must be an isolated home, never the source home
 	SessionID string
 	CWD       string
+	// Binding is the package identity the probe must echo back.
+	Binding string
 }
 
 // ResumeResult is the probe's observation. Detail must be sanitized text.
+// Binding must echo ResumeRequest.Binding; any other value is not evidence for
+// this package.
 type ResumeResult struct {
 	Outcome ResumeOutcome
 	Detail  string
+	Binding string
 }
 
 // ResumeProbe runs one native resume in an isolated home. Implementations
@@ -167,6 +183,14 @@ var ErrProbeHomeIsSource = errors.New("resume probe home must be isolated from t
 // only after the files are readable. The probe home must differ from the
 // source home.
 func (e *Engine) InspectRecovery(ctx context.Context, agent string, layout Layout, files []SourceFile, probe ResumeProbe, probeHome, cwd string) (RecoveryReport, error) {
+	return e.InspectRecoveryBound(ctx, agent, layout, files, probe, probeHome, cwd, "")
+}
+
+// InspectRecoveryBound is InspectRecovery for a package with a known identity.
+// binding must be non-empty for production callers: a probe result is accepted
+// only when it echoes the same value, so evidence from an older manifest,
+// cut or rules version cannot be reused for new content.
+func (e *Engine) InspectRecoveryBound(ctx context.Context, agent string, layout Layout, files []SourceFile, probe ResumeProbe, probeHome, cwd, binding string) (RecoveryReport, error) {
 	adapter, ok := e.For(agent)
 	if !ok {
 		return RecoveryReport{}, fmt.Errorf("%w：%s", ErrUnsupportedAgent, agent)
@@ -181,17 +205,21 @@ func (e *Engine) InspectRecovery(ctx context.Context, agent string, layout Layou
 	} else {
 		deps = []Dependency{{Name: "adapter", Status: DependencyPartial, Reason: "适配器未声明依赖"}}
 	}
-	ev := RecoveryEvidence{FileReadable: readable, Dependencies: deps, Resume: ResumeUnproven}
+	ev := RecoveryEvidence{FileReadable: readable, Dependencies: deps, Resume: ResumeUnproven, Binding: binding}
 	if readable && probeHome != "" {
 		if sameOrInside(probeHome, layout.Home) {
 			return RecoveryReport{}, ErrProbeHomeIsSource
 		}
-		res, err := probe.Resume(ctx, ResumeRequest{Agent: agent, Home: probeHome, SessionID: layout.SessionID, CWD: cwd})
-		if err != nil {
+		res, err := probe.Resume(ctx, ResumeRequest{Agent: agent, Home: probeHome, SessionID: layout.SessionID, CWD: cwd, Binding: binding})
+		switch {
+		case err != nil:
 			// A probe that could not run proves nothing about the session.
 			ev.Resume = ResumeUnproven
 			ev.ResumeDetail = SanitizeProbeText(err.Error())
-		} else {
+		case res.Binding != binding:
+			ev.Resume = ResumeUnproven
+			ev.ResumeDetail = "探针结果未绑定当前清单"
+		default:
 			ev.Resume = res.Outcome
 			ev.ResumeDetail = SanitizeProbeText(res.Detail)
 		}
@@ -199,25 +227,62 @@ func (e *Engine) InspectRecovery(ctx context.Context, agent string, layout Layou
 	return DeriveRecovery(ev), nil
 }
 
+// filesReadable reports whether every file is a regular file that can actually
+// be opened and read. A Lstat alone does not prove readability.
 func filesReadable(files []SourceFile) bool {
 	if len(files) == 0 {
 		return false
 	}
 	for _, f := range files {
-		info, err := os.Lstat(f.NativePath)
-		if err != nil || !info.Mode().IsRegular() {
+		if !readableRegular(f.NativePath) {
 			return false
 		}
 	}
 	return true
 }
 
+func readableRegular(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var one [1]byte
+	_, err = file.Read(one[:])
+	return err == nil || errors.Is(err, io.EOF)
+}
+
+// resolvePath follows symlinks and junctions in the longest existing prefix of
+// path, so an alias cannot make a source home look like a different directory.
+func resolvePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cur, rest := abs, ""
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(real, rest), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
 func sameOrInside(path, root string) bool {
 	if root == "" {
 		return false
 	}
-	p, errP := filepath.Abs(path)
-	r, errR := filepath.Abs(root)
+	p, errP := resolvePath(path)
+	r, errR := resolvePath(root)
 	if errP != nil || errR != nil {
 		return true
 	}

@@ -84,9 +84,19 @@ func TestDeriveRecoveryRules(t *testing.T) {
 }
 
 func TestDeriveRecoveryBlockerTextNamesUnprovenResume(t *testing.T) {
-	got := DeriveRecovery(RecoveryEvidence{FileReadable: true, Resume: ResumeUnproven})
+	deps := []Dependency{{Name: "main", Status: DependencyVerified}}
+	got := DeriveRecovery(RecoveryEvidence{FileReadable: true, Dependencies: deps, Resume: ResumeUnproven})
 	if len(got.Blockers) != 1 || !strings.Contains(got.Blockers[0], "未") {
 		t.Fatalf("blockers = %v", got.Blockers)
+	}
+}
+
+// An adapter that declares no dependencies has unknown completeness. It must
+// never be treated as complete, even when resume passed.
+func TestDeriveRecoveryEmptyDependenciesIsPartial(t *testing.T) {
+	got := DeriveRecovery(RecoveryEvidence{FileReadable: true, Resume: ResumePassed})
+	if got.Ready || got.Recoverability != RecoverabilityPartial || got.HistoryComplete != DependencyPartial {
+		t.Fatalf("empty dependency list must not verify: %+v", got)
 	}
 }
 

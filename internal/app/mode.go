@@ -1,6 +1,7 @@
 package app
 
 import (
+	"agentrepo/internal/agentstate"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,12 @@ type Info struct {
 
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
 type Config struct {
+	// resumeProbe runs native resume in an isolated home. Production leaves it
+	// nil, which keeps every checkpoint partial. Only tests may inject one.
+	resumeProbe agentstate.ResumeProbe
+	// stateEngine replaces the production recovery engine. Only tests set it,
+	// to validate protocol flow with explicitly labelled fixtures.
+	stateEngine *agentstate.Engine
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
 	// SessionAcquisition overrides the temporary default of accepting worker

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"agentrepo/internal/agents"
@@ -20,6 +21,38 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )
+
+// checkpointRecoverability maps a recovery report to the values the Hub accepts.
+// The Hub rejects anything except "partial" and "verified", so an unavailable
+// package is an error here instead of a checkpoint that claims nothing.
+func checkpointRecoverability(report agentstate.RecoveryReport) (string, error) {
+	// verified needs every fact, checked here rather than trusting the label.
+	if report.Readable && report.Ready && report.HistoryComplete == agentstate.DependencyVerified && report.Resume == agentstate.ResumePassed {
+		return "verified", nil
+	}
+	if report.Readable && report.Recoverability != agentstate.RecoverabilityUnavailable {
+		return "partial", nil
+	}
+	return "", fmt.Errorf("检查点不可用于恢复：%s", strings.Join(report.Blockers, "；"))
+}
+
+// recoveryEngine is the production engine unless a test injected one.
+func (c Config) recoveryEngine() *agentstate.Engine {
+	if c.stateEngine != nil {
+		return c.stateEngine
+	}
+	return agents.StateEngine()
+}
+
+// recoveryRulesVersion changes whenever the recovery rules change, so probe
+// evidence from older rules cannot be reused.
+const recoveryRulesVersion = "recovery-rules/v1"
+
+// captureBinding ties recovery evidence to one frozen package and cut.
+func captureBinding(manifestSHA, cutHash string, cutOffset int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d", recoveryRulesVersion, manifestSHA, cutHash, cutOffset)))
+	return hex.EncodeToString(sum[:])
+}
 
 func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
 	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters}
@@ -111,7 +144,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if item.File == "" {
 			return lineage.Checkpoint{}, fmt.Errorf("停止后的原生 copy 不存在")
 		}
-		engine := agents.StateEngine()
+		engine := cfg.recoveryEngine()
 		result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 			raw, err := os.ReadFile(path)
 			if err != nil {
@@ -147,11 +180,34 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if len(scan.Heads) == 0 || !scan.Complete {
 			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 		}
-		cp := lineage.Checkpoint{Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}
+		cp := lineage.Checkpoint{Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], CaptureMode: mode, Claim: r.Claim}
 		for hash := range objects {
 			cp.Objects = append(cp.Objects, hash)
 		}
 		sort.Strings(cp.Objects)
+		// Recoverability comes from the batch A recovery rules, never a constant.
+		// The default probe never runs Agent, so "verified" needs a passed native
+		// resume that this path does not have.
+		// The report describes the frozen objects, never the live native files.
+		// Home is the source home so the probe home can be checked against it.
+		files := make([]agentstate.SourceFile, 0, len(result.Manifest.Files))
+		var mainFrozen string
+		for _, file := range result.Manifest.Files {
+			files = append(files, agentstate.SourceFile{NativePath: objectPath(file.SHA256), Logical: file.Path, Kind: file.Kind})
+			if file.Kind == adapter.MainKind() {
+				mainFrozen = objectPath(file.SHA256)
+			}
+		}
+		layout := agentstate.Layout{Home: item.Home, MainFile: mainFrozen, SessionID: result.Manifest.NativeSessionID}
+		binding := captureBinding(result.ManifestSHA256, scan.Cut.Hash, scan.Cut.Offset)
+		report, err := engine.InspectRecoveryBound(ctx, item.Agent, layout, files, cfg.resumeProbe, filepath.Join(cfg.DataDir, "runner", "resume-probe"), "", binding)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		cp.Recoverability, err = checkpointRecoverability(report)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
 		return cp, nil
 	}
 	p.CapturedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
