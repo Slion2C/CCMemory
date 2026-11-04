@@ -362,7 +362,8 @@ func TestFakeAgentProcess(t *testing.T) {
 	}()
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
 		switch line {
 		case "quit":
 			fmt.Println("FAKE-BYEBYE")
@@ -383,6 +384,11 @@ func TestFakeAgentProcess(t *testing.T) {
 			fmt.Printf("SIZE:%d %d\n", cols, rows)
 		default:
 			fmt.Println("ECHO:" + line)
+			// The byte-exact receipt: length and full SHA-256 of the raw line the
+			// Agent read. It is 73 columns, so ConPTY never wraps it, unlike the
+			// echoed payload, which wraps at the console width.
+			sum := sha256.Sum256([]byte(raw))
+			fmt.Printf("RECV:%d %s\n", len(raw), hex.EncodeToString(sum[:]))
 		}
 	}
 	if mode == "ctrl-c" {
