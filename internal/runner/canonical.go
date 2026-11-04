@@ -1,0 +1,101 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+
+	"agentrepo/internal/sessions/lineage"
+)
+
+// deferredMetadata keeps lease authority current without any record body. With
+// no lease it registers at the Hub head, so the claim does not depend on the
+// local tail. An owned lease gets a heartbeat. Local records wait for
+// FlushCanonical.
+func (p *ProtocolRunner) deferredMetadata(ctx context.Context, s *lineage.State, c *lineage.Copy) error {
+	if s.Lease == nil {
+		res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: s.HistoryHead, LocalHead: s.HistoryHead, WantLease: true})
+		if err != nil {
+			return err
+		}
+		if res.State != nil {
+			*s = *res.State
+		}
+		return nil
+	}
+	if s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID {
+		return nil
+	}
+	res, err := p.action(ctx, lineage.Request{Action: "observer.heartbeat", LineageID: s.ID, Copy: *c, Claim: s.Lease.Claim})
+	if err != nil {
+		return err
+	}
+	if res.State != nil {
+		*s = *res.State
+	}
+	return nil
+}
+
+// CanonicalPlanFunc is called with each history.batch before it is sent. The
+// caller persists it so a restart can see which lease, epoch and heads a
+// replay belongs to.
+type CanonicalPlanFunc func(lineage.Request) error
+
+// FlushCanonical sends the canonical record tail that DeferBodies held back. It
+// runs off the Step path with the token and runtime passed in, so it never reads
+// fields that Step writes.
+//
+// Each batch is charged to the caller's budget before it is sent. A refused
+// charge stops the flush with nothing sent. A lost ACK leaves the head unchanged.
+// The next flush rebuilds the same batch, with the same expectedHead and batch
+// ID, and the Hub's receipt makes the retry idempotent. The Hub's lease and epoch
+// checks reject a flush that comes from an old lease.
+func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s *lineage.State, c lineage.Copy, scan lineage.Transcript, charge func(int64) error, plan CanonicalPlanFunc) error {
+	if s.Lease == nil || s.Lease.Runtime != runtime || s.Lease.CopyID != c.ID || s.Lease.Mode != "observed" {
+		return lineage.ErrFenced
+	}
+	if len(scan.Heads) == 0 || !scan.Complete {
+		return lineage.ErrCheckpointLag
+	}
+	if s.HistoryHead.Records >= int64(len(scan.Heads)) || scan.Heads[s.HistoryHead.Records] != s.HistoryHead {
+		// A diverged local tail is a fork decision, which Step owns.
+		return lineage.ErrConflict
+	}
+	local := scan.Heads[len(scan.Heads)-1]
+	for s.HistoryHead.Records < local.Records {
+		start := s.HistoryHead.Records
+		end := start
+		size := 0
+		for end < local.Records && end-start < 256 && size+len(scan.Lines[end]) <= 512*1024 {
+			size += len(scan.Lines[end])
+			end++
+		}
+		if end == start {
+			return fmt.Errorf("protocol record exceeds batch limit")
+		}
+		if charge != nil {
+			if err := charge(int64(size)); err != nil {
+				return err
+			}
+		}
+		q := lineage.Request{
+			Version: lineage.Version, Action: "history.batch", RequestID: protocolID(), LineageID: s.ID,
+			Runtime: runtime, Copy: c, Claim: s.Lease.Claim,
+			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end], Lines: scan.Lines[start:end],
+		}
+		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
+		if plan != nil {
+			if err := plan(q); err != nil {
+				return err
+			}
+		}
+		res, err := p.Transport.ProtocolAction(ctx, token, q)
+		if err != nil {
+			return err
+		}
+		if res.State == nil {
+			return lineage.ErrConflict
+		}
+		*s = *res.State
+	}
+	return nil
+}

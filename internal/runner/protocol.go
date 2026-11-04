@@ -66,6 +66,12 @@ type ProtocolRunner struct {
 	// Runner holds at most this often. Zero disables periodic capture; explicit
 	// Hub requests are still answered.
 	CheckpointInterval time.Duration
+	// DeferBodies keeps record bodies off the Step path for observed leases.
+	// Step then registers or heartbeats the lease with no Lines. Bodies go out
+	// only through FlushCanonical, which the live worker calls on its delta
+	// schedule under the byte budget. Chain, expectedHead and full-line semantics
+	// are unchanged.
+	DeferBodies bool
 	// Live receives the latest snapshot after each Step. It must return
 	// immediately; the live-sync worker runs its uploads on its own goroutine.
 	Live               func(token string, snap lineage.Snapshot)
@@ -645,6 +651,11 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 			return err
 		}
 		*s, *c = *res.State, *res.Copy
+	}
+	// With DeferBodies, record bodies never travel on this path. The lease is
+	// kept current with metadata only, and the tail waits for FlushCanonical.
+	if p.DeferBodies && (s.Lease == nil || s.Lease.Mode == "observed") {
+		return p.deferredMetadata(ctx, s, c)
 	}
 	for s.HistoryHead.Records < local.Records || (s.Lease != nil && s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID) {
 		start := s.HistoryHead.Records

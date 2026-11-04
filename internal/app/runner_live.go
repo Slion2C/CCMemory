@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -200,12 +202,69 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 		tr.projDirty = time.Time{}
 	}
 	if l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
+		// Held-back canonical bodies go out on the same budgeted schedule as deltas.
+		if err := l.flushCanonical(ctx, token, s.Lease.Runtime, s, c, item); err != nil {
+			return err
+		}
 		if err := l.sendDelta(ctx, token, store, planned, s, c, item); err != nil {
 			return err
 		}
 		tr.deltaDirty = time.Time{}
 	}
 	return nil
+}
+
+// flushCanonical sends the canonical tail that the Step path held back. Each
+// batch is charged to the persisted hourly budget before it leaves. The plan
+// (lease, epoch, runtime generation, heads and batch ID) is written before each
+// send, so a replay can be checked against the authority it belongs to.
+func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	f, err := os.Open(item.File)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	scan, err := lineage.ReadTranscript(ctx, f, l.adapters[item.Agent])
+	if err != nil {
+		return err
+	}
+	charge := func(n int64) error {
+		ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errLiveBudget
+		}
+		return nil
+	}
+	plan := func(q lineage.Request) error { return l.savePlan(s.ID, q) }
+	st := s
+	return l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, plan)
+}
+
+// savePlan records the batch that is about to be sent.
+func (l *liveSync) savePlan(lineageID string, q lineage.Request) error {
+	raw, err := json.Marshal(map[string]any{
+		"batchId":      q.BatchID,
+		"leaseId":      q.Claim.LeaseID,
+		"epoch":        q.Claim.Epoch,
+		"runtimeId":    q.Runtime.ID,
+		"generation":   q.Runtime.Generation,
+		"copyId":       q.Copy.ID,
+		"expectedHead": q.ExpectedHead,
+		"resultHead":   q.ResultingHead,
+		"lines":        len(q.Lines),
+	})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(l.dir, "canonical")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	sum := sha256.Sum256([]byte(lineageID))
+	return atomicfile.Write(filepath.Join(dir, hex.EncodeToString(sum[:])+".plan.json"), raw)
 }
 
 func (l *liveSync) trackOf(lineageID string) *sourceTrack {
@@ -268,11 +327,23 @@ func (l *liveSync) fenceCheck(token, lineageID string, planned livesync.Fence) f
 // objectStore charges every upload attempt to the persisted hourly budget, so
 // retries and dependency objects count too.
 func (l *liveSync) objectStore(token string, c lineage.Copy, device, project, lineageID string) livesync.ObjectStore {
-	inner := l.store
-	if inner == nil {
-		inner = &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project}, sessionKey: "device:" + device + ":" + c.NativeKey}
+	charge := func(n int64) error {
+		ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errLiveBudget
+		}
+		return nil
 	}
-	return &budgetedStore{inner: inner, budget: l.budget(), max: l.budgetMax}
+	if l.store != nil {
+		// Test-only in-memory CAS: charge the whole file once per upload attempt.
+		return &budgetedStore{inner: l.store, charge: charge}
+	}
+	// Real uploads charge the bytes the BlobClient actually sends, including each
+	// retry. A dedupe hit sends no parts and costs nothing.
+	return &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project, OnSend: charge}, sessionKey: "device:" + device + ":" + c.NativeKey}
 }
 
 func (l *liveSync) budget() livesync.BudgetStore {
@@ -281,8 +352,7 @@ func (l *liveSync) budget() livesync.BudgetStore {
 
 type budgetedStore struct {
 	inner  livesync.ObjectStore
-	budget livesync.BudgetStore
-	max    int64
+	charge func(int64) error
 }
 
 func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string, error) {
@@ -290,12 +360,8 @@ func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string,
 	if err != nil {
 		return "", err
 	}
-	ok, err := b.budget.Reserve(time.Now(), info.Size(), b.max, liveBudgetWindow)
-	if err != nil {
+	if err := b.charge(info.Size()); err != nil {
 		return "", err
-	}
-	if !ok {
-		return "", errLiveBudget
 	}
 	return b.inner.PutFile(ctx, kind, path)
 }
@@ -368,15 +434,64 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
 	}
-	batch, err := livesync.PlanProjection(state, head.FileHeadHash, size, recs, redact.Text)
+	identityOK, err := projectionSourceOK(ctx, item.File, state)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	batch, err := livesync.PlanProjectionChecked(state, head.FileHeadHash, identityOK, size, recs, redact.Text)
 	if errors.Is(err, livesync.ErrNeedFullRead) {
 		recs, err = livesync.ReadRawRecords(ctx, item.File, 0, lim, decode)
 		if err != nil {
 			return livesync.ProjectionBatch{}, err
 		}
-		return livesync.PlanProjection(state, head.FileHeadHash, size, recs, redact.Text)
+		batch, err = livesync.PlanProjectionChecked(state, head.FileHeadHash, identityOK, size, recs, redact.Text)
 	}
-	return batch, err
+	if err != nil || batch.Empty() {
+		return batch, err
+	}
+	// Stamp the envelope with the source identity and the prefix it ends on. ACK
+	// stores both, so the next plan can prove the acknowledged bytes are intact.
+	id, err := fileidentity.ID(item.File)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	prefix, _, err := livesync.PrefixDigest(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
+	if err != nil {
+		return livesync.ProjectionBatch{}, err
+	}
+	batch.Identity, batch.PrefixSHA256 = id, prefix
+	return batch, nil
+}
+
+// projectionSourceOK reports whether the acknowledged position still describes
+// this file: same identity and same prefix bytes. A compressed source fails
+// closed, because it cannot be read as an appended JSONL stream.
+func projectionSourceOK(ctx context.Context, path string, state livesync.ProjectionState) (bool, error) {
+	compressed, err := isCompressed(path)
+	if err != nil {
+		return false, err
+	}
+	if compressed {
+		return false, fmt.Errorf("压缩或归档源不能投影")
+	}
+	if state.Generation == 0 || state.Offset == 0 {
+		return true, nil
+	}
+	id, err := fileidentity.ID(path)
+	if err != nil {
+		return false, err
+	}
+	if id != state.Identity {
+		return false, nil
+	}
+	prefix, _, err := livesync.PrefixDigest(ctx, path, state.Offset, maxPrefixVerifyBytes)
+	if errors.Is(err, livesync.ErrPrefixShort) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return prefix == state.PrefixSHA256, nil
 }
 
 // replayDeltas uploads and commits every pending delta of this lineage. A task

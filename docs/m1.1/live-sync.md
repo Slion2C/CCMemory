@@ -1,46 +1,53 @@
 # 实时投影与事件增量（批次 B）
 
-本文件描述 `internal/runner/livesync` 与 `internal/app/runner_live.go` 当前实际实现，以及仍未完成的部分。它不改变 lineage 协议，不推进规范历史头，也不改变 `recoverable` 的判定。
+本文件描述 `internal/runner/livesync`、`internal/runner/canonical.go` 与 `internal/app/runner_live.go` 的实际行为，以及仍未完成的部分。它不改变 lineage 的 chain、expectedHead 或完整行语义，也不推进规范历史头。
 
-## 三类上传对象
+## 1. canonical 正文不再走 Step 旁路
 
-- **历史投影（history-only）**：只含 user/assistant 文本。工具调用、工具输出、参数不进入投影。CAS kind `history-projection`，信封固定 `canonical=false`、`recoverable=false`。每个待确认信封持久化规划时的 fence，租约、epoch、runtime generation 变化后丢弃，不在新权限下重放。
-- **事件增量（partial-live）**：从已确认游标起算的原生字节范围，上传前脱敏（`SanitizeScope`，使用 `redact.Text`）。原生文件保持原样，游标与前缀哈希仍按原始字节推进。CAS kind `event-delta-scope`。清单固定 `recoverable=partial`、`canonical=false`。
-- **依赖（companion）**：每轮由 adapter 的 `Collect` 枚举当前依赖闭包，按原始字节摘要比较。仅新增或变更的文件上传脱敏副本（CAS kind `event-delta-dep`），清单记录逻辑路径、原始摘要与对象摘要。依赖变化可以在没有新字节时单独提交，不移动游标。
+- `ProtocolRunner.DeferBodies` 开启时（由 `--delta-interval > 0` 决定），观察者路径只发元数据：无租约时以 Hub 头注册租约（不带 `Lines`），已持有的租约只心跳。Step 不再发送任何 `history.batch`。
+- 历史尾部由 `FlushCanonical` 发送。它运行在实时 worker 的 goroutine 上，只用调用方传入的 token 与 runtime，不读写 Step 会修改的字段。
+- 每批 `history.batch` 保持原有语义：`ExpectedHead`、`ResultingHead`、完整行、`BatchID = digest(leaseId, expectedHead, resultingHead)`。Hub 的 expectedHead 比较和 lease 校验仍然生效，过期视图只会得到冲突，不会重复写入。
+- 每批发送前先按字节计入持久预算，预算不足则不发送。发送前写出计划记录（batchId、leaseId、epoch、runtime 代际、copy、两端头、行数）。
+- 丢 ACK 后重试会重建同一批次（同 expectedHead、同 batchId），Hub 的 receipt 保证幂等。
 
-## 游标与提交
+## 2. 投影与增量
 
-- `Ledger` 持久保存已确认偏移、`[0, offset)` 的 SHA-256 与哈希状态。增量从游标起算，不再从基线重发尾部。
-- `CommitDelta` 从原生文件重读 `[From, To)`，校验 `RawSHA256`，推进前缀哈希，合并依赖闭包，保存游标后才删除任务。重放提交是幂等的。
-- 清单不含时间戳，同一范围和同一权限生成的字节相同。`BatchID` 绑定 lineage、copy、基线、原始范围摘要、前缀摘要、依赖更新、租约、epoch、runtime generation 与 expectedHead。
-- 改写检测：文件身份、头部哈希、`[0, offset)` 前缀摘要、history_base、依赖缺失任一变化都会要求新基线；压缩或归档源为 `blocked`，游标不动。
+- 历史投影（history-only）只含 user/assistant 文本，工具输出与参数不进入投影。CAS kind `history-projection`，信封固定 `canonical=false`、`recoverable=false`。待确认信封保存规划时的 fence，权限变化后丢弃，不在新权限下重放。
+- 增量（partial-live）：从已确认游标起算的原生字节范围，上传前脱敏（`SanitizeScope`，`redact.Text`）。游标与前缀哈希仍按原始字节推进，提交时从原生文件重读并校验 `RawSHA256`。
+- 依赖：每轮由 adapter 的 `Collect` 枚举当前伴随文件闭包，按原始摘要比较。只上传新增或变化的文件的脱敏副本（kind `event-delta-dep`），清单记录逻辑路径与摘要。
 
-## 基线与引导（显式授权）
+## 3. 引导与预算
 
-- 没有已提交基线时，实时上传不会自动整包上传。需要显式设置 `--live-bootstrap` 才允许自动建立基线（包括改写后的新基线）。默认关闭时，增量等待手动完整检查点。
-- 基线整包发布前先按字节预算预留空间。预算不足时不发布。
-- `--checkpoint-interval` 仍是完整检查点的唯一定时整包上传，默认关闭。
+- 没有已提交基线时不会自动整包上传。`--live-bootstrap` 才允许自动建立基线（包括改写后的新基线），默认关闭。
+- 基线发布前按字节预留预算。
+- 预算在 `runner/live/budget.json` 中持久化，重启不重置。
+- 计量来自 `BlobClient.OnSend`：每个分块的每次发送尝试（含重试）都按实际字节计费；init 请求体也计费；CAS 去重命中不发送分块，因此只计 init。
+- 投影、增量、依赖、canonical 正文以及基线发布共用同一个预算。
 
-## 调度与预算
+## 4. 调度
 
-- 投影防抖 5 秒，增量防抖默认 60 秒（`--delta-interval`）。MaxWait 按首次未提交变化计时，持续写入的源仍会按时上传。
-- 预算持久化到 `runner/live/budget.json`（`--delta-bytes-per-hour`，默认 256 MiB），重启不重置。每次上传尝试（含重试）和基线发布都计入。
-- 后台 goroutine 与 `client.Run` 共用取消信号，停止时最多等待 5 秒。
+- 投影防抖 5 秒；增量防抖默认 60 秒（`--delta-interval`），增量到期时先 flush canonical 正文，再提交增量。
+- MaxWait 按首次未提交变化计时，持续写入的源仍会按时上传。
+- 后台 worker 与 `client.Run` 共用取消信号，停止时最多等待 5 秒。Step 只把快照交给 worker，不等待网络。
 
-## 已验证
+## 5. 已验证
 
-- livesync 单元与循环测试：脱敏后的 scope 与原始摘要、依赖-only 提交、超过 8 MiB 的多轮覆盖无重叠、提交幂等、ACK 丢失重放、预算重启持久化、防抖 MaxWait。
-- app 级增长测试：经真实 `Capture` 建立基线后，三轮追加，每轮 scope 与追加字节一致，上传远小于转录大小，投影不含工具输出。
-- 上述测试在 `-race` 下通过。
+- 进程内真实协议（`protocolSetup` 驱动的真实 `lineage.Service` 与 sqlite）：
+  - `TestDeferredStepNeverSendsToolBodies`：写入工具输出后，Step 不发送任何包含该输出的 `history.batch`，且所有元数据动作都不带 `Lines`。
+  - `TestControlStepSendsBodiesWithoutDeferral`：对照组，关闭延迟时同一 Step 确实发送了工具输出，证明前一个测试不是空测。
+  - `TestFlushCanonicalSendsTailChargedAndInChain`、`TestFlushCanonicalLostAckRetriesSameBatch`、`TestFlushCanonicalRefusedBudgetSendsNothing`、`TestFlushCanonicalRejectsOldRuntime`。
+- app 增长测试：三轮追加后，canonical 字节每轮只增加追加的记录（约 132 字节），没有整文件重发；CAS 上传每轮约 2.7 KB。
+- hubclient：重试计量和去重不计分块字节的测试。
+- livesync：脱敏 scope、依赖提交、超过 8 MiB 的覆盖无重叠、提交幂等、重放、预算持久化、防抖。
+- 上述包在 `-race` 下通过。
 
-## 仍未完成
+## 6. 仍未完成
 
-这些条目没有实现，不能视为完成：
-
-1. **canonical 正文通道**：`ProtocolRunner.observe` / `upload` 仍实时通过 `history.batch` 上传全部 tool 正文。投影与增量只是额外上传，没有降低工具实时流量。需要把正文上传与租约注册/心跳分离，并纳入增量调度与预算。
-2. **Hub 原子 live 发布动作**：Hub 还没有 projection/delta/baseline 元数据的发布动作。CAS 对象上传仍只是 staging，Hub 不在事务内校验 lease、epoch、runtime generation、copy、expectedHead。Runner 侧围栏存在 TOCTOU。
-3. **远程读取与搜索**：没有按 lineage 分页读取 projection/delta 的端点，前端也没有 history-only 视图。
-4. **Hub checkpoint 验证**：Hub 仍信任 Runner 上报的 `recoverability` 字符串，没有在 Hub 侧用可信证据重新推导。
-5. **BlobClient 内部重试**：预算按 `PutFile` 调用计量，不统计 `BlobClient` 内部分块重试的实际字节。
-6. **Codex 附件**：Codex 的附件收集没有实现，依赖闭包目前只覆盖 adapter 的 `Collect` 结果。
-7. **集成 seam 测试**：真实 HTTP、Hub、Runner 端到端测试未补齐（多轮 >8 MiB 经 HTTP、lost ACK 各崩溃点、跨 lease 变化等）。
+1. **停止与手动完整检查点的 flush 切点**：停止时 managed run 的 stop evidence、以及手动完整检查点，还没有先 flush canonical 尾部。目前 canonical 只在增量到期时 flush。
+2. **托管运行（managed run）**：`DeferBodies` 只对 `Lease.Mode == "observed"` 生效。Runner 自己启动的托管运行仍然实时发送正文，这一旁路尚未关闭。
+3. **Hub 原子发布动作**：Hub 不在事务内校验 lease、epoch、runtime 代际、copy 与 expectedHead 来发布 projection/delta/baseline 元数据。CAS 上传只是 staging，不是 ACK。
+4. **远程读取与前端**：没有按 lineage 分页读取 projection/delta 的端点，前端也没有 history-only 视图。
+5. **Hub 侧 checkpoint 验证**：Hub 仍信任 Runner 上报的 `recoverability` 字符串。
+6. **Codex 附件**：未实现。
+7. **真实 HTTP 集成**：上述测试使用进程内的真实 lineage 服务，没有经过 HTTP 与真实 Hub 进程。
+8. **canonical 规范化行的计量**：`ReadTranscript` 产出的行是规范化后的记录，不一定等于原生文件字节；预算按这些行计费。

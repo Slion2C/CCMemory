@@ -445,6 +445,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	// Bodies wait for the live worker's delta schedule only when that worker runs.
+	// Otherwise canonical history would never advance.
+	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
 	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	var live *liveSync
 	liveCtx, cancelLive := context.WithCancel(ctx)

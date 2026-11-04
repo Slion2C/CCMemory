@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +48,44 @@ func (s *recordingStore) PutFile(_ context.Context, kind, path string) (string, 
 		s.uploadedBytes += int64(len(data))
 	}
 	return digest, nil
+}
+
+// growthHub accepts canonical history.batch requests and advances the head. It
+// counts the record bytes that reached the Hub, so the test can bound them.
+type growthHub struct {
+	state     lineage.State
+	rt        lineage.Runtime
+	copy      lineage.Copy
+	bodyBytes int64
+}
+
+// snapshot is the Hub's current view, read by the worker for fences.
+func (h *growthHub) snapshot() lineage.Snapshot {
+	return lineage.Snapshot{Runtime: h.rt, States: []lineage.State{h.state}, Copies: []lineage.Copy{h.copy}}
+}
+
+// ProtocolAction enforces the expectedHead compare-and-swap, as the Hub does. A
+// stale head is a conflict, so a flush from an old view cannot duplicate bodies.
+func (h *growthHub) ProtocolAction(_ context.Context, _ string, q lineage.Request) (lineage.Result, error) {
+	if q.Action == "history.batch" {
+		if q.ExpectedHead != h.state.HistoryHead {
+			return lineage.Result{}, lineage.ErrConflict
+		}
+		h.state.HistoryHead = q.ResultingHead
+		for _, line := range q.Lines {
+			h.bodyBytes += int64(len(line))
+		}
+	}
+	st := h.state
+	return lineage.Result{State: &st}, nil
+}
+
+func (h *growthHub) ProtocolSnapshot(context.Context, string) (lineage.Snapshot, error) {
+	return h.snapshot(), nil
+}
+
+func (h *growthHub) ProtocolHistory(context.Context, string, string, int64) (lineage.HistoryPage, error) {
+	return lineage.HistoryPage{}, errors.New("not used")
 }
 
 type fakeSnapshots struct{ snap lineage.Snapshot }
@@ -94,23 +133,24 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 
 	rt := lineage.Runtime{DeviceID: "dev-growth", ID: "rt-growth", Generation: 1}
 	c := lineage.Copy{ID: "copy-growth", DeviceID: rt.DeviceID, NativeKey: item.Key, HomeID: evalHome, LineageID: "lin-growth"}
-	state := lineage.State{ID: "lin-growth", Lease: &lineage.Lease{
+	state := lineage.State{ID: "lin-growth", HistoryHead: lineage.EmptyHead(), Lease: &lineage.Lease{
 		Claim: lineage.Claim{LeaseID: "L-growth", Epoch: 1, Runtime: rt, CopyID: c.ID}, Mode: "observed", RunID: "run-growth",
 	}}
-	snap := lineage.Snapshot{Runtime: rt, States: []lineage.State{state}, Copies: []lineage.Copy{c}}
+	hub := &growthHub{state: state, rt: rt, copy: c}
+	p.Transport = hub
 
 	store := newRecordingStore()
-	live := newLiveSync(cfg, p, src, fakeSnapshots{snap: snap}, adapters)
+	live := newLiveSync(cfg, p, src, hub, adapters)
 	live.store = store
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
 
 	// Observe the file, then let the quiet periods pass. The first round captures
 	// the baseline and projects the existing transcript.
-	if err := live.syncLease(ctx, t0, "tok", snap, state); err != nil {
+	if err := live.syncLease(ctx, t0, "tok", hub.snapshot(), hub.state); err != nil {
 		t.Fatal(err)
 	}
-	if err := live.syncLease(ctx, t0.Add(2*time.Minute), "tok", snap, state); err != nil {
+	if err := live.syncLease(ctx, t0.Add(2*time.Minute), "tok", hub.snapshot(), hub.state); err != nil {
 		t.Fatalf("baseline round: %v", err)
 	}
 	ledger, ok, err := livesync.LedgerStore{Dir: live.dir}.Load(state.ID)
@@ -118,6 +158,7 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 		t.Fatalf("baseline must write a ledger: %v %v", ok, err)
 	}
 	fileSize := mustSize(t, item.File)
+	t.Logf("baseline canonical=%d file=%d", hub.bodyBytes, fileSize)
 	if ledger.Offset != fileSize {
 		t.Fatalf("baseline cursor %d, file %d", ledger.Offset, fileSize)
 	}
@@ -139,11 +180,11 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 		before := len(store.objects)
 		beforeBytes := store.uploadedBytes
 		now = now.Add(2 * time.Minute)
-		if err := live.syncLease(ctx, now, "tok", snap, state); err != nil { // observe the change
+		if err := live.syncLease(ctx, now, "tok", hub.snapshot(), hub.state); err != nil { // observe the change
 			t.Fatal(err)
 		}
 		now = now.Add(2 * time.Minute)
-		if err := live.syncLease(ctx, now, "tok", snap, state); err != nil { // quiet period passed: upload
+		if err := live.syncLease(ctx, now, "tok", hub.snapshot(), hub.state); err != nil { // quiet period passed: upload
 			t.Fatalf("round %d: %v", round, err)
 		}
 		roundBytes := store.uploadedBytes - beforeBytes
@@ -168,12 +209,17 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 		if !strings.Contains(string(projection), question) {
 			t.Fatalf("round %d projection must carry the user text", round)
 		}
-		t.Logf("round %d uploaded %d bytes (transcript %d bytes)", round, roundBytes, fileSize)
+		t.Logf("round %d uploaded %d bytes (transcript %d bytes) canonical=%d", round, roundBytes, fileSize, hub.bodyBytes)
 	}
 
 	final, _, _ := livesync.LedgerStore{Dir: live.dir}.Load(state.ID)
 	if final.Offset != mustSize(t, item.File) {
 		t.Fatalf("cursor %d did not reach the file end %d", final.Offset, mustSize(t, item.File))
+	}
+	// Canonical bodies follow the same budgeted schedule. Over three rounds the
+	// Hub must receive about one transcript in total, never a full copy per round.
+	if hub.bodyBytes > mustSize(t, item.File)+1024 {
+		t.Fatalf("canonical bodies reached the Hub %d bytes for a %d byte transcript: full resend", hub.bodyBytes, mustSize(t, item.File))
 	}
 	if pending, _ := (livesync.TaskStore{Dir: filepath.Join(live.dir, "deltas")}).Load(); len(pending) != 0 {
 		t.Fatalf("committed deltas must not stay pending: %d", len(pending))
