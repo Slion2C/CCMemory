@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 )
@@ -23,7 +25,9 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		// checked below. A test may inject a clearly synthetic verifier, but production
 		// has no fallback.
 		if cp.Recoverability == "verified" {
-			return lineage.ErrUnsupported
+			if err := verifyCodeBinding(dataDir, cp); err != nil {
+				return err
+			}
 		}
 		// "live" is accepted because Export re-reads the entire closure after
 		// upload and refuses a mixed snapshot. The mode records that no process
@@ -114,4 +118,50 @@ func hubCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		return testVerifierFactory(dataDir)
 	}
 	return protocolCheckpointVerifier(dataDir)
+}
+
+// casRead returns the CAS object for digest and checks that its bytes hash to it.
+func casRead(dataDir, digest string) ([]byte, error) {
+	if !lineage.ValidHash(digest) {
+		return nil, lineage.ErrConflict
+	}
+	raw, err := os.ReadFile(filepath.Join(contentfs.ObjectsDir(dataDir), digest[:2], digest))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != digest {
+		return nil, fmt.Errorf("checkpoint object checksum mismatch")
+	}
+	return raw, nil
+}
+
+// verifyCodeBinding is the trust check for a "verified" checkpoint's code evidence.
+// It accepts only a binding that is present, names this checkpoint, and agrees with its
+// code manifest. The manifest and the bundle must both be readable in CAS under their
+// digests. A label alone, or a binding the manifest does not confirm, is refused.
+func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
+	c := cp.Code
+	if c == nil {
+		return lineage.ErrUnsupported
+	}
+	if c.CheckpointID != cp.ID || c.SnapshotSHA == "" || c.TreeSHA == "" || c.AdapterVersion == "" || c.ExcludeRules == "" {
+		return lineage.ErrConflict
+	}
+	raw, err := casRead(dataDir, c.ManifestSHA256)
+	if err != nil {
+		return err
+	}
+	var m codecheckpoint.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return lineage.ErrConflict
+	}
+	if m.CheckpointID != cp.ID || m.SnapshotSHA != c.SnapshotSHA || m.TreeSHA != c.TreeSHA ||
+		m.BundleSHA256 != c.BundleSHA256 || m.SourceHEAD != c.SourceHEAD || m.ExcludeRules != c.ExcludeRules {
+		return lineage.ErrConflict
+	}
+	if _, err := casRead(dataDir, c.BundleSHA256); err != nil {
+		return err
+	}
+	return nil
 }

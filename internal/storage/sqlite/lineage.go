@@ -263,6 +263,11 @@ func (t *protocolTx) ForkHistory(parent, child string, head lineage.Head) error 
 }
 func (t *protocolTx) Pin(state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) error {
 	objects := append([]string{cp.Manifest}, cp.Objects...)
+	// A code binding names two more CAS objects. They are pinned in this transaction,
+	// so the code evidence cannot be collected while the checkpoint exists.
+	if cp.Code != nil {
+		objects = append(objects, cp.Code.ManifestSHA256, cp.Code.BundleSHA256)
+	}
 	if len(objects) > 4096 {
 		return lineage.ErrConflict
 	}

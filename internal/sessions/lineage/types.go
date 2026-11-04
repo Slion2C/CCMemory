@@ -129,6 +129,27 @@ type Checkpoint struct {
 	CaptureMode    string    `json:"captureMode"`
 	Claim          Claim     `json:"claim"`
 	Archived       bool      `json:"archived"`
+	// Code is the optional code-checkpoint binding. Nil means the checkpoint has no code
+	// evidence and is handled exactly as before.
+	Code *CodeBinding `json:"code,omitempty"`
+}
+
+// CodeBinding ties a checkpoint to a code snapshot. Its digests name CAS objects, and
+// the verifier checks that they agree with each other and with the checkpoint.
+type CodeBinding struct {
+	// SnapshotSHA and TreeSHA are git object IDs of the parentless snapshot and its tree.
+	SnapshotSHA string `json:"snapshotSha"`
+	TreeSHA     string `json:"treeSha"`
+	// ManifestSHA256 is the CAS digest of the code manifest. BundleSHA256 is the CAS digest
+	// of the git bundle that holds the snapshot.
+	ManifestSHA256 string `json:"manifestSha256"`
+	BundleSHA256   string `json:"bundleSha256"`
+	// SourceHEAD is provenance only. The snapshot does not contain its history.
+	SourceHEAD     string `json:"sourceHead,omitempty"`
+	AdapterVersion string `json:"adapterVersion"`
+	ExcludeRules   string `json:"excludeRules"`
+	// CheckpointID must equal the checkpoint it is attached to.
+	CheckpointID string `json:"checkpointId"`
 }
 
 type Parent struct {

@@ -901,6 +901,11 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		}
 	}
 	if cp.Recoverability == "verified" {
+		// A verified checkpoint must cover the head exactly. Anything else is a lag, not a
+		// claim the Hub will name as recoverable.
+		if cp.CoversThrough != state.HistoryHead {
+			return Result{}, ErrCheckpointLag
+		}
 		if s.verify == nil {
 			return Result{}, ErrUnsupported
 		}
