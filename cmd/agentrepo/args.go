@@ -69,13 +69,6 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
 	}
 	if kind == app.Runner {
-		fs.Func("workspace", "本机用于检查点恢复的已有 Git 仓库路径，可重复指定", func(dir string) error {
-			path, err := filepath.Abs(dir)
-			if err == nil {
-				cfg.WorkspaceRoots = append(cfg.WorkspaceRoots, path)
-			}
-			return err
-		})
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")

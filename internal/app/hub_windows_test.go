@@ -53,7 +53,10 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if workspace {
 		remote := filepath.Join(dir, "remote.git")
 		repoGit(t, dir, "init", "--bare", remote)
-		const url = "https://example.invalid/checkpoints"
+		const url = "https://example.invalid/Checkpoints"
+		globalConfig := filepath.Join(dir, "gitconfig")
+		repoGit(t, dir, "config", "--file", globalConfig, "url."+filepath.ToSlash(remote)+".insteadOf", url)
+		t.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
 		cwd = repoFixture(t, url)
 		repoGit(t, cwd, "config", "url."+filepath.ToSlash(remote)+".insteadOf", url)
 		targetRepo = filepath.Join(dir, "target")
@@ -87,11 +90,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if workspace && spec.name == "A" {
 			interval = 3 * time.Second
 		}
-		var roots []string
-		if workspace && spec.name == "B" {
-			roots = []string{targetRepo}
-		}
-		p := start(t, rc, Config{Kind: Runner, WorkspaceRoots: roots, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		p := start(t, rc, Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}
@@ -145,7 +144,14 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	wait(func() bool { return get().State.HistoryHead.Records > 0 })
 	command := func(id, action, device, request string) {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"action": action, "deviceId": device, "requestId": request})
+		params := map[string]any{"action": action, "deviceId": device, "requestId": request}
+		if request == "hub-run-b" && workspace {
+			params["workspacePath"] = targetRepo
+		}
+		if request == "hub-auto-b" {
+			params["createWorkspace"] = true
+		}
+		body, _ := json.Marshal(params)
 		status, raw := hubJSON(t, addr, "POST", "/api/hub/sessions/"+id+"/commands", cookie, string(body))
 		if status != 200 {
 			t.Fatalf("%s %d %s", action, status, raw)
@@ -195,6 +201,9 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if workspace {
 		st := get().State
 		w := st.Runs[st.CurrentRun].Worktree
+		if st.DeviceWorkspaces[target] != targetRepo {
+			t.Fatalf("target workspace = %q", st.DeviceWorkspaces[target])
+		}
 		if w == nil {
 			t.Fatal("missing isolated worktree")
 		}
@@ -208,6 +217,26 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		}
 		command(c.LineageID, "stop", "", "")
 		wait(func() bool { st := get().State; return st.Runs[st.CurrentRun].State == "stopped" })
+		for _, request := range []string{"hub-auto-b", "hub-reuse-b"} {
+			previous := get().State.DeviceWorkspaces[target]
+			command(c.LineageID, "start", target, request)
+			wait(func() bool { return get().State.Runs[request].State == "running" })
+			st := get().State
+			path := st.DeviceWorkspaces[target]
+			if path == "" || path == targetRepo || st.DeviceWorkspaces[c.DeviceID] != cwd || (request == "hub-reuse-b" && path != previous) {
+				t.Fatalf("unexpected workspace bindings: %v", st.DeviceWorkspaces)
+			}
+			w := st.Runs[request].Worktree
+			if w == nil || w.RepositoryPath != path {
+				t.Fatal("restored from wrong repository")
+			}
+			content, err := os.ReadFile(filepath.Join(w.Path, "wip.txt"))
+			if err != nil || string(content) != "background edit" {
+				t.Fatal("auto restore lost WIP", err)
+			}
+			command(c.LineageID, "stop", "", "")
+			wait(func() bool { return get().State.Runs[request].State == "stopped" })
+		}
 		return
 	}
 	// A fresh hub session must initialize without a physical copy and bind exactly once.

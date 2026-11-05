@@ -61,7 +61,6 @@ type Config struct {
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
 	PruneObjects     bool
-	WorkspaceRoots   []string
 	// SessionAcquisition overrides the temporary default of accepting worker
 	// readiness as native acquisition. A configured verifier must still succeed.
 	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
@@ -415,7 +414,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          &runnerSource{roots: roots, dir: cfg.DataDir, worktreeRoots: cfg.WorkspaceRoots},
+		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,

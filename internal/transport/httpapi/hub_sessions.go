@@ -74,6 +74,8 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		RequestID         string `json:"requestId"`
 		RunID             string `json:"runId,omitempty"`
 		CheckpointID      string `json:"checkpointId,omitempty"`
+		CreateWorkspace   bool   `json:"createWorkspace"`
+		WorkspacePath     string `json:"workspacePath"`
 		RecoveryConfirmed bool   `json:"recoveryConfirmed"`
 	}
 	if !readJSON(w, r, &q) {
@@ -189,7 +191,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "目标 Runner 不在线")
 		return
 	}
-	out, err := s.Protocol.RequestStart(r.Context(), c, id, q.DeviceID, q.RequestID, q.RecoveryConfirmed, expectedRuntime)
+	out, err := s.Protocol.StartInWorkspace(r.Context(), c, id, q.DeviceID, q.RequestID, q.RecoveryConfirmed, expectedRuntime, q.WorkspacePath, q.CreateWorkspace)
 	if err != nil {
 		protocolError(w, err)
 		return

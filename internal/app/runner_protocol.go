@@ -156,7 +156,11 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if err != nil {
 				return lineage.Checkpoint{}, err
 			}
-			workspace = &sessions.WorkspaceCheckpoint{CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
+			identityURL := gitcheckpoint.RemoteURL(ctx, item.CWD, "origin")
+			if sessions.NormalizeRemoteURL(identityURL) != w.RepoKey {
+				identityURL = w.RemoteURL
+			}
+			workspace = &sessions.WorkspaceCheckpoint{RemoteURL: gitcheckpoint.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
 		}
 		engine := agents.StateEngine()
 		result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {

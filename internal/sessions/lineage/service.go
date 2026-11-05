@@ -459,10 +459,20 @@ func grant(state *State, q Request, mode string, now time.Time) {
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
 	switch q.Action {
+	case "workspace.bind":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
+			return Result{}, ErrConflict
+		}
+		if state.DeviceWorkspaces == nil {
+			state.DeviceWorkspaces = map[string]string{}
+		}
+		state.DeviceWorkspaces[q.Runtime.DeviceID] = q.WorkspacePath
+		return Result{}, nil
 	case "worktree.report":
 		run, ok := state.Runs[q.RunID]
 		w := q.Worktree
-		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || w == nil || len(w.Path) > 4096 || w.Path == "" {
+		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || w == nil || len(w.RepositoryPath) > 4096 || len(w.Path) > 4096 || w.Path == "" {
 			return Result{}, ErrConflict
 		}
 		if run.Worktree == nil {
@@ -470,7 +480,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, ErrConflict
 			}
 		} else {
-			if run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
+			if run.Worktree.RepositoryPath != w.RepositoryPath || run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
 				return Result{}, ErrConflict
 			}
 			switch w.Status {

@@ -319,7 +319,19 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 // RequestStart records an administrator start intent as a pending Run. The Run
 // is the order: no parallel request record exists.
 func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime ...string) (Run, error) {
+	runtime := ""
+	if len(expectedRuntime) > 0 {
+		runtime = expectedRuntime[0]
+	}
+	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, "", false)
+}
+
+// StartInWorkspace optionally selects an existing directory on the target device.
+func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime, workspacePath string, createWorkspace bool) (Run, error) {
 	var out Run
+	if (createWorkspace && workspacePath != "") || len(workspacePath) > 4096 || strings.ContainsAny(workspacePath, "\x00\r\n") {
+		return out, ErrConflict
+	}
 	if !caller.Admin || !productID(runID) {
 		return out, ErrForbidden
 	}
@@ -335,7 +347,7 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 			return err
 		}
 		if old, ok := state.Runs[runID]; ok {
-			if old.Runtime.DeviceID != device || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
+			if old.Runtime.DeviceID != device || old.WorkspacePath != workspacePath || old.CreateWorkspace != createWorkspace || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
 				return ErrConflict
 			}
 			out = old
@@ -359,11 +371,11 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 		if err != nil || rt.ID == "" {
 			return ErrFenced
 		}
-		if len(expectedRuntime) > 0 && rt.ID != expectedRuntime[0] {
+		if expectedRuntime != "" && rt.ID != expectedRuntime {
 			return ErrFenced
 		}
 		now := s.now().UTC()
-		out = Run{ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		out = Run{CreateWorkspace: createWorkspace, WorkspacePath: workspacePath, ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
 		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
 			out.RestoreCheckpointID = state.RecoverableCheckpoint
 		}

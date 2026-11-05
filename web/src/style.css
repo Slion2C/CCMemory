@@ -1698,7 +1698,9 @@ code {
 .hub-run { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px 0; }
 .hub-run > p, .hub-run > details { width: 100%; }
 .hub-run > button, .hub-start { margin-left: auto; }
-.hub-start { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.hub-run .panel-hint, .hub-start label { max-width: 100%; overflow-wrap: anywhere; }
+.hub-start select, .hub-start input { max-width: 100%; }
+.hub-start { min-width: 0; max-width: 100%; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
 .hub-create { max-width: 520px; display: grid; gap: 16px; }
 .hub-content label { display: grid; gap: 6px; font-size: 12px; }
 .hub-content select, .hub-content input { max-width: 100%; min-width: 0; }

@@ -20,6 +20,7 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -196,7 +197,21 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if run.RestoreCheckpointID != "" && run.RestoreCheckpointID != selectedCheckpoint.ID {
 		return lineage.ErrCheckpointLag
 	}
+	path := run.WorkspacePath
+	if path == "" && !run.CreateWorkspace {
+		path = state.DeviceWorkspaces[run.Runtime.DeviceID]
+	}
+	bind := func(path string) error {
+		if state.DeviceWorkspaces[run.Runtime.DeviceID] == path {
+			return nil
+		}
+		_, err := t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "workspace.bind", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("workspace-%s-%d", run.ID, run.PreparationAttempt), WorkspacePath: path})
+		return err
+	}
 	for _, candidate := range candidates {
+		if run.CreateWorkspace || (path != "" && filepath.Clean(path) != filepath.Clean(candidate.item.CWD)) {
+			continue
+		}
 		if selectedCheckpoint.Workspace != nil {
 			break
 		}
@@ -220,6 +235,9 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 				break
 			}
 		}
+		if err := bind(candidate.item.CWD); err != nil {
+			return err
+		}
 		return p.Reserve(ctx, state, candidate.copy, run.ID, run.RecoveryConfirmed)
 	}
 	agent := hubAgent(state)
@@ -229,19 +247,18 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		if selectedCheckpoint.Archived || selectedCheckpoint.Recoverability != "verified" || selectedCheckpoint.CoversThrough != state.HistoryHead {
 			return lineage.ErrCheckpointLag
 		}
-		_, spaces, err := source.Snapshot(ctx, run.Runtime.DeviceID)
-		if err != nil {
-			return err
-		}
-		var repo string
-		for _, s := range spaces {
-			if s.IsGit && s.RepoKey == w.RepoKey {
-				repo = s.WorktreeRoot
-				break
+		// An imported session can already have its own physical copy here.
+		if path == "" && !run.CreateWorkspace {
+			for _, candidate := range candidates {
+				if w := gitmeta.ProbeDirectory(ctx, run.Runtime.DeviceID, candidate.item.CWD); w.IsGit && w.RepoKey == selectedCheckpoint.Workspace.RepoKey {
+					path = w.WorktreeRoot
+					break
+				}
 			}
 		}
-		if repo == "" {
-			return fmt.Errorf("目标 Runner 尚未发现对应的 Git 仓库")
+		repo, err := checkpointRepository(ctx, cfg.DataDir, state.ID, run.Runtime.DeviceID, path, *w)
+		if err != nil {
+			return err
 		}
 		cwd = filepath.Join(cfg.DataDir, "runner", "worktrees", managedDirectoryKey(run.ID))
 		if err := os.MkdirAll(filepath.Dir(cwd), 0700); err != nil {
@@ -254,7 +271,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		if err := gitcheckpoint.Restore(ctx, repo, w.Remote, ref, w.Commit, cwd); err != nil {
 			return err
 		}
-		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("worktree-%s-%d", run.ID, run.PreparationAttempt), Worktree: &lineage.RunWorktree{CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
+		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("worktree-%s-%d", run.ID, run.PreparationAttempt), Worktree: &lineage.RunWorktree{RepositoryPath: repo, CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
 		if err != nil {
 			return err
 		}
@@ -272,8 +289,30 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 			return fmt.Errorf("检查点子目录越界")
 		}
 		cwd = resolved
+		path = repo
+	} else if path != "" {
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("请输入目标 Runner 上的绝对路径")
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("目标 Runner 上的工作区目录不存在，请重新选择")
+		}
+		if run.WorkspacePath != "" || strings.HasPrefix(state.RepoKey, "git:") {
+			w := gitmeta.ProbeDirectory(ctx, run.Runtime.DeviceID, path)
+			if !w.IsGit || (strings.HasPrefix(state.RepoKey, "git:") && w.RepoKey != state.RepoKey) {
+				return fmt.Errorf("请选择与会话匹配的本地 Git 仓库")
+			}
+		}
+		cwd = filepath.Clean(path)
 	}
 	if err := os.MkdirAll(cwd, 0700); err != nil {
+		return err
+	}
+	if path == "" {
+		path = cwd
+	}
+	if err := bind(path); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(home, 0700); err != nil {
@@ -363,7 +402,45 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return err
 	}
 	p.Selection[c.ID] = state.ID
+	// A second restore on this Runner creates a new native copy. Release the
+	// old copy's observation claim before reserving the new one.
+	fresh, err := t.ProtocolState(ctx, token, state.ID)
+	if err != nil {
+		return err
+	}
+	if fresh.RecoverableCheckpoint != cp.ID || fresh.HistoryHead != state.HistoryHead {
+		return lineage.ErrCheckpointLag
+	}
+	if lease := fresh.Lease; lease != nil && lease.Mode == "observed" && lease.Runtime == run.Runtime && lease.CopyID != c.ID {
+		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "observer.release", Runtime: run.Runtime, LineageID: state.ID, Copy: lineage.Copy{ID: lease.CopyID}, Claim: lease.Claim, RequestID: "release-" + lease.LeaseID + "-" + fmt.Sprint(run.PreparationAttempt)})
+		if err != nil {
+			return err
+		}
+		fresh.Lease = nil
+	}
+	state = fresh
 	return p.Reserve(ctx, state, c, run.ID, run.RecoveryConfirmed)
+}
+
+func checkpointRepository(ctx context.Context, dataDir, lineageID, device, path string, cp sessions.WorkspaceCheckpoint) (string, error) {
+	if path == "" {
+		path = filepath.Join(dataDir, "runner", "repositories", managedDirectoryKey(lineageID))
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			if err := gitcheckpoint.CreateBacking(ctx, path, cp); err != nil {
+				return "", err
+			}
+		} else if err != nil {
+			return "", err
+		}
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("请输入目标 Runner 上的仓库绝对路径")
+	}
+	w := gitmeta.ProbeDirectory(ctx, device, path)
+	if !w.IsGit || w.RepoKey != cp.RepoKey {
+		return "", fmt.Errorf("目标 Runner 上的路径不存在或与会话的 Git 仓库不匹配，请重新选择")
+	}
+	return w.WorktreeRoot, nil
 }
 
 func hubAgent(state lineage.State) string {

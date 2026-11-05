@@ -80,12 +80,15 @@ type Reservation struct {
 }
 
 type RunWorktree struct {
-	DiscardUntil time.Time `json:"discardUntil,omitempty"`
-	Path         string    `json:"path"`
-	CheckpointID string    `json:"checkpointId"`
-	Status       string    `json:"status"`
+	RepositoryPath string    `json:"repositoryPath,omitempty"`
+	DiscardUntil   time.Time `json:"discardUntil,omitempty"`
+	Path           string    `json:"path"`
+	CheckpointID   string    `json:"checkpointId"`
+	Status         string    `json:"status"`
 }
 type Run struct {
+	CreateWorkspace     bool          `json:"createWorkspace,omitempty"`
+	WorkspacePath       string        `json:"workspacePath,omitempty"`
 	RestoreCheckpointID string        `json:"restoreCheckpointId,omitempty"`
 	PreparationAttempt  int           `json:"preparationAttempt,omitempty"`
 	Worktree            *RunWorktree  `json:"worktree,omitempty"`
@@ -157,6 +160,7 @@ type CheckpointRequest struct {
 }
 
 type State struct {
+	DeviceWorkspaces      map[string]string      `json:"deviceWorkspaces,omitempty"`
 	CheckpointSync        *CheckpointRequest     `json:"checkpointSync,omitempty"`
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
@@ -229,6 +233,7 @@ type Caller struct {
 }
 
 type Request struct {
+	WorkspacePath       string        `json:"workspacePath,omitempty"`
 	Worktree            *RunWorktree  `json:"worktree,omitempty"`
 	Stage               string        `json:"stage,omitempty"`
 	Detail              string        `json:"detail,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -30,7 +31,11 @@ func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport
 			if cp.Workspace == nil || dest != run.Worktree.Path {
 				continue
 			}
-			for _, s := range spaces {
+			repositories := spaces
+			if path := run.Worktree.RepositoryPath; path != "" {
+				repositories = []sessions.RepoWorkspace{gitmeta.ProbeDirectory(ctx, rt.DeviceID, path)}
+			}
+			for _, s := range repositories {
 				if !s.IsGit || s.RepoKey != cp.Workspace.RepoKey {
 					continue
 				}
@@ -77,7 +82,12 @@ func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport
 			if time.Now().Before(auditAfter[key]) {
 				continue
 			}
-			for _, w := range spaces {
+			repositories := spaces
+			if path := state.DeviceWorkspaces[rt.DeviceID]; path != "" {
+				auditAfter[key] = time.Now().Add(time.Minute)
+				repositories = append([]sessions.RepoWorkspace{gitmeta.ProbeDirectory(ctx, rt.DeviceID, path)}, spaces...)
+			}
+			for _, w := range repositories {
 				if !w.IsGit || w.RepoKey != cp.Workspace.RepoKey {
 					continue
 				}

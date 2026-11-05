@@ -159,3 +159,19 @@ func TestIsolatedContentCheckpoint(t *testing.T) {
 		t.Fatal("branch moved")
 	}
 }
+
+func TestRemoteURLForWorkspaceCreation(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init")
+	for raw, want := range map[string]string{
+		"https://user:secret@EXAMPLE.org/Org/Repo.git?access_token=secret#ref": "https://EXAMPLE.org/Org/Repo.git",
+		"git@example.org:Org/Repo.git":                                         "git@example.org:Org/Repo.git",
+		"ssh://git@example.org:2222/Org/Repo.git":                              "ssh://git@example.org:2222/Org/Repo.git",
+		"file:///private/git":                                                  "", "ext::helper": "", "-oProxyCommand=bad:repo": "", "C:/repo": "",
+	} {
+		git(t, dir, "config", "remote.origin.url", raw)
+		if got := gitcheckpoint.RemoteURL(context.Background(), dir, "origin"); got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	}
+}

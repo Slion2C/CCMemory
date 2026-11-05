@@ -14,13 +14,12 @@ import (
 // Both the compatibility directory and the protocol view share discovery.
 // Snapshot is memory-only. Only Scan discovers files and probes Git.
 type runnerSource struct {
-	worktreeRoots []string
-	roots         []sessions.Root
-	dir           string
-	all           bool
-	fast          bool
-	discovery     *runnerDiscovery
-	once          sync.Once
+	roots     []sessions.Root
+	dir       string
+	all       bool
+	fast      bool
+	discovery *runnerDiscovery
+	once      sync.Once
 }
 type runnerDiscovery struct {
 	mu         sync.RWMutex
@@ -73,22 +72,6 @@ func (s *runnerSource) Scan(ctx context.Context, device string) error {
 		raw = append(raw, items...)
 	}
 	enriched, workspaces := gitmeta.Enrich(ctx, device, raw)
-	// The Hub indexes the snapshot by the session's exact CWD. An explicit
-	// restore clone may already have been discovered through a local session.
-	seen := make(map[string]bool, len(workspaces))
-	for _, w := range workspaces {
-		seen[w.CWD] = true
-	}
-	for _, dir := range s.worktreeRoots {
-		if seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		w := gitmeta.ProbeDirectory(ctx, device, dir)
-		if w.IsGit {
-			workspaces = append(workspaces, w)
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

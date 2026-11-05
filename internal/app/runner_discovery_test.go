@@ -11,32 +11,6 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-func TestRunnerSnapshotWithOverlappingWorkspaceRoots(t *testing.T) {
-	ctx := context.Background()
-	home := t.TempDir()
-	repo := repoFixture(t, "")
-	other := repoFixture(t, "")
-	writeCodex(t, home, repo)
-	source := &runnerSource{
-		dir: t.TempDir(), roots: []sessions.Root{{Agent: "codex", Home: home}},
-		worktreeRoots: []string{repo, other, other},
-	}
-	if err := source.Scan(ctx, "device"); err != nil {
-		t.Fatal(err)
-	}
-	items, spaces, err := source.Snapshot(ctx, "device")
-	if err != nil || len(items) != 1 {
-		t.Fatalf("snapshot: %d sessions, %v", len(items), err)
-	}
-	counts := map[string]int{}
-	for _, w := range spaces {
-		counts[w.CWD]++
-	}
-	if len(spaces) != 2 || counts[repo] != 1 || counts[other] != 1 {
-		t.Fatalf("Hub requires one workspace per CWD; got %v", counts)
-	}
-}
-
 func TestRunnerDiscoveryRequiresExplicitScan(t *testing.T) {
 	ctx := context.Background()
 	nativeHome, cwd := t.TempDir(), t.TempDir()

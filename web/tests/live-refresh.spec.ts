@@ -57,6 +57,7 @@ async function mount(page: Page, offlineWorkspace = false) {
       updatedAt: "2026-11-03T10:00:00Z",
       state: {
         lineageId: "hub-one",
+        deviceWorkspaces: { a: "E:/project/demo" },
         currentRun: "run-one",
         runs: {
           "run-one": {
@@ -428,10 +429,36 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   expect((await request).postDataJSON()).toMatchObject({
     action: "start",
     deviceId: "b",
+    createWorkspace: true,
   });
   await expect(
     page.getByRole("button", { name: "停止运行", exact: true }),
   ).not.toBeVisible();
+});
+test("会话按目标设备复用目录，首次可指定已有仓库", async ({ page }) => {
+  await mount(page);
+  const runner = page.getByRole("combobox", { name: "执行 Runner" });
+  await runner.selectOption("a");
+  const workspace = page.getByRole("combobox", {
+    name: "会话工作区",
+    exact: true,
+  });
+  await expect(workspace.locator("option:checked")).toContainText(
+    "E:/project/demo",
+  );
+  await runner.selectOption("b");
+  await expect(workspace).toHaveValue("auto");
+  await workspace.selectOption("manual");
+  const start = page.getByRole("button", { name: "在所选 Runner 启动" });
+  await expect(start).toBeDisabled();
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
+  const req = page.waitForRequest(
+    (r) => r.method() === "POST" && r.url().endsWith("/commands"),
+  );
+  await start.click();
+  const body = (await req).postDataJSON();
+  expect(body).toMatchObject({ deviceId: "b", workspacePath: "D:/repos/demo" });
+  expect(body.createWorkspace).toBeUndefined();
 });
 test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ page }) => {
   await mount(page);

@@ -58,6 +58,7 @@ type Checkpoint = {
   archived: boolean;
 };
 type State = {
+  deviceWorkspaces?: Record<string, string>;
   checkpointSync?: {
     stage: string;
     detail?: string;
@@ -207,6 +208,8 @@ export default function HubWorkspace({
     [selected, setSelected] = useState(""),
     [device, setDevice] = useState(""),
     [target, setTarget] = useState(""),
+    [workspaceMode, setWorkspaceMode] = useState("default"),
+    [workspacePath, setWorkspacePath] = useState(""),
     [query, setQuery] = useState(""),
     [candidateQuery, setCandidateQuery] = useState("");
   const [error, setError] = useState(""),
@@ -254,6 +257,17 @@ export default function HubWorkspace({
     setRemoveArmed(false);
     setTab("terminal");
   }, [selected]);
+  useEffect(() => {
+    setWorkspaceMode("default");
+    setWorkspacePath("");
+  }, [selected, target]);
+  const savedPath = v?.state.deviceWorkspaces?.[target];
+  const nativePath = candidates.find(
+    (c) => c.deviceId === target && c.lineageId === selected && c.present,
+  )?.cwd;
+  const knownPath = savedPath || nativePath;
+  const manualWorkspace = workspaceMode === "manual";
+  const missingPath = manualWorkspace && !workspacePath.trim();
   const createID = useRef(`hub-${crypto.randomUUID()}`);
   const act = async (
     action: string,
@@ -276,6 +290,14 @@ export default function HubWorkspace({
               ? `hub-${crypto.randomUUID()}`
               : crypto.randomUUID(),
           recoveryConfirmed: recovery,
+          ...(action === "start" && manualWorkspace
+            ? { workspacePath: workspacePath.trim() }
+            : {}),
+          ...(action === "start" &&
+          !manualWorkspace &&
+          (workspaceMode === "auto" || !knownPath)
+            ? { createWorkspace: true }
+            : {}),
           checkpointId,
           runId,
         },
@@ -687,6 +709,11 @@ export default function HubWorkspace({
                     ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
                     : "尚未启动"}
                 </strong>
+                {run?.worktree && run.worktree.status !== "removed" && (
+                  <p className="panel-hint">
+                    本次运行的工作树：<code>{run.worktree.path}</code>
+                  </p>
+                )}
                 {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
                 {failureText && <p className="banner error">{failureText}</p>}
                 {admin && (live || pending) ? (
@@ -729,9 +756,62 @@ export default function HubWorkspace({
                           ))}
                         </select>
                       </label>
+                      {target && (
+                        <>
+                          <label>
+                            会话工作区
+                            <select
+                              value={
+                                workspaceMode === "default" && !knownPath
+                                  ? "auto"
+                                  : workspaceMode
+                              }
+                              onChange={(e) => setWorkspaceMode(e.target.value)}
+                              disabled={busy}
+                            >
+                              {knownPath && (
+                                <option value="default">
+                                  使用已记录的目录 · {knownPath}
+                                </option>
+                              )}
+                              <option value="auto">自动创建工作区</option>
+                              <option value="manual">选择已有本地仓库</option>
+                            </select>
+                          </label>
+                          {manualWorkspace && (
+                            <label>
+                              {deviceName(target)} 上的仓库绝对路径
+                              <input
+                                value={workspacePath}
+                                onChange={(e) =>
+                                  setWorkspacePath(e.target.value)
+                                }
+                                list="runner-workspace-paths"
+                                disabled={busy}
+                              />
+                              <datalist id="runner-workspace-paths">
+                                {[
+                                  ...new Set(
+                                    candidates
+                                      .filter(
+                                        (c) =>
+                                          c.deviceId === target &&
+                                          c.present &&
+                                          c.cwd,
+                                      )
+                                      .map((c) => c.cwd),
+                                  ),
+                                ].map((path) => (
+                                  <option key={path} value={path} />
+                                ))}
+                              </datalist>
+                            </label>
+                          )}
+                        </>
+                      )}
                       <button
                         className="primary"
-                        disabled={busy || !target || unknown}
+                        disabled={busy || !target || unknown || missingPath}
                         onClick={() => void act("start")}
                       >
                         <Play size={15} />
@@ -763,7 +843,7 @@ export default function HubWorkspace({
                       我确认接受旧执行者可能仍存在及外部副作用重复的风险
                     </label>
                     <button
-                      disabled={busy || !confirm || !target}
+                      disabled={busy || !confirm || !target || missingPath}
                       onClick={() => void act("start", true)}
                     >
                       确认恢复到所选 Runner

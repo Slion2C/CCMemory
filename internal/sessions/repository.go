@@ -6,6 +6,8 @@ import "time"
 // StatusKnown distinguishes a failed Git probe from a dirty working tree.
 // WorkspaceCheckpoint describes the immutable code tree bound to a native manifest.
 type WorkspaceCheckpoint struct {
+	RemoteURL     string   `json:"remoteUrl,omitempty"`
+	IdentityURL   string   `json:"identityUrl,omitempty"`
 	CodeBytes     int64    `json:"codeBytes"`
 	Redactions    int      `json:"redactions,omitempty"`
 	SourceLineage string   `json:"sourceLineage"`
