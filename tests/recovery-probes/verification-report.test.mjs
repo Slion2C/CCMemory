@@ -9,7 +9,7 @@ const hash = "a".repeat(64);
 const input = () => ({
   assignedVerifier: "offline-diagnostic", targetRuntime: { deviceId: "fixture", runtimeId: "runtime", machineId: "machine", generation: 1 },
   binding: { agent: "codex", agentVersion: "0.164.0", agentBinarySHA256: hash, manifestSHA256: hash, nativeCutSHA256: hash, nativeCutOffset: 100,
-    covers: { hash, offset: 100, records: 2 }, codeManifestSHA256: hash, codeBundleSHA256: hash, codeTreeSHA256: hash, rulesVersion: "rules-v1", expectedTurns: 2 },
+    covers: { hash, offset: 100, records: 2 }, codeManifestSHA256: hash, codeBundleSHA256: hash, codeTreeOID: "b".repeat(40), codeObjectFormat: "sha1", nativeSessionID: "fixture-session", rulesVersion: "rules-v1", expectedTurns: 2 },
 });
 const now = new Date("2026-11-04T00:00:00Z");
 function observation(task) {
@@ -18,6 +18,16 @@ function observation(task) {
     decoder: { sessionMatched: true, allPages: true, turns: 2 }, transcriptGrew: true,
     events: ["marker-user", "completed-assistant", "followup-user", "completed-assistant"].map((kind) => ({ kind, nonce: task.nonce, sessionMatched: true, completed: true })) };
 }
+
+test("Git tree OIDs bind actual object formats and session identity is required", () => {
+  assert.doesNotThrow(() => createTask(input(), now));
+  const sha256 = input(); sha256.binding.codeTreeOID = hash; sha256.binding.codeObjectFormat = "sha256";
+  assert.doesNotThrow(() => createTask(sha256, now));
+  const wrong = input(); wrong.binding.codeTreeOID = hash;
+  assert.throws(() => createTask(wrong, now), /code_tree_oid/);
+  const missing = input(); delete missing.binding.nativeSessionID;
+  assert.throws(() => createTask(missing, now), /native_session/);
+});
 
 test("complete synthetic new turns remain unproven and never authorize production", () => {
   const task = createTask(input(), now);
@@ -33,6 +43,7 @@ test("exact tuple, challenge, identity and deadline mismatches fail closed", () 
   for (const change of [
     (o) => { o.binding.manifestSHA256 = "b".repeat(64); },
     (o) => { o.binding.agentVersion = "different"; },
+    (o) => { o.binding.nativeSessionID = "other-session"; },
     (o) => { o.nonce = "b".repeat(64); },
     (o) => { o.taskId = "wrong"; },
     (o) => { o.verifierId = "other"; },

@@ -22,14 +22,20 @@ The task input contains `assignedVerifier`, `targetRuntime` (deviceId, runtimeId
 machineId, generation), optional `ttlSeconds`, and `binding`. The exact binding
 fields are:
 
-- `agent` (`claude` or `codex`), `agentVersion`, `agentBinarySHA256`.
+- `agent` (`claude` or `codex`), `agentVersion`, `agentBinarySHA256`, `nativeSessionID`.
 - `manifestSHA256`, `nativeCutSHA256`, `nativeCutOffset`.
 - `covers`: hash, offset, records; `expectedTurns`.
-- `codeManifestSHA256`, `codeBundleSHA256`, `codeTreeSHA256`, `rulesVersion`.
+- `codeManifestSHA256`, `codeBundleSHA256`, `codeTreeOID`, `codeObjectFormat`, `rulesVersion`.
 
-SHA256 fields must be lowercase 64-digit hex. The canonical JSON package hash
-covers every binding field. `codeTreeSHA256` means a SHA256 digest of the code
-tree identity/description, not a Git SHA-1 object ID. The task adds a random ID,
+SHA256 fields must be lowercase 64-digit hex. `codeTreeOID` maps directly to
+`codecheckpoint.Manifest.TreeSHA` / `Checkpoint.Code.TreeSHA`: 40 lowercase hex
+for `codeObjectFormat=sha1`, or 64 for `sha256`. Code binding is required, not
+optional, for this contract. `nativeCutSHA256` is `NativeCut.Hash` (the native
+record chain hash at the cut), not the SHA256 of raw prefix bytes;
+`nativeCutOffset` maps to `NativeCut.Offset`. `covers` maps to `CoversThrough`'s
+chain hash, offset and record count. `nativeSessionID` is the native session ID
+from the native package, never a runtime ID. The canonical JSON package hash
+covers every binding field. The task adds a random ID,
 256-bit nonce, creation/deadline times and explicit `source=offline-local`,
 `adminAuthorized=false`, `productionAuthorized=false`. It is not a Hub admin task.
 
@@ -38,6 +44,9 @@ tree identity/description, not a Git SHA-1 object ID. The task adds a random ID,
 An observation echoes taskId, nonce, packageHash, the exact binding,
 `verifierId=assignedVerifier`, and the exact targetRuntime. Those comparisons
 catch diagnostic mixups; verifierId is self-reported, not authenticated.
+Although nativeSessionID participates in exact package binding, sessionMatched
+is still a caller assertion. No native transcript is inspected here, so this
+validator does not prove that the Agent resumed that same native session.
 
 Separate reported evidence levels are evaluated:
 

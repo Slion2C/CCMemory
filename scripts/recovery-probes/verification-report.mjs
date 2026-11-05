@@ -14,16 +14,19 @@ const fail = (code) => { throw new Error(code); };
 
 export function validateBinding(binding) {
   if (!binding || !["claude", "codex"].includes(binding.agent)) fail("invalid_agent");
-  for (const name of ["manifestSHA256", "nativeCutSHA256", "codeManifestSHA256", "codeBundleSHA256", "codeTreeSHA256", "agentBinarySHA256"]) {
+  for (const name of ["manifestSHA256", "nativeCutSHA256", "codeManifestSHA256", "codeBundleSHA256", "agentBinarySHA256"]) {
     if (!HASH.test(binding[name] ?? "")) fail(`invalid_${name}`);
   }
+  const oidPattern = binding.codeObjectFormat === "sha1" ? /^[a-f0-9]{40}$/ : binding.codeObjectFormat === "sha256" ? HASH : null;
+  if (!oidPattern?.test(binding.codeTreeOID ?? "")) fail("invalid_code_tree_oid");
+  if (!ID.test(binding.nativeSessionID ?? "")) fail("invalid_native_session_id");
   if (!HASH.test(binding.covers?.hash ?? "")) fail("invalid_covers_hash");
   for (const n of [binding.nativeCutOffset, binding.covers?.offset, binding.covers?.records, binding.expectedTurns]) {
     if (!Number.isSafeInteger(n) || n < 0) fail("invalid_count");
   }
   if (!ID.test(binding.rulesVersion ?? "") || !ID.test(binding.agentVersion ?? "")) fail("invalid_version");
   // Whitelist the contract; extra fields cannot silently participate in an apparent match.
-  const keys = ["agent", "agentVersion", "agentBinarySHA256", "manifestSHA256", "nativeCutSHA256", "nativeCutOffset", "covers", "codeManifestSHA256", "codeBundleSHA256", "codeTreeSHA256", "rulesVersion", "expectedTurns"];
+  const keys = ["agent", "agentVersion", "agentBinarySHA256", "manifestSHA256", "nativeCutSHA256", "nativeCutOffset", "covers", "codeManifestSHA256", "codeBundleSHA256", "codeTreeOID", "codeObjectFormat", "nativeSessionID", "rulesVersion", "expectedTurns"];
   if (!exact(Object.keys(binding).sort(), keys.sort()) || !exact(Object.keys(binding.covers).sort(), ["hash", "offset", "records"])) fail("unexpected_binding_fields");
   return sha256(canonicalJson(binding));
 }
