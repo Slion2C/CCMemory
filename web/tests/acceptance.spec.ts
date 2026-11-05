@@ -52,9 +52,8 @@ const staleLaunchID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const FAKE_AGENT = `
 const { execFileSync } = require("node:child_process");
 const out = (line) => process.stdout.write(line + "\\r\\n");
-out("FAKE-READY");
 let sleepTimer = null;
-process.on("SIGINT", () => {
+const interrupt = () => {
   if (sleepTimer) {
     clearInterval(sleepTimer);
     sleepTimer = null;
@@ -62,15 +61,19 @@ process.on("SIGINT", () => {
   } else {
     out("CTRL-C-IDLE");
   }
-});
+};
+process.on("SIGINT", interrupt);
+// The fixture models a TUI: raw Ctrl+C is a key, independent of inherited
+// Windows console signal-ignore state.
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  let index;
-  while ((index = buffer.indexOf("\\n")) >= 0) {
-    const line = buffer.slice(0, index).replace(/\\r$/, "");
-    buffer = buffer.slice(index + 1);
+  for (const key of chunk) {
+    if (key === "\u0003") { buffer = ""; interrupt(); continue; }
+    if (key !== "\\r" && key !== "\\n") { buffer += key; continue; }
+    const line = buffer;
+    buffer = "";
     if (line === "quit") {
       process.exit(0);
     } else if (line === "sleep") {
@@ -84,6 +87,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {});
+out("FAKE-READY");
 `;
 
 // Windows console window size, printed to the inherited console so the shared

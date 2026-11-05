@@ -340,6 +340,42 @@ func TestWorkerCtrlCReachesAgentAsInterrupt(t *testing.T) {
 	waitForStatus(t, specPath, terminal.StatusExited)
 }
 
+// A TUI owns Ctrl+C as input, not necessarily an OS signal. Keep this separate
+// from the cooked-console signal test so neither contract can mask the other.
+func TestWorkerCtrlCReachesRawAgentAsByte(t *testing.T) {
+	if testing.Short() {
+		t.Skip("PTY subprocess integration")
+	}
+	t.Setenv("AGENTREPO_FAKE_AGENT", "ctrl-c-raw")
+	specPath := writeLaunchSpec(t, t.TempDir(), terminal.Spec{
+		Key: strings.Repeat("a4", 16), Agent: "codex", SessionID: testSessionID,
+		CWD: t.TempDir(), Home: t.TempDir(), Executable: selfExecutable(t),
+		Args: []string{"-test.run=^TestFakeAgentProcess$"},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in, input := io.Pipe()
+	defer input.Close()
+	out := &lockedBuffer{}
+	done := make(chan error, 1)
+	go func() { done <- runWithIOContext(ctx, specPath, in, out) }()
+	waitForOutput(t, out, "FAKE-READY")
+	conn, _ := dialWorker(t, specPath)
+	defer conn.CloseNow()
+	drainHandshake(t, conn, false)
+	sendMode(t, conn, true)
+	if mode := readModeControl(t, conn); !mode.Writable {
+		t.Fatalf("could not enable input: %+v", mode)
+	}
+	sendBinary(t, conn, "\x03")
+	waitForOutput(t, out, "FAKE-RAW-INTERRUPT:03")
+	sendBinary(t, conn, "after-interrupt-中文\rsecond-line\r")
+	waitForOutput(t, out, "ECHO:after-interrupt-中文")
+	waitForOutput(t, out, "ECHO:second-line")
+	quitWorker(t, input, done)
+	waitForStatus(t, specPath, terminal.StatusExited)
+}
+
 // TestWorkerAppliesBrowserResizeToPTY proves a size frame changes the shared
 // PTY, not just the browser view: the fake Agent reports the console size it
 // actually sees and the worker broadcasts the applied size to browsers.

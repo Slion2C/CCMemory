@@ -32,9 +32,8 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const FAKE_AGENT = `
 const { execFileSync } = require("node:child_process");
 const out = (line) => process.stdout.write(line + "\\r\\n");
-out("FAKE-READY");
 let sleepTimer = null;
-process.on("SIGINT", () => {
+const interrupt = () => {
   if (sleepTimer) {
     clearInterval(sleepTimer);
     sleepTimer = null;
@@ -42,15 +41,19 @@ process.on("SIGINT", () => {
   } else {
     out("CTRL-C-IDLE");
   }
-});
+};
+process.on("SIGINT", interrupt);
+// Like a TUI, consume Ctrl+C as a key instead of depending on inherited
+// Windows console Ctrl+C-ignore state or a cooked read surviving interruption.
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  let index;
-  while ((index = buffer.indexOf("\\n")) >= 0) {
-    const line = buffer.slice(0, index).replace(/\\r$/, "");
-    buffer = buffer.slice(index + 1);
+  for (const key of chunk) {
+    if (key === "\u0003") { buffer = ""; interrupt(); continue; }
+    if (key !== "\\r" && key !== "\\n") { buffer += key; continue; }
+    const line = buffer;
+    buffer = "";
     if (line === "quit") {
       process.exit(0);
     } else if (line === "sleep") {
@@ -64,6 +67,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {});
+out("FAKE-READY");
 `;
 
 // Windows console window size, printed to the inherited console so the PTY (and
