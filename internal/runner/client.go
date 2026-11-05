@@ -298,6 +298,9 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return syncer.flush(ctx, conn, historyAckCh, key)
 			})
 		}
+		if errors.Is(err, ErrReplacementPending) {
+			return nil
+		}
 		if err == nil || errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
 			return err
 		}

@@ -22,6 +22,8 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
+var ErrReplacementPending = errors.New("runtime replacement awaits administrator confirmation")
+
 type ProtocolTransport interface {
 	ProtocolAction(context.Context, string, lineage.Request) (lineage.Result, error)
 	ProtocolSnapshot(context.Context, string) (lineage.Snapshot, error)
@@ -64,6 +66,8 @@ type ProtocolRunner struct {
 	ShutdownBlocked bool
 	// LocalStopped is true only after verified stops and a durable runtime marker.
 	LocalStopped bool
+	// WaitingReplacement is populated while the same device awaits administrator fencing.
+	WaitingReplacement *lineage.RuntimeReplacement
 	// ObservationPaused lets application preparation yield update responsibility.
 	ObservationPaused map[string]bool
 	ObservationBudget time.Duration
@@ -184,13 +188,23 @@ func (p *ProtocolRunner) action(ctx context.Context, q lineage.Request) (lineage
 func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) error {
 	if snap.Runtime.ID == p.runtimeID {
 		p.runtime = snap.Runtime
+		p.WaitingReplacement = nil
 		return nil
 	}
 	if snap.Runtime.ID != "" {
 		var previous lineage.Runtime
 		raw, err := os.ReadFile(filepath.Join(p.Dir, "runner", "stopped-runtime.json"))
 		if err != nil || json.Unmarshal(raw, &previous) != nil || previous != snap.Runtime {
-			return fmt.Errorf("previous runtime has no local shutdown proof: %w", lineage.ErrFenced)
+			pending := &lineage.RuntimeReplacement{OldRuntime: snap.Runtime, NewRuntime: lineage.Runtime{DeviceID: p.device, ID: p.runtimeID, Generation: snap.Runtime.Generation, MachineID: p.device}}
+			res, requestErr := p.action(ctx, lineage.Request{Action: "runtime.replacement.request", RequestID: digestID(p.runtimeID, "replacement", fmt.Sprint(snap.Runtime.Generation)), Replacement: pending})
+			if requestErr != nil {
+				return requestErr
+			}
+			if res.Replacement == nil {
+				return fmt.Errorf("replacement request missing response")
+			}
+			p.WaitingReplacement = res.Replacement
+			return ErrReplacementPending
 		}
 		// A prior process may have durable stop evidence. Replay it before
 		// releasing its runtime; an ambiguous start remains fenced for review.
