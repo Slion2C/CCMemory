@@ -28,6 +28,9 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 			if err := verifyCodeBinding(dataDir, cp); err != nil {
 				return err
 			}
+			// The code evidence is sound, and it still does not prove a native resume. Trusted
+			// native resume evidence is not implemented, so verified stays refused.
+			return lineage.ErrUnsupported
 		}
 		// "live" is accepted because Export re-reads the entire closure after
 		// upload and refuses a mixed snapshot. The mode records that no process
@@ -136,10 +139,13 @@ func casRead(dataDir, digest string) ([]byte, error) {
 	return raw, nil
 }
 
-// verifyCodeBinding is the trust check for a "verified" checkpoint's code evidence.
-// It accepts only a binding that is present, names this checkpoint, and agrees with its
-// code manifest. The manifest and the bundle must both be readable in CAS under their
-// digests. A label alone, or a binding the manifest does not confirm, is refused.
+// verifyCodeBinding checks a checkpoint's code evidence with the real codecheckpoint.Verify.
+// The binding must name this checkpoint and agree with its code manifest. The manifest and
+// the bundle are read from CAS, and checked by their digests. They are then staged under
+// the names the manifest records, and Verify confirms that the manifest matches its file,
+// that the bundle matches its digest, and that the bundle holds the snapshot the manifest
+// describes. Digest equality alone is not accepted: a byte string that is not a Git bundle
+// fails here. This check proves the code evidence only. It does not prove a native resume.
 func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
 	c := cp.Code
 	if c == nil {
@@ -148,20 +154,42 @@ func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
 	if c.CheckpointID != cp.ID || c.SnapshotSHA == "" || c.TreeSHA == "" || c.AdapterVersion == "" || c.ExcludeRules == "" {
 		return lineage.ErrConflict
 	}
-	raw, err := casRead(dataDir, c.ManifestSHA256)
+	rawManifest, err := casRead(dataDir, c.ManifestSHA256)
 	if err != nil {
 		return err
 	}
 	var m codecheckpoint.Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := json.Unmarshal(rawManifest, &m); err != nil {
 		return lineage.ErrConflict
 	}
 	if m.CheckpointID != cp.ID || m.SnapshotSHA != c.SnapshotSHA || m.TreeSHA != c.TreeSHA ||
 		m.BundleSHA256 != c.BundleSHA256 || m.SourceHEAD != c.SourceHEAD || m.ExcludeRules != c.ExcludeRules {
 		return lineage.ErrConflict
 	}
-	if _, err := casRead(dataDir, c.BundleSHA256); err != nil {
+	rawBundle, err := casRead(dataDir, c.BundleSHA256)
+	if err != nil {
 		return err
+	}
+	if m.BundleFile == "" || filepath.Base(m.BundleFile) != m.BundleFile {
+		return lineage.ErrConflict
+	}
+	dir, err := os.MkdirTemp("", "ccverify-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	manifestPath := filepath.Join(dir, "manifest.json")
+	bundlePath := filepath.Join(dir, m.BundleFile)
+	if err := os.WriteFile(manifestPath, rawManifest, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(bundlePath, rawBundle, 0o600); err != nil {
+		return err
+	}
+	if err := codecheckpoint.Verify(context.Background(), codecheckpoint.Package{
+		Manifest: m, BundlePath: bundlePath, ManifestPath: manifestPath,
+	}); err != nil {
+		return fmt.Errorf("%w: 代码证据校验失败：%v", lineage.ErrConflict, err)
 	}
 	return nil
 }

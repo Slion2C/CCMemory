@@ -17,7 +17,9 @@ import (
 // A failed code upload must not cost the native checkpoint. Publish drops the binding,
 // downgrades the checkpoint to partial, logs the reason, and still uploads the native
 // objects with the native manifest last. The stop path copies the checkpoint after
-// Publish, so checkpoint.put carries the downgraded value.
+// Publish. Scope: this test exercises Publish with an injected uploader and reads the
+// resulting checkpoint value. It does not execute checkpoint.put, and it does not reach a
+// real Hub. Landing on the Hub is not claimed by this test.
 func TestCodeUploadFailureKeepsNativeCheckpointPartial(t *testing.T) {
 	ctx := context.Background()
 	cp, dataDir := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
