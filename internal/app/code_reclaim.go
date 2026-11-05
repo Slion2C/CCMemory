@@ -185,9 +185,9 @@ func runCodeReclaim(ctx context.Context, cfg Config) error {
 	}
 	defer lock.Close()
 	defer lock.Unlock()
-	if cfg.ReclaimArchive {
+	if cfg.ReclaimRetire {
 		if cfg.ReclaimAttempt == "" {
-			return fmt.Errorf("archive requires one explicit attempt")
+			return fmt.Errorf("retirement requires one explicit attempt")
 		}
 		result, retireErr := retireCodeAttempt(ctx, cfg.DataDir, cfg.ReclaimAttempt, cfg.ReclaimExpectedLedgerHash)
 		if retireErr != nil {

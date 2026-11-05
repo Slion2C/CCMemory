@@ -121,7 +121,7 @@ type Config struct {
 	Output                    io.Writer
 	BackupPath                string
 	RestorePath               string
-	ReclaimArchive            bool
+	ReclaimRetire             bool
 	ReclaimExpectedLedgerHash string
 	ReclaimAttempt            string
 }

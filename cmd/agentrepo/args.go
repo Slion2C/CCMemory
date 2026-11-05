@@ -79,7 +79,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
 	}
 	if kind == app.CodeReclaim {
-		fs.BoolVar(&cfg.ReclaimArchive, "archive", false, "Explicit retirement request; archive remains protected until reference scope is complete")
+		fs.BoolVar(&cfg.ReclaimRetire, "retire", false, "Explicit retirement only; no archive, move or delete")
 		fs.StringVar(&cfg.ReclaimExpectedLedgerHash, "expected-ledger-hash", "", "Confirm the exact ledger hash from preview")
 		fs.StringVar(&cfg.ReclaimAttempt, "attempt", "", "Preview one restore attempt; default previews all (no archive/delete)")
 	}

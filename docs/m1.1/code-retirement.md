@@ -5,13 +5,13 @@ includes `ledgerHash` to identify the exact inspected ledger.
 
 ```sh
 agentrepo code-reclaim --data-dir DATA --attempt ATTEMPT
-agentrepo code-reclaim --data-dir DATA --archive --attempt ATTEMPT --expected-ledger-hash HASH
+agentrepo code-reclaim --data-dir DATA --retire --attempt ATTEMPT --expected-ledger-hash HASH
 ```
 
-**The current `--archive` request performs retirement only. It does not archive,
+**The `--retire` request performs retirement only. It does not archive,
 move, delete or free disk space.** Successful output is `retired-protected` with
-`archive-not-performed-reference-scope-incomplete`. The command name is a request,
-not a claim that archive completed. There is no purge option.
+`archive-not-performed-reference-scope-incomplete`. `--archive` and `--delete`
+remain unsupported and are rejected during argument parsing. There is no purge option.
 
 Only new ledger-v2 attempts can retire: code verification completed, a specific
 native preparation stage failed before publication-intent, publication is absent,
