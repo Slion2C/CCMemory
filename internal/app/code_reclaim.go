@@ -16,6 +16,7 @@ import (
 // ReclaimPreview is deliberately read-only. No state currently grants permission
 // to archive: terminal code/native states and incomplete references stay protected.
 type ReclaimPreview struct {
+	LedgerHash  string   `json:"ledgerHash,omitempty"`
 	Attempt     string   `json:"attempt"`
 	Disposition string   `json:"disposition"`
 	Reasons     []string `json:"reasons"`
@@ -67,6 +68,11 @@ func previewCodeAttempt(ctx context.Context, dataDir, path string) ReclaimPrevie
 	if !sameAttemptPath(l.DataDir, base) || l.Checkpoint != parts[0] {
 		add("ownership-ledger-path-mismatch")
 		return p
+	}
+	if digest, hashErr := attemptLedgerHash(a); hashErr == nil {
+		p.LedgerHash = digest
+	} else {
+		add("ledger-hash-unknown")
 	}
 	add("state-protected: " + l.State)
 	if l.Publication != nil {
@@ -179,6 +185,20 @@ func runCodeReclaim(ctx context.Context, cfg Config) error {
 	}
 	defer lock.Close()
 	defer lock.Unlock()
+	if cfg.ReclaimArchive {
+		if cfg.ReclaimAttempt == "" {
+			return fmt.Errorf("archive requires one explicit attempt")
+		}
+		result, retireErr := retireCodeAttempt(ctx, cfg.DataDir, cfg.ReclaimAttempt, cfg.ReclaimExpectedLedgerHash)
+		if retireErr != nil {
+			return retireErr
+		}
+		out := cfg.Output
+		if out == nil {
+			out = os.Stdout
+		}
+		return json.NewEncoder(out).Encode([]ReclaimPreview{result})
+	}
 	var paths []string
 	if cfg.ReclaimAttempt != "" {
 		paths = []string{cfg.ReclaimAttempt}

@@ -118,10 +118,12 @@ type Config struct {
 	// open across shutdown.
 	BeforePersist func([]sessions.Session)
 	// Output receives the verify report. Nil means stdout.
-	Output         io.Writer
-	BackupPath     string
-	RestorePath    string
-	ReclaimAttempt string
+	Output                    io.Writer
+	BackupPath                string
+	RestorePath               string
+	ReclaimArchive            bool
+	ReclaimExpectedLedgerHash string
+	ReclaimAttempt            string
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
