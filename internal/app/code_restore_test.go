@@ -59,6 +59,17 @@ func TestCodeRestoreBuildsFreshWorktreeAndLeavesUserRepoAlone(t *testing.T) {
 	}
 }
 
+func TestNativeCompletionRequiresDurablePublicationIntent(t *testing.T) {
+	_, attempt := reclaimFixture(t)
+	if err := markNativeRestored(attempt); err == nil {
+		t.Fatal("code-ok jumped directly to native-ok")
+	}
+	l, err := readAttemptLedger(attempt)
+	if err != nil || l.State != attemptCodeOK || l.Publication != nil {
+		t.Fatalf("rejected completion changed attempt: %+v %v", l, err)
+	}
+}
+
 // A worktree whose native session continues in it (native-ok) is never removed. A second
 // restore creates its own attempt beside it.
 func TestActiveNativeAttemptIsNeverDeleted(t *testing.T) {
@@ -74,6 +85,16 @@ func TestActiveNativeAttemptIsNeverDeleted(t *testing.T) {
 	active, err := restoreCodeFiles(ctx, dataDir, "ckpt-restore-2", pkg.ManifestPath, pkg.BundlePath)
 	if err != nil {
 		t.Fatalf("first restore: %v", err)
+	}
+	home := t.TempDir()
+	if err := applyWithAttemptIntent(active, "codex", home, "fixture-native-session", func() error {
+		l, readErr := readAttemptLedger(active)
+		if readErr != nil || l.Publication == nil || l.State != "publication-intent" {
+			t.Fatalf("publication not durable before native write: %+v %v", l, readErr)
+		}
+		return os.WriteFile(filepath.Join(home, "fixture-native.json"), []byte(`{"cwd":"synthetic"}`), 0600)
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err := markNativeRestored(active); err != nil {
 		t.Fatal(err)
