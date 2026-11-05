@@ -122,6 +122,7 @@ func (t *protocolTx) DeleteState(id string) error {
 		`DELETE FROM protocol_live_items WHERE lineage_id=?`,
 		`DELETE FROM protocol_live_batches WHERE lineage_id=?`,
 		`DELETE FROM protocol_live_heads WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_status WHERE lineage_id=?`,
 		`DELETE FROM protocol_object_pins WHERE lineage_id=?`,
 		`DELETE FROM protocol_live_pins WHERE lineage_id=?`,
 		`DELETE FROM protocol_entity_ids WHERE lineage_id=?`,

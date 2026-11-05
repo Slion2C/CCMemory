@@ -35,8 +35,14 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "接口不存在")
 		return
 	}
+	counted := &diagnosticCountingBody{ReadCloser: r.Body}
+	r.Body = counted
 	var q lineage.Request
 	if !readJSON(w, r, &q) {
+		return
+	}
+	if q.Action == "live.status.report" && counted.bytes > lineage.MaxLiveStatusBytes {
+		fail(w, http.StatusRequestEntityTooLarge, "diagnostic_too_large")
 		return
 	}
 	caller := protocolCaller(r)

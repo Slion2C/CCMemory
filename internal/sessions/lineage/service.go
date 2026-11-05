@@ -194,6 +194,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if caller.Principal == "" || !validID(q.RequestID) || !validID(q.Action) {
 		return Result{}, ErrForbidden
 	}
+	if q.Action == "live.status.report" {
+		return s.reportLiveStatus(ctx, caller, q)
+	}
 	if q.Action == "runtime.register" && q.Replace {
 		return Result{}, ErrForbidden
 	}

@@ -274,6 +274,7 @@ type Request struct {
 	ForkCopyID          string              `json:"forkCopyId,omitempty"`
 	HistoryGap          bool                `json:"historyGap,omitempty"`
 	Live                *LivePublish        `json:"live,omitempty"`
+	Diagnostic          *LiveStatusReport   `json:"diagnostic,omitempty"`
 }
 
 type RuntimeReplacementImpact struct {
@@ -302,6 +303,7 @@ type Result struct {
 	Authority   string              `json:"authority,omitempty"`
 	Archived    bool                `json:"archived,omitempty"`
 	Live        *LiveReceipt        `json:"live,omitempty"`
+	Diagnostic  *LiveStatusRecord   `json:"diagnostic,omitempty"`
 }
 
 type Receipt struct {
@@ -355,6 +357,8 @@ type Transaction interface {
 	Pin(State, Copy, Checkpoint) error
 	// LiveHead returns the independent projection or delta head of one copy.
 	// It never reads or writes the canonical HistoryHead.
+	LiveStatus(lineage string) (LiveStatusRecord, error)
+	PutLiveStatus(LiveStatusRecord) error
 	LiveHead(lineage, copy, kind string) (LiveHead, error)
 	PutLiveHead(LiveHead) error
 	// LiveBatch returns the durable receipt of an accepted live batch by its ID.
