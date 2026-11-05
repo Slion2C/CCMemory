@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,16 +20,36 @@ import (
 // blobHub is a minimal blob endpoint. It can report an existing object as a
 // dedupe hit, and it can return 503 once for a chosen part.
 type blobHub struct {
-	mu         sync.Mutex
-	dedupe     bool
-	fail503    map[string]int // part path -> remaining 503 responses
-	partBodies []int
-	sha        string
+	mu           sync.Mutex
+	dedupe       bool
+	fail503      map[string]int // part path -> remaining 503 responses
+	partBodies   []int
+	sha          string
+	failComplete int
+	wire         []blobWireAttempt
+}
+
+type blobWireAttempt struct {
+	method string
+	path   string
+	body   []byte
+}
+
+func (h *blobHub) wireAttempts() []blobWireAttempt {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]blobWireAttempt(nil), h.wire...)
 }
 
 func (h *blobHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.wire = append(h.wire, blobWireAttempt{method: r.Method, path: r.URL.Path, body: raw})
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/hub/blob-uploads":
 		var body struct {
@@ -36,7 +57,7 @@ func (h *blobHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Size     int64  `json:"size"`
 			PartSize int64  `json:"partSize"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.Unmarshal(raw, &body)
 		h.sha = body.SHA256
 		part := body.PartSize
 		if part <= 0 {
@@ -59,11 +80,14 @@ func (h *blobHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(r.Body)
-		h.partBodies = append(h.partBodies, buf.Len())
+		h.partBodies = append(h.partBodies, len(raw))
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+		if h.failComplete > 0 {
+			h.failComplete--
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"sha256": h.sha})
 	default:
 		http.NotFound(w, r)
@@ -97,20 +121,34 @@ func TestBlobRetryChargesEveryWireAttempt(t *testing.T) {
 	var charged []int64
 	client := &BlobClient{HubURL: srv.URL, Token: "t", Attempts: 3,
 		OnSend: func(n int64) error { charged = append(charged, n); return nil }}
-	got, err := client.Upload(context.Background(), path, BlobMeta{Project: "p", SessionKey: "k", Kind: "event-delta-scope", PartSize: 1000})
+	meta := BlobMeta{Project: "p/<quoted>&中文", SessionKey: "k\"\\escaped", Kind: "event-delta-scope", PartSize: 1000}
+	got, err := client.Upload(context.Background(), path, meta)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != digestOf(t, path) {
 		t.Fatal("digest mismatch")
 	}
-	// charged[0] is the init body. The rest are part attempts, in order:
-	// part 1 (refused), part 1 (retry), part 2, part 3.
-	parts := charged[1:]
-	want := []int64{1000, 1000, 1000, 500}
-	if len(parts) != len(want) {
-		t.Fatalf("charged %v, want part attempts %v after the init body", charged, want)
+	// Capture the real request bodies, including failed attempts. Init, part
+	// attempts and completion must each have exactly one pre-send charge.
+	wire := hub.wireAttempts()
+	if len(charged) != 6 || len(wire) != len(charged) {
+		t.Fatalf("charged %v for %d requests, want init + 4 parts + complete", charged, len(wire))
 	}
+	for i, attempt := range wire {
+		if charged[i] != int64(len(attempt.body)) {
+			t.Fatalf("wire attempt %d (%s %s): charged=%d sent=%d", i, attempt.method, attempt.path, charged[i], len(attempt.body))
+		}
+	}
+	initSize, err := meta.InitRequestSize(got, 2500)
+	if err != nil || initSize != int64(len(wire[0].body)) {
+		t.Fatalf("planned init overhead %d differs from actual wire %d: %v", initSize, len(wire[0].body), err)
+	}
+	if wire[0].path != "/api/hub/blob-uploads" || wire[len(wire)-1].path != "/api/hub/blob-uploads/u1/complete" || string(wire[len(wire)-1].body) != "{}" {
+		t.Fatalf("missing init/complete request accounting: %+v", wire)
+	}
+	parts := charged[1 : len(charged)-1]
+	want := []int64{1000, 1000, 1000, 500}
 	var total int64
 	for i := range parts {
 		if parts[i] != want[i] {
@@ -140,8 +178,9 @@ func TestBlobDedupeHitSendsNoPartPayload(t *testing.T) {
 	if len(charged) != 1 {
 		t.Fatalf("a dedupe hit must charge only the init request, got %v", charged)
 	}
-	if len(srv.Config.Handler.(*blobHub).partBodies) != 0 {
-		t.Fatal("a dedupe hit must not send any part")
+	wire := srv.Config.Handler.(*blobHub).wireAttempts()
+	if len(wire) != 1 || wire[0].path != "/api/hub/blob-uploads" || charged[0] != int64(len(wire[0].body)) {
+		t.Fatalf("dedupe must send and charge exactly its init body, got %+v charges=%v", wire, charged)
 	}
 }
 

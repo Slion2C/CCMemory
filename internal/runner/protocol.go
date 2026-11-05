@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -459,10 +460,24 @@ func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.He
 	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
 }
 
-// CheckpointID is the identity of one checkpoint cut. Manual saves and live
-// baselines both use it, so one cut has one checkpoint ID.
+// CheckpointID preserves the old deterministic identity for legacy records and
+// exact old-request replay. New captures must use NewCheckpointID: one canonical
+// head can have distinct native, code, capture-mode or manifest snapshots.
 func CheckpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
 	return checkpointID(lineageID, copyID, claim, head)
+}
+
+// NewCheckpointID creates a snapshot identity once, before binding code evidence
+// or persisting the capture. Resends keep that captured ID; they never regenerate
+// it from a canonical history head or replace it during publication.
+func NewCheckpointID() (string, error) { return newCheckpointIDFrom(rand.Reader) }
+
+func newCheckpointIDFrom(entropy io.Reader) (string, error) {
+	var nonce [32]byte
+	if _, err := io.ReadFull(entropy, nonce[:]); err != nil {
+		return "", fmt.Errorf("generate checkpoint identity: %w", err)
+	}
+	return "checkpoint-" + hex.EncodeToString(nonce[:]), nil
 }
 
 // captureJob is one scheduled capture pass. Its runner is a clone made on the Step
@@ -519,7 +534,9 @@ func (p *ProtocolRunner) startCaptureWorker() {
 // captureClone copies the immutable configuration and the scheduling values of this
 // runner. The maps that a capture pass writes are fresh, so the worker never shares
 // mutable state with Step. lastCapture is shared only with the worker, which is its
-// sole writer.
+// sole writer. DeferBodies is deliberately not copied: a capture pass must upload
+// the frozen tail itself, or a manual save could never reach its exact cut while the
+// step path defers record bodies.
 func (p *ProtocolRunner) captureClone(token string) *ProtocolRunner {
 	return &ProtocolRunner{
 		Transport: p.Transport, CheckpointInterval: p.CheckpointInterval, Dir: p.Dir, Adapters: p.Adapters,
@@ -620,7 +637,12 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 	if err != nil {
 		return err
 	}
-	cp.ID = checkpointID(s.ID, c.ID, r.Claim, cp.CoversThrough)
+	if cp.ID == "" {
+		cp.ID, err = NewCheckpointID()
+		if err != nil {
+			return err
+		}
+	}
 	r.Checkpoint = &cp
 	scan, err := p.CapturedHistory(ctx, r)
 	if err != nil {
@@ -641,8 +663,75 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		q.CheckpointRequestID = request.ID
 		q.RequestID = digestID(s.ID, "checkpoint", cp.ID, request.ID)
 	}
-	_, err = p.action(ctx, q)
+	result, err := p.action(ctx, q)
+	if err != nil {
+		return err
+	}
+	_, err = p.confirmCheckpoint(ctx, s.ID, cp, result, false)
 	return err
+}
+
+// confirmCheckpoint accepts only the Hub's exact stored snapshot, never an ID
+// or a bare success status. A legacy transport without State must prove it by a
+// snapshot read. A mismatched State is not repaired by a later, unrelated read.
+func (p *ProtocolRunner) confirmCheckpoint(ctx context.Context, lineageID string, candidate lineage.Checkpoint, result lineage.Result, allowArchived bool) (lineage.Checkpoint, error) {
+	state := result.State
+	if state == nil {
+		snapshot, err := p.Transport.ProtocolSnapshot(ctx, p.token)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		for _, current := range snapshot.States {
+			if current.ID == lineageID {
+				copy := current
+				state = &copy
+				break
+			}
+		}
+	}
+	if state == nil || state.ID != lineageID {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointReceipt
+	}
+	stored, ok := state.Checkpoints[candidate.ID]
+	if !ok || !lineage.SameCheckpointContent(candidate, stored) || (!allowArchived && stored.Archived) {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointReceipt
+	}
+	return stored, nil
+}
+
+// storeStoppedCheckpoint never republishes a snapshot already confirmed in the
+// current Hub state. This also prevents a new fail-soft code-upload result from
+// changing a candidate whose put may previously have committed with a lost ACK.
+func (p *ProtocolRunner) storeStoppedCheckpoint(ctx context.Context, r *ProtocolReceipt, state lineage.State, request lineage.Request, confirmExisting bool) (lineage.Checkpoint, error) {
+	if r.Checkpoint == nil {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointReceipt
+	}
+	r.Checkpoint.Claim = r.Claim
+	if _, exists := state.Checkpoints[r.Checkpoint.ID]; exists {
+		stored, err := p.confirmCheckpoint(ctx, r.LineageID, *r.Checkpoint, lineage.Result{State: &state}, true)
+		if err != nil || !confirmExisting {
+			return stored, err
+		}
+		// A final checkpoint may have committed before the stop evidence. A
+		// separate, fixed confirmation put lets the Hub safely fill that link;
+		// replaying the first cached receipt alone would never run the reducer.
+	} else {
+		if err := p.Publish(ctx, p.token, *r); err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		// Publish may drop failed code evidence. Save that effective candidate
+		// before the put can leave, so restarts replay the same snapshot.
+		r.Checkpoint.Claim = r.Claim
+		if err := p.save(*r); err != nil {
+			return lineage.Checkpoint{}, err
+		}
+	}
+	request.Action, request.Checkpoint = "checkpoint.put", r.Checkpoint
+	result, err := p.action(ctx, request)
+	if err != nil {
+		return lineage.Checkpoint{}, err
+	}
+	return p.confirmCheckpoint(ctx, r.LineageID, *r.Checkpoint, result, true)
 }
 
 func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy) error {
@@ -705,6 +794,16 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 }
 
 func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript) error {
+	return p.uploadWith(ctx, s, c, scan, p.DeferBodies)
+}
+
+// uploadWith is upload with an explicit deferral decision. The step path passes
+// p.DeferBodies so record bodies wait for the live worker's FlushCanonical. The
+// stop path passes false: the Hub releases the lease in the same transaction that
+// accepts the final evidence, so the exact local tail must reach the Hub first.
+// A failed flush returns an error and leaves the durable evidence and the lease
+// in place, so a later step can retry before the stop is acknowledged.
+func (p *ProtocolRunner) uploadWith(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript, deferBodies bool) error {
 	if p.ObservationPaused[s.ID] && (s.Lease == nil || s.Lease.Mode == "observed") {
 		return nil
 	}
@@ -791,7 +890,7 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 	// Managed leases defer too. Their tail goes out through the same budgeted
 	// FlushCanonical schedule, which binds to the lease and runtime, so a managed
 	// run never sends tool bodies on the Step path.
-	if p.DeferBodies {
+	if deferBodies {
 		return p.deferredMetadata(ctx, s, c)
 	}
 	for s.HistoryHead.Records < local.Records || (s.Lease != nil && s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID) {
@@ -934,7 +1033,13 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 			log.Printf("Runner 进程已停止，检查点捕获未完成：%v", err)
 			return nil
 		}
-		cp.ID = checkpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
+		if cp.ID == "" {
+			cp.ID, err = NewCheckpointID()
+			if err != nil {
+				log.Printf("Runner 进程已停止，检查点身份生成失败：%v", err)
+				return nil
+			}
+		}
 		r.Checkpoint = &cp
 		r.Evidence.FinalHistory = cp.CoversThrough
 		if err = p.save(r); err != nil {
@@ -986,12 +1091,20 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			if err != nil {
 				return err
 			}
-			if !scan.Complete {
+			if len(scan.Heads) == 0 || !scan.Complete {
 				return lineage.ErrCheckpointLag
 			}
 			copy := r.Copy
-			if err = p.upload(ctx, &state, &copy, scan); err != nil {
+			// The stop is reported in the same transaction that releases the lease.
+			// A deferred tail must be flushed here, or the evidence would name the old
+			// Hub head as the final local head and those records would never enter
+			// canonical history. A refusal keeps both the evidence and the lease.
+			if err = p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
 				return err
+			}
+			local := scan.Heads[len(scan.Heads)-1]
+			if state.HistoryHead != local {
+				return lineage.ErrCheckpointLag
 			}
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
@@ -1005,30 +1118,29 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 					return lineage.ErrCheckpointLag
 				}
 				copy := r.Copy
-				if err = p.upload(ctx, &state, &copy, scan); err != nil {
+				if err = p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
 					return err
+				}
+				// The frozen cut is the final head this evidence may name. An upload
+				// skipped for another reason (for example a paused observation) leaves
+				// the Hub behind, and the evidence must not claim it reached the cut.
+				cut := scan.Heads[len(scan.Heads)-1]
+				if state.HistoryHead != cut {
+					return lineage.ErrCheckpointLag
 				}
 				r.Evidence.FinalHistory = state.HistoryHead
 			}
-			if err = p.Publish(ctx, p.token, r); err != nil {
+			stored, checkpointErr := p.storeStoppedCheckpoint(ctx, &r, state, q, false)
+			if checkpointErr != nil {
+				// Package conflicts must not fabricate a final package or prevent a
+				// normal stop from recording exact process/history evidence.
 				r.PendingCheckpoint = true
-				log.Printf("Runner 进程已停止，检查点仍待同步：%v", err)
-			}
-			// Copy after Publish. Publish may downgrade the checkpoint (for example drop a
-			// failed code binding), and the copy must carry that result to checkpoint.put.
-			cp := *r.Checkpoint
-			cp.Claim = r.Claim
-			if _, exists := state.Checkpoints[cp.ID]; !exists && !r.PendingCheckpoint {
-				cq := q
-				cq.Action = "checkpoint.put"
-				cq.Checkpoint = &cp
-				if _, err = p.action(ctx, cq); err != nil {
-					r.PendingCheckpoint = true
-					log.Printf("Runner 进程已停止，检查点待校验：%v", err)
-				}
-			}
-			if !r.PendingCheckpoint {
-				r.Evidence.CheckpointID = cp.ID
+				r.Evidence.CheckpointID = ""
+				log.Printf("Runner 进程已停止，检查点仍待同步或确认：%v", checkpointErr)
+			} else {
+				r.PendingCheckpoint = false
+				r.Checkpoint = &stored
+				r.Evidence.CheckpointID = stored.ID
 			}
 		}
 		if err = p.save(r); err != nil {
@@ -1129,14 +1241,25 @@ func (p *ProtocolRunner) finishCheckpoint(ctx context.Context, r ProtocolReceipt
 	if r.Checkpoint == nil || p.Publish == nil {
 		return nil
 	}
-	if err := p.Publish(ctx, p.token, r); err != nil {
+	snapshot, err := p.Transport.ProtocolSnapshot(ctx, p.token)
+	if err != nil {
 		return err
 	}
-	cp := *r.Checkpoint
-	cp.Claim = r.Claim
-	if _, err := p.action(ctx, lineage.Request{Action: "checkpoint.put", LineageID: r.LineageID, Copy: r.Copy, Claim: r.Claim, Checkpoint: &cp, RunID: r.Run.ID, Runtime: r.Run.Runtime, RequestID: digestID(r.Run.ID, "final-checkpoint")}); err != nil {
+	var state lineage.State
+	for _, current := range snapshot.States {
+		if current.ID == r.LineageID {
+			state = current
+			break
+		}
+	}
+	if state.ID == "" {
+		return lineage.ErrCheckpointReceipt
+	}
+	stored, err := p.storeStoppedCheckpoint(ctx, &r, state, lineage.Request{LineageID: r.LineageID, Copy: r.Copy, Claim: r.Claim, RunID: r.Run.ID, Runtime: r.Run.Runtime, RequestID: digestID(r.Run.ID, "final-checkpoint-confirm", r.Checkpoint.ID)}, true)
+	if err != nil {
 		return err
 	}
+	r.Checkpoint = &stored
 	r.PendingCheckpoint = false
 	r.Phase = "acknowledged"
 	return p.save(r)

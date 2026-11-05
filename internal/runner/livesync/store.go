@@ -27,6 +27,9 @@ type TaskStore struct{ Dir string }
 
 // Save writes the task record atomically.
 func (s TaskStore) Save(t DeltaTask) error {
+	if err := validateDeltaTask(t, s.Dir); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(t)
 	if err != nil {
 		return err
@@ -51,6 +54,9 @@ func (s TaskStore) Load() ([]DeltaTask, error) {
 		if err := json.Unmarshal(raw, &t); err != nil {
 			return nil, fmt.Errorf("增量任务记录损坏：%w", err)
 		}
+		if err := validateDeltaTask(t, s.Dir); err != nil {
+			return nil, fmt.Errorf("增量依赖任务记录损坏：%w", err)
+		}
 		out = append(out, t)
 	}
 	return out, nil
@@ -72,7 +78,34 @@ func (s TaskStore) Remove(t DeltaTask) error {
 // first and the manifest last. A failed upload leaves the task at its last
 // durable state, and the next call replays the same files with the same digests.
 func ExecuteDelta(ctx context.Context, store ObjectStore, fence func(context.Context) error, ts TaskStore, t DeltaTask) (DeltaTask, error) {
+	if err := validateDeltaTask(t, ts.Dir); err != nil {
+		return t, err
+	}
 	if t.State == StatePlanned {
+		for i := range t.DependencyObjects {
+			object := &t.DependencyObjects[i]
+			if object.Uploaded {
+				continue
+			}
+			if err := fence(ctx); err != nil {
+				return t, err
+			}
+			if err := verifyDependencyObject(ctx, *object); err != nil {
+				return t, err
+			}
+			got, err := store.PutFile(ctx, DependencyKind, object.Path)
+			if err != nil {
+				return t, err
+			}
+			if got != object.SHA256 {
+				return t, ErrObjectDigest
+			}
+			object.Uploaded = true
+			if err := ts.Save(t); err != nil {
+				return t, err
+			}
+		}
+
 		if err := fence(ctx); err != nil {
 			return t, err
 		}

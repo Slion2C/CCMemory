@@ -2,6 +2,17 @@ package lineage
 
 import "testing"
 
+func TestLiveStatusAcceptsBudgetCapacityAsFixedEnum(t *testing.T) {
+	for _, code := range []string{"budget", "budget_capacity"} {
+		if !validDiagnostic(LiveChannelDiagnostic{Pending: "unacknowledged", ErrorCode: code}) {
+			t.Fatalf("known budget code %q was rejected", code)
+		}
+	}
+	if validDiagnostic(LiveChannelDiagnostic{Pending: "unacknowledged", ErrorCode: "budget_capacity: /private/path"}) {
+		t.Fatal("raw error details must not become a diagnostic code")
+	}
+}
+
 func TestLiveStatusBacklogRequiresComparableAcceptedHead(t *testing.T) {
 	c := LiveChannelDiagnostic{SourceOffset: 100, AckOffset: 50, GenerationKnown: true, Generation: 2}
 	h := &LiveHead{Offset: 75, Generation: 2}

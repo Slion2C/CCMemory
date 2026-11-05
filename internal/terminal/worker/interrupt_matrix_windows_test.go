@@ -59,6 +59,7 @@ func TestConsoleInterruptMatrixProcess(t *testing.T) {
 		case <-time.After(300 * time.Millisecond):
 			fmt.Println("PROBE-IGNORED")
 		}
+		fmt.Println("PROBE-DONE")
 		return
 	}
 	ignore := uintptr(0)
@@ -99,6 +100,10 @@ func TestConsoleInterruptMatrixProcess(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
+	// Process exit does not mean ConPTY's trailing output has been read. Close
+	// also closes the local output pipe, so wait for the child's final marker
+	// before teardown can discard the READ/SIGINT/IGNORED diagnostics.
+	waitForOutput(t, out, "PROBE-DONE")
 	p.Close()
 	closed = true
 	<-copied

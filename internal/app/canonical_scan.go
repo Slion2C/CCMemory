@@ -108,7 +108,7 @@ func (l *liveSync) extendCachedScan(ctx context.Context, f *os.File, info os.Fil
 		return lineage.Transcript{}, false, livesync.ErrPrefixTooLarge
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(f, 0, cut)); err != nil {
+	if _, err := copyCanonicalBytes(ctx, h, io.NewSectionReader(f, 0, cut)); err != nil {
 		return lineage.Transcript{}, false, err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != cache.prefix {
@@ -124,7 +124,7 @@ func (l *liveSync) extendCachedScan(ctx context.Context, f *os.File, info os.Fil
 		return lineage.Transcript{}, false, err
 	}
 	if out.Cut.Offset > cut {
-		if _, err := io.Copy(h, io.NewSectionReader(f, cut, out.Cut.Offset-cut)); err != nil {
+		if _, err := copyCanonicalBytes(ctx, h, io.NewSectionReader(f, cut, out.Cut.Offset-cut)); err != nil {
 			return lineage.Transcript{}, false, err
 		}
 	}
@@ -151,7 +151,7 @@ func (l *liveSync) fullCanonicalScan(ctx context.Context, f *os.File, info os.Fi
 		return lineage.Transcript{}, livesync.ErrPrefixTooLarge
 	}
 	var h hash.Hash = sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(f, 0, scan.Cut.Offset)); err != nil {
+	if _, err := copyCanonicalBytes(ctx, h, io.NewSectionReader(f, 0, scan.Cut.Offset)); err != nil {
 		return lineage.Transcript{}, err
 	}
 	if err := unchangedFile(f, item.File, info); err != nil {

@@ -134,10 +134,32 @@ func (h *growthHub) snapshot() lineage.Snapshot {
 // stale head is a conflict, so a flush from an old view cannot duplicate bodies.
 func (h *growthHub) ProtocolAction(_ context.Context, _ string, q lineage.Request) (lineage.Result, error) {
 	if q.Action == "checkpoint.put" && q.Checkpoint != nil {
+		if old, ok := h.state.Checkpoints[q.Checkpoint.ID]; ok {
+			if !lineage.SameCheckpointContent(old, *q.Checkpoint) {
+				return lineage.Result{}, lineage.ErrConflict
+			}
+		} else {
+			// Real HTTP storage does not retain the caller's mutable pointers.
+			raw, err := json.Marshal(q.Checkpoint)
+			if err != nil {
+				return lineage.Result{}, err
+			}
+			var stored lineage.Checkpoint
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return lineage.Result{}, err
+			}
+			if h.state.Checkpoints == nil {
+				h.state.Checkpoints = map[string]lineage.Checkpoint{}
+			}
+			h.state.Checkpoints[stored.ID] = stored
+		}
 		if h.checkpoints == nil {
 			h.checkpoints = map[string]bool{}
 		}
 		h.checkpoints[q.Checkpoint.ID] = true
+		if q.CheckpointRequestID != "" && h.state.CheckpointRequest != nil && h.state.CheckpointRequest.ID == q.CheckpointRequestID {
+			h.state.CheckpointRequest = nil
+		}
 	}
 	if q.Action == "history.batch" {
 		h.batchIDs = append(h.batchIDs, q.BatchID)

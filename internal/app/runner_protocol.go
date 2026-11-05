@@ -242,9 +242,12 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		// Code evidence never blocks the native checkpoint. A failure keeps it partial and
 		// logs the reason. A verified claim needs a code binding, so it is downgraded when
-		// the binding is missing. The checkpoint ID is derived exactly as captureCheckpoint
-		// derives it, so the binding names this checkpoint.
-		cp.ID = runner.CheckpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
+		// the binding is missing. Create this snapshot's identity once before code
+		// binding; consumers and retries must preserve it even at the same history head.
+		cp.ID, err = runner.NewCheckpointID()
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
 		cp.Code = nil
 		prefix, _, prefixErr := livesync.PrefixDigest(ctx, mainFrozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
 		if prefixErr == nil {
