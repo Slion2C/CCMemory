@@ -2,6 +2,8 @@ package app
 
 import (
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/gitmeta"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"time"
 
@@ -111,6 +114,43 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if item.File == "" {
 			return lineage.Checkpoint{}, fmt.Errorf("停止后的原生 copy 不存在")
 		}
+		// Capture the same Git tree on both sides of native-state export.
+		w := gitmeta.ProbeDirectory(ctx, r.Claim.Runtime.DeviceID, item.CWD)
+		var workspace *sessions.WorkspaceCheckpoint
+		if w.IsGit && (mode == "live" || r.Run.Origin == "hub") {
+			if mode == "live" {
+				process, _ := p.ManagedProcess(r.Run.ID).(*runnerProcess)
+				if process == nil && (!r.ManualCheckpoint || r.Run.ID != "") {
+					return lineage.Checkpoint{}, fmt.Errorf("等待受管空闲边界")
+				}
+				if process != nil {
+					if !r.ManualCheckpoint && (!process.idleTree() || !turnEnded(item)) {
+						return lineage.Checkpoint{}, fmt.Errorf("等待 Agent 回合结束及子进程静止")
+					}
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					release, err := process.checkpointGate(ctx)
+					if err != nil {
+						return lineage.Checkpoint{}, err
+					}
+					defer release()
+				}
+			}
+			before, err := gitcheckpoint.Capture(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			remote, err := gitcheckpoint.PushRemote(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			sub, err := filepath.Rel(w.WorktreeRoot, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			workspace = &sessions.WorkspaceCheckpoint{SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
+		}
 		engine := agents.StateEngine()
 		result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 			raw, err := os.ReadFile(path)
@@ -127,6 +167,35 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		})
 		if err != nil {
 			return lineage.Checkpoint{}, err
+		}
+		if workspace != nil {
+			after, err := gitcheckpoint.Capture(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			if after.Commit != workspace.Commit || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+				return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+			}
+			if mode == "live" && !r.ManualCheckpoint {
+				process, _ := p.ManagedProcess(r.Run.ID).(*runnerProcess)
+				if process == nil || !process.idleTree() || !turnEnded(item) {
+					return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+				}
+			}
+			workspace.Redactions, err = redactCheckpointFiles(&result.Manifest, objectPath)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			result.Manifest.Workspace = workspace
+			data, err := engine.MarshalManifest(result.Manifest)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			sum := sha256.Sum256(data)
+			result.ManifestSHA256 = hex.EncodeToString(sum[:])
+			if err = atomicfile.Write(objectPath(result.ManifestSHA256), data); err != nil {
+				return lineage.Checkpoint{}, err
+			}
 		}
 		adapter, _ := engine.For(item.Agent)
 		var scan lineage.Transcript
@@ -147,7 +216,22 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if len(scan.Heads) == 0 || !scan.Complete {
 			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 		}
-		cp := lineage.Checkpoint{Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}
+		if workspace != nil {
+			// Check the captured native boundary again after both code reads.
+			file, err := os.Open(item.File)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			sourceScan, err := lineage.ReadTranscript(ctx, file, adapters[item.Agent])
+			file.Close()
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Heads[len(sourceScan.Heads)-1] != scan.Heads[len(scan.Heads)-1] {
+				return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+			}
+		}
+		cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}
 		for hash := range objects {
 			cp.Objects = append(cp.Objects, hash)
 		}
@@ -184,6 +268,12 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		manifest, err := agents.StateEngine().ReadManifest(raw)
 		if err != nil {
 			return err
+		}
+		if w := manifest.Workspace; w != nil {
+			ref := workspaceRef(r.LineageID, r.Checkpoint.ID)
+			if err := gitcheckpoint.Publish(ctx, manifest.SourceCWD, w.Remote, ref, w.Commit); err != nil {
+				return err
+			}
 		}
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {

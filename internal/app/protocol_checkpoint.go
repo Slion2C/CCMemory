@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/sessions/lineage"
@@ -45,7 +46,7 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		if err != nil {
 			return err
 		}
-		if manifest.SessionKey != copy.NativeKey {
+		if manifest.SessionKey != copy.NativeKey || !reflect.DeepEqual(manifest.Workspace, cp.Workspace) {
 			return lineage.ErrConflict
 		}
 		adapter, ok := engine.For(manifest.Agent)

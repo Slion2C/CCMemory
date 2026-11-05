@@ -117,15 +117,17 @@ type Evidence struct {
 }
 
 type Checkpoint struct {
-	ID             string    `json:"id"`
-	NativeCut      NativeCut `json:"nativeCut"`
-	CoversThrough  Head      `json:"coversThrough"`
-	Manifest       string    `json:"manifest"`
-	Objects        []string  `json:"objects"`
-	Recoverability string    `json:"recoverability"`
-	CaptureMode    string    `json:"captureMode"`
-	Claim          Claim     `json:"claim"`
-	Archived       bool      `json:"archived"`
+	Workspace      *sessions.WorkspaceCheckpoint `json:"workspace,omitempty"`
+	SavedAt        time.Time                     `json:"savedAt,omitempty"`
+	ID             string                        `json:"id"`
+	NativeCut      NativeCut                     `json:"nativeCut"`
+	CoversThrough  Head                          `json:"coversThrough"`
+	Manifest       string                        `json:"manifest"`
+	Objects        []string                      `json:"objects"`
+	Recoverability string                        `json:"recoverability"`
+	CaptureMode    string                        `json:"captureMode"`
+	Claim          Claim                         `json:"claim"`
+	Archived       bool                          `json:"archived"`
 }
 
 type Parent struct {
@@ -138,6 +140,8 @@ type Parent struct {
 // that should capture; an empty DeviceID lets any observing Runner answer.
 // The request expires so a dead Runner cannot pin the UI in "saving" forever.
 type CheckpointRequest struct {
+	Stage     string    `json:"stage,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
 	ID        string    `json:"id"`
 	DeviceID  string    `json:"deviceId,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -215,6 +219,8 @@ type Caller struct {
 }
 
 type Request struct {
+	Stage               string        `json:"stage,omitempty"`
+	Detail              string        `json:"detail,omitempty"`
 	Version             int           `json:"version"`
 	Action              string        `json:"action"`
 	RequestID           string        `json:"requestId"`

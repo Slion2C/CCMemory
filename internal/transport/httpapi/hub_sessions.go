@@ -72,6 +72,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		Action            string `json:"action"`
 		DeviceID          string `json:"deviceId"`
 		RequestID         string `json:"requestId"`
+		CheckpointID      string `json:"checkpointId,omitempty"`
 		RecoveryConfirmed bool   `json:"recoveryConfirmed"`
 	}
 	if !readJSON(w, r, &q) {
@@ -81,7 +82,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	switch q.Action {
 	case "fork":
-		out, err := s.Protocol.ForkSession(r.Context(), c, id, q.RequestID)
+		out, err := s.Protocol.ForkSession(r.Context(), c, id, q.RequestID, q.CheckpointID)
 		if err != nil {
 			protocolError(w, err)
 			return

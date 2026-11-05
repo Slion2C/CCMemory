@@ -4,6 +4,17 @@ import "time"
 
 // RepoWorkspace is one device's observation of a session working directory.
 // StatusKnown distinguishes a failed Git probe from a dirty working tree.
+type WorkspaceCheckpoint struct {
+	Redactions    int      `json:"redactions,omitempty"`
+	SourceLineage string   `json:"sourceLineage"`
+	RepoKey       string   `json:"repoKey"`
+	Commit        string   `json:"commit"`
+	Remote        string   `json:"remote"`
+	Subdir        string   `json:"subdir,omitempty"`
+	Included      []string `json:"included,omitempty"`
+	Excluded      []string `json:"excluded,omitempty"`
+}
+
 type RepoWorkspace struct {
 	DeviceID     string    `json:"deviceId"`
 	DeviceName   string    `json:"deviceName"`

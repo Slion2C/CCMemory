@@ -40,6 +40,12 @@ type Lease = {
   expiresAt: string;
 };
 type Checkpoint = {
+  workspace?: {
+    commit: string;
+    remote: string;
+    included?: string[];
+    excluded?: string[];
+  };
   coversThrough: { recordCount: number };
   recoverability: string;
   captureMode: string;
@@ -56,7 +62,13 @@ type State = {
   historyGap?: boolean;
   parent?: { lineageId: string };
   checkpoints?: Record<string, Checkpoint>;
-  checkpointRequest?: { id: string; deviceId?: string; createdAt: string };
+  checkpointRequest?: {
+    stage?: string;
+    detail?: string;
+    id: string;
+    deviceId?: string;
+    createdAt: string;
+  };
 };
 type CheckpointStatus = "recoverable" | "behind" | "partial" | "archived";
 function checkpointStatus(
@@ -223,7 +235,11 @@ export default function HubWorkspace({
     setTab("terminal");
   }, [selected]);
   const createID = useRef(`hub-${crypto.randomUUID()}`);
-  const act = async (action: string, recovery = false) => {
+  const act = async (
+    action: string,
+    recovery = false,
+    checkpointId?: string,
+  ) => {
     if (!v) return;
     setBusy(true);
     setError("");
@@ -239,6 +255,7 @@ export default function HubWorkspace({
               ? `hub-${crypto.randomUUID()}`
               : crypto.randomUUID(),
           recoveryConfirmed: recovery,
+          checkpointId,
         },
       );
       if (action === "fork" && result.id) setSelected(result.id);
@@ -800,6 +817,11 @@ export default function HubWorkspace({
                       {checkpointRequest && (
                         <p role="status">
                           已请求保存
+                          {checkpointRequest.stage === "FAILED"
+                            ? checkpointRequest.detail
+                            : checkpointRequest.stage === "UPLOADING"
+                              ? "，正在上传"
+                              : ""}
                           {checkpointRequest.deviceId
                             ? `，等待 ${deviceName(checkpointRequest.deviceId)} 上传`
                             : "，等待在线 Runner 上传"}
@@ -844,6 +866,39 @@ export default function HubWorkspace({
                               >
                                 {status.label}
                               </span>
+                              {cp.workspace && (
+                                <details>
+                                  <summary>
+                                    代码快照 {cp.workspace.commit.slice(0, 12)}
+                                  </summary>
+                                  <p>
+                                    从 {cp.workspace.remote}{" "}
+                                    恢复到独立工作区。恢复文件内容，原 HEAD
+                                    和暂存划分不会还原。WIP
+                                    的构建、测试和本机依赖需另行验证。
+                                  </p>
+                                  <p>
+                                    纳入的新文件：
+                                    {cp.workspace.included?.join("、") || "无"}
+                                  </p>
+                                  <p>
+                                    Git 忽略：
+                                    {cp.workspace.excluded?.join("、") || "无"}
+                                  </p>
+                                  {admin &&
+                                    !cp.archived &&
+                                    cp.recoverability === "verified" && (
+                                      <button
+                                        disabled={busy || !!unknown}
+                                        onClick={() =>
+                                          void act("fork", false, cp.id)
+                                        }
+                                      >
+                                        从此版本创建会话
+                                      </button>
+                                    )}
+                                </details>
+                              )}
                               {cp.id === v.state.recoverableCheckpoint &&
                                 v.state.recoverable && (
                                   <span className="checkpoint-current">

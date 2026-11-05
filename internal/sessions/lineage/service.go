@@ -585,6 +585,15 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return activate(state, q, now)
 	case "start_failed":
 		return startFailed(state, q)
+	case "checkpoint.progress":
+		if owns(state, q) != nil || state.CheckpointRequest == nil || state.CheckpointRequest.ID != q.CheckpointRequestID {
+			return Result{}, ErrFenced
+		}
+		if (q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
+			return Result{}, ErrConflict
+		}
+		state.CheckpointRequest.Stage, state.CheckpointRequest.Detail = q.Stage, q.Detail
+		return Result{}, nil
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
 	case "stop.evidence", "archive.stale":
@@ -678,6 +687,9 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 	for _, r := range state.Runs {
 		if r.State != "stop_unknown" {
 			continue
+		}
+		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
+			return Result{}, ErrConflict
 		}
 		// Same-copy observed upgrade is not recovery, but an earlier unknown
 		// managed Run on another runtime still needs explicit acknowledgement.
@@ -903,6 +915,7 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	if err := tx.Pin(*state, copy, cp); err != nil {
 		return Result{}, err
 	}
+	cp.SavedAt = s.now().UTC()
 	state.Checkpoints[cp.ID] = cp
 	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 		state.CheckpointRequest = nil
@@ -926,7 +939,7 @@ func refreshRecoverable(state *State) {
 		if cp.Archived || cp.Recoverability != "verified" {
 			continue
 		}
-		if cp.CoversThrough.Records > best || (cp.CoversThrough.Records == best && id < state.RecoverableCheckpoint) {
+		if cp.CoversThrough.Records > best || (cp.CoversThrough.Records == best && (cp.SavedAt.After(state.Checkpoints[state.RecoverableCheckpoint].SavedAt) || (cp.SavedAt.Equal(state.Checkpoints[state.RecoverableCheckpoint].SavedAt) && id < state.RecoverableCheckpoint))) {
 			state.RecoverableCheckpoint, best = id, cp.CoversThrough.Records
 			state.Recoverable = cp.CoversThrough == state.HistoryHead
 		}

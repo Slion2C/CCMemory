@@ -8,6 +8,7 @@ import (
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 	"context"
@@ -186,7 +187,11 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 			candidates = append(candidates, local{lineage.Copy{ID: id, DeviceID: run.Runtime.DeviceID, NativeKey: v.Key, LineageID: state.ID}, v})
 		}
 	}
+	selectedCheckpoint := state.Checkpoints[state.RecoverableCheckpoint]
 	for _, candidate := range candidates {
+		if selectedCheckpoint.Workspace != nil {
+			break
+		}
 		matches, err := p.CanResumeLocal(ctx, candidate.item, candidate.copy, state)
 		if err != nil {
 			return err
@@ -212,6 +217,50 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	agent := hubAgent(state)
 	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", managedDirectoryKey(state.ID))
 	home := filepath.Join(cfg.DataDir, "runner", "homes", managedDirectoryKey(run.ID), agent)
+	if w := selectedCheckpoint.Workspace; w != nil {
+		if selectedCheckpoint.Archived || selectedCheckpoint.Recoverability != "verified" || selectedCheckpoint.CoversThrough != state.HistoryHead {
+			return lineage.ErrCheckpointLag
+		}
+		_, spaces, err := source.Snapshot(ctx, run.Runtime.DeviceID)
+		if err != nil {
+			return err
+		}
+		var repo string
+		for _, s := range spaces {
+			if s.IsGit && s.RepoKey == w.RepoKey {
+				repo = s.WorktreeRoot
+				break
+			}
+		}
+		if repo == "" {
+			return fmt.Errorf("目标 Runner 尚未发现对应的 Git 仓库")
+		}
+		cwd = filepath.Join(cfg.DataDir, "runner", "worktrees", managedDirectoryKey(run.ID))
+		if err := os.MkdirAll(filepath.Dir(cwd), 0700); err != nil {
+			return err
+		}
+		if !filepath.IsLocal(filepath.FromSlash(w.Subdir)) {
+			return fmt.Errorf("检查点子目录无效")
+		}
+		ref := workspaceRef(w.SourceLineage, selectedCheckpoint.ID)
+		if err := gitcheckpoint.Restore(ctx, repo, w.Remote, ref, w.Commit, cwd); err != nil {
+			return err
+		}
+		sub := filepath.Join(cwd, filepath.FromSlash(w.Subdir))
+		resolved, err := filepath.EvalSymlinks(sub)
+		if err != nil {
+			return err
+		}
+		base, err := filepath.EvalSymlinks(cwd)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, resolved)
+		if err != nil || !filepath.IsLocal(rel) {
+			return fmt.Errorf("检查点子目录越界")
+		}
+		cwd = resolved
+	}
 	if err := os.MkdirAll(cwd, 0700); err != nil {
 		return err
 	}
@@ -351,6 +400,10 @@ func prepareNativeHome(cfg Config, agent, home string) error {
 		}
 	}
 	return nil
+}
+
+func workspaceRef(lineageID, cpID string) string {
+	return "refs/agentrepo/checkpoints/" + managedDirectoryKey(lineageID) + "/" + managedDirectoryKey(cpID)
 }
 
 func managedDirectoryKey(id string) string {

@@ -345,6 +345,9 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 			return ErrConflict
 		}
 		for _, run := range state.Runs {
+			if run.State == "stop_unknown" && state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
+				return ErrConflict
+			}
 			if run.State == "stop_unknown" && !recovery {
 				return ErrRecoveryConfirmation
 			}
@@ -522,7 +525,7 @@ func (s *Service) ApprovedRecovery(ctx context.Context, caller Caller, q Request
 	return approved
 }
 
-func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id string) (SessionView, error) {
+func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, checkpointID string) (SessionView, error) {
 	if !caller.Admin || !productID(id) {
 		return SessionView{}, ErrForbidden
 	}
@@ -533,7 +536,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 			return err
 		}
 		if old, e := tx.State(id); e == nil {
-			if old.Parent == nil || old.Parent.LineageID != parent {
+			if old.Parent == nil || old.Parent.LineageID != parent || (checkpointID != "" && old.Parent.CheckpointID != checkpointID) {
 				return ErrConflict
 			}
 			child = old
@@ -541,13 +544,18 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		} else if !errors.Is(e, ErrMissing) {
 			return e
 		}
-		var cp Checkpoint
-		for _, v := range state.Checkpoints {
-			if v.Recoverability == "verified" && !v.Archived && v.CoversThrough.Records >= cp.CoversThrough.Records {
-				cp = v
+		if checkpointID == "" {
+			checkpointID = state.RecoverableCheckpoint
+		}
+		cp := state.Checkpoints[checkpointID]
+		if cp.Workspace != nil {
+			for _, run := range state.Runs {
+				if run.State == "stop_unknown" {
+					return ErrConflict
+				}
 			}
 		}
-		if cp.ID == "" {
+		if cp.ID == "" || cp.Archived || cp.Recoverability != "verified" {
 			return ErrCheckpointLag
 		}
 		copy, err := tx.Copy(cp.Claim.CopyID)

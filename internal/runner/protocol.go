@@ -42,18 +42,20 @@ func (e *AcquisitionError) Error() string { return e.Err.Error() }
 func (e *AcquisitionError) Unwrap() error { return e.Err }
 
 type ProtocolReceipt struct {
-	PendingCheckpoint bool                  `json:"pendingCheckpoint,omitempty"`
-	Orphaned          bool                  `json:"orphaned,omitempty"`
-	Agent             string                `json:"agent,omitempty"`
-	CWD               string                `json:"cwd,omitempty"`
-	LineageID         string                `json:"lineageId"`
-	Run               lineage.Run           `json:"run"`
-	Copy              lineage.Copy          `json:"copy"`
-	Claim             lineage.Claim         `json:"claim"`
-	Phase             string                `json:"phase"`
-	Evidence          *lineage.Evidence     `json:"evidence,omitempty"`
-	Failure           *lineage.StartFailure `json:"failure,omitempty"`
-	Checkpoint        *lineage.Checkpoint   `json:"checkpoint,omitempty"`
+	CheckpointRequestID string                `json:"checkpointRequestId,omitempty"`
+	ManualCheckpoint    bool                  `json:"manualCheckpoint,omitempty"`
+	PendingCheckpoint   bool                  `json:"pendingCheckpoint,omitempty"`
+	Orphaned            bool                  `json:"orphaned,omitempty"`
+	Agent               string                `json:"agent,omitempty"`
+	CWD                 string                `json:"cwd,omitempty"`
+	LineageID           string                `json:"lineageId"`
+	Run                 lineage.Run           `json:"run"`
+	Copy                lineage.Copy          `json:"copy"`
+	Claim               lineage.Claim         `json:"claim"`
+	Phase               string                `json:"phase"`
+	Evidence            *lineage.Evidence     `json:"evidence,omitempty"`
+	Failure             *lineage.StartFailure `json:"failure,omitempty"`
+	Checkpoint          *lineage.Checkpoint   `json:"checkpoint,omitempty"`
 }
 
 // ProtocolRunner owns runtime registration, physical-copy observation and the
@@ -413,6 +415,16 @@ func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.He
 	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
 }
 
+func (p *ProtocolRunner) ManagedProcess(id string) ManagedProcess { return p.processes[id] }
+
+func capturedID(r ProtocolReceipt, cp lineage.Checkpoint) string {
+	id := checkpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
+	if cp.Workspace != nil {
+		return "checkpoint-" + digestID(id, cp.Manifest)
+	}
+	return id
+}
+
 // captureDue answers explicit Hub save requests and periodic captures the
 // Runner's own leases. Capture failures are logged, never fatal: a session
 // being written right now usually makes the next scan succeed.
@@ -434,7 +446,8 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			continue
 		}
 		if request == nil {
-			if p.CheckpointInterval <= 0 {
+			_, pendingErr := os.Stat(p.pendingCapturePath(s.ID))
+			if os.IsNotExist(pendingErr) && p.CheckpointInterval <= 0 {
 				continue
 			}
 			if last, ok := p.lastCapture[s.ID]; ok && now.Sub(last) < p.CheckpointInterval {
@@ -447,6 +460,9 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 		}
 		if err := p.captureCheckpoint(ctx, s, copy, request); err != nil {
 			log.Printf("Runner 检查点保存未完成（%s）：%v", s.ID, err)
+			if request != nil && request.Stage != "FAILED" {
+				p.checkpointProgress(ctx, s, copy, request.ID, "FAILED", "本次保存未完成，Runner 将重试。")
+			}
 			if request == nil {
 				// A session written during the whole window must not make every
 				// scan re-read and re-hash its files. Manual requests keep
@@ -462,6 +478,14 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 // captureCheckpoint freezes the native package first, uploads the transcript
 // encoded in that frozen package, and only then commits checkpoint.put. That
 // order makes coversThrough a prefix of Hub history at commit time.
+func (p *ProtocolRunner) checkpointProgress(ctx context.Context, s lineage.State, c lineage.Copy, id, stage, detail string) {
+	_, _ = p.action(ctx, lineage.Request{Action: "checkpoint.progress", LineageID: s.ID, Copy: c, Claim: s.Lease.Claim, CheckpointRequestID: id, Stage: stage, Detail: detail})
+}
+
+func (p *ProtocolRunner) pendingCapturePath(id string) string {
+	return filepath.Join(p.Dir, "runner", "checkpoint-uploads", digestID(id)+".json")
+}
+
 func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, request *lineage.CheckpointRequest) error {
 	r := ProtocolReceipt{
 		LineageID: s.ID,
@@ -469,32 +493,77 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		Claim:     s.Lease.Claim,
 		Run:       lineage.Run{ID: s.Lease.RunID, Runtime: s.Lease.Runtime, CopyID: c.ID},
 	}
-	cp, err := p.Capture(ctx, r, "live")
-	if err != nil {
+	r.ManualCheckpoint = request != nil
+	path := p.pendingCapturePath(s.ID)
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var pending ProtocolReceipt
+		if err = json.Unmarshal(raw, &pending); err != nil {
+			return err
+		}
+		if pending.Checkpoint == nil || pending.LineageID != s.ID {
+			return lineage.ErrConflict
+		}
+		if pending.Claim == r.Claim && pending.Copy.ID == c.ID {
+			r = pending
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	cp.ID = checkpointID(s.ID, c.ID, r.Claim, cp.CoversThrough)
-	r.Checkpoint = &cp
+	if r.Checkpoint == nil {
+		cp, err := p.Capture(ctx, r, "live")
+		if err != nil {
+			return err
+		}
+		cp.ID = capturedID(r, cp)
+		r.Checkpoint = &cp
+		if request != nil {
+			r.CheckpointRequestID = request.ID
+		}
+		if cp.Workspace != nil {
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return err
+			}
+			raw, err = json.Marshal(r)
+			if err != nil {
+				return err
+			}
+			if err = atomicfile.Write(path, raw); err != nil {
+				return err
+			}
+		}
+	}
+	cp := *r.Checkpoint
 	scan, err := p.CapturedHistory(ctx, r)
 	if err != nil {
 		return err
 	}
 	state, copy := s, c
-	if err = p.upload(ctx, &state, &copy, scan); err != nil {
-		return err
+	if state.HistoryHead.Records <= cp.CoversThrough.Records {
+		if err = p.upload(ctx, &state, &copy, scan); err != nil {
+			return err
+		}
 	}
-	if state.HistoryHead != cp.CoversThrough {
+	if state.HistoryHead.Records < cp.CoversThrough.Records {
 		return lineage.ErrCheckpointLag
+	}
+	if cp.Workspace != nil && request != nil && request.Stage != "UPLOADING" {
+		p.checkpointProgress(ctx, s, c, request.ID, "UPLOADING", "")
 	}
 	if err = p.Publish(ctx, p.token, r); err != nil {
 		return err
 	}
 	q := lineage.Request{Action: "checkpoint.put", LineageID: s.ID, Copy: c, Claim: r.Claim, Checkpoint: &cp, RequestID: digestID(s.ID, "checkpoint", cp.ID)}
-	if request != nil {
-		q.CheckpointRequestID = request.ID
-		q.RequestID = digestID(s.ID, "checkpoint", cp.ID, request.ID)
+	if r.CheckpointRequestID != "" {
+		q.CheckpointRequestID = r.CheckpointRequestID
+		q.RequestID = digestID(s.ID, "checkpoint", cp.ID, r.CheckpointRequestID)
 	}
 	_, err = p.action(ctx, q)
+	if err == nil && cp.Workspace != nil {
+		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+			return removeErr
+		}
+	}
 	return err
 }
 
@@ -776,7 +845,7 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 			log.Printf("Runner 进程已停止，检查点捕获未完成：%v", err)
 			return nil
 		}
-		cp.ID = checkpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
+		cp.ID = capturedID(r, cp)
 		r.Checkpoint = &cp
 		r.Evidence.FinalHistory = cp.CoversThrough
 		if err = p.save(r); err != nil {

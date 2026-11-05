@@ -43,14 +43,15 @@ type File struct {
 // Manifest is the explicit inventory of a native session package. It carries
 // no credentials and no path outside the session's own project subtree.
 type Manifest struct {
-	Format           string `json:"format"`
-	Agent            string `json:"agent"`
-	CLIVersion       string `json:"cliVersion"`
-	NativeSessionID  string `json:"nativeSessionId"`
-	SessionKey       string `json:"sessionKey"`
-	SourceOS         string `json:"sourceOs"`
-	SourceCWD        string `json:"sourceCwd"`
-	SourceProjectDir string `json:"sourceProjectDir"`
+	Workspace        *sessions.WorkspaceCheckpoint `json:"workspace,omitempty"`
+	Format           string                        `json:"format"`
+	Agent            string                        `json:"agent"`
+	CLIVersion       string                        `json:"cliVersion"`
+	NativeSessionID  string                        `json:"nativeSessionId"`
+	SessionKey       string                        `json:"sessionKey"`
+	SourceOS         string                        `json:"sourceOs"`
+	SourceCWD        string                        `json:"sourceCwd"`
+	SourceProjectDir string                        `json:"sourceProjectDir"`
 	// AgentData is the Agent adapter's own payload: state the engine does not
 	// interpret, such as Codex model settings. It is versioned by the adapter,
 	// capped at maxAgentDataBytes and compacted before hashing.

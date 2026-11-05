@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -220,6 +221,35 @@ func (p *runnerProcess) Pause(ctx context.Context) error {
 	p.paused = true
 	return nil
 }
+func (p *runnerProcess) idleTree() bool {
+	// Linux Active currently reports namespace liveness, not a descendant count.
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	n, err := p.job.Active()
+	return err == nil && n == 2 // worker and Agent only
+}
+func (p *runnerProcess) checkpointGate(ctx context.Context) (func(), error) {
+	ep, err := p.manager.Endpoint(p.id)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+ep.Address+"/checkpoint-gate", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+ep.Token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != 200 {
+		res.Body.Close()
+		return nil, fmt.Errorf("等待受管终端输入静止")
+	}
+	return func() { res.Body.Close() }, nil
+}
+
 func (p *runnerProcess) Stop(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
