@@ -481,7 +481,7 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
 test("手动保存原生检查点发送请求并显示等待", async ({ page }) => {
   const f = await mount(page);
   await page.getByRole("button", { name: "保存原生检查点" }).click();
-  await expect(page.getByRole("status")).toContainText("已请求保存");
+  await expect(page.getByRole("region", { name: "原生检查点" }).getByRole("status")).toContainText("已请求保存");
   expect(f.commands).toContainEqual(
     expect.objectContaining({ action: "checkpoint" }),
   );

@@ -24,6 +24,18 @@ const pendingNames: Record<string, string> = {
   "baseline-required": "需要原生基线",
 };
 
+function validView(value: unknown): value is View {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<View>;
+  if (!["missing", "stale", "current"].includes(candidate.status ?? "")) return false;
+  if (candidate.status === "missing") return candidate.report == null;
+  const channelValid = (channel: Channel | undefined) => !!channel &&
+    typeof channel.pending === "string" && typeof channel.errorCode === "string" &&
+    Number.isFinite(channel.sourceOffset) && channel.sourceOffset >= 0 &&
+    Number.isFinite(channel.ackOffset) && channel.ackOffset >= 0;
+  return !!candidate.report && channelValid(candidate.report.projection) && channelValid(candidate.report.delta);
+}
+
 export default function LiveSyncStatus({ lineageId }: { lineageId: string }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState(false);
@@ -33,9 +45,10 @@ export default function LiveSyncStatus({ lineageId }: { lineageId: string }) {
     setError(false);
     const load = async () => {
       try {
-        const next = await api<View>(`/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live-status`);
+        const next = await api<unknown>(`/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live-status`);
+        if (!validView(next)) throw new Error("Invalid diagnostic response");
         if (active) { setView(next); setError(false); }
-      } catch { if (active) setError(true); }
+      } catch { if (active) { setView(null); setError(true); } }
     };
     void load();
     const timer = setInterval(() => void load(), 30000);
@@ -44,7 +57,7 @@ export default function LiveSyncStatus({ lineageId }: { lineageId: string }) {
   return <section className="session-checkpoint" aria-label="实时同步诊断">
     <strong>实时同步诊断</strong>
     <p>仅反映历史投影与事件增量；这些状态不构成原生恢复证明。</p>
-    <p role="status">{error ? "诊断暂时不可用" : !view ? "正在读取诊断" : view.status === "missing" ? "尚无当前 Runner 报告" : view.status === "stale" ? "报告已过期，仅供参考" : "已收到当前 Runner 报告"}</p>
+    <p role="status" aria-label="同步诊断状态">{error ? "诊断暂时不可用" : !view ? "正在读取诊断" : view.status === "missing" ? "尚无当前 Runner 报告" : view.status === "stale" ? "报告已过期，仅供参考" : "已收到当前 Runner 报告"}</p>
     {view?.report && (["projection", "delta"] as const).map((kind) => {
       const channel = view.report![kind];
       const accepted = kind === "projection" ? view.projectionHead : view.deltaHead;
