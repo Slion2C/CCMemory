@@ -40,9 +40,10 @@ import (
 type Kind string
 
 const (
-	Local  Kind = "local"
-	Hub    Kind = "hub"
-	Runner Kind = "runner"
+	Local      Kind = "local"
+	Hub        Kind = "hub"
+	Runner     Kind = "runner"
+	RunnerStop Kind = "runner-stop"
 	// Verify checks a stopped hub's SQLite references against its CAS files.
 	// It opens the database, so it takes the same data-directory lock.
 	Verify  Kind = "verify"
@@ -129,7 +130,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, Verify, Backup, Restore:
+	case Local, Hub, Runner, RunnerStop, Verify, Backup, Restore:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
@@ -154,6 +155,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return runLocal(ctx, cfg)
 	case Hub:
 		return runHub(ctx, cfg)
+	case RunnerStop:
+		return stopRunner(ctx, cfg)
 	case Verify:
 		return runVerify(ctx, cfg)
 	case Backup:
@@ -370,7 +373,7 @@ func writeReport(out io.Writer, report sqlite.BackupReport) error {
 	return err
 }
 
-func runRunner(ctx context.Context, cfg Config) error {
+func runRunner(ctx context.Context, cfg Config) (runErr error) {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
@@ -385,6 +388,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
+	ctx, cancelRunner := context.WithCancel(ctx)
+	defer cancelRunner()
+	control, err := startRunnerControl(cfg.DataDir, cancelRunner)
+	if err != nil {
+		return err
+	}
+	defer func() { runErr = errors.Join(runErr, control.finish(runErr)) }()
 	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
 		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
 		if cfg.Ready != nil {
@@ -458,22 +468,34 @@ func runRunner(ctx context.Context, cfg Config) error {
 		client.Protocol.Live = live.Offer
 		go live.Run(liveCtx)
 	}
+	var joinOnce sync.Once
+	var joinErr error
+	client.BeforeClose = func() error {
+		joinOnce.Do(func() {
+			cancelLive()
+			if live != nil {
+				select {
+				case <-live.Done():
+				case <-time.After(5 * time.Second):
+					joinErr = errors.New("live worker did not join before shutdown")
+				}
+			}
+		})
+		return joinErr
+	}
 	log.Print("Runner 正在连接 Hub")
 	err = client.Run(ctx, func() {
 		if cfg.Ready != nil {
 			cfg.Ready(Info{Kind: Runner})
 		}
 	})
-	// Client.Run can return on its own error, not only on ctx. Either way the
-	// uploads stop now, and the wait is bounded so shutdown never hangs.
-	cancelLive()
-	if live != nil {
-		select {
-		case <-live.Done():
-		case <-time.After(5 * time.Second):
-			log.Print("实时上传未在 5 秒内结束，随进程退出")
-		}
+	if workerErr := client.BeforeClose(); workerErr != nil {
+		return errors.Join(err, workerErr)
 	}
+	if !client.Protocol.LocalStopped {
+		return errors.Join(err, client.ShutdownError, errors.New("runner local shutdown remains unconfirmed"))
+	}
+	// Hub failures leave durable local evidence for replay, not an invented failure to stop.
 	return err
 }
 
