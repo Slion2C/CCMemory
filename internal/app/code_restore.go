@@ -7,8 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"time"
 
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/runner/livesync"
@@ -26,10 +24,6 @@ const (
 	attemptCodeOK     = "code-ok"
 	attemptNativeOK   = "native-ok"
 )
-
-// staleInProgress is the age after which an in-progress attempt is treated as abandoned,
-// for example after a crash. Before that age another restore may still be using it.
-const staleInProgress = 10 * time.Minute
 
 // codeAttempt is one code restore. Dir owns the worktree and its state file. Wt is the
 // worktree that the native session continues in.
@@ -69,9 +63,10 @@ func checkBindingAgainstManifest(c *lineage.CodeBinding, m codecheckpoint.Manife
 
 // restoreCodeFiles restores the code snapshot described by manifestPath and bundlePath
 // into a fresh worktree of a new attempt. The user's repository is not an input and is
-// never written. Abandoned attempts of the same checkpoint are removed first. An attempt
-// that is marked native-ok is never removed. If the restore fails, this attempt removes
-// its own worktree before returning.
+// never written. No other attempt is removed automatically, whatever its state. Earlier
+// attempts may still hold a published native cwd, and deleting them without an ownership
+// record could break a running session. If this attempt fails before the code is verified,
+// it removes its own worktree before returning.
 func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifestPath, bundlePath string) (codeAttempt, error) {
 	m, err := codecheckpoint.LoadManifest(manifestPath)
 	if err != nil {
@@ -91,7 +86,6 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 			return codeAttempt{}, fmt.Errorf("%w: scratch 仓库初始化失败：%v %s", errCodeRestore, err, out)
 		}
 	}
-	pruneAbandonedAttempts(ctx, repo, attempts)
 
 	dir, err := os.MkdirTemp(attempts, "attempt-")
 	if err != nil {
@@ -132,45 +126,8 @@ func writeAttemptState(a codeAttempt, state string) error {
 	return os.WriteFile(filepath.Join(a.dir, "state"), []byte(state+"\n"), 0o600)
 }
 
-// readAttemptState returns the state and the modification time of an attempt directory.
-func readAttemptState(dir string) (string, time.Time, bool) {
-	raw, err := os.ReadFile(filepath.Join(dir, "state"))
-	if err != nil {
-		return "", time.Time{}, false
-	}
-	info, err := os.Stat(filepath.Join(dir, "state"))
-	if err != nil {
-		return "", time.Time{}, false
-	}
-	return strings.TrimSpace(string(raw)), info.ModTime(), true
-}
-
-// pruneAbandonedAttempts removes attempts that no restore still owns. A native-ok attempt
-// is kept, because a session continues in its worktree. An in-progress attempt younger than
-// staleInProgress is kept, because another restore may be using it. Everything else is
-// abandoned and removed, along with its worktree registration. Only the scratch repository
-// is touched, never the user's repository.
-func pruneAbandonedAttempts(ctx context.Context, repo, attempts string) {
-	entries, err := os.ReadDir(attempts)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		dir := filepath.Join(attempts, e.Name())
-		state, modified, ok := readAttemptState(dir)
-		if ok && state == attemptNativeOK {
-			continue
-		}
-		if ok && state == attemptInProgress && time.Since(modified) < staleInProgress {
-			continue
-		}
-		removeAttempt(ctx, repo, codeAttempt{dir: dir, wt: filepath.Join(dir, "wt")})
-	}
-	_, _ = exec.CommandContext(ctx, "git", "-C", repo, "worktree", "prune").CombinedOutput()
-}
-
 // removeAttempt removes an attempt's worktree registration and its directory. Failures are
-// not fatal, because the next prune retries them.
+// not fatal. A failed removal leaves the directory for explicit reclamation.
 func removeAttempt(ctx context.Context, repo string, a codeAttempt) {
 	_, _ = exec.CommandContext(ctx, "git", "-C", repo, "worktree", "remove", "--force", a.wt).CombinedOutput()
 	_ = os.RemoveAll(a.dir)

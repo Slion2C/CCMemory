@@ -90,9 +90,10 @@ func TestActiveNativeAttemptIsNeverDeleted(t *testing.T) {
 	}
 }
 
-// An attempt that never reached native-ok is abandoned. It must not block a retry, and the
-// retry removes it.
-func TestAbandonedAttemptDoesNotBlockRetry(t *testing.T) {
+// An attempt that reached code-ok but not native-ok is an uncertain publication. A crash may have
+// happened between the native apply and the state write, so its files may back a restored session.
+// A retry must not delete it, and it must not block the retry either.
+func TestUncertainPublicationAttemptRetainedAcrossRetry(t *testing.T) {
 	ctx := context.Background()
 	user := makeGitRepo(t)
 	pkg, err := codecheckpoint.Capture(ctx, codecheckpoint.CaptureRequest{
@@ -108,10 +109,13 @@ func TestAbandonedAttemptDoesNotBlockRetry(t *testing.T) {
 	}
 	retry, err := restoreCodeFiles(ctx, dataDir, "ckpt-restore-4", pkg.ManifestPath, pkg.BundlePath)
 	if err != nil {
-		t.Fatalf("an abandoned attempt must not block the retry: %v", err)
+		t.Fatalf("an uncertain attempt must not block the retry: %v", err)
 	}
-	if _, err := os.Stat(abandoned.dir); !os.IsNotExist(err) {
-		t.Fatalf("the abandoned attempt was not removed: %v", err)
+	if _, err := os.Stat(filepath.Join(abandoned.wt, "a.txt")); err != nil {
+		t.Fatalf("the uncertain publication's files were deleted by a retry: %v", err)
+	}
+	if retry.dir == abandoned.dir {
+		t.Fatal("the retry must use its own attempt directory")
 	}
 	if _, err := os.Stat(filepath.Join(retry.wt, "a.txt")); err != nil {
 		t.Fatalf("the retry worktree is missing its file: %v", err)
@@ -162,5 +166,29 @@ func TestBindingMustAgreeWithManifestFieldByField(t *testing.T) {
 		if err := checkBindingAgainstManifest(&c, m); !errors.Is(err, errCodeRestore) {
 			t.Fatalf("a mismatched %s must be refused as a code restore failure: %v", name, err)
 		}
+	}
+}
+
+// A restore that fails before the code is verified removes its own attempt directory, and leaves
+// no other attempt behind.
+func TestFailedAttemptRemovesOnlyItself(t *testing.T) {
+	ctx := context.Background()
+	user := makeGitRepo(t)
+	pkg, err := codecheckpoint.Capture(ctx, codecheckpoint.CaptureRequest{
+		SourceRoot: user, OutputDir: t.TempDir(), CheckpointID: "ckpt-restore-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if _, err := restoreCodeFiles(ctx, dataDir, "ckpt-restore-5", pkg.ManifestPath, filepath.Join(t.TempDir(), "missing.bundle")); !errors.Is(err, errCodeRestore) {
+		t.Fatalf("a missing bundle must fail the code step: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(codeRestoreRoot(dataDir, "ckpt-restore-5"), "attempts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("a failed attempt left %d attempt directories", len(entries))
 	}
 }
