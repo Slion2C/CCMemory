@@ -132,6 +132,9 @@ type Checkpoint struct {
 	// Code is the optional code-checkpoint binding. Nil means the checkpoint has no code
 	// evidence and is handled exactly as before.
 	Code *CodeBinding `json:"code,omitempty"`
+	// StoredRecoverability keeps the label as it was stored, when a read demoted a legacy verified
+	// label that no trusted proof backs. It is audit provenance and is never used for authority.
+	StoredRecoverability string `json:"storedRecoverability,omitempty"`
 }
 
 // CodeBinding ties a checkpoint to a code snapshot. Its digests name CAS objects, and

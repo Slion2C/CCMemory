@@ -88,6 +88,9 @@ func (t *protocolTx) PutCopy(c lineage.Copy) error {
 func (t *protocolTx) State(id string) (lineage.State, error) {
 	var s lineage.State
 	err := t.read(&s, `SELECT state_json FROM protocol_lineages WHERE lineage_id=?`, id)
+	if err == nil {
+		lineage.NormalizeLegacyState(&s)
+	}
 	return s, err
 }
 func (t *protocolTx) PutState(s lineage.State) error {
@@ -150,6 +153,7 @@ func (t *protocolTx) States() ([]lineage.State, error) {
 		if err := json.Unmarshal([]byte(raw), &s); err != nil {
 			return nil, err
 		}
+		lineage.NormalizeLegacyState(&s)
 		out = append(out, s)
 	}
 	return out, rows.Err()

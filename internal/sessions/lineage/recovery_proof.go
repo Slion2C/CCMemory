@@ -23,3 +23,19 @@ func SetRecoveryProofForTest(fn func(cp Checkpoint) bool) (restore func()) {
 	trustedRecoveryProof = fn
 	return func() { trustedRecoveryProof = prev }
 }
+
+// NormalizeLegacyState is applied to every state a read returns. A stored verified label that
+// RecoveryAuthorized does not back is shown as partial. The stored label stays in
+// StoredRecoverability, and the derived recovery fields are recomputed from the shown labels.
+// Code, manifests, objects and every other field are left alone, so no native or code data is
+// destroyed. A demoted state is persisted only if a later write stores it.
+func NormalizeLegacyState(state *State) {
+	for id, cp := range state.Checkpoints {
+		if cp.Recoverability == "verified" && !RecoveryAuthorized(cp) {
+			cp.StoredRecoverability = cp.Recoverability
+			cp.Recoverability = "partial"
+			state.Checkpoints[id] = cp
+		}
+	}
+	refreshRecoverable(state)
+}

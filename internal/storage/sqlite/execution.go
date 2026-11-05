@@ -103,6 +103,7 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, e
 				rows.Close()
 				return err
 			}
+			lineage.NormalizeLegacyState(&state)
 			states = append(states, state)
 		}
 		err = rows.Err()
