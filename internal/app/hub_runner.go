@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -249,10 +250,21 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if codeErr != nil {
 		return codeErr
 	}
+	// Only this pre-Apply block can record a failed-prepublication candidate.
+	prepublication := true
+	failureStage := "native-manifest-download"
+	defer func() {
+		if prepublication && codeAt.dir != "" {
+			if markErr := markAttemptPrepublicationFailure(codeAt, failureStage, state.ID, run.ID, home); markErr != nil {
+				log.Print("restore attempt remains protected: prepublication failure not established")
+			}
+		}
+	}()
 	manifestPath := filepath.Join(scratch, "manifest.json")
 	if err = client.Download(ctx, cp.Manifest, manifestPath); err != nil {
 		return err
 	}
+	failureStage = "native-manifest-read"
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
@@ -269,6 +281,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if agent == "claude" {
 		bin = cfg.ClaudeBin
 	}
+	failureStage = "native-target-probe"
 	target, err := engine.ProbeTargetFor(ctx, agent, bin, home)
 	if err != nil {
 		return err
@@ -278,14 +291,17 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		// The native session continues in the restored code, not in the managed workspace.
 		target.CWD = codeAt.wt
 	}
+	failureStage = "native-stage"
 	staged, err := engine.Stage(ctx, manifest, scratch, client.Download)
 	if err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
+	failureStage = "native-plan"
 	plan, err := engine.PlanRestore(manifest, staged, target)
 	if err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
+	prepublication = false // Never downgrade an Apply failure or ambiguous publication.
 	if err = applyWithAttemptIntent(codeAt, agent, home, manifest.NativeSessionID, func() error { return engine.ApplyRestore(ctx, plan) }); err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}

@@ -1,27 +1,45 @@
 package app
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
 )
 
-const attemptLedgerVersion = 1
+const attemptLedgerVersion = 2
+const attemptFailedPrepublication = "failed-prepublication"
+const attemptRetired = "retired"
+
+type attemptRetirement struct {
+	At                 time.Time `json:"at"`
+	ExpectedLedgerHash string    `json:"expectedLedgerHash"`
+	Scope              string    `json:"scope"`
+	Archive            string    `json:"archive"`
+}
 
 type attemptLedger struct {
-	Version     int                 `json:"version"`
-	Owner       string              `json:"owner"`
-	DataDir     string              `json:"dataDir"`
-	Dir         string              `json:"dir"`
-	Worktree    string              `json:"worktree"`
-	Checkpoint  string              `json:"checkpoint"`
-	State       string              `json:"state"`
-	Publication *attemptPublication `json:"publication,omitempty"`
+	AttemptID    string              `json:"attemptId,omitempty"`
+	CodeVerified bool                `json:"codeVerified,omitempty"`
+	FailureStage string              `json:"failureStage,omitempty"`
+	LineageID    string              `json:"lineageId,omitempty"`
+	RunID        string              `json:"runId,omitempty"`
+	Retirement   *attemptRetirement  `json:"retirement,omitempty"`
+	Version      int                 `json:"version"`
+	Owner        string              `json:"owner"`
+	DataDir      string              `json:"dataDir"`
+	Dir          string              `json:"dir"`
+	Worktree     string              `json:"worktree"`
+	Checkpoint   string              `json:"checkpoint"`
+	State        string              `json:"state"`
+	Publication  *attemptPublication `json:"publication,omitempty"`
 }
 
 type attemptPublication struct {
@@ -76,7 +94,11 @@ func newAttemptLedger(dataDir, checkpoint string, a codeAttempt) error {
 	if !withinPath(base, dir) {
 		return fmt.Errorf("attempt escapes data directory")
 	}
-	return saveAttemptLedger(a, attemptLedger{Version: attemptLedgerVersion, Owner: "agentrepo/code-restore", DataDir: base, Dir: dir, Worktree: filepath.Join(dir, "wt"), Checkpoint: checkpoint, State: attemptInProgress})
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	return saveAttemptLedger(a, attemptLedger{AttemptID: hex.EncodeToString(nonce[:]), Version: attemptLedgerVersion, Owner: "agentrepo/code-restore", DataDir: base, Dir: dir, Worktree: filepath.Join(dir, "wt"), Checkpoint: checkpoint, State: attemptInProgress})
 }
 
 func saveAttemptLedger(a codeAttempt, l attemptLedger) error {
@@ -99,7 +121,7 @@ func readAttemptLedger(a codeAttempt) (attemptLedger, error) {
 	if err = json.Unmarshal(raw, &l); err != nil {
 		return l, err
 	}
-	if l.Version != attemptLedgerVersion || l.Owner != "agentrepo/code-restore" || !sameAttemptPath(l.Dir, a.dir) || !sameAttemptPath(l.Worktree, a.wt) {
+	if (l.Version != 1 && l.Version != attemptLedgerVersion) || (l.Version == 2 && len(l.AttemptID) != 32) || l.Owner != "agentrepo/code-restore" || !sameAttemptPath(l.Dir, a.dir) || !sameAttemptPath(l.Worktree, a.wt) {
 		return l, fmt.Errorf("unrecognized attempt ownership ledger")
 	}
 	return l, nil
@@ -130,6 +152,9 @@ func applyWithAttemptIntent(a codeAttempt, agent, home, nativeID string, apply f
 	l, err := readAttemptLedger(a)
 	if err != nil {
 		return err
+	}
+	if l.Retirement != nil || l.State != attemptCodeOK || l.Publication != nil {
+		return fmt.Errorf("attempt does not permit native publication")
 	}
 	canonicalHome, err := plainAbsolutePath(home, false)
 	if err != nil {

@@ -155,6 +155,15 @@ func writeAttemptState(a codeAttempt, state string) error {
 	if err != nil {
 		return err
 	}
+	if l.Retirement != nil || l.State == attemptRetired || l.State == attemptFailedPrepublication {
+		return fmt.Errorf("terminal attempt state cannot be reopened")
+	}
+	if state == attemptNativeOK && l.Publication == nil {
+		return fmt.Errorf("native completion requires publication intent")
+	}
+	if state == attemptCodeOK {
+		l.CodeVerified = true
+	}
 	l.State = state
 	if err = saveAttemptLedger(a, l); err != nil {
 		return err
