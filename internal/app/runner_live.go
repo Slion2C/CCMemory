@@ -105,6 +105,11 @@ type liveSync struct {
 	hasSnap bool
 	track   map[string]*sourceTrack
 	done    chan struct{}
+
+	// lastPause holds, per lineage, the pause reason already logged. A tick that repeats
+	// the same reason stays quiet so a persistent condition does not bury the log.
+	lastPause   map[string]string
+	lastPauseMu sync.Mutex
 }
 
 // sourceTrack holds the change observations of one lineage. dirty times reset
@@ -180,8 +185,37 @@ func (l *liveSync) tick(ctx context.Context) {
 			continue
 		}
 		if err := l.syncLease(ctx, now, token, snap, s); err != nil {
-			log.Printf("实时上传暂停（%s）：%v", s.ID, err)
+			l.logPause(s.ID, err)
+		} else {
+			l.logResume(s.ID)
 		}
+	}
+}
+
+// logPause prints a pause reason once per change. The same reason on later ticks is
+// already on record, so repeating it every tick would only bury other lines.
+func (l *liveSync) logPause(id string, err error) {
+	reason := err.Error()
+	l.lastPauseMu.Lock()
+	if l.lastPause == nil {
+		l.lastPause = map[string]string{}
+	}
+	already := l.lastPause[id] == reason
+	l.lastPause[id] = reason
+	l.lastPauseMu.Unlock()
+	if !already {
+		log.Printf("实时上传暂停（%s）：%v", id, err)
+	}
+}
+
+// logResume reports that a previously paused lineage is uploading again.
+func (l *liveSync) logResume(id string) {
+	l.lastPauseMu.Lock()
+	_, paused := l.lastPause[id]
+	delete(l.lastPause, id)
+	l.lastPauseMu.Unlock()
+	if paused {
+		log.Printf("实时上传已恢复（%s）", id)
 	}
 }
 
