@@ -19,6 +19,8 @@ func TestResumeTierWithoutEvidenceNeverReachesVerifiedResume(t *testing.T) {
 
 // Each of the four parts is required. Dropping any one keeps the tier below resume.
 func TestResumeTierRequiresAllFourEvidenceParts(t *testing.T) {
+	// SYNTHETIC premise: the verified label is treated as proven here, only to test head and evidence selection.
+	defer SetRecoveryProofForTest(func(Checkpoint) bool { return true })()
 	head := Head{Offset: 10, Records: 2, Hash: "h"}
 	full := ResumeEvidence{SessionID: "native-1", FullHistoryTurns: true, UniqueUserMarker: true, FollowupAssistantTurn: true}
 	if got := ResumeTier(verifiedCheckpointAtHead(head), head, full); got != "verified resume" {

@@ -24,7 +24,7 @@ func (e ResumeEvidence) Complete() bool {
 // history-only. No current data can satisfy the evidence part, so no current checkpoint
 // reaches "verified resume".
 func ResumeTier(cp Checkpoint, head Head, ev ResumeEvidence) string {
-	if cp.Recoverability != "verified" || cp.Code == nil || cp.CoversThrough != head {
+	if !RecoveryAuthorized(cp) || cp.Code == nil || cp.CoversThrough != head {
 		if cp.Recoverability == "partial" {
 			return "partial"
 		}

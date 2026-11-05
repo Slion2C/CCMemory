@@ -713,7 +713,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 
 func covered(state *State, id string) error {
 	cp, ok := state.Checkpoints[id]
-	if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+	if !ok || cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 		return ErrCheckpointLag
 	}
 	return nil
@@ -940,7 +940,7 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 func refreshRecoverable(state *State) {
 	state.RecoverableCheckpoint, state.Recoverable = "", false
 	for id, cp := range state.Checkpoints {
-		if cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+		if cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 			continue
 		}
 		if state.RecoverableCheckpoint == "" || id < state.RecoverableCheckpoint {

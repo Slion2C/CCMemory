@@ -6,6 +6,8 @@ import "testing"
 // covers more records than the current head does not prove the head is reachable,
 // so it must never outrank the checkpoint that matches the head exactly.
 func TestIndependentRecoverableRequiresExactHead(t *testing.T) {
+	// SYNTHETIC premise: the verified label is treated as proven here, only to test head and evidence selection.
+	defer SetRecoveryProofForTest(func(Checkpoint) bool { return true })()
 	head := Head{Offset: 500, Records: 5, Hash: "5f0d1c2b3a4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9d0c"}
 	ahead := Head{Offset: 900, Records: 9, Hash: "aa0d1c2b3a4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9d0c"}
 	state := State{
@@ -26,6 +28,8 @@ func TestIndependentRecoverableRequiresExactHead(t *testing.T) {
 // hashes. The tie must be broken by the head, not by identifier ordering, or the
 // answer depends on which one sorts first.
 func TestIndependentRecoverableIgnoresIdentifierOrder(t *testing.T) {
+	// SYNTHETIC premise: the verified label is treated as proven here, only to test head and evidence selection.
+	defer SetRecoveryProofForTest(func(Checkpoint) bool { return true })()
 	head := Head{Offset: 500, Records: 5, Hash: "5f0d1c2b3a4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9d0c"}
 	other := Head{Offset: 500, Records: 5, Hash: "bb0d1c2b3a4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9d0c"}
 	state := State{

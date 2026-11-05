@@ -159,5 +159,9 @@ func installSyntheticVerifier(t *testing.T) {
 			return production(ctx, copy, cp)
 		}
 	}
+	restoreProof := lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool {
+		return cp.Code != nil // SYNTHETIC premise: a bound code package counts as proven here only.
+	})
 	t.Cleanup(func() { testVerifierFactory = prev })
+	t.Cleanup(restoreProof)
 }

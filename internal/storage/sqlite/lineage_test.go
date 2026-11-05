@@ -432,6 +432,8 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 }
 
 func TestProtocolVerifiedCheckpointCoverageCannotBeBypassed(t *testing.T) {
+	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
+	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
 	// Test adapter certifies exactly one synthetic JSON stream. Production
 	// defaults to no verifier until native format contracts are implemented.

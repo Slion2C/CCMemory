@@ -688,6 +688,8 @@ func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protoc
 }
 
 func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
+	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
+	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -722,6 +724,8 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 }
 
 func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
+	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
+	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()

@@ -178,7 +178,7 @@ func executionView(s lineage.State, journal []byte, copyFor func(string) (lineag
 		}
 		if p := s.Runs[v.SourceRun].Evidence; p != nil && p.LegacyCursor == nil {
 			cp := s.Checkpoints[p.CheckpointID]
-			if cp.Recoverability == "verified" && !cp.Archived && cp.CoversThrough == s.HistoryHead && v.State == "stopping" {
+			if lineage.RecoveryAuthorized(cp) && cp.CoversThrough == s.HistoryHead && v.State == "stopping" {
 				v.State = "ready"
 			}
 		}

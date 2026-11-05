@@ -232,7 +232,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
 	}
 	cp, ok := state.Checkpoints[state.RecoverableCheckpoint]
-	if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+	if !ok || cp.Archived || !lineage.RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 		return lineage.ErrCheckpointLag
 	}
 	scratch, err := os.MkdirTemp(filepath.Join(cfg.DataDir, "runner"), "hub-restore-")
