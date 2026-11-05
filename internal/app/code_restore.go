@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 
 	"agentrepo/internal/codecheckpoint"
+	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
@@ -75,6 +78,12 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 	if m.CheckpointID != checkpointID {
 		return codeAttempt{}, fmt.Errorf("%w: 清单属于另一个检查点", errCodeRestore)
 	}
+	if checkpointID == "" || checkpointID == "." || checkpointID == ".." || filepath.Base(checkpointID) != checkpointID || strings.ContainsAny(checkpointID, `/\\:`) {
+		return codeAttempt{}, fmt.Errorf("%w: invalid checkpoint path component", errCodeRestore)
+	}
+	if _, err := plainAbsolutePath(codeRestoreRoot(dataDir, checkpointID), true); err != nil {
+		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
+	}
 	root := codeRestoreRoot(dataDir, checkpointID)
 	repo := filepath.Join(root, "repo")
 	attempts := filepath.Join(root, "attempts")
@@ -82,7 +91,9 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
 	if _, err := os.Stat(filepath.Join(repo, ".git")); errors.Is(err, os.ErrNotExist) {
-		if out, err := exec.CommandContext(ctx, "git", "init", "-q", repo).CombinedOutput(); err != nil {
+		cmd := exec.CommandContext(ctx, "git", "init", "-q", repo)
+		hideRestoreCommand(cmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
 			return codeAttempt{}, fmt.Errorf("%w: scratch 仓库初始化失败：%v %s", errCodeRestore, err, out)
 		}
 	}
@@ -92,11 +103,23 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
 	attempt := codeAttempt{dir: dir, wt: filepath.Join(dir, "wt")}
+	if err := newAttemptLedger(dataDir, checkpointID, attempt); err != nil {
+		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
+	}
+	unlock, err := lockCodeAttempt(attempt)
+	if err != nil {
+		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
+	}
+	var unlockOnce sync.Once
+	release := func() { unlockOnce.Do(unlock) }
+	defer release()
 	if err := writeAttemptState(attempt, attemptInProgress); err != nil {
+		release()
 		_ = os.RemoveAll(dir)
 		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
 	fail := func(err error) (codeAttempt, error) {
+		release()
 		removeAttempt(ctx, repo, attempt)
 		return codeAttempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
@@ -116,20 +139,35 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 }
 
 // markNativeRestored records that the native session now continues in this attempt's
-// worktree. Only such an attempt is protected from cleanup.
+// worktree. Earlier and uncertain states remain protected as well.
 func markNativeRestored(a codeAttempt) error {
+	unlock, err := lockCodeAttempt(a)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return writeAttemptState(a, attemptNativeOK)
 }
 
 // writeAttemptState records an attempt's state in its directory.
 func writeAttemptState(a codeAttempt, state string) error {
-	return os.WriteFile(filepath.Join(a.dir, "state"), []byte(state+"\n"), 0o600)
+	l, err := readAttemptLedger(a)
+	if err != nil {
+		return err
+	}
+	l.State = state
+	if err = saveAttemptLedger(a, l); err != nil {
+		return err
+	}
+	return atomicfile.Write(filepath.Join(a.dir, "state"), []byte(state+"\n"))
 }
 
 // removeAttempt removes an attempt's worktree registration and its directory. Failures are
 // not fatal. A failed removal leaves the directory for explicit reclamation.
 func removeAttempt(ctx context.Context, repo string, a codeAttempt) {
-	_, _ = exec.CommandContext(ctx, "git", "-C", repo, "worktree", "remove", "--force", a.wt).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "remove", "--force", a.wt)
+	hideRestoreCommand(cmd)
+	_, _ = cmd.CombinedOutput()
 	_ = os.RemoveAll(a.dir)
 }
 

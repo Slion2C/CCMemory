@@ -21,11 +21,11 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "local", "hub", "runner", "runner-stop", "verify", "backup", "restore":
+		case "local", "hub", "runner", "runner-stop", "code-reclaim", "verify", "backup", "restore":
 			kind = app.Kind(args[0])
 			rest = args[1:]
 		default:
-			return app.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、runner-stop、verify、backup、restore）", args[0])
+			return app.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、runner-stop、code-reclaim、verify、backup、restore）", args[0])
 		}
 	}
 
@@ -43,7 +43,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs := flag.NewFlagSet("agentrepo", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|runner-stop|verify|backup|restore] [参数]\n\n")
+		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|runner-stop|code-reclaim|verify|backup|restore] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
 		if kind == app.Verify {
 			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
@@ -77,6 +77,9 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
 		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（投影、增量、依赖、重试）")
 		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
+	}
+	if kind == app.CodeReclaim {
+		fs.StringVar(&cfg.ReclaimAttempt, "attempt", "", "Preview one restore attempt; default previews all (no archive/delete)")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")

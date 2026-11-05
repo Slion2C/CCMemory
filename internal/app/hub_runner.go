@@ -286,11 +286,11 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
-	if err = engine.ApplyRestore(ctx, plan); err != nil {
+	if err = applyWithAttemptIntent(codeAt, agent, home, manifest.NativeSessionID, func() error { return engine.ApplyRestore(ctx, plan) }); err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
 	if codeAt.wt != "" {
-		// The native session now continues in this worktree. Only now is the attempt protected.
+		// Publication intent already protects the crash window; now record completion.
 		if err := markNativeRestored(codeAt); err != nil {
 			return fmt.Errorf("代码恢复状态写入失败：%w", err)
 		}

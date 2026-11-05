@@ -40,10 +40,11 @@ import (
 type Kind string
 
 const (
-	Local      Kind = "local"
-	Hub        Kind = "hub"
-	Runner     Kind = "runner"
-	RunnerStop Kind = "runner-stop"
+	Local       Kind = "local"
+	Hub         Kind = "hub"
+	Runner      Kind = "runner"
+	RunnerStop  Kind = "runner-stop"
+	CodeReclaim Kind = "code-reclaim"
 	// Verify checks a stopped hub's SQLite references against its CAS files.
 	// It opens the database, so it takes the same data-directory lock.
 	Verify  Kind = "verify"
@@ -117,9 +118,10 @@ type Config struct {
 	// open across shutdown.
 	BeforePersist func([]sessions.Session)
 	// Output receives the verify report. Nil means stdout.
-	Output      io.Writer
-	BackupPath  string
-	RestorePath string
+	Output         io.Writer
+	BackupPath     string
+	RestorePath    string
+	ReclaimAttempt string
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -130,7 +132,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, RunnerStop, Verify, Backup, Restore:
+	case Local, Hub, Runner, RunnerStop, CodeReclaim, Verify, Backup, Restore:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
@@ -157,6 +159,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return runHub(ctx, cfg)
 	case RunnerStop:
 		return stopRunner(ctx, cfg)
+	case CodeReclaim:
+		return runCodeReclaim(ctx, cfg)
 	case Verify:
 		return runVerify(ctx, cfg)
 	case Backup:
