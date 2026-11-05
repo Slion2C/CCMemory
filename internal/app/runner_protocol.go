@@ -94,13 +94,34 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return nil
 	}
 	p.Acquire = func(ctx context.Context, r sessions.RunView) (runner.AcquiredProcess, error) {
-		// The local path resumes the session in the user's own home, so another client
-		// may already own it. Refuse before spawning an Agent that would only be told to
-		// close the session elsewhere. A hub run uses an isolated home and is skipped.
-		if cfg.SessionAcquisition == nil && nativeSessionOccupied(cfg.CodexHome, r) {
-			return runner.AcquiredProcess{}, &runner.AcquisitionError{
-				Failure: lineage.StartFailure{Reason: "unknown", ProcessState: "not_started", SessionAcquired: "occupied"},
-				Err:     fmt.Errorf("会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"),
+		// NativeKey is a catalog digest. Resolve it only within the already discovered
+		// source and the run's target home before probing the real native session ID.
+		var items []sessions.Session
+		if source != nil && r.NativeKey != "" {
+			var err error
+			items, _, err = source.Snapshot(ctx, r.DeviceID)
+			if err != nil {
+				return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: lineage.StartFailure{Reason: "unknown", ProcessState: "not_created", SessionAcquired: "never"}, Err: err}
+			}
+		}
+		for _, item := range items {
+			if item.Key != r.NativeKey {
+				continue
+			}
+			home, homeErr := filepath.EvalSymlinks(item.Home)
+			target := r.Home
+			if target == "" {
+				target = cfg.CodexHome
+			}
+			target, targetErr := filepath.EvalSymlinks(target)
+			if homeErr != nil || targetErr != nil || !strings.EqualFold(home, target) {
+				continue
+			}
+			if nativeSessionOccupied(home, item) {
+				return runner.AcquiredProcess{}, &runner.AcquisitionError{
+					Failure: lineage.StartFailure{Reason: "native_busy", ProcessState: "not_created", SessionAcquired: "never"},
+					Err:     fmt.Errorf("会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"),
+				}
 			}
 		}
 		process, err := x.Start(ctx, r)
