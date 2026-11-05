@@ -22,6 +22,7 @@ import {
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import LiveTerminal from "./LiveTerminal";
+import LiveSyncStatus from "./LiveSyncStatus";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
@@ -791,6 +792,7 @@ export default function HubWorkspace({
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
               </section>
+              <LiveSyncStatus lineageId={v.state.lineageId} />
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">
                   <strong>原生检查点</strong>

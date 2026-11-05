@@ -1,7 +1,8 @@
 # Live sender channel diagnostics
 
 The Runner persists diagnostic JSON under `runner/live/status-<sha256(lineage)>.json`.
-This is an internal sampled diagnostic, not a new user-facing real-time status API.
+The local file remains an internal sampled diagnostic. The Hub now exposes a
+separate authenticated sampled view and a two-channel UI card, not real-time telemetry.
 It does not grant canonical-history or recoverability authority.
 
 Projection and delta each report `pending`, `lastAck`, `ackOffset`, `sourceOffset`,
@@ -30,3 +31,30 @@ the existing syncLease error path; they are not attributed to a fabricated chann
 The legacy pause/resume helpers remain for compatibility but tick does not call
 them. The scheduling order and authority checks are unchanged; this change makes
 no new throughput or cross-channel budget fairness guarantee.
+
+## Hub reporting and UI
+
+`live.status.report` uses device authentication, current runtime generation,
+repository scope, the current unexpired lease claim and bound physical copy.
+Diagnostics do not refresh leases or update canonical history/live heads/READY.
+The Hub stores only the latest report per lineage, bound to the full claim.
+Same-sequence identical retry returns the original receipt and does not refresh
+`receivedAt`; old sequence or conflicting content is rejected. Authorization is
+checked before replay. The Runner has one durable pending request and attempts at
+most once per fence every 30 seconds, including state changes and retry/restart.
+Diagnostic traffic has its own 4 KiB accepted-request cap and is not charged to
+the history upload budget. The shared actions endpoint still has its existing
+1 MiB bounded decoder: 4 KiB is an acceptance cap, not a predecode memory bound.
+Unknown JSON fields are rejected. Errors cross the wire only as fixed enums;
+raw error text and native paths remain local. Baseline IDs must already exist
+in authorized checkpoint state (existing checkpoint IDs are not newly redacted).
+
+`GET /api/hub/protocol/lineages/{id}/live-status` applies repository authorization
+and returns only the current lease claim's report, plus Hub accepted live heads.
+Freshness uses server receipt time (90 seconds); sender observation older than
+five minutes can only downgrade to stale, never upgrade freshness. Future sender
+times above five minutes are rejected. UI labels sender sample/ACK times as
+selfreported and distinguishes sender ACK bytes from Hub accepted bytes. Backlog
+is unknown for stale/missing reports, mismatched generation/baseline, source
+rewrite below ACK or source below Hub accepted head. It never comes from page
+pagination `hasMore`. The UI adds no execution or recovery permissions.

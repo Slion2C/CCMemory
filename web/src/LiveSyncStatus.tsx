@@ -1,0 +1,62 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+
+type Channel = {
+  pending: string;
+  sourceOffset: number;
+  ackOffset: number;
+  lastAckObservedAt?: string;
+  errorCode: string;
+};
+type Head = { offset: number; generation: number };
+type View = {
+  status: "missing" | "stale" | "current";
+  receivedAt?: string;
+  report?: { observedAt?: string; projection: Channel; delta: Channel };
+  projectionHead?: Head;
+  deltaHead?: Head;
+  projectionBacklog?: number;
+  deltaBacklog?: number;
+};
+const pendingNames: Record<string, string> = {
+  none: "无待确认任务",
+  unacknowledged: "等待上传确认",
+  "baseline-required": "需要原生基线",
+};
+
+export default function LiveSyncStatus({ lineageId }: { lineageId: string }) {
+  const [view, setView] = useState<View | null>(null);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setView(null);
+    setError(false);
+    const load = async () => {
+      try {
+        const next = await api<View>(`/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live-status`);
+        if (active) { setView(next); setError(false); }
+      } catch { if (active) setError(true); }
+    };
+    void load();
+    const timer = setInterval(() => void load(), 30000);
+    return () => { active = false; clearInterval(timer); };
+  }, [lineageId]);
+  return <section className="session-checkpoint" aria-label="实时同步诊断">
+    <strong>实时同步诊断</strong>
+    <p>仅反映历史投影与事件增量；这些状态不构成原生恢复证明。</p>
+    <p role="status">{error ? "诊断暂时不可用" : !view ? "正在读取诊断" : view.status === "missing" ? "尚无当前 Runner 报告" : view.status === "stale" ? "报告已过期，仅供参考" : "已收到当前 Runner 报告"}</p>
+    {view?.report && (["projection", "delta"] as const).map((kind) => {
+      const channel = view.report![kind];
+      const accepted = kind === "projection" ? view.projectionHead : view.deltaHead;
+      const backlog = kind === "projection" ? view.projectionBacklog : view.deltaBacklog;
+      return <div key={kind}>
+        <strong>{kind === "projection" ? "历史投影" : "事件增量"}</strong>
+        <p>{pendingNames[channel.pending] ?? "状态未知"} · Runner 自报确认 {channel.ackOffset.toLocaleString()} B / 源 {channel.sourceOffset.toLocaleString()} B</p>
+        <p>Hub 已接受：{accepted ? `${accepted.offset.toLocaleString()} B` : "未知"} · 待上传源字节：{backlog == null ? "未知（位置不可比较）" : `${backlog.toLocaleString()} B`}</p>
+        <p>Runner 自报确认时间：{channel.lastAckObservedAt ? new Date(channel.lastAckObservedAt).toLocaleString("zh-CN") : "未知"} · 错误码：{channel.errorCode}</p>
+      </div>;
+    })}
+    {view?.report?.observedAt && <p>Runner 自报采样时间：{new Date(view.report.observedAt).toLocaleString("zh-CN")}</p>}
+    {view?.receivedAt && <p>Hub 收到报告：{new Date(view.receivedAt).toLocaleString("zh-CN")}</p>}
+  </section>;
+}
