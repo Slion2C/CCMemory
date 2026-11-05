@@ -60,6 +60,10 @@ type ProtocolReceipt struct {
 // ProtocolRunner owns runtime registration, physical-copy observation and the
 // primitive lease lifecycle. Workflow sequencing belongs to its caller.
 type ProtocolRunner struct {
+	// ShutdownBlocked prevents runtime release if application workers did not join.
+	ShutdownBlocked bool
+	// LocalStopped is true only after verified stops and a durable runtime marker.
+	LocalStopped bool
 	// ObservationPaused lets application preparation yield update responsibility.
 	ObservationPaused map[string]bool
 	ObservationBudget time.Duration
@@ -211,6 +215,9 @@ func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) er
 }
 
 func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.token = token
 	snap, err := p.Transport.ProtocolSnapshot(ctx, token)
 	if err != nil {
@@ -519,18 +526,22 @@ func (p *ProtocolRunner) WaitCaptures() {
 
 // stopCaptureWorker stops the worker and releases jobs that were never run, so
 // WaitCaptures cannot hang after Close.
-func (p *ProtocolRunner) stopCaptureWorker() {
+func (p *ProtocolRunner) stopCaptureWorker() bool {
 	if p.captureStop == nil {
-		return
+		return true
 	}
 	p.captureStop()
-	<-p.captureDone
+	select {
+	case <-p.captureDone:
+	case <-time.After(5 * time.Second):
+		return false
+	}
 	for {
 		select {
 		case <-p.captureJobs:
 			p.captureWG.Done()
 		default:
-			return
+			return true
 		}
 	}
 }
@@ -814,6 +825,9 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 }
 
 func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.Copy) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r := s.Runs[s.Reservation.RunID]
 	if _, exists := p.receipts[r.ID]; exists {
 		return nil
@@ -1036,7 +1050,10 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 // cancel local stop verification or durable receipt creation.
 func (p *ProtocolRunner) Close() error {
 	// Stop background capture first, so no pass runs after the runtime is released.
-	p.stopCaptureWorker()
+	captureJoined := p.stopCaptureWorker()
+	if !captureJoined {
+		p.ShutdownBlocked = true
+	}
 	defer func() {
 		for _, release := range p.homeLocks {
 			release()
@@ -1046,12 +1063,16 @@ func (p *ProtocolRunner) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var failures []error
+	if !captureJoined {
+		failures = append(failures, errors.New("capture worker did not join before shutdown"))
+	}
 	for id := range p.processes {
 		if err := p.stopLocal(ctx, id); err != nil {
 			failures = append(failures, err)
 		}
 	}
-	clean := len(p.processes) == 0
+	clean := len(p.processes) == 0 && !p.ShutdownBlocked
+	p.LocalStopped = false
 	for _, r := range p.receipts {
 		if r.Run.Runtime != p.runtime || r.Evidence != nil {
 			continue
@@ -1067,7 +1088,11 @@ func (p *ProtocolRunner) Close() error {
 			failures = append(failures, err)
 		} else if err = atomicfile.Write(path, raw); err != nil {
 			failures = append(failures, err)
+		} else {
+			p.LocalStopped = true
 		}
+	} else if clean {
+		p.LocalStopped = true
 	}
 
 	for _, r := range p.receipts {
@@ -1077,7 +1102,7 @@ func (p *ProtocolRunner) Close() error {
 			}
 		}
 	}
-	if p.runtime.Generation > 0 {
+	if p.LocalStopped && p.runtime.Generation > 0 {
 		_, err := p.action(ctx, lineage.Request{Action: "runtime.release"})
 		if err != nil {
 			failures = append(failures, err)

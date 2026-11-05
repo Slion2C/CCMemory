@@ -17,6 +17,9 @@ var ErrUnauthorized = errors.New("Hub 拒绝了设备凭据")
 
 // Client pairs once and then keeps a control websocket open.
 type Client struct {
+	// BeforeClose cancels and joins application workers before stop proof or release.
+	BeforeClose       func() error
+	ShutdownError     error
 	Protocol          *ProtocolRunner
 	Executor          *Executor
 	Source            WorkspaceSource
@@ -63,16 +66,32 @@ func (c *Client) Run(ctx context.Context, onReady func()) error {
 		if err := c.Protocol.Bind(id.DeviceID, runtimeID); err != nil {
 			return err
 		}
-		defer func() {
-			if err := c.Protocol.Close(); err != nil {
-				log.Printf("Runner 停止证据保留待重试：%v", err)
-			}
-		}()
 	}
 	if c.Executor != nil {
 		c.Executor.Bind(id.DeviceID, runtimeID)
-		defer c.Executor.Close()
 	}
+	defer func() {
+		var workerErr error
+		if c.BeforeClose != nil {
+			workerErr = c.BeforeClose()
+		}
+		if c.Executor != nil {
+			c.Executor.CancelStreams()
+			workerErr = errors.Join(workerErr, c.Executor.WaitStreams())
+		}
+		if c.Protocol != nil {
+			c.Protocol.ShutdownBlocked = workerErr != nil
+			c.ShutdownError = errors.Join(workerErr, c.Protocol.Close())
+			if c.ShutdownError != nil {
+				log.Print("Runner shutdown requires attention; durable evidence retained")
+			}
+		} else {
+			c.ShutdownError = workerErr
+		}
+		if c.Executor != nil {
+			c.Executor.Close()
+		}
+	}()
 	backoff := 200 * time.Millisecond
 	syncer := newWorkspaceSync(c, id.DeviceID)
 	for {
