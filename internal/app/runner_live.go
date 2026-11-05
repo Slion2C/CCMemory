@@ -184,10 +184,13 @@ func (l *liveSync) tick(ctx context.Context) {
 		if s.Lease == nil || s.Lease.Runtime != snap.Runtime {
 			continue
 		}
+		// syncLease records deduplicated per-channel diagnostics. Idle success is
+		// not recovery, and delta baseline errors do not pause projection.
 		if err := l.syncLease(ctx, now, token, snap, s); err != nil {
-			l.logPause(s.ID, err)
-		} else {
-			l.logResume(s.ID)
+			var sourceErr *liveSourceError
+			if errors.As(err, &sourceErr) {
+				log.Printf("live source unavailable (%s): %v", s.ID, sourceErr)
+			}
 		}
 	}
 }
@@ -223,7 +226,7 @@ func (l *liveSync) logResume(id string) {
 // delta is due. Pending delta tasks are replayed first, with the same bytes.
 func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
 	if err := os.MkdirAll(filepath.Join(l.dir, "deltas"), 0o700); err != nil {
-		return err
+		return &liveSourceError{err}
 	}
 	var c lineage.Copy
 	for _, v := range snap.Copies {
@@ -236,12 +239,22 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 	}
 	item, err := l.findSource(ctx, s.Lease.Runtime.DeviceID, c)
 	if err != nil {
-		return err
+		return &liveSourceError{err}
 	}
 	info, err := os.Stat(item.File)
 	if err != nil {
-		return err
+		return &liveSourceError{err}
 	}
+	beforeP, beforeD, diagnosticErr := l.channelSnapshot(s.ID, info.Size())
+	if diagnosticErr != nil {
+		log.Printf("live diagnostic initial cursor read failed (%s): %v", s.ID, diagnosticErr)
+	}
+	var projectionErr, deltaErr error
+	defer func() {
+		if diagnosticErr == nil {
+			l.recordLiveStatus(s.ID, now, info.Size(), beforeP, beforeD, projectionErr, deltaErr)
+		}
+	}()
 	tr := l.trackOf(s.ID)
 	sig := fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
 	if sig != tr.sig {
@@ -263,6 +276,7 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 	var errs []error
 	replayErr := l.replayDeltas(ctx, store, token, s, item.File)
 	if replayErr != nil {
+		deltaErr = replayErr
 		errs = append(errs, replayErr)
 	}
 	if replayErr == nil && l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
@@ -272,6 +286,7 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 			err = l.sendDelta(ctx, token, store, s, c, item)
 		}
 		if err != nil {
+			deltaErr = err
 			errs = append(errs, err)
 		} else {
 			tr.deltaDirty = time.Time{}
@@ -286,6 +301,7 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
 		tr.projMore = false
 		if err := l.sendProjection(ctx, store, token, s, c, item, info.Size()); err != nil {
+			projectionErr = err
 			errs = append(errs, err)
 		} else {
 			tr.projDirty = time.Time{}
