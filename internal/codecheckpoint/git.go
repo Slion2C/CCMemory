@@ -127,6 +127,7 @@ func gitCommand(ctx context.Context, opt gitOptions, args ...string) (*exec.Cmd,
 	}
 	full = append(full, args...)
 	cmd := exec.CommandContext(ctx, bin, full...)
+	hideGitCommand(cmd)
 	cmd.Env = gitEnv(opt)
 	cmd.Stdin = opt.Stdin
 	return cmd, nil
