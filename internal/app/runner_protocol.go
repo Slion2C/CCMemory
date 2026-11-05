@@ -94,6 +94,15 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return nil
 	}
 	p.Acquire = func(ctx context.Context, r sessions.RunView) (runner.AcquiredProcess, error) {
+		// The local path resumes the session in the user's own home, so another client
+		// may already own it. Refuse before spawning an Agent that would only be told to
+		// close the session elsewhere. A hub run uses an isolated home and is skipped.
+		if cfg.SessionAcquisition == nil && nativeSessionOccupied(cfg.CodexHome, r) {
+			return runner.AcquiredProcess{}, &runner.AcquisitionError{
+				Failure: lineage.StartFailure{Reason: "unknown", ProcessState: "not_started", SessionAcquired: "occupied"},
+				Err:     fmt.Errorf("会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"),
+			}
+		}
 		process, err := x.Start(ctx, r)
 		if err != nil {
 			var safe *runner.SafeStartError
