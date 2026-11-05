@@ -192,6 +192,9 @@ func (l *liveSync) tick(ctx context.Context) {
 				log.Printf("live source unavailable (%s): %v", s.ID, sourceErr)
 			}
 		}
+		reportCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		l.reportDiagnostic(reportCtx, now, token, s)
+		cancel()
 	}
 }
 
