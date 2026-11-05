@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	app "agentrepo/internal/app"
+	"agentrepo/internal/runner/livesync"
 )
 
 func parseArgs(args []string) (app.Config, error) {
@@ -21,11 +21,11 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "local", "hub", "runner", "verify", "backup", "restore":
+		case "local", "hub", "runner", "runner-stop", "code-reclaim", "verify", "backup", "restore":
 			kind = app.Kind(args[0])
 			rest = args[1:]
 		default:
-			return app.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、verify、backup、restore）", args[0])
+			return app.Config{}, fmt.Errorf("未知命令 %q（可用：local、hub、runner、runner-stop、code-reclaim、verify、backup、restore）", args[0])
 		}
 	}
 
@@ -43,7 +43,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs := flag.NewFlagSet("agentrepo", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|verify|backup|restore] [参数]\n\n")
+		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|runner-stop|code-reclaim|verify|backup|restore] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
 		if kind == app.Verify {
 			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
@@ -73,7 +73,15 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
-		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 15*time.Minute, "定时保存原生检查点的间隔；0 表示关闭（Hub 手动保存不受影响）")
+		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 0, "定时保存完整原生检查点的间隔（完整上传，默认关闭）；0 表示关闭（Hub 手动保存不受影响）")
+		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
+		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（投影、增量、依赖、重试）")
+		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
+	}
+	if kind == app.CodeReclaim {
+		fs.BoolVar(&cfg.ReclaimRetire, "retire", false, "Explicit retirement only; no archive, move or delete")
+		fs.StringVar(&cfg.ReclaimExpectedLedgerHash, "expected-ledger-hash", "", "Confirm the exact ledger hash from preview")
+		fs.StringVar(&cfg.ReclaimAttempt, "attempt", "", "Preview one restore attempt; default previews all (no archive/delete)")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")

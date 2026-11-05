@@ -279,19 +279,8 @@ func (s *Server) hubSessionPackage(w http.ResponseWriter, r *http.Request) {
 		protocolError(w, err)
 		return
 	}
-	allowed := false
 	sha := r.PathValue("sha")
-	for _, cp := range state.Checkpoints {
-		if cp.Manifest == sha {
-			allowed = true
-		}
-		for _, o := range cp.Objects {
-			if o == sha {
-				allowed = true
-			}
-		}
-	}
-	if !allowed {
+	if !sessionObjectAllowed(state, sha) {
 		fail(w, 404, "文件不存在")
 		return
 	}
@@ -309,4 +298,24 @@ func (s *Server) wakeHubRunners() {
 	if d, ok := s.Devices.(interface{ BroadcastRefresh() }); ok {
 		d.BroadcastRefresh()
 	}
+}
+
+// sessionObjectAllowed reports whether a checkpoint of the session names the digest. A
+// checkpoint names its manifest, its objects, and, when it carries a code binding, the code
+// manifest and bundle. Nothing else is served from a session's objects.
+func sessionObjectAllowed(state lineage.State, sha string) bool {
+	for _, cp := range state.Checkpoints {
+		if cp.Manifest == sha {
+			return true
+		}
+		for _, o := range cp.Objects {
+			if o == sha {
+				return true
+			}
+		}
+		if cp.Code != nil && (cp.Code.ManifestSHA256 == sha || cp.Code.BundleSHA256 == sha) {
+			return true
+		}
+	}
+	return false
 }

@@ -1,0 +1,1219 @@
+{
+  "schema": "recovery-probe/claude/2",
+  "runId": "claude-2026-11-04T07-21-17-669Z",
+  "mode": "live",
+  "generatedAt": "2026-11-04T07:21:17.672Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "2.1.317",
+    "binary": "claude.exe",
+    "binarySha256": "26b01ec22df2c17ac7f5703aa547d36706e8d58412136ced0344a8ced4d86038",
+    "reported": "2.1.317"
+  },
+  "auth": {
+    "status": "logged_in",
+    "method": "oauth_token"
+  },
+  "liveGate": "ok",
+  "model": "haiku",
+  "profiles": {
+    "basic": {
+      "profile": "basic",
+      "status": "ok",
+      "provenance": "main=real_cli; companions, file-history, session-env, shell, unrelated, history=fixture",
+      "generation": {
+        "exitCode": 0,
+        "timedOut": false,
+        "truncated": false,
+        "subtype": "success",
+        "isError": false,
+        "sessionIdMatched": true,
+        "projectDirCount": 1,
+        "encodingMatchesRule": true
+      },
+      "toolEvidence": null,
+      "groups": {
+        "main": {
+          "provenance": "real_cli",
+          "files": 1
+        },
+        "companion": {
+          "provenance": "fixture",
+          "files": 3
+        },
+        "file-history": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "session-env": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "shell-snapshots": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "unrelated-project": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "history": {
+          "provenance": "fixture",
+          "files": 1
+        }
+      },
+      "sourceTreeUnchanged": true,
+      "variants": [
+        {
+          "id": "full",
+          "note": "control: every group",
+          "expectation": "expected-to-pass",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158473,
+              "sha256": "7a02b20cc717887332b3526f4446a87ed4dbe331f179366ce5d05d58519273d5"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1858,
+              "sha256": "85a72a140f47e86dd60dd4910dc04ae950e4bd9053ba67f91e82b8fabe4091e1"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3989,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158473,
+            "bytesAfter": 164664,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-full-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "main-only",
+          "note": "main transcript only",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion",
+            "file-history",
+            "session-env",
+            "shell-snapshots",
+            "unrelated-project",
+            "history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-main-only-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158528,
+              "sha256": "b5686ed779c8b62cd80043ca3098c0bd2702d8fa9cdf4aa703e4876a1aba6f05"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3978,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158528,
+            "bytesAfter": 164758,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-main-only-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-main-only-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-companion",
+          "note": "withhold subagents and tool-results (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-companion-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158583,
+              "sha256": "4bab897fb6cca50cf6440bbbafb9d6ef09c08cfa08a5d11857502c88fe5ba42d"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3600,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158583,
+            "bytesAfter": 164843,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-companion-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-companion-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-file-history",
+          "note": "withhold file-history/<id> (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "file-history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158616,
+              "sha256": "fe9bbb42ddfd38d1f2162ad3a84d15309b1e49ffdc541b55815d173f7f84d90a"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "fb68105ee0716561e62e15c30e0a75d8b1af221045ad4767f9eb70b6ce5b9358"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3719,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158616,
+            "bytesAfter": 164894,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-file-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-session-env",
+          "note": "withhold session-env/<id> (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "session-env"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158605,
+              "sha256": "b440032f9fd5d66fd5b92995e936f92c015bfd6c352c63077c3b2902df8fc8bb"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1906,
+              "sha256": "921b6f3071f7ed364402f895346553cbd89765d27a6c3ebc58f4022bc1c71a59"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3736,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158605,
+            "bytesAfter": 164877,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-session-env-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-shell-snapshots",
+          "note": "withhold shell-snapshots (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "shell-snapshots"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158649,
+              "sha256": "c73996e438a42cf11366b9872a50a6dc79a956f9f704b0111bbf8345f89d5fa9"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1922,
+              "sha256": "cff8b165789c68124fd84f4fbdd42827ecd42edf28a5f6e870b56cc113f6489b"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3493,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158649,
+            "bytesAfter": 164945,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-shell-snapshots-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-unrelated-project",
+          "note": "withhold another project's transcript (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "unrelated-project"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158671,
+              "sha256": "c039efd395e45ea4cc467f3969f6ab879a4c847d2b688d4be11a777493ce010e"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1930,
+              "sha256": "6a20a2ff4faac252e8779a4b1e92dbea7e0f7ef83d144806058196f648694fe4"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3448,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158671,
+            "bytesAfter": 164979,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-unrelated-project-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-home-history",
+          "note": "withhold home-level history.jsonl (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158616,
+              "sha256": "3b3507df795c03deafb9822d50f7a53178dd022f00aa7073260e78513f0c19c1"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "1e4dc6acdc0be9a06e50c2471eb62d621265ef1bec1ca092db2772c1f24e1c0a"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 3599,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 158616,
+            "bytesAfter": 164894,
+            "newRecords": 10,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-home-history-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "omit-main",
+          "note": "withhold the main transcript",
+          "expectation": "expected-to-fail",
+          "omitted": [
+            "main"
+          ],
+          "placed": [
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-main-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1878,
+              "sha256": "d980bae274ad5b903107b3c436f3e96164d38d1acb414ae7ac42a25c4bb4f54b"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-main-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-main-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": false,
+            "reason": "main_omitted"
+          },
+          "history": {
+            "ok": false,
+            "records": 0,
+            "dangling": null
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "failed",
+            "exitCode": 1,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": null,
+            "isError": null,
+            "sessionIdMatched": false,
+            "durationMs": 1356,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "failed",
+            "bytesBefore": 0,
+            "bytesAfter": 0,
+            "newRecords": 0,
+            "userMarkerRecord": false,
+            "completedAssistantAfterMarker": false,
+            "assistantStopReasons": {},
+            "grownPaths": [],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-omit-main-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "unreadable_native_resume_failed"
+        },
+        {
+          "id": "wrong-project-dir",
+          "note": "main placed under the source cwd encoding",
+          "expectation": "expected-to-fail",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Source-Work-v1/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl",
+              "size": 158616,
+              "sha256": "08d93a12f3a49753a66aacc88672706cc16fc0e9798d75b696cf105297e802bc"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Source-Work-v1/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "00b75b948c5b7f79f3d40f6c5482038789d65a8be88e27b311f4c6ff5a60879d"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Source-Work-v1/55a75b5d-5700-483e-bc86-75c8622ece80/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Source-Work-v1/55a75b5d-5700-483e-bc86-75c8622ece80/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/55a75b5d-5700-483e-bc86-75c8622ece80/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/55a75b5d-5700-483e-bc86-75c8622ece80/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-55a75b5d-5700-483e-bc86-75c8622ece80.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Other-Project/271e95ef-e292-41a2-931a-a98e3f50cd4f.jsonl",
+              "size": 1814,
+              "sha256": "1d6b81525587868fdaf084ceb9d95932cd3610da2b10d6274f4283d2a5b7af4c"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 22,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 4238,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "failed",
+            "bytesBefore": 0,
+            "bytesAfter": 0,
+            "newRecords": 0,
+            "userMarkerRecord": false,
+            "completedAssistantAfterMarker": false,
+            "assistantStopReasons": {},
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-src-Source-Work-v1/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-basic-variants-wrong-project-dir-Target-Work-v2/55a75b5d-5700-483e-bc86-75c8622ece80.jsonl"
+          },
+          "outcome": "no_new_turn"
+        }
+      ],
+      "summary": {
+        "variantCount": 10,
+        "outcomes": {
+          "resume_and_new_turn_verified": 8,
+          "unreadable_native_resume_failed": 1,
+          "no_new_turn": 1
+        }
+      }
+    },
+    "tooluse": {
+      "profile": "tooluse",
+      "status": "ok",
+      "provenance": "real_cli_only; no fixtures",
+      "generation": {
+        "exitCode": 0,
+        "timedOut": false,
+        "truncated": false,
+        "projectDirCount": 1
+      },
+      "toolEvidence": {
+        "toolUseCounts": {
+          "Write": 2,
+          "Read": 1,
+          "Agent": 1
+        },
+        "toolResultCount": 4,
+        "resultSubtype": "success",
+        "resultIsError": false,
+        "resultSessionIdMatched": true,
+        "nonJsonLines": 0,
+        "writeReadWithResult": true,
+        "subagentToolUses": 1,
+        "accepted": true
+      },
+      "groups": {
+        "main": {
+          "provenance": "real_cli",
+          "files": 1
+        },
+        "companion": {
+          "provenance": "real_cli",
+          "files": 2
+        },
+        "file-history": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "session-env": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "shell-snapshots": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "unrelated-project": {
+          "provenance": "not_generated",
+          "files": 0
+        },
+        "history": {
+          "provenance": "not_generated",
+          "files": 0
+        }
+      },
+      "sourceTreeUnchanged": true,
+      "variants": [
+        {
+          "id": "tool-full",
+          "note": "every real group",
+          "expectation": "expected-to-pass",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-full-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl",
+              "size": 159274,
+              "sha256": "ba7c36e907ab608d7666076a299156e5259d6ca5a24971aa5b21064705816313"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-full-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277/subagents/agent-a134fcff0fd65bb81.jsonl",
+              "size": 87950,
+              "sha256": "437feb08b680209afc33209d48fd676353123766141f3b12d62f0e3d3e19365c"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-full-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277/subagents/agent-a134fcff0fd65bb81.meta.json",
+              "size": 264,
+              "sha256": "8b5043a359bea1c328737e6ffaced95d4c4989dfb61e53e301dac1dba145b3bd"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 42,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 4939,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 159274,
+            "bytesAfter": 222680,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-full-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-full-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "tool-main-only",
+          "note": "main transcript only",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-main-only-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl",
+              "size": 159389,
+              "sha256": "1110e5a13652380906eb987a424165845db7ac9e007a8245bdefd57e08f7b2be"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 42,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 4221,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 159389,
+            "bytesAfter": 222860,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-main-only-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-main-only-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        },
+        {
+          "id": "tool-omit-companion",
+          "note": "withhold real companion files",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-omit-companion-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl",
+              "size": 159504,
+              "sha256": "6c2f3205cc1ebfc3954537b2f1821e0fc7293ad1ea0cf6de610bf3c531603f08"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 42,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "passed",
+            "exitCode": 0,
+            "timedOut": false,
+            "truncated": false,
+            "subtype": "success",
+            "isError": false,
+            "sessionIdMatched": true,
+            "durationMs": 4033,
+            "spawnError": null
+          },
+          "new_turn": {
+            "status": "passed",
+            "bytesBefore": 159504,
+            "bytesAfter": 223015,
+            "newRecords": 15,
+            "userMarkerRecord": true,
+            "completedAssistantAfterMarker": true,
+            "assistantStopReasons": {
+              "end_turn": 1
+            },
+            "grownPaths": [
+              "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-omit-companion-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+            ],
+            "expectedPath": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-akh8UD-tooluse-variants-tool-omit-companion-Target-Work-v2/23865ad3-2914-4054-8829-9dcf63dd0277.jsonl"
+          },
+          "outcome": "resume_and_new_turn_verified"
+        }
+      ],
+      "summary": {
+        "variantCount": 3,
+        "outcomes": {
+          "resume_and_new_turn_verified": 3
+        }
+      }
+    }
+  }
+}

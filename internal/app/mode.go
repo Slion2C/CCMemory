@@ -1,6 +1,7 @@
 package app
 
 import (
+	"agentrepo/internal/agentstate"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,9 +40,11 @@ import (
 type Kind string
 
 const (
-	Local  Kind = "local"
-	Hub    Kind = "hub"
-	Runner Kind = "runner"
+	Local       Kind = "local"
+	Hub         Kind = "hub"
+	Runner      Kind = "runner"
+	RunnerStop  Kind = "runner-stop"
+	CodeReclaim Kind = "code-reclaim"
 	// Verify checks a stopped hub's SQLite references against its CAS files.
 	// It opens the database, so it takes the same data-directory lock.
 	Verify  Kind = "verify"
@@ -57,6 +60,12 @@ type Info struct {
 
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
 type Config struct {
+	// resumeProbe runs native resume in an isolated home. Production leaves it
+	// nil, which keeps every checkpoint partial. Only tests may inject one.
+	resumeProbe agentstate.ResumeProbe
+	// stateEngine replaces the production recovery engine. Only tests set it,
+	// to validate protocol flow with explicitly labelled fixtures.
+	stateEngine *agentstate.Engine
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
 	// SessionAcquisition overrides the temporary default of accepting worker
@@ -88,8 +97,17 @@ type Config struct {
 	// checkpoint for a session it observes or manages. Zero disables periodic
 	// capture; explicit Hub save requests still apply.
 	CheckpointInterval time.Duration
-	Assets             fs.FS
-	Ready              func(Info)
+	// DeltaInterval is the quiet period before a changed live session is
+	// uploaded as a delta. Zero disables live projection and deltas.
+	DeltaInterval time.Duration
+	// DeltaBytesPerHour caps uploaded delta scope bytes per hour.
+	DeltaBytesPerHour int64
+	// LiveBootstrap permits live capture to create the first full baseline, and a
+	// new one after a rewrite, automatically. Off by default: without it the
+	// operator must save a full checkpoint, and live capture waits for it.
+	LiveBootstrap bool
+	Assets        fs.FS
+	Ready         func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
@@ -100,9 +118,12 @@ type Config struct {
 	// open across shutdown.
 	BeforePersist func([]sessions.Session)
 	// Output receives the verify report. Nil means stdout.
-	Output      io.Writer
-	BackupPath  string
-	RestorePath string
+	Output                    io.Writer
+	BackupPath                string
+	RestorePath               string
+	ReclaimRetire             bool
+	ReclaimExpectedLedgerHash string
+	ReclaimAttempt            string
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -113,7 +134,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, Verify, Backup, Restore:
+	case Local, Hub, Runner, RunnerStop, CodeReclaim, Verify, Backup, Restore:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
 	}
@@ -138,6 +159,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return runLocal(ctx, cfg)
 	case Hub:
 		return runHub(ctx, cfg)
+	case RunnerStop:
+		return stopRunner(ctx, cfg)
+	case CodeReclaim:
+		return runCodeReclaim(ctx, cfg)
 	case Verify:
 		return runVerify(ctx, cfg)
 	case Backup:
@@ -201,6 +226,7 @@ func runLocal(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	terminals.SetPreflight(localSessionPreflight(nil))
 	terminals.Executables["codex"] = cfg.CodexBin
 	terminals.Executables["claude"] = cfg.ClaudeBin
 	if cfg.NativeTerminal {
@@ -353,7 +379,7 @@ func writeReport(out io.Writer, report sqlite.BackupReport) error {
 	return err
 }
 
-func runRunner(ctx context.Context, cfg Config) error {
+func runRunner(ctx context.Context, cfg Config) (runErr error) {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
@@ -368,6 +394,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
+	ctx, cancelRunner := context.WithCancel(ctx)
+	defer cancelRunner()
+	control, err := startRunnerControl(cfg.DataDir, cancelRunner)
+	if err != nil {
+		return err
+	}
+	defer func() { runErr = errors.Join(runErr, control.finish(runErr)) }()
 	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
 		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
 		if cfg.Ready != nil {
@@ -429,13 +462,47 @@ func runRunner(ctx context.Context, cfg Config) error {
 	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	// Bodies wait for the live worker's delta schedule only when that worker runs.
+	// Otherwise canonical history would never advance.
+	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
 	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
+	var live *liveSync
+	liveCtx, cancelLive := context.WithCancel(ctx)
+	defer cancelLive()
+	if cfg.DeltaInterval > 0 {
+		live = newLiveSync(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), adapterMap)
+		client.Protocol.Live = live.Offer
+		go live.Run(liveCtx)
+	}
+	var joinOnce sync.Once
+	var joinErr error
+	client.BeforeClose = func() error {
+		joinOnce.Do(func() {
+			cancelLive()
+			if live != nil {
+				select {
+				case <-live.Done():
+				case <-time.After(5 * time.Second):
+					joinErr = errors.New("live worker did not join before shutdown")
+				}
+			}
+		})
+		return joinErr
+	}
 	log.Print("Runner 正在连接 Hub")
-	return client.Run(ctx, func() {
+	err = client.Run(ctx, func() {
 		if cfg.Ready != nil {
 			cfg.Ready(Info{Kind: Runner})
 		}
 	})
+	if workerErr := client.BeforeClose(); workerErr != nil {
+		return errors.Join(err, workerErr)
+	}
+	if !client.Protocol.LocalStopped {
+		return errors.Join(err, client.ShutdownError, errors.New("runner local shutdown remains unconfirmed"))
+	}
+	// Hub failures leave durable local evidence for replay, not an invented failure to stop.
+	return err
 }
 
 func refreshLoop(ctx context.Context, svc *sessions.Service, every time.Duration) {
@@ -495,7 +562,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(cfg.DataDir)})
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifier(cfg.DataDir)})
 		app.StateEngine = agents.StateEngine()
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

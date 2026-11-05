@@ -543,7 +543,10 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		}
 		var cp Checkpoint
 		for _, v := range state.Checkpoints {
-			if v.Recoverability == "verified" && !v.Archived && v.CoversThrough.Records >= cp.CoversThrough.Records {
+			if !RecoveryAuthorized(v) {
+				continue
+			}
+			if cp.ID == "" || betterBranchCheckpoint(v, cp) {
 				cp = v
 			}
 		}

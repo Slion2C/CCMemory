@@ -19,6 +19,7 @@ import (
 )
 
 func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) {
+	installSyntheticVerifier(t)
 	dir := t.TempDir()
 	worker := filepath.Join(dir, "agentrepo.exe")
 	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")
@@ -45,7 +46,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
 	homeA, homeB := t.TempDir(), t.TempDir()
-	cwd := t.TempDir()
+	// A real project is a Git worktree. Verified checkpoints need its code binding.
+	cwd := makeGitRepo(t)
 	path := filepath.Join(homeA, "projects", claude.EncodeProjectDir(cwd), "11111111-1111-4111-8111-111111111111.jsonl")
 	os.MkdirAll(filepath.Dir(path), 0700)
 	encoded, _ := json.Marshal(cwd)
@@ -59,7 +61,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		var pair struct{ Token string }
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())
-		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		// Test-only fixtures: protocol flow with a simulated CLI, not real resume evidence.
+		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}
@@ -208,7 +211,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
 			if v.State.ID == "hub-fresh" {
-				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
+				// A fresh workspace is not a Git worktree, so it has no code binding and cannot
+				// reach verified. Its stop evidence and a partial checkpoint are the correct end state.
+				partial := false
+				for _, cp := range v.State.Checkpoints {
+					if cp.Recoverability == "partial" {
+						partial = true
+					}
+				}
+				return v.State.Runs[v.State.CurrentRun].State == "stopped" && !v.State.Recoverable && partial
 			}
 		}
 		return false

@@ -688,6 +688,8 @@ func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protoc
 }
 
 func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
+	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
+	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -699,6 +701,8 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	if err := p.Step(ctx, "token"); err != nil {
 		t.Fatal(err)
 	}
+	// Capture runs on the background worker, so the test waits for that pass.
+	p.WaitCaptures()
 	s, err := tr.service.Get(ctx, protocolActor(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -720,6 +724,8 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 }
 
 func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
+	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
+	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -737,6 +743,7 @@ func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
 	if err = p.Step(ctx, "token"); err != nil {
 		t.Fatal(err)
 	}
+	p.WaitCaptures()
 	s, err := tr.service.Get(ctx, protocolActor(), id)
 	if err != nil {
 		t.Fatal(err)

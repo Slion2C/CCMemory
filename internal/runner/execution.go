@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/processjob"
@@ -372,16 +373,33 @@ func (x *Executor) fenceLocked(ctx context.Context, native string) error {
 	x.claimMu.Unlock()
 	return result
 }
-func (x *Executor) Close() {
+func (x *Executor) CancelStreams() {
 	x.mu.Lock()
+	defer x.mu.Unlock()
 	for _, cancel := range x.streams {
 		cancel()
 	}
+}
+
+func (x *Executor) Close() {
+	x.CancelStreams()
+	x.mu.Lock()
 	for _, p := range x.processes {
 		_ = p.Close()
 	}
 	x.mu.Unlock()
-	x.streamWG.Wait()
+	_ = x.WaitStreams()
+}
+
+func (x *Executor) WaitStreams() error {
+	done := make(chan struct{})
+	go func() { x.streamWG.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-time.After(3 * time.Second):
+		return errors.New("terminal streams did not join before shutdown")
+	}
 }
 
 // ResetStream changes the fencing claim when an initializing process becomes managed.

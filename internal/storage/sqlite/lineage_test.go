@@ -278,7 +278,18 @@ func TestProtocolRuntimeReplacementFencesOldGeneration(t *testing.T) {
 	f.reject(q, lineage.ErrForbidden)
 	q.Replace = true
 	admin := lineage.Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}
-	result, err := f.svc.Apply(context.Background(), admin, q)
+	if _, err := f.svc.Apply(context.Background(), admin, q); !errors.Is(err, lineage.ErrForbidden) {
+		t.Fatalf("direct replacement bypass: %v", err)
+	}
+	replacement := lineage.RuntimeReplacement{OldRuntime: f.a, NewRuntime: q.Runtime}
+	request := lineage.Request{Version: 1, Action: "runtime.replacement.request", RequestID: "replacement-request", Replacement: &replacement}
+	pending, err := f.svc.Apply(context.Background(), actor(f.a), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement.ID = pending.Replacement.ID
+	confirm := lineage.Request{Version: 1, Action: "runtime.replacement.confirm", RequestID: "replacement-confirm", Replacement: &replacement}
+	result, err := f.svc.Apply(context.Background(), admin, confirm)
 	if err != nil || result.Runtime.Generation != 2 {
 		t.Fatalf("replacement: %+v %v", result, err)
 	}
@@ -432,6 +443,8 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 }
 
 func TestProtocolVerifiedCheckpointCoverageCannotBeBypassed(t *testing.T) {
+	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
+	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
 	// Test adapter certifies exactly one synthetic JSON stream. Production
 	// defaults to no verifier until native format contracts are implemented.

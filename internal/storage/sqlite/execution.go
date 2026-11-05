@@ -103,6 +103,7 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, e
 				rows.Close()
 				return err
 			}
+			lineage.NormalizeLegacyState(&state)
 			states = append(states, state)
 		}
 		err = rows.Err()
@@ -239,7 +240,7 @@ func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*se
 			}
 			if state.Lease == nil && state.HistoryHead != lineage.EmptyHead() {
 				cp, ok := state.Checkpoints[checkpoint]
-				if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+				if !ok || cp.Archived || !lineage.RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 					if out.Transfer != nil {
 						return lineage.ErrCheckpointLag
 					}

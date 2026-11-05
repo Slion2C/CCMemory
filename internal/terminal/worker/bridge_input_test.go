@@ -2,7 +2,9 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -114,6 +116,78 @@ func sendJSONInput(t *testing.T, conn *websocket.Conn, data string) {
 	}
 }
 
+// startWorkerForTest runs the worker in a goroutine. The stop path is registered
+// before the goroutine starts, so a failed assertion still asks the worker to
+// quit, waits for it to return, and releases the session lock before TempDir
+// cleanup runs (Cleanup is last-in-first-out, and TempDir is registered earlier).
+func startWorkerForTest(t *testing.T, specPath string) (*io.PipeWriter, *lockedBuffer, <-chan error) {
+	t.Helper()
+	h := startWorkerHandle(t, specPath)
+	return h.in, h.out, h.done
+}
+
+// workerHandle exposes one in-package worker run. Its cleanup is registered
+// before the goroutine starts, so every test exit path cancels and joins it.
+type workerHandle struct {
+	in     *io.PipeWriter
+	out    *lockedBuffer
+	done   <-chan error
+	cancel context.CancelFunc
+	exited <-chan struct{}
+}
+
+func startWorkerHandle(t *testing.T, specPath string) *workerHandle {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	inReader, inWriter := io.Pipe()
+	out := &lockedBuffer{}
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		stopWorkerForTest(t, inWriter, exited)
+	})
+	go func() {
+		defer close(exited)
+		done <- runWithIOContext(ctx, specPath, inReader, out)
+	}()
+	return &workerHandle{in: inWriter, out: out, done: done, cancel: cancel, exited: exited}
+}
+
+// stopWorkerForTest runs in Cleanup, so it executes after success and after any
+// Fatal. The caller has already cancelled the worker context, which kills the
+// Agent child and closes the PTY. This waits for runWithIOContext to return,
+// which releases the session lock and removes the endpoint file, then closes
+// the input pipe. It is idempotent: a worker that already exited returns at once.
+func stopWorkerForTest(t *testing.T, inWriter *io.PipeWriter, exited <-chan struct{}) {
+	t.Helper()
+	defer func() { _ = inWriter.Close() }()
+	select {
+	case <-exited:
+	case <-time.After(15 * time.Second):
+		t.Error("worker did not return after cancellation; its goroutine, PTY and session lock may still be held")
+	}
+}
+
+// readBinaryUntil reads binary frames in stream order until the joined payload
+// contains want. Frame boundaries can fall inside want, so matching runs on the
+// accumulated bytes instead of frame by frame.
+func readBinaryUntil(t *testing.T, conn *websocket.Conn, want string) {
+	t.Helper()
+	var acc strings.Builder
+	for i := 0; i < 200; i++ {
+		frame := readFrame(t, conn)
+		if frame.kind != websocket.MessageBinary {
+			continue
+		}
+		acc.Write(frame.data)
+		if strings.Contains(acc.String(), want) {
+			return
+		}
+	}
+	t.Fatalf("terminal stream never contained %q", want)
+}
+
 func quitWorker(t *testing.T, inWriter *io.PipeWriter, done <-chan error) {
 	t.Helper()
 	if _, err := inWriter.Write([]byte("quit\r")); err != nil {
@@ -152,10 +226,7 @@ func TestWorkerExplicitInputGatingAndByteFidelity(t *testing.T) {
 	})
 
 	t.Setenv("AGENTREPO_FAKE_AGENT", "hold")
-	inReader, inWriter := io.Pipe()
-	out := &lockedBuffer{}
-	done := make(chan error, 1)
-	go func() { done <- runWithIO(specPath, inReader, out) }()
+	inWriter, out, done := startWorkerForTest(t, specPath)
 	waitForStatus(t, specPath, terminal.StatusRunning)
 	waitForOutput(t, out, "FAKE-READY")
 
@@ -188,6 +259,10 @@ func TestWorkerExplicitInputGatingAndByteFidelity(t *testing.T) {
 
 	// 5. A paste is delivered as consecutive binary frames (the browser chunks
 	// at 16 KiB); the worker must concatenate them in order without loss.
+	// The assertion is on the bytes the fake Agent actually read: its RECV line
+	// carries the exact length and SHA-256 of the line. The echoed payload is not
+	// compared, because ConPTY soft-wraps it at the console width with CRLF and
+	// erase sequences, so a literal substring match cannot succeed.
 	var pasted strings.Builder
 	for i := 0; i < 40; i++ {
 		part := fmt.Sprintf("paste-%02d-", i)
@@ -195,7 +270,8 @@ func TestWorkerExplicitInputGatingAndByteFidelity(t *testing.T) {
 		sendBinary(t, conn, part)
 	}
 	sendBinary(t, conn, "\r")
-	readBinary(t, conn, "ECHO:"+pasted.String())
+	sum := sha256.Sum256([]byte(pasted.String()))
+	readBinaryUntil(t, conn, fmt.Sprintf("RECV:%d %s", pasted.Len(), hex.EncodeToString(sum[:])))
 
 	// 6. Switching back to read-only stops input immediately.
 	sendMode(t, conn, false)
@@ -261,6 +337,42 @@ func TestWorkerCtrlCReachesAgentAsInterrupt(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("worker did not exit after the fake Agent handled Ctrl+C")
 	}
+	waitForStatus(t, specPath, terminal.StatusExited)
+}
+
+// A TUI owns Ctrl+C as input, not necessarily an OS signal. Keep this separate
+// from the cooked-console signal test so neither contract can mask the other.
+func TestWorkerCtrlCReachesRawAgentAsByte(t *testing.T) {
+	if testing.Short() {
+		t.Skip("PTY subprocess integration")
+	}
+	t.Setenv("AGENTREPO_FAKE_AGENT", "ctrl-c-raw")
+	specPath := writeLaunchSpec(t, t.TempDir(), terminal.Spec{
+		Key: strings.Repeat("a4", 16), Agent: "codex", SessionID: testSessionID,
+		CWD: t.TempDir(), Home: t.TempDir(), Executable: selfExecutable(t),
+		Args: []string{"-test.run=^TestFakeAgentProcess$"},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in, input := io.Pipe()
+	defer input.Close()
+	out := &lockedBuffer{}
+	done := make(chan error, 1)
+	go func() { done <- runWithIOContext(ctx, specPath, in, out) }()
+	waitForOutput(t, out, "FAKE-READY")
+	conn, _ := dialWorker(t, specPath)
+	defer conn.CloseNow()
+	drainHandshake(t, conn, false)
+	sendMode(t, conn, true)
+	if mode := readModeControl(t, conn); !mode.Writable {
+		t.Fatalf("could not enable input: %+v", mode)
+	}
+	sendBinary(t, conn, "\x03")
+	waitForOutput(t, out, "FAKE-RAW-INTERRUPT:03")
+	sendBinary(t, conn, "after-interrupt-中文\rsecond-line\r")
+	waitForOutput(t, out, "ECHO:after-interrupt-中文")
+	waitForOutput(t, out, "ECHO:second-line")
+	quitWorker(t, input, done)
 	waitForStatus(t, specPath, terminal.StatusExited)
 }
 

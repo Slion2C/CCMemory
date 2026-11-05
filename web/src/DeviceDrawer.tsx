@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { useLiveRefresh } from "./liveRefresh";
 import { X } from "lucide-react";
 import { api, type DeviceInfo, type PairingCode } from "./api";
+import RuntimeReplacement, { type ReplacementRequest } from "./RuntimeReplacement";
 
 type Props = { onClose: () => void };
 
@@ -19,6 +20,7 @@ function capabilityLine(device: DeviceInfo): string {
 /** Admin device list: online state, capability summary, one-time pairing code, revoke. */
 export default function DeviceDrawer({ onClose }: Props) {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [replacements, setReplacements] = useState<ReplacementRequest[]>([]);
   const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [pairing, setPairing] = useState<PairingCode>();
@@ -26,9 +28,13 @@ export default function DeviceDrawer({ onClose }: Props) {
 
   const load = useCallback(async (isCurrent: () => boolean = () => true) => {
     try {
-      const result = await api<{ devices: DeviceInfo[] }>("/hub/devices");
+      const [result, snapshot] = await Promise.all([
+        api<{ devices: DeviceInfo[] }>("/hub/devices"),
+        api<{ replacements?: ReplacementRequest[] }>("/hub/protocol/snapshot"),
+      ]);
       if (!isCurrent()) return;
       setDevices(result.devices);
+      setReplacements((snapshot.replacements ?? []).filter((item) => !item.usedAt));
       setError("");
     } catch (cause) {
       if (!isCurrent()) return;
@@ -128,6 +134,9 @@ export default function DeviceDrawer({ onClose }: Props) {
             {error}
           </p>
         )}
+        {replacements.map((request) => (
+          <RuntimeReplacement key={request.id} request={request} onConfirmed={() => load()} />
+        ))}
         <ul className="device-list">
           {devices.length === 0 ? (
             <li className="device-empty">还没有配对的设备</li>

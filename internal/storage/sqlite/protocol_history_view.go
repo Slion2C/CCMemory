@@ -21,6 +21,9 @@ func (s *Store) displayLineage(ctx context.Context, device, native, repo string)
 	}
 	var state lineage.State
 	err = json.Unmarshal([]byte(raw), &state)
+	if err == nil {
+		lineage.NormalizeLegacyState(&state)
+	}
 	return state, true, err
 }
 

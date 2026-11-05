@@ -62,12 +62,17 @@ func TestCodexAuthAndVersionParsing(t *testing.T) {
 	if status.Ready || strings.Contains(status.Detail, "private-token") {
 		t.Fatalf("unknown output: %+v", status)
 	}
-	for _, text := range []string{"0.163.0-alpha.11", "0.166.0-alpha.5.1", "codex-cli 0.166.0", "WARNING: helper aliases unavailable\ncodex-cli 0.166.0"} {
+	for _, text := range []string{
+		"0.163.0-alpha.10.2", "0.163.0-alpha.11", "0.165.0-alpha.1.2", "0.166.0-alpha.5.1",
+		"codex-cli 0.166.0", "WARNING: helper aliases unavailable\ncodex-cli 0.166.0",
+	} {
 		if _, ok := a.ParseVersion(text); !ok {
-			t.Fatalf("pinned version rejected: %s", text)
+			t.Fatalf("registered version rejected: %s", text)
 		}
 	}
-	for _, text := range []string{"0.166.0-alpha.unknown", "warning 0.166.0", "0.166.0 trailing text"} {
+	// An unlisted prerelease of a supported base is still refused: the format is not
+	// inferred from the numeric prefix.
+	for _, text := range []string{"0.166.0-alpha.unknown", "0.165.0-alpha.9.9", "warning 0.166.0", "0.166.0 trailing text"} {
 		if _, ok := a.ParseVersion(text); ok {
 			t.Fatalf("unverified version accepted: %s", text)
 		}

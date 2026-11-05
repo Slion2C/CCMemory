@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
@@ -20,6 +21,8 @@ import (
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
+
+var ErrReplacementPending = errors.New("runtime replacement awaits administrator confirmation")
 
 type ProtocolTransport interface {
 	ProtocolAction(context.Context, string, lineage.Request) (lineage.Result, error)
@@ -59,6 +62,12 @@ type ProtocolReceipt struct {
 // ProtocolRunner owns runtime registration, physical-copy observation and the
 // primitive lease lifecycle. Workflow sequencing belongs to its caller.
 type ProtocolRunner struct {
+	// ShutdownBlocked prevents runtime release if application workers did not join.
+	ShutdownBlocked bool
+	// LocalStopped is true only after verified stops and a durable runtime marker.
+	LocalStopped bool
+	// WaitingReplacement is populated while the same device awaits administrator fencing.
+	WaitingReplacement *lineage.RuntimeReplacement
 	// ObservationPaused lets application preparation yield update responsibility.
 	ObservationPaused map[string]bool
 	ObservationBudget time.Duration
@@ -66,6 +75,15 @@ type ProtocolRunner struct {
 	// Runner holds at most this often. Zero disables periodic capture; explicit
 	// Hub requests are still answered.
 	CheckpointInterval time.Duration
+	// DeferBodies keeps record bodies off the Step path for observed leases.
+	// Step then registers or heartbeats the lease with no Lines. Bodies go out
+	// only through FlushCanonical, which the live worker calls on its delta
+	// schedule under the byte budget. Chain, expectedHead and full-line semantics
+	// are unchanged.
+	DeferBodies bool
+	// Live receives the latest snapshot after each Step. It must return
+	// immediately; the live-sync worker runs its uploads on its own goroutine.
+	Live               func(token string, snap lineage.Snapshot)
 	observeNext        int
 	observationBacklog bool
 	OnActivated        func(string)
@@ -94,6 +112,15 @@ type ProtocolRunner struct {
 	homeLocks                map[string]func()
 	transcriptCache          map[string]transcriptCache
 	lastCapture              map[string]time.Time
+	// Checkpoint capture runs on one background worker, so Step never waits on a
+	// network or a full native capture. Each job carries its own runner clone with
+	// the token and runtime it was scheduled with, so the worker never reads Step's
+	// mutable fields.
+	captureJobs  chan captureJob
+	captureStart sync.Once
+	captureWG    sync.WaitGroup
+	captureStop  context.CancelFunc
+	captureDone  chan struct{}
 }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -161,13 +188,23 @@ func (p *ProtocolRunner) action(ctx context.Context, q lineage.Request) (lineage
 func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) error {
 	if snap.Runtime.ID == p.runtimeID {
 		p.runtime = snap.Runtime
+		p.WaitingReplacement = nil
 		return nil
 	}
 	if snap.Runtime.ID != "" {
 		var previous lineage.Runtime
 		raw, err := os.ReadFile(filepath.Join(p.Dir, "runner", "stopped-runtime.json"))
 		if err != nil || json.Unmarshal(raw, &previous) != nil || previous != snap.Runtime {
-			return fmt.Errorf("previous runtime has no local shutdown proof: %w", lineage.ErrFenced)
+			pending := &lineage.RuntimeReplacement{OldRuntime: snap.Runtime, NewRuntime: lineage.Runtime{DeviceID: p.device, ID: p.runtimeID, Generation: snap.Runtime.Generation, MachineID: p.device}}
+			res, requestErr := p.action(ctx, lineage.Request{Action: "runtime.replacement.request", RequestID: digestID(p.runtimeID, "replacement", fmt.Sprint(snap.Runtime.Generation)), Replacement: pending})
+			if requestErr != nil {
+				return requestErr
+			}
+			if res.Replacement == nil {
+				return fmt.Errorf("replacement request missing response")
+			}
+			p.WaitingReplacement = res.Replacement
+			return ErrReplacementPending
 		}
 		// A prior process may have durable stop evidence. Replay it before
 		// releasing its runtime; an ambiguous start remains fenced for review.
@@ -192,6 +229,9 @@ func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) er
 }
 
 func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.token = token
 	snap, err := p.Transport.ProtocolSnapshot(ctx, token)
 	if err != nil {
@@ -405,12 +445,119 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 			}
 		}
 	}
-	p.captureDue(ctx, snap)
+	// Capture and checkpoint upload never run on the Step path. They are scheduled
+	// with this tick's token and snapshot, and a background worker runs them.
+	p.scheduleCapture(token, snap)
+	if p.Live != nil {
+		// Live must not block: it only records the latest snapshot for a background worker.
+		p.Live(token, snap)
+	}
 	return nil
 }
 
 func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
 	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
+}
+
+// CheckpointID is the identity of one checkpoint cut. Manual saves and live
+// baselines both use it, so one cut has one checkpoint ID.
+func CheckpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
+	return checkpointID(lineageID, copyID, claim, head)
+}
+
+// captureJob is one scheduled capture pass. Its runner is a clone made on the Step
+// goroutine, so the token and runtime are fixed when the job is created.
+type captureJob struct {
+	runner *ProtocolRunner
+	snap   lineage.Snapshot
+}
+
+// scheduleCapture queues one capture pass without blocking. Only the newest pass
+// matters, so a queued older pass is replaced. The worker runs it off the Step path.
+func (p *ProtocolRunner) scheduleCapture(token string, snap lineage.Snapshot) {
+	if p.Capture == nil || p.StoppedHistory == nil || p.CapturedHistory == nil || p.Publish == nil {
+		return
+	}
+	p.captureStart.Do(p.startCaptureWorker)
+	job := captureJob{runner: p.captureClone(token), snap: snap}
+	p.captureWG.Add(1)
+	for {
+		select {
+		case p.captureJobs <- job:
+			return
+		default:
+			select {
+			case old := <-p.captureJobs:
+				_ = old
+				p.captureWG.Done()
+			default:
+			}
+		}
+	}
+}
+
+// startCaptureWorker runs queued capture passes one at a time until Close.
+func (p *ProtocolRunner) startCaptureWorker() {
+	p.captureJobs = make(chan captureJob, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.captureStop = cancel
+	p.captureDone = make(chan struct{})
+	go func() {
+		defer close(p.captureDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job := <-p.captureJobs:
+				job.runner.captureDue(ctx, job.snap)
+				p.captureWG.Done()
+			}
+		}
+	}()
+}
+
+// captureClone copies the immutable configuration and the scheduling values of this
+// runner. The maps that a capture pass writes are fresh, so the worker never shares
+// mutable state with Step. lastCapture is shared only with the worker, which is its
+// sole writer.
+func (p *ProtocolRunner) captureClone(token string) *ProtocolRunner {
+	return &ProtocolRunner{
+		Transport: p.Transport, CheckpointInterval: p.CheckpointInterval, Dir: p.Dir, Adapters: p.Adapters,
+		StoppedHistory: p.StoppedHistory, CapturedHistory: p.CapturedHistory, Capture: p.Capture, Publish: p.Publish,
+		Selection: p.Selection,
+		runtime:   p.runtime, device: p.device, runtimeID: p.runtimeID, token: token,
+		processes: map[string]ManagedProcess{}, receipts: map[string]ProtocolReceipt{},
+		homeLocks: map[string]func(){}, transcriptCache: map[string]transcriptCache{},
+		lastCapture: p.lastCapture,
+	}
+}
+
+// WaitCaptures blocks until every scheduled capture pass has finished. Tests use it
+// to observe checkpoint effects. Production never needs to wait.
+func (p *ProtocolRunner) WaitCaptures() {
+	p.captureWG.Wait()
+}
+
+// stopCaptureWorker stops the worker and releases jobs that were never run, so
+// WaitCaptures cannot hang after Close.
+func (p *ProtocolRunner) stopCaptureWorker() bool {
+	if p.captureStop == nil {
+		return true
+	}
+	p.captureStop()
+	select {
+	case <-p.captureDone:
+	case <-time.After(5 * time.Second):
+		return false
+	}
+	for {
+		select {
+		case <-p.captureJobs:
+			p.captureWG.Done()
+		default:
+			return true
+		}
+	}
 }
 
 // captureDue answers explicit Hub save requests and periodic captures the
@@ -639,6 +786,14 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 		}
 		*s, *c = *res.State, *res.Copy
 	}
+	// With DeferBodies, record bodies never travel on this path. The lease is
+	// kept current with metadata only, and the tail waits for FlushCanonical.
+	// Managed leases defer too. Their tail goes out through the same budgeted
+	// FlushCanonical schedule, which binds to the lease and runtime, so a managed
+	// run never sends tool bodies on the Step path.
+	if p.DeferBodies {
+		return p.deferredMetadata(ctx, s, c)
+	}
 	for s.HistoryHead.Records < local.Records || (s.Lease != nil && s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID) {
 		start := s.HistoryHead.Records
 		end := start
@@ -684,6 +839,9 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 }
 
 func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.Copy) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r := s.Runs[s.Reservation.RunID]
 	if _, exists := p.receipts[r.ID]; exists {
 		return nil
@@ -852,12 +1010,14 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 				}
 				r.Evidence.FinalHistory = state.HistoryHead
 			}
-			cp := *r.Checkpoint
-			cp.Claim = r.Claim
 			if err = p.Publish(ctx, p.token, r); err != nil {
 				r.PendingCheckpoint = true
 				log.Printf("Runner 进程已停止，检查点仍待同步：%v", err)
 			}
+			// Copy after Publish. Publish may downgrade the checkpoint (for example drop a
+			// failed code binding), and the copy must carry that result to checkpoint.put.
+			cp := *r.Checkpoint
+			cp.Claim = r.Claim
 			if _, exists := state.Checkpoints[cp.ID]; !exists && !r.PendingCheckpoint {
 				cq := q
 				cq.Action = "checkpoint.put"
@@ -903,6 +1063,11 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 // Close uses a fresh context: cancellation of the control connection must not
 // cancel local stop verification or durable receipt creation.
 func (p *ProtocolRunner) Close() error {
+	// Stop background capture first, so no pass runs after the runtime is released.
+	captureJoined := p.stopCaptureWorker()
+	if !captureJoined {
+		p.ShutdownBlocked = true
+	}
 	defer func() {
 		for _, release := range p.homeLocks {
 			release()
@@ -912,12 +1077,16 @@ func (p *ProtocolRunner) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var failures []error
+	if !captureJoined {
+		failures = append(failures, errors.New("capture worker did not join before shutdown"))
+	}
 	for id := range p.processes {
 		if err := p.stopLocal(ctx, id); err != nil {
 			failures = append(failures, err)
 		}
 	}
-	clean := len(p.processes) == 0
+	clean := len(p.processes) == 0 && !p.ShutdownBlocked
+	p.LocalStopped = false
 	for _, r := range p.receipts {
 		if r.Run.Runtime != p.runtime || r.Evidence != nil {
 			continue
@@ -933,7 +1102,11 @@ func (p *ProtocolRunner) Close() error {
 			failures = append(failures, err)
 		} else if err = atomicfile.Write(path, raw); err != nil {
 			failures = append(failures, err)
+		} else {
+			p.LocalStopped = true
 		}
+	} else if clean {
+		p.LocalStopped = true
 	}
 
 	for _, r := range p.receipts {
@@ -943,7 +1116,7 @@ func (p *ProtocolRunner) Close() error {
 			}
 		}
 	}
-	if p.runtime.Generation > 0 {
+	if p.LocalStopped && p.runtime.Generation > 0 {
 		_, err := p.action(ctx, lineage.Request{Action: "runtime.release"})
 		if err != nil {
 			failures = append(failures, err)

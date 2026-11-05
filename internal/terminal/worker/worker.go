@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ func Run(specPath string) error {
 	if runtime.GOOS == "linux" && (os.Getpid() != 1 || os.Getenv("AGENTREPO_PID_NAMESPACE") != "1") {
 		return fmt.Errorf("Linux Worker 必须由独立 PID namespace 的监督者启动")
 	}
-	return runWorker(specPath, workerIO)
+	return runWorker(context.Background(), specPath, workerIO)
 }
 
 // runWithIO is the same worker with explicit console streams. It is unexported
@@ -36,7 +37,14 @@ func Run(specPath string) error {
 // native console above. Ticket #9 attaches the browser bridge inside runAgent
 // without changing the entry point.
 func runWithIO(specPath string, in io.Reader, out io.Writer) error {
-	return runWorker(specPath, func() (io.Reader, io.Writer, func(), error) {
+	return runWithIOContext(context.Background(), specPath, in, out)
+}
+
+// runWithIOContext is runWithIO with cancellation. Cancelling ctx stops the
+// worker's own Agent child and PTY, then returns once the lock and endpoint are
+// released. Production never cancels: Run passes context.Background().
+func runWithIOContext(ctx context.Context, specPath string, in io.Reader, out io.Writer) error {
+	return runWorker(ctx, specPath, func() (io.Reader, io.Writer, func(), error) {
 		return in, out, func() {}, nil
 	})
 }
@@ -44,7 +52,7 @@ func runWithIO(specPath string, in io.Reader, out io.Writer) error {
 // runWorker owns the launch lifecycle shared by both entry points: read the
 // spec, claim the session lock, report opening, run the Agent, then release the
 // lock and the console handles.
-func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), error)) (err error) {
+func runWorker(ctx context.Context, specPath string, streams func() (io.Reader, io.Writer, func(), error)) (err error) {
 	spec, err := readSpec(specPath)
 	if err != nil {
 		return err
@@ -80,7 +88,7 @@ func runWorker(specPath string, streams func() (io.Reader, io.Writer, func(), er
 		report.set(terminal.StatusFailed, fmt.Sprintf("无法连接原生终端窗口：%v", err))
 		return err
 	}
-	runErr := runSpec(spec, specPath, report, in, out, log)
+	runErr := runSpec(ctx, spec, specPath, report, in, out, log)
 	// Release the session lock before console teardown. The Agent has exited and
 	// the reported state is already terminal, so a new open must not see a
 	// stale "still running" verdict while the console handles are closed. The
@@ -158,8 +166,8 @@ func (r *reporter) set(status, message string) {
 // runSpec owns the status transitions around one Agent run. Errors before the
 // Agent starts are launch failures; errors after it starts mean the native
 // process exited and are reported as exited with a diagnostic.
-func runSpec(spec terminal.Spec, specPath string, report *reporter, in io.Reader, out io.Writer, log *launchLog) error {
-	started, err := runAgent(spec, specPath, in, out, func() { report.set(terminal.StatusRunning, "") }, log)
+func runSpec(ctx context.Context, spec terminal.Spec, specPath string, report *reporter, in io.Reader, out io.Writer, log *launchLog) error {
+	started, err := runAgent(ctx, spec, specPath, in, out, func() { report.set(terminal.StatusRunning, "") }, log)
 	if err != nil {
 		if started {
 			report.set(terminal.StatusExited, err.Error())
@@ -177,7 +185,10 @@ func runSpec(spec terminal.Spec, specPath string, report *reporter, in io.Reader
 // neither side owns the process lifecycle. Before any Agent process exists it
 // joins this worker to a kill-on-close Job Object (Windows), and refuses the
 // launch if that supervision cannot be established (ticket #13).
-func runAgent(spec terminal.Spec, specPath string, in io.Reader, out io.Writer, onRunning func(), log *launchLog) (started bool, err error) {
+func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Reader, out io.Writer, onRunning func(), log *launchLog) (started bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	cmd, err := Command(spec)
 	if err != nil {
 		return false, err
@@ -232,6 +243,22 @@ func runAgent(spec terminal.Spec, specPath string, in io.Reader, out io.Writer, 
 	if agent.Process != nil {
 		log.printf("Agent 已启动：pid=%d", agent.Process.Pid)
 	}
+	// Cancellation stops only this worker's direct Agent child and its PTY. The
+	// Job Object (or PID namespace on Linux) reaps any grandchildren. Production
+	// never cancels, so this watcher only ends on stopWatch.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			log.printf("Worker 收到取消：结束 Agent 进程")
+			if agent.Process != nil {
+				_ = agent.Process.Kill()
+			}
+			closePTY()
+		case <-stopWatch:
+		}
+	}()
 	onRunning()
 
 	// Console input and (when explicitly enabled) browser input both write
