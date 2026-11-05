@@ -46,6 +46,15 @@ func ConflictDetails(err error) (launchID, status string, ok bool) {
 	return "", "", false
 }
 
+// FailureReason returns a stable machine-readable launch failure reason.
+func FailureReason(err error) string {
+	var target *LaunchError
+	if errors.As(err, &target) {
+		return target.Reason
+	}
+	return ""
+}
+
 // IsNotFound reports whether err names a missing launch record.
 func IsNotFound(err error) bool {
 	var target *LaunchError
@@ -70,6 +79,7 @@ type CommandAdapter interface {
 // Manager owns the launch registry under one data directory.
 type Manager struct {
 	adapters    []CommandAdapter
+	preflight   func(Spec) error
 	mu          sync.Mutex
 	Dir         string
 	Self        string
@@ -101,6 +111,16 @@ func New(dir string, adapters ...CommandAdapter) (*Manager, error) {
 	}, nil
 }
 
+// SetPreflight injects an existing-session check from the composition root.
+// It runs under the launch mutex before any reservation or worker is created.
+// A successful probe is only a snapshot, not proof of native session ownership:
+// an external client can acquire its native lock before the worker resumes.
+func (m *Manager) SetPreflight(check func(Spec) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.preflight = check
+}
+
 // Launch validates the session, atomically reserves its key, writes the spec
 // and opens the native worker. It returns the launch immediately in the opening
 // state; progress is read from States / the worker-written state file.
@@ -124,6 +144,11 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		// here keeps every new-session caller on the same key, including a
 		// retry with a trailing separator or another path spelling.
 		spec.Key = newSessionKey(agent, spec.CWD)
+	}
+	if id != "" && m.preflight != nil {
+		if err := m.preflight(spec); err != nil {
+			return Launch{}, err
+		}
 	}
 	spec.ID = randomHex(16)
 	spec.Created = time.Now().UTC()

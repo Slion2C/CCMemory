@@ -53,6 +53,7 @@ type State struct {
 // error. NotFound marks a record that does not exist (HTTP 404).
 type LaunchError struct {
 	Message  string
+	Reason   string
 	LaunchID string
 	Status   string
 	NotFound bool

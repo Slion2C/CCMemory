@@ -217,6 +217,7 @@ func runLocal(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	terminals.SetPreflight(localSessionPreflight(nil))
 	terminals.Executables["codex"] = cfg.CodexBin
 	terminals.Executables["claude"] = cfg.ClaudeBin
 	if cfg.NativeTerminal {

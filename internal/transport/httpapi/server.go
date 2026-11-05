@@ -840,6 +840,9 @@ func fail(w http.ResponseWriter, status int, message string) {
 // launchId to offer "查看实时终端" instead of restarting the session.
 func failLaunch(w http.ResponseWriter, status int, message string, err error) {
 	payload := map[string]any{"error": message}
+	if reason := terminal.FailureReason(err); reason != "" {
+		payload["reason"] = reason
+	}
 	if launchID, launchStatus, ok := terminal.ConflictDetails(err); ok {
 		if launchID != "" {
 			payload["launchId"] = launchID
