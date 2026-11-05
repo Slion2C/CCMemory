@@ -241,6 +241,14 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	}
 	defer os.RemoveAll(scratch)
 	client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, DownloadPrefix: "/api/hub/sessions/" + state.ID + "/objects/"}
+	// Code first. Without a code binding nothing is guessed, and the native home is not
+	// touched. With one, the code goes to a fresh worktree before the native session is
+	// restored, so a code failure leaves the native home unchanged.
+	// Code first: a failure here returns before any native write.
+	codeAt, codeErr := prepareCodeWorkspace(ctx, cfg, client, scratch, cp)
+	if codeErr != nil {
+		return codeErr
+	}
 	manifestPath := filepath.Join(scratch, "manifest.json")
 	if err = client.Download(ctx, cp.Manifest, manifestPath); err != nil {
 		return err
@@ -266,16 +274,26 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return err
 	}
 	target.CWD = cwd
+	if codeAt.wt != "" {
+		// The native session continues in the restored code, not in the managed workspace.
+		target.CWD = codeAt.wt
+	}
 	staged, err := engine.Stage(ctx, manifest, scratch, client.Download)
 	if err != nil {
-		return err
+		return fmt.Errorf("原生恢复失败：%w", err)
 	}
 	plan, err := engine.PlanRestore(manifest, staged, target)
 	if err != nil {
-		return err
+		return fmt.Errorf("原生恢复失败：%w", err)
 	}
 	if err = engine.ApplyRestore(ctx, plan); err != nil {
-		return err
+		return fmt.Errorf("原生恢复失败：%w", err)
+	}
+	if codeAt.wt != "" {
+		// The native session now continues in this worktree. Only now is the attempt protected.
+		if err := markNativeRestored(codeAt); err != nil {
+			return fmt.Errorf("代码恢复状态写入失败：%w", err)
+		}
 	}
 	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, agents.Transcripts()...).Refresh()
 	var item sessions.Session
