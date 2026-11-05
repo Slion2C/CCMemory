@@ -78,18 +78,23 @@ type liveSync struct {
 	// transcriptReads counts native transcript reads started by a tick. Tests read it
 	// to prove that an idle tick does not read the source at all.
 	transcriptReads atomic.Int64
-	hubURL          string
-	adapters        map[string]sessions.TranscriptAdapter
-	engine          *agentstate.Engine
-	source          runner.WorkspaceSource
-	snapshots       snapshotSource
-	publisher       livePublisher
-	protocol        *runner.ProtocolRunner
-	objectDir       string
-	budgetMax       int64
-	bootstrap       bool
-	deltaDB         livesync.Debounce
-	projDB          livesync.Debounce
+	// scanCache holds, per native file, the cut of the last transcript read and the
+	// canonical head at that cut. The next read extends from there.
+	scanCache map[string]canonicalScanCache
+	// scanHook is a test seam, run between the prefix proof and the parse of a transcript read.
+	scanHook  func()
+	hubURL    string
+	adapters  map[string]sessions.TranscriptAdapter
+	engine    *agentstate.Engine
+	source    runner.WorkspaceSource
+	snapshots snapshotSource
+	publisher livePublisher
+	protocol  *runner.ProtocolRunner
+	objectDir string
+	budgetMax int64
+	bootstrap bool
+	deltaDB   livesync.Debounce
+	projDB    livesync.Debounce
 
 	// store overrides the blob uploader. Only tests set it.
 	store livesync.ObjectStore
@@ -373,13 +378,7 @@ func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lin
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.Open(item.File)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	l.transcriptReads.Add(1)
-	scan, err := lineage.ReadTranscript(ctx, f, l.adapters[item.Agent])
+	scan, err := l.readCanonicalScan(ctx, item, s.HistoryHead)
 	if err != nil {
 		return err
 	}

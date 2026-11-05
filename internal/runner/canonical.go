@@ -61,8 +61,13 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 	if len(scan.Heads) == 0 || !scan.Complete {
 		return lineage.ErrCheckpointLag
 	}
-	if s.HistoryHead.Records >= int64(len(scan.Heads)) || scan.Heads[s.HistoryHead.Records] != s.HistoryHead {
-		// A diverged local tail is a fork decision, which Step owns.
+	// Heads[0] is the head after scan.Base.Records records. Every index below is relative to
+	// that base. A zero Base is a full transcript, so the arithmetic is unchanged for it.
+	base := scan.Base.Records
+	rel := s.HistoryHead.Records - base
+	if rel < 0 || rel >= int64(len(scan.Heads)) || scan.Heads[rel] != s.HistoryHead {
+		// A diverged local tail is a fork decision, which Step owns. A head below the base
+		// is not covered by this transcript at all.
 		return lineage.ErrConflict
 	}
 	local := scan.Heads[len(scan.Heads)-1]
@@ -70,8 +75,8 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		start := s.HistoryHead.Records
 		end := start
 		size := 0
-		for end < local.Records && end-start < 256 && size+len(scan.Lines[end]) <= 512*1024 {
-			size += len(scan.Lines[end])
+		for end < local.Records && end-start < 256 && size+len(scan.Lines[end-base]) <= 512*1024 {
+			size += len(scan.Lines[end-base])
 			end++
 		}
 		if end == start {
@@ -80,7 +85,7 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		q := lineage.Request{
 			Version: lineage.Version, Action: "history.batch", RequestID: protocolID(), LineageID: s.ID,
 			Runtime: runtime, Copy: c, Claim: s.Lease.Claim,
-			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end], Lines: scan.Lines[start:end],
+			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end-base], Lines: scan.Lines[start-base : end-base],
 		}
 		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
 		// Charge the exact bytes the Hub receives: the JSON request body, not just the
