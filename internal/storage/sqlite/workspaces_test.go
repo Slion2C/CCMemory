@@ -72,7 +72,7 @@ func TestUpgradeV2PreservesPairedRepositoryScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range migrations[:2] {
-		if err = st.applyOne(context.Background(), m); err != nil {
+		if err = st.applyOne(context.Background(), m, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -90,5 +90,48 @@ func TestUpgradeV2PreservesPairedRepositoryScopes(t *testing.T) {
 	repos, err := s.DeviceRepos(context.Background(), "old-device")
 	if err != nil || len(repos) != 1 || repos[0] != "legacy-project" {
 		t.Fatalf("migrated grant %v %v", repos, err)
+	}
+}
+
+// A hub created on the workspace branch may already contain queued removals.
+func TestUpgradeWorkspaceBranchV12(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.db")
+	raw, err := sql.Open("sqlite", mustDSN(t, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err = raw.Exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,checksum TEXT NOT NULL,applied_at TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := EmbeddedMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := ms[15]
+	old.Version, old.Name = 12, "0012_checkpoint_gc.sql"
+	st := &Store{write: raw}
+	for _, m := range append(append([]Migration{}, ms[:11]...), old) {
+		if err := st.applyOne(context.Background(), m, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec("INSERT INTO checkpoint_gc_queue VALUES('queued')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyBackup(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	s := openAt(t, path)
+	var id string
+	if err := s.read.QueryRow("SELECT sha256 FROM checkpoint_gc_queue").Scan(&id); err != nil || id != "queued" {
+		t.Fatal(id, err)
+	}
+	var n int
+	if err := s.read.QueryRow("SELECT count(*) FROM protocol_live_heads").Scan(&n); err != nil {
+		t.Fatal(err)
 	}
 }

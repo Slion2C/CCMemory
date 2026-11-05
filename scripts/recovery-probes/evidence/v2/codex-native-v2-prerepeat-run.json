@@ -1,0 +1,1245 @@
+{
+  "schema": "recovery-probe/codex/2",
+  "runId": "codex-2026-11-04T07-21-07-243Z",
+  "mode": "live",
+  "generatedAt": "2026-11-04T07:21:07.246Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "codex-cli 0.164.0",
+    "binary": "codex.exe",
+    "binarySha256": "6f267830b029ee25d9339864aa867cd45de9f8fd4c5ea007d2e63c13a0c66d36",
+    "reported": "codex-cli 0.164.0",
+    "gate": "ok"
+  },
+  "auth": {
+    "loginStatus": "blocked_auth_check_failed"
+  },
+  "cases": [
+    {
+      "id": "standalone-legacy",
+      "note": "legacy rollout, no ordinal, no history_mode",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-8a7fed4d-a30f-43e7-b0f0-8a063130035e.jsonl",
+          "size": 1414,
+          "sha256": "8e89522a6d18289e8953b8443f9fb8345708d36b1656438572b837cd2ea7d412"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 2,
+          "itemTypes": {
+            "userMessage": 1,
+            "agentMessage": 1
+          },
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "b0b1c395991303bb58136d63cb6728f4ea5839acc8f563227ae188dc22d5d32b",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 1,
+      "verdict": "native_verified_turns",
+      "nativeVerified": true,
+      "itemsDecoded": true,
+      "nativeExpectationMet": true,
+      "completeness": "partial: turn count matches the fixture; no reference export, so item-level completeness is not proven. digest is for repeatability only"
+    },
+    {
+      "id": "standalone-paginated",
+      "note": "paginated rollout starting at ordinal 0",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-98cc758d-9845-4a28-a528-0ed94a33afdc.jsonl",
+          "size": 1537,
+          "sha256": "1a81f9fa8adf82ad76eebac709de3dc9eb980b6bb75e72036d6b4c73a716e5ed"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "5e6f7b3427ba504d7a48e4bda8007d0fe0f2786595fa1402fac633e6aa87ac88",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 1,
+      "verdict": "native_verified_turns",
+      "nativeVerified": true,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "partial: turn count matches the fixture; no reference export, so item-level completeness is not proven. digest is for repeatability only"
+    },
+    {
+      "id": "archived-placement",
+      "note": "paginated rollout placed flat in archived_sessions/",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "archived_sessions/rollout-2026-11-03T10-00-00-55aeb83b-4cfd-47e8-967b-79c5d599a502.jsonl",
+          "size": 1537,
+          "sha256": "49a55dc0b1688b17d436ee4d6ded7607eb6b073859b6608ef44230ae5dfe1cfb"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": false,
+          "errorCode": -32600,
+          "errorMessage": "session 55aeb83b-4cfd-47e8-967b-79c5d599a502 is archived. Run `codex unarchive 55aeb83b-4cfd-47e8-967b-79c5d599a502` to unarchive it first.",
+          "threadIdMatched": false
+        },
+        "turnsList": null,
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 1,
+      "verdict": "native_rejected_unexpected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "chain-two-files-exact",
+      "note": "child inherits the whole parent prefix, child starts at the next ordinal",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-11b84e72-ebd6-406b-a4fa-c9777e63f700.jsonl",
+          "size": 1527,
+          "sha256": "09b6ea3249b7623c69899ba7dccc2567beed2260e12d26ea012322ba3841e12c"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-40f54f89-dc70-4b96-80ac-f2907f9add99.jsonl",
+          "size": 1650,
+          "sha256": "4080cb2b307628793a981c91b812995494fb16da316f93413b66f0437f4cae49"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 2,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "6b62ecf8226b51da39569862d6c0a048585b96f8238346b2cc83ade9c9ff37cc",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 2,
+      "verdict": "native_accepted_partial_turns",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "chain-three-levels",
+      "note": "A <- B <- C, each base covers the whole parent",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-84a3a49b-4116-498c-844b-7cb779d451e7.jsonl",
+          "size": 1527,
+          "sha256": "2520af437343d008f1d4ed8ed77e81b2c4a63cba6fcdce559fed0ed031c79215"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-5dda3499-f923-4128-b27a-e2b7598ad99f.jsonl",
+          "size": 1650,
+          "sha256": "36ebab793cdbd512ac1896a53564ec42cddcb1e492bfc9ff1152bcba0e68ce80"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-f2370cf6-7030-44d0-8769-14caf7d45977.jsonl",
+          "size": 1653,
+          "sha256": "089ce68e7f8b52759c925d6f0c391535a4e11f9eb9fc72de18b9fc82f2171c0e"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 3,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "050d765d8a01fb7f5ab26c2c35fd7effbbd3f5dddf4747eee65449ff88a97d6d",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 3,
+      "verdict": "native_accepted_partial_turns",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "chain-parent-with-tail",
+      "note": "parent keeps two records beyond the inherited prefix",
+      "expectation": "expected-to-be-accepted",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-04362622-1525-4541-b64a-78147eecaf02.jsonl",
+          "size": 2115,
+          "sha256": "be09a9886d8113c65c2dee36f2ad326150fd6f606a268b7dd716970c3db0fbb7"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-6639103f-3fc9-4b0c-8eeb-b68a44de8ef0.jsonl",
+          "size": 1650,
+          "sha256": "eac4867f6318b6051a87992b6c98ee54fcf48e66fcb340bd168cfbb7b7d9907b"
+        }
+      ],
+      "local": {
+        "ok": true,
+        "reason": null,
+        "chainLength": 2,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "6ada195ecef493388eb56dbdb64dbd46bfa513b22e679d5046e3d2c1a7e77415",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": 2,
+      "verdict": "native_accepted_partial_turns",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-offset-off-by-one",
+      "note": "end_byte_offset one byte past the newline",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-c5ebc404-b33f-433f-834a-69a3fef429f0.jsonl",
+          "size": 1527,
+          "sha256": "2cdc458ef2406cf1c9af06f37a04f6e8832afd2b576f48c2bf9e37f5d4d8063a"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-b5337de3-e29a-4f97-a983-246eb3155f40.jsonl",
+          "size": 1650,
+          "sha256": "91e68ba82e2200381d4885e9effd970d6bedf01549342bbbc8b21a043d1a18a6"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "prefix_offset_past_eof",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "ad852eba828939b9154e93bfe7cb405454e7e2d5ff417f687e89a5851947b096",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_accepted_unexpected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-ordinal-mismatch",
+      "note": "end_ordinal_exclusive disagrees with the offset",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-cab23992-1d7a-490e-955d-081018151974.jsonl",
+          "size": 1527,
+          "sha256": "4e48d8b26d516070f34a9e860b0394375468f837e93cee90a41341869752c445"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-a37a349a-a930-460e-a187-20953323fb0a.jsonl",
+          "size": 1650,
+          "sha256": "91cd92e6cb1f676d73ad2d15a9a0354f4213ce67a135a6222136003211c5e3fb"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "prefix_ordinal_mismatch",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "fd760b75cffdb771abdb655fad8a58bc1b24ea68d9271aff58c3125025d53a5a",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_accepted_unexpected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-ordinal-gap",
+      "note": "parent ordinals skip 3",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-9539700e-2966-4cc3-b97a-c15cec53d16a.jsonl",
+          "size": 1537,
+          "sha256": "96f438852859b182fdce9a9839918a02e38e1d2f96cc344c88a292738fe94068"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-dfd74d83-bc6b-47fa-a90b-fe900b05420e.jsonl",
+          "size": 1650,
+          "sha256": "cf2db6f2524fd51762b257f9a8f892f2d68d164c690c675bbbf1ee1774c456e1"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "prefix_ordinal_gap",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "8a97bc5d90fb6bba749f7eff4edc858eb5564b173b7fd3c36229518dd1f7d8f4",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_accepted_unexpected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-missing-base",
+      "note": "parent rollout omitted from the package",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-dd724978-a380-4cc6-a38f-0ca53ba42c67.jsonl",
+          "size": 1650,
+          "sha256": "b952c2b42e46ae6434aaf08454bf38975b9746e3c6d5f726512d0d6210609c8c"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "missing_base",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": false,
+          "errorCode": -32600,
+          "errorMessage": "invalid paginated history lineage for fc57c631-3578-47bf-941c-3324259d388d: missing source rollout",
+          "threadIdMatched": false
+        },
+        "turnsList": null,
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_rejected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-cycle",
+      "note": "two rollouts whose history_base reference each other",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-bc41ada8-6c16-4399-9f92-c19947e5a37d.jsonl",
+          "size": 1653,
+          "sha256": "58b59a53fa3c3ada460eb86de001ace1f34d75d5c67223b7f8684b32fc042fd2"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-0d426b1e-ee44-493f-a94d-5cd32aa3799c.jsonl",
+          "size": 1653,
+          "sha256": "689d85bd147bf13e24101af13303fdd5121f53e76a9b75cbce9c7f728113b8c8"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "cycle",
+        "chainLength": 2,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": false,
+          "errorCode": -32600,
+          "errorMessage": "invalid paginated history lineage for ac05937d-beac-4c3e-85c6-bec6cf83b234: cycle detected",
+          "threadIdMatched": false
+        },
+        "turnsList": null,
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_rejected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-invalid-jsonl",
+      "note": "main rollout with a garbage line",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-bebe254b-098e-446f-a09f-93784c390d46.jsonl",
+          "size": 604,
+          "sha256": "a2761f61fc4ad14157659c2b60a3b2a9476be4d72a32921d9835e838554279b8"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "invalid_jsonl",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 0,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {},
+          "fullItemsDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_rejected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-empty-main",
+      "note": "main rollout is an empty file",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-863a8944-2b50-4b5e-8a95-7e892175498f.jsonl",
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "empty_file",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": false,
+          "errorCode": -32600,
+          "errorMessage": "no rollout found for thread id 245bee16-b606-4f53-ac82-ced10ec7ade7",
+          "threadIdMatched": false
+        },
+        "turnsList": null,
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_rejected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-no-session-meta",
+      "note": "first record is turn_context, not session_meta",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-2e450d5b-a6ad-4317-8e8a-d01484523e6e.jsonl",
+          "size": 1168,
+          "sha256": "85c0d4d263f60952c07d4a64c6e869caac9610caa48996f6b5418eb944abc3ed"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "invalid_session_meta",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": false,
+          "errorCode": -32600,
+          "errorMessage": "no rollout found for thread id e71848d6-441f-46de-a9c6-67ce7b3c1b6a",
+          "threadIdMatched": false
+        },
+        "turnsList": null,
+        "accepted": false,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_rejected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": true,
+      "completeness": "not_established: see verdict"
+    },
+    {
+      "id": "negative-history-mode-legacy",
+      "note": "child has history_base but no paginated history_mode",
+      "expectation": "expected-to-be-rejected",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-8ad93f64-573c-4395-9585-31a3be165b2a.jsonl",
+          "size": 1527,
+          "sha256": "d1bbe6cb883a1368d714b647fe7b5b44c3188a2930f342aa569038287d3759f0"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-0fde1ea8-d2b8-4647-97ac-d2278d0713e1.jsonl",
+          "size": 1521,
+          "sha256": "357df29898d94ff192a8a00baec35d07aceac6057bacb77366f5289fde5e013e"
+        }
+      ],
+      "local": {
+        "ok": false,
+        "reason": "history_mode_not_paginated",
+        "chainLength": 1,
+        "evidenceLevel": "local_structural_not_native"
+      },
+      "native": {
+        "initialize": {
+          "ok": true,
+          "resultKeys": [
+            "codexHome",
+            "platformFamily",
+            "platformOs",
+            "userAgent"
+          ]
+        },
+        "resume": {
+          "ok": true,
+          "resultKeys": [
+            "activePermissionProfile",
+            "approvalPolicy",
+            "approvalsReviewer",
+            "collaborationMode",
+            "cwd",
+            "disabledPluginIds",
+            "initialTurnsPage",
+            "instructionSources",
+            "itemsBackwardsCursor",
+            "model",
+            "modelProvider",
+            "multiAgentMode",
+            "reasoningEffort",
+            "runtimeWorkspaceRoots",
+            "sandbox",
+            "serviceTier",
+            "thread",
+            "turnsBackwardsCursor"
+          ],
+          "threadIdMatched": true
+        },
+        "turnsList": {
+          "ok": true,
+          "pages": 1,
+          "turnCount": 1,
+          "itemCount": 0,
+          "itemTypes": {},
+          "turnStatuses": {
+            "completed": 1
+          },
+          "fullItemsDigest": "c0f4f571b48a2aad33d63beb9819a74f738cf9db101773ddda9ad3cb51aa3c77",
+          "error": null,
+          "paginationTruncated": false
+        },
+        "accepted": true,
+        "transport": {
+          "exited": null,
+          "protocolError": null,
+          "notifications": [
+            "remoteControl/status/changed",
+            "deprecationNotice",
+            "thread/status/changed",
+            "thread/goal/cleared"
+          ],
+          "stderrTail": "WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"C:\\\\Users\\\\Administrator\\\\AppData\\\\Lo"
+        }
+      },
+      "expectedTurns": null,
+      "verdict": "native_accepted_unexpected",
+      "nativeVerified": false,
+      "itemsDecoded": false,
+      "nativeExpectationMet": false,
+      "completeness": "not_established: see verdict"
+    }
+  ],
+  "notGenerated": [
+    {
+      "item": "compressed or non-JSONL history reference (.zst)",
+      "status": "unsupported",
+      "reason": "ADR-0002 leaves non-JSONL physical dependencies unsupported; no fixture generated"
+    },
+    {
+      "item": "state_*.sqlite native index",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged (ADR-0002); CODEX_SQLITE_HOME is isolated per case, no database generated"
+    },
+    {
+      "item": "session_index.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged; no fixture generated"
+    },
+    {
+      "item": "history.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "global history not packaged; no fixture generated"
+    },
+    {
+      "item": "config.toml",
+      "status": "excluded_by_design_untested",
+      "reason": "target-local config; never copied or read"
+    },
+    {
+      "item": "auth.json",
+      "status": "excluded_by_design_untested",
+      "reason": "credentials never copied or read"
+    }
+  ],
+  "liveNewTurn": {
+    "status": "blocked_auth"
+  },
+  "summary": {
+    "verdicts": {
+      "native_verified_turns": [
+        "standalone-legacy",
+        "standalone-paginated"
+      ],
+      "native_rejected_unexpected": [
+        "archived-placement"
+      ],
+      "native_accepted_partial_turns": [
+        "chain-two-files-exact",
+        "chain-three-levels",
+        "chain-parent-with-tail"
+      ],
+      "native_accepted_unexpected": [
+        "negative-offset-off-by-one",
+        "negative-ordinal-mismatch",
+        "negative-ordinal-gap",
+        "negative-history-mode-legacy"
+      ],
+      "native_rejected": [
+        "negative-missing-base",
+        "negative-cycle",
+        "negative-invalid-jsonl",
+        "negative-empty-main",
+        "negative-no-session-meta"
+      ]
+    },
+    "nativeExpectationMismatches": [
+      "archived-placement",
+      "chain-two-files-exact",
+      "chain-three-levels",
+      "chain-parent-with-tail",
+      "negative-offset-off-by-one",
+      "negative-ordinal-mismatch",
+      "negative-ordinal-gap",
+      "negative-history-mode-legacy"
+    ],
+    "localDisagreesWithNative": [
+      "archived-placement",
+      "negative-offset-off-by-one",
+      "negative-ordinal-mismatch",
+      "negative-ordinal-gap",
+      "negative-history-mode-legacy"
+    ],
+    "note": "local_structural results are our parser only. They are not native evidence."
+  }
+}

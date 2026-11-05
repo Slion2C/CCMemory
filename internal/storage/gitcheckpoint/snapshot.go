@@ -173,6 +173,12 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	return Snapshot{Head: head, Tree: tree, Commit: commit, Included: included, Excluded: excluded, Bytes: total}, nil
 }
 
+// HasRemote distinguishes a local-only code bundle from a Git-backed handoff.
+func HasRemote(ctx context.Context, dir string) bool {
+	names, err := (repository{dir: dir}).run(ctx, nil, "remote")
+	return err != nil || names != "" // Let capture report any Git error.
+}
+
 // PushRemote follows the configured push target without applying branch refspecs.
 func PushRemote(ctx context.Context, dir string) (string, error) {
 	r := repository{dir: dir}
@@ -322,6 +328,19 @@ func Restore(ctx context.Context, dir, remote, ref, commit, dest string) error {
 	}
 	return verifyCheckout(ctx, r, dest, commit)
 }
+
+// VerifyTree binds the restored Git content to the separately verified code evidence.
+func VerifyTree(ctx context.Context, dir, expected string) error {
+	tree, err := (repository{dir: dir}).run(ctx, nil, "rev-parse", "--verify", "HEAD^{tree}")
+	if err != nil {
+		return err
+	}
+	if tree != expected {
+		return errors.New("工作区检查点与已核验的代码树不一致")
+	}
+	return nil
+}
+
 func CheckClean(ctx context.Context, repo, dest, commit string) error {
 	return verifyCheckout(ctx, repository{dir: repo}, dest, commit)
 }

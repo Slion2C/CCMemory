@@ -430,6 +430,8 @@ func TestHubInitializationExpiryIsUnknownNotStopped(t *testing.T) {
 	}
 }
 func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
+	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
+	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
 	claim := f.managed()
@@ -451,6 +453,8 @@ func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
 }
 
 func TestLateFinalCheckpointAfterStopAndObservedResumption(t *testing.T) {
+	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
+	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
 	claim := f.managed()

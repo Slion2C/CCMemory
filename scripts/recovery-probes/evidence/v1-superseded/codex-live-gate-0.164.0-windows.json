@@ -1,0 +1,353 @@
+{
+  "schema": "recovery-probe/codex/1",
+  "runId": "codex-2026-11-04T07-05-38-044Z",
+  "mode": "live",
+  "generatedAt": "2026-11-04T07:05:38.048Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "codex-cli 0.164.0",
+    "binary": "codex.exe",
+    "reported": "codex-cli 0.164.0"
+  },
+  "auth": {
+    "status": "not_logged_in",
+    "apiKeyEnvPresent": false
+  },
+  "cases": [
+    {
+      "id": "standalone-rollout",
+      "note": "single rollout in sessions/",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-dd55f237-d259-43b8-b300-e3a7a5ea7b41.jsonl",
+          "size": 995,
+          "sha256": "a80f5ef9abaa0ccbf68dfc0e5cb6fe80c8910e42a65e980d6e0fb622c618c93c"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "d69727957e03"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "archived-placement",
+      "note": "same rollout placed flat in archived_sessions/ (placement only)",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "archived_sessions/rollout-2026-11-03T10-00-00-c8228e1c-8594-4054-85dd-c5f591e0c855.jsonl",
+          "size": 995,
+          "sha256": "408e98eea1f83d117483786c6b4b7f6acadc978eb1e899cbb8bb33dba1a4c497"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "e1178889801f"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "chain-two-files-exact-prefix",
+      "note": "child history_base points at the first 3 lines of the parent",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-c92adf5a-7a59-44fb-ad60-30c558ddd338.jsonl",
+          "size": 995,
+          "sha256": "099ec3e9fa47a8c9baddd8a01aacbf466d9a3d5c8c6bb8a168bb6f78d28611b7"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-6cc7c89e-cfc9-4e26-8fef-5c9a1ef16e8e.jsonl",
+          "size": 879,
+          "sha256": "b79c5b037436f1bdc2a3d8e91dbd0b1d869f758355dac25b14d258281ca5675e"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "fbebb1f5a135",
+          "932ca3ada9cf"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "chain-parent-with-tail-bytes",
+      "note": "parent keeps unreferenced tail records; prefix still exact",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-7514ce43-a9fa-44aa-95c5-966730e11780.jsonl",
+          "size": 1233,
+          "sha256": "b1daa9084d0e7372cec5bb2f970d8b7c59f37868e7e6a5c7eefb86b897f538d8"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-9ece1986-b483-4aae-819d-c2335278b467.jsonl",
+          "size": 879,
+          "sha256": "056206a9b81584532be76960165fb6e7ec309874ceda39968b7e387f7c31bd9e"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "d20efc3d471b",
+          "fff3b5664c68"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "negative-offset-off-by-one",
+      "note": "end_byte_offset one byte past the newline",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-eb040864-0047-4732-838f-4c58a01caf8a.jsonl",
+          "size": 995,
+          "sha256": "fdd4d189ad0c108308eaa1daec76b2a5315c2346eed712d31737baae5dc99e68"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-edcbad94-9f5a-4d4f-8e52-56e5b45d2ac9.jsonl",
+          "size": 879,
+          "sha256": "b3105d38f34c1608d1931934eedf841275d3912db5bcd745ff934f48d1612103"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "prefix_not_line_boundary",
+        "order": [
+          "cbfa9a83704e"
+        ]
+      },
+      "outcome": "chain_prefix_not_line_boundary",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "negative-ordinal-mismatch",
+      "note": "ordinal says 4 lines but the offset covers 3",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-e9180dc2-6f84-48ff-aaf7-d2c0bd03712d.jsonl",
+          "size": 995,
+          "sha256": "43dbf52b29e72f89480edc034bd3251aa31b88b6fcbc7086354a5d2d001b4b1b"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-ca0c5d86-d2b1-4f04-ba4b-a9cef8f188f7.jsonl",
+          "size": 879,
+          "sha256": "e4f46fafeb788d13af163a728dea807f57d82f69d336b07e9b62eae3ac6aa9e4"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "prefix_ordinal_mismatch",
+        "order": [
+          "0a29ba8740dd"
+        ]
+      },
+      "outcome": "chain_prefix_ordinal_mismatch",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "negative-missing-base",
+      "note": "parent file omitted from the package",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-3e4a50a2-3eda-4ed6-9e89-830674fd9c8e.jsonl",
+          "size": 879,
+          "sha256": "6bd3cc4d886a5799a01aeee02b7dc7edbd6c88df34865686fc94999d1b391dbf"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "missing_base",
+        "order": [
+          "8330382741a0"
+        ]
+      },
+      "outcome": "chain_missing_base",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "negative-cycle",
+      "note": "two physical rollouts whose history_base point at each other",
+      "expectation": "expected-to-fail",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-14cfbbc2-2d27-48e5-82bc-36f02583ab4e.jsonl",
+          "size": 647,
+          "sha256": "af126d082d4ba1558aae6d8160410e3548e3be734f4d89d6eae9043ab2070ccc"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-892c1f16-a5c7-4483-98c0-5a6515f450ea.jsonl",
+          "size": 647,
+          "sha256": "02e8f78395bb1f798e07e1fe11ff15c91e47349dc89d1780a4feaf9ebd28412c"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": false,
+        "reason": "cycle",
+        "order": [
+          "8f92fb5075d0",
+          "670709ff343a"
+        ]
+      },
+      "outcome": "chain_cycle",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    },
+    {
+      "id": "chain-three-levels",
+      "note": "A <- B <- C, each child's history_base covers the whole parent",
+      "expectation": "expected-to-pass",
+      "files": [
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-5d897504-447c-4060-b7bc-252b137c2f40.jsonl",
+          "size": 995,
+          "sha256": "c0220c08f21212235d6a87d0096599ea89b9a34395731261522455e675cf9122"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-b3ef71bf-2fa5-4bf1-953e-5767fc20cc49.jsonl",
+          "size": 879,
+          "sha256": "b3e2f3f7bfec9e64ccd70066c49750a129a23ab82cfd23694b69a9d75a029716"
+        },
+        {
+          "rel": "sessions/2026/11/03/rollout-2026-11-03T10-00-00-6c189d54-7073-4990-adda-9f32c5170d70.jsonl",
+          "size": 879,
+          "sha256": "005c042c93b5843bf8138f09c438682499b01f2ca6b5871aa40404e443c59f94"
+        }
+      ],
+      "readable": true,
+      "chain": {
+        "ok": true,
+        "reason": null,
+        "order": [
+          "e60b01461b07",
+          "115b5fca502e",
+          "732902f56d68"
+        ]
+      },
+      "outcome": "chain_verified",
+      "native_resume": {
+        "status": "blocked_auth"
+      },
+      "new_turn": {
+        "status": "blocked_auth"
+      }
+    }
+  ],
+  "notGenerated": [
+    {
+      "item": "compressed or non-JSONL history reference (.zst)",
+      "status": "unsupported",
+      "reason": "ADR-0002 leaves non-JSONL physical dependencies unsupported; no fixture generated"
+    },
+    {
+      "item": "state_*.sqlite native index",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged (ADR-0002); no real sqlite generated"
+    },
+    {
+      "item": "session_index.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "not packaged; no fixture generated"
+    },
+    {
+      "item": "history.jsonl",
+      "status": "excluded_by_design_untested",
+      "reason": "global history not packaged; no fixture generated"
+    },
+    {
+      "item": "config.toml",
+      "status": "excluded_by_design_untested",
+      "reason": "target-local config; never copied"
+    },
+    {
+      "item": "auth.json",
+      "status": "excluded_by_design_untested",
+      "reason": "credentials never copied"
+    }
+  ],
+  "live": {
+    "status": "blocked_auth",
+    "note": "no native resume attempted; credentials were not read or copied"
+  },
+  "summary": {
+    "outcomes": {
+      "chain_verified": 5,
+      "chain_prefix_not_line_boundary": 1,
+      "chain_prefix_ordinal_mismatch": 1,
+      "chain_missing_base": 1,
+      "chain_cycle": 1
+    },
+    "negativeCasesFailedAsExpected": 4,
+    "negativeCaseCount": 4
+  },
+  "liveGate": "blocked_auth"
+}

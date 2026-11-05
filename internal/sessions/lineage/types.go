@@ -18,6 +18,9 @@ var (
 	ErrCheckpointLag        = errors.New("checkpoint_lag")
 	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
 	ErrUnsupported          = errors.New("protocol_capability_unavailable")
+	// ErrLiveReceipt means a live.publish answer was missing or did not match the
+	// batch. The Hub may or may not have applied it, so the request must be replayed.
+	ErrLiveReceipt = errors.New("live_receipt_mismatch")
 )
 
 const Version = 1
@@ -140,6 +143,30 @@ type Checkpoint struct {
 	CaptureMode    string                        `json:"captureMode"`
 	Claim          Claim                         `json:"claim"`
 	Archived       bool                          `json:"archived"`
+	// Code is the optional code-checkpoint binding. Nil means the checkpoint has no code
+	// evidence and is handled exactly as before.
+	Code *CodeBinding `json:"code,omitempty"`
+	// StoredRecoverability keeps the label as it was stored, when a read demoted a legacy verified
+	// label that no trusted proof backs. It is audit provenance and is never used for authority.
+	StoredRecoverability string `json:"storedRecoverability,omitempty"`
+}
+
+// CodeBinding ties a checkpoint to a code snapshot. Its digests name CAS objects, and
+// the verifier checks that they agree with each other and with the checkpoint.
+type CodeBinding struct {
+	// SnapshotSHA and TreeSHA are git object IDs of the parentless snapshot and its tree.
+	SnapshotSHA string `json:"snapshotSha"`
+	TreeSHA     string `json:"treeSha"`
+	// ManifestSHA256 is the CAS digest of the code manifest. BundleSHA256 is the CAS digest
+	// of the git bundle that holds the snapshot.
+	ManifestSHA256 string `json:"manifestSha256"`
+	BundleSHA256   string `json:"bundleSha256"`
+	// SourceHEAD is provenance only. The snapshot does not contain its history.
+	SourceHEAD     string `json:"sourceHead,omitempty"`
+	AdapterVersion string `json:"adapterVersion"`
+	ExcludeRules   string `json:"excludeRules"`
+	// CheckpointID must equal the checkpoint it is attached to.
+	CheckpointID string `json:"checkpointId"`
 }
 
 type Parent struct {
@@ -233,50 +260,72 @@ type Caller struct {
 }
 
 type Request struct {
-	WorkspacePath       string        `json:"workspacePath,omitempty"`
-	Worktree            *RunWorktree  `json:"worktree,omitempty"`
-	Stage               string        `json:"stage,omitempty"`
-	Detail              string        `json:"detail,omitempty"`
-	Version             int           `json:"version"`
-	Action              string        `json:"action"`
-	RequestID           string        `json:"requestId"`
-	RequestHash         string        `json:"requestHash,omitempty"`
-	LineageID           string        `json:"lineageId,omitempty"`
-	RepoKey             string        `json:"repoKey,omitempty"`
-	Runtime             Runtime       `json:"runtime"`
-	Replace             bool          `json:"replace,omitempty"`
-	Copy                Copy          `json:"copy"`
-	Claim               Claim         `json:"claim"`
-	Base                Head          `json:"base"`
-	LocalHead           Head          `json:"localHead"`
-	ExpectedHead        Head          `json:"expectedHead"`
-	ResultingHead       Head          `json:"resultingHead"`
-	Lines               []string      `json:"lines,omitempty"`
-	BatchID             string        `json:"batchId,omitempty"`
-	WantLease           bool          `json:"wantLease,omitempty"`
-	RunID               string        `json:"runId,omitempty"`
-	ReservationID       string        `json:"reservationId,omitempty"`
-	CheckpointID        string        `json:"checkpointId,omitempty"`
-	SessionAcquired     string        `json:"sessionAcquired,omitempty"`
-	ProcessHandle       string        `json:"processHandle,omitempty"`
-	RecoveryConfirmed   bool          `json:"recoveryConfirmed,omitempty"`
-	Failure             *StartFailure `json:"failure,omitempty"`
-	Evidence            *Evidence     `json:"evidence,omitempty"`
-	Checkpoint          *Checkpoint   `json:"checkpoint,omitempty"`
-	CheckpointRequestID string        `json:"checkpointRequestId,omitempty"`
-	ForkID              string        `json:"forkId,omitempty"`
-	ForkCopyID          string        `json:"forkCopyId,omitempty"`
-	HistoryGap          bool          `json:"historyGap,omitempty"`
+	WorkspacePath       string              `json:"workspacePath,omitempty"`
+	Worktree            *RunWorktree        `json:"worktree,omitempty"`
+	Stage               string              `json:"stage,omitempty"`
+	Detail              string              `json:"detail,omitempty"`
+	Version             int                 `json:"version"`
+	Action              string              `json:"action"`
+	RequestID           string              `json:"requestId"`
+	RequestHash         string              `json:"requestHash,omitempty"`
+	LineageID           string              `json:"lineageId,omitempty"`
+	RepoKey             string              `json:"repoKey,omitempty"`
+	Runtime             Runtime             `json:"runtime"`
+	Replace             bool                `json:"replace,omitempty"`
+	Replacement         *RuntimeReplacement `json:"replacement,omitempty"`
+	Copy                Copy                `json:"copy"`
+	Claim               Claim               `json:"claim"`
+	Base                Head                `json:"base"`
+	LocalHead           Head                `json:"localHead"`
+	ExpectedHead        Head                `json:"expectedHead"`
+	ResultingHead       Head                `json:"resultingHead"`
+	Lines               []string            `json:"lines,omitempty"`
+	BatchID             string              `json:"batchId,omitempty"`
+	WantLease           bool                `json:"wantLease,omitempty"`
+	RunID               string              `json:"runId,omitempty"`
+	ReservationID       string              `json:"reservationId,omitempty"`
+	CheckpointID        string              `json:"checkpointId,omitempty"`
+	SessionAcquired     string              `json:"sessionAcquired,omitempty"`
+	ProcessHandle       string              `json:"processHandle,omitempty"`
+	RecoveryConfirmed   bool                `json:"recoveryConfirmed,omitempty"`
+	Failure             *StartFailure       `json:"failure,omitempty"`
+	Evidence            *Evidence           `json:"evidence,omitempty"`
+	Checkpoint          *Checkpoint         `json:"checkpoint,omitempty"`
+	CheckpointRequestID string              `json:"checkpointRequestId,omitempty"`
+	ForkID              string              `json:"forkId,omitempty"`
+	ForkCopyID          string              `json:"forkCopyId,omitempty"`
+	HistoryGap          bool                `json:"historyGap,omitempty"`
+	Live                *LivePublish        `json:"live,omitempty"`
+	Diagnostic          *LiveStatusReport   `json:"diagnostic,omitempty"`
+}
+
+type RuntimeReplacementImpact struct {
+	LineageID string   `json:"lineageId"`
+	RepoKey   string   `json:"repoKey"`
+	Title     string   `json:"title"`
+	RunIDs    []string `json:"runIds"`
+}
+
+type RuntimeReplacement struct {
+	ID         string                     `json:"id"`
+	OldRuntime Runtime                    `json:"oldRuntime"`
+	NewRuntime Runtime                    `json:"newRuntime"`
+	ExpiresAt  time.Time                  `json:"expiresAt"`
+	UsedAt     *time.Time                 `json:"usedAt,omitempty"`
+	Affected   []RuntimeReplacementImpact `json:"affected"`
 }
 
 type Result struct {
-	Event     *sessions.HubEvent `json:"event,omitempty"`
-	State     *State             `json:"state,omitempty"`
-	Runtime   *Runtime           `json:"runtime,omitempty"`
-	Copy      *Copy              `json:"copy,omitempty"`
-	Content   string             `json:"content,omitempty"`
-	Authority string             `json:"authority,omitempty"`
-	Archived  bool               `json:"archived,omitempty"`
+	Replacement *RuntimeReplacement `json:"replacement,omitempty"`
+	Event       *sessions.HubEvent  `json:"event,omitempty"`
+	State       *State              `json:"state,omitempty"`
+	Runtime     *Runtime            `json:"runtime,omitempty"`
+	Copy        *Copy               `json:"copy,omitempty"`
+	Content     string              `json:"content,omitempty"`
+	Authority   string              `json:"authority,omitempty"`
+	Archived    bool                `json:"archived,omitempty"`
+	Live        *LiveReceipt        `json:"live,omitempty"`
+	Diagnostic  *LiveStatusRecord   `json:"diagnostic,omitempty"`
 }
 
 type Receipt struct {
@@ -292,9 +341,10 @@ type HistoryPage struct {
 }
 
 type Snapshot struct {
-	Runtime Runtime `json:"runtime"`
-	States  []State `json:"states"`
-	Copies  []Copy  `json:"copies"`
+	Replacements []RuntimeReplacement `json:"replacements"`
+	Runtime      Runtime              `json:"runtime"`
+	States       []State              `json:"states"`
+	Copies       []Copy               `json:"copies"`
 }
 
 // Transaction includes every condition and durable write, including receipt
@@ -302,6 +352,9 @@ type Snapshot struct {
 type Transaction interface {
 	Runtime(string) (Runtime, error)
 	PutRuntime(Runtime) error
+	Replacement(string) (RuntimeReplacement, error)
+	Replacements(device string, after time.Time) ([]RuntimeReplacement, error)
+	PutReplacement(RuntimeReplacement) error
 	Copy(string) (Copy, error)
 	PutCopy(Copy) error
 	State(string) (State, error)
@@ -325,6 +378,29 @@ type Transaction interface {
 	// references. A missing closure fails the entire checkpoint/fork operation.
 	Pin(State, Copy, Checkpoint) error
 	UnpinWorkspace(State, Checkpoint) error
+	// LiveHead returns the independent projection or delta head of one copy.
+	// It never reads or writes the canonical HistoryHead.
+	LiveStatus(lineage string) (LiveStatusRecord, error)
+	PutLiveStatus(LiveStatusRecord) error
+	LiveHead(lineage, copy, kind string) (LiveHead, error)
+	PutLiveHead(LiveHead) error
+	// LiveBatch returns the durable receipt of an accepted live batch by its ID.
+	LiveBatch(lineage, kind, batch string) (Receipt, error)
+	PutLiveBatch(lineage, kind, batch string, r Receipt) error
+	// AppendLive stores accepted live items in acceptance order.
+	AppendLive(lineage string, items []LiveItem) error
+	// LiveItems returns up to limit items with Seq greater than after.
+	LiveItems(lineage, kind string, after int64, limit int) ([]LiveItem, error)
+	// SearchLive returns projection items whose message text contains query,
+	// newest first. Delta items carry no searchable text.
+	SearchLive(lineage, query string, limit int) ([]LiveItem, error)
+	// ObjectOwned reports whether the CAS object is referenced by this copy's
+	// device session inside the lineage repository. An empty kind matches any
+	// kind; a negative size skips the size check.
+	ObjectOwned(state State, copy Copy, sha string, size int64, kind string) (bool, error)
+	// PinLive retains the CAS objects an accepted live batch names, in the same
+	// transaction as the batch. Its rows block object deletion while the batch exists.
+	PinLive(state State, kind, batch string, shas []string) error
 }
 
 type Store interface {

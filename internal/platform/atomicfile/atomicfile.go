@@ -41,6 +41,10 @@ func Write(path string, data []byte) error {
 	return Replace(name, path)
 }
 
+// rename performs the replacement. Tests swap it to inject failures; production
+// always uses os.Rename.
+var rename = os.Rename
+
 // Replace renames a fully written temporary file over dest with the retry
 // policy Write uses. Callers that stream their payload (rather than holding it
 // in memory) can write a temp file beside the destination, fsync it, and reuse
@@ -52,7 +56,7 @@ func Replace(temp, dest string) error {
 	}
 	var renameErr error
 	for attempt := 0; attempt < attempts; attempt++ {
-		if renameErr = os.Rename(temp, dest); renameErr == nil {
+		if renameErr = rename(temp, dest); renameErr == nil {
 			return nil
 		}
 		if attempt+1 < attempts {

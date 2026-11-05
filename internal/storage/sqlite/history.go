@@ -369,7 +369,7 @@ var requiredBackupTables = []string{
 	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
 	"session_messages", "hub_events", "schema_migrations",
 	"protocol_runtimes", "protocol_lineages", "protocol_copies", "protocol_receipts",
-	"protocol_history", "protocol_object_pins", "protocol_entity_ids", "execution_operation_journal",
+	"protocol_history", "protocol_object_pins", "protocol_live_pins", "protocol_entity_ids", "execution_operation_journal",
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {
@@ -391,6 +391,12 @@ func validateSchema(ctx context.Context, db *sql.DB) error {
 	}
 	missing := make([]string, 0)
 	for _, name := range requiredBackupTables {
+		if name == "protocol_live_pins" && present["checkpoint_gc_queue"] && !present["protocol_live_heads"] {
+			var legacy int
+			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations WHERE version=12 AND name='0012_checkpoint_gc.sql'").Scan(&legacy); err == nil && legacy == 1 {
+				continue
+			}
+		}
 		if !present[name] {
 			missing = append(missing, name)
 		}
@@ -421,6 +427,7 @@ func validateMigrations(ctx context.Context, db *sql.DB) error {
 	seen := map[int]bool{}
 	maxApplied := 0
 	latest := migrations[len(migrations)-1].Version
+	legacyGC := false
 	for rows.Next() {
 		var version int
 		var name, checksum string
@@ -431,7 +438,9 @@ func validateMigrations(ctx context.Context, db *sql.DB) error {
 		if !ok || version > latest {
 			return fmt.Errorf("备份迁移版本 %d 超出当前程序支持范围", version)
 		}
-		if name != migration.Name || checksum != migration.Checksum {
+		if version == 12 && name == "0012_checkpoint_gc.sql" && checksum == known[16].Checksum {
+			legacyGC = true
+		} else if name != migration.Name || checksum != migration.Checksum {
 			return fmt.Errorf("备份迁移 %d 校验和或名称不匹配", version)
 		}
 		if seen[version] {
@@ -445,6 +454,14 @@ func validateMigrations(ctx context.Context, db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("无法读取备份迁移记录：%w", err)
 	}
+	if legacyGC {
+		if maxApplied != 12 {
+			return errors.New("旧版工作区迁移记录不一致")
+		}
+		latest = 12
+	} else if maxApplied == 15 {
+		latest = 15
+	} // Last released main schema.
 	if maxApplied != latest {
 		return fmt.Errorf("备份迁移版本不完整：当前 %d，要求 %d", maxApplied, latest)
 	}

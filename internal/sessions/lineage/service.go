@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -43,7 +44,7 @@ const reservationDuration = 60 * time.Second
 const checkpointRequestDuration = 2 * time.Minute
 
 func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
-	out := Snapshot{States: []State{}, Copies: []Copy{}}
+	out := Snapshot{States: []State{}, Copies: []Copy{}, Replacements: []RuntimeReplacement{}}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
@@ -58,6 +59,28 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		states, err := tx.States()
 		if err != nil {
 			return err
+		}
+		if caller.Admin || caller.DeviceID != "" {
+			replacements, err := tx.Replacements(caller.DeviceID, s.now().UTC())
+			if err != nil {
+				return err
+			}
+			for _, replacement := range replacements {
+				current, err := tx.Runtime(replacement.OldRuntime.DeviceID)
+				if err != nil {
+					return err
+				}
+				if replacement.UsedAt == nil && current != replacement.OldRuntime {
+					continue
+				}
+				impacts := replacementImpacts(states, replacement.OldRuntime)
+				if replacement.UsedAt == nil && !reflect.DeepEqual(replacement.Affected, impacts) {
+					continue
+				}
+				if replacementVisible(caller, replacement, replacement.Affected) && replacementVisible(caller, replacement, impacts) {
+					out.Replacements = append(out.Replacements, replacement)
+				}
+			}
 		}
 		visible := map[string]bool{}
 		for _, state := range states {
@@ -158,6 +181,9 @@ func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[
 			for id, cp := range state.Checkpoints {
 				if !cp.Archived && (cp.Recoverability == "verified" || cp.Recoverability == "git_pending" || cp.Recoverability == "git_unavailable" || cp.Recoverability == "cas_unavailable" || cp.Recoverability == "deleting") {
 					incomplete := missing[cp.Manifest]
+					if cp.Code != nil {
+						incomplete = incomplete || missing[cp.Code.ManifestSHA256] || missing[cp.Code.BundleSHA256]
+					}
 					for _, digest := range cp.Objects {
 						incomplete = incomplete || missing[digest]
 					}
@@ -207,8 +233,21 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if q.Version != Version {
 		return Result{}, ErrUnsupported
 	}
+	// history.live.publish is an alias. Both spellings share one receipt key.
+	if q.Action == "history.live.publish" {
+		q.Action = "live.publish"
+	}
 	if caller.Principal == "" || !validID(q.RequestID) || !validID(q.Action) {
 		return Result{}, ErrForbidden
+	}
+	if q.Action == "live.status.report" {
+		return s.reportLiveStatus(ctx, caller, q)
+	}
+	if q.Action == "runtime.register" && q.Replace {
+		return Result{}, ErrForbidden
+	}
+	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
+		return s.replacementAction(ctx, caller, q)
 	}
 	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" {
 		return Result{}, ErrForbidden
@@ -221,7 +260,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		now := s.now().UTC() // sample AFTER entering the serialized transaction
 		if q.Action != "runtime.register" {
-			if caller.DeviceID != q.Runtime.DeviceID && !caller.Admin {
+			// Live publishing is authored by the device itself. Administrators may
+			// manage other protocol actions, but never publish on another device's behalf.
+			if caller.DeviceID != q.Runtime.DeviceID && (!caller.Admin || q.Action == "live.publish") {
 				return ErrForbidden
 			}
 			// Old runtimes may archive evidence for their own Run; they cannot
@@ -253,7 +294,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			if err := Expire(tx, &state, now); err != nil {
 				return err
 			}
-			if q.Action == "history.batch" || q.Action == "observer.heartbeat" {
+			if q.Action == "history.batch" || q.Action == "observer.heartbeat" || q.Action == "live.publish" {
 				if err := owns(&state, q); err != nil {
 					return err
 				}
@@ -518,6 +559,11 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		switch q.Stage {
 		case "verified":
+			// Git proves the ref only. Recheck native recovery authority before promotion.
+			cp.Recoverability = "verified"
+			if !RecoveryAuthorized(cp) {
+				cp.Recoverability = "partial"
+			}
 			c, err := tx.Copy(cp.Claim.CopyID)
 			if err != nil {
 				return Result{}, err
@@ -529,10 +575,10 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, err
 			}
 		case "git_unavailable":
+			cp.Recoverability = q.Stage
 		default:
 			return Result{}, ErrConflict
 		}
-		cp.Recoverability = q.Stage
 		state.Checkpoints[cp.ID] = cp
 		refreshRecoverable(state)
 		return Result{}, nil
@@ -699,6 +745,8 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, err
 		}
 		return result, nil
+	case "live.publish":
+		return s.livePublish(tx, state, c, q)
 	case "start.reserve":
 		return s.reserve(tx, caller, state, q, now)
 	case "lease.upgrade", "lease.activate":
@@ -840,7 +888,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 
 func covered(state *State, id string) error {
 	cp, ok := state.Checkpoints[id]
-	if !ok || cp.Archived || cp.Recoverability != "verified" || cp.CoversThrough != state.HistoryHead {
+	if !ok || cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 		return ErrCheckpointLag
 	}
 	return nil
@@ -1034,6 +1082,11 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		}
 	}
 	if cp.Recoverability == "verified" {
+		// A verified checkpoint must cover the head exactly. Anything else is a lag, not a
+		// claim the Hub will name as recoverable.
+		if cp.CoversThrough != state.HistoryHead {
+			return Result{}, ErrCheckpointLag
+		}
 		if s.verify == nil {
 			return Result{}, ErrUnsupported
 		}
@@ -1073,18 +1126,39 @@ func hasWorkspaceCheckpoint(state State) bool {
 	return false
 }
 
+// refreshRecoverable names the checkpoint that makes the current head recoverable.
+// Only a verified, unarchived checkpoint whose CoversThrough equals HistoryHead
+// exactly qualifies, comparing offset, record count and chain hash. If several
+// qualify, the latest saved workspace wins, then the smallest ID. Without an exact match, nothing is named. A
+// checkpoint covering an older head is never named as the recoverable one.
 func refreshRecoverable(state *State) {
 	state.RecoverableCheckpoint, state.Recoverable = "", false
-	var best int64 = -1
 	for id, cp := range state.Checkpoints {
-		if cp.Archived || cp.Recoverability != "verified" {
+		if cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 			continue
 		}
-		if cp.CoversThrough.Records > best || (cp.CoversThrough.Records == best && (cp.SavedAt.After(state.Checkpoints[state.RecoverableCheckpoint].SavedAt) || (cp.SavedAt.Equal(state.Checkpoints[state.RecoverableCheckpoint].SavedAt) && id < state.RecoverableCheckpoint))) {
-			state.RecoverableCheckpoint, best = id, cp.CoversThrough.Records
-			state.Recoverable = cp.CoversThrough == state.HistoryHead
+		old := state.Checkpoints[state.RecoverableCheckpoint]
+		if state.RecoverableCheckpoint == "" || cp.SavedAt.After(old.SavedAt) || (cp.SavedAt.Equal(old.SavedAt) && id < state.RecoverableCheckpoint) {
+			state.RecoverableCheckpoint = id
 		}
 	}
+	state.Recoverable = state.RecoverableCheckpoint != ""
+}
+
+// betterBranchCheckpoint orders fork candidates deterministically: more records, then
+// a later offset, then the chain hash, then the smallest ID. Map iteration order never
+// decides the choice.
+func betterBranchCheckpoint(a, b Checkpoint) bool {
+	if a.CoversThrough.Records != b.CoversThrough.Records {
+		return a.CoversThrough.Records > b.CoversThrough.Records
+	}
+	if a.CoversThrough.Offset != b.CoversThrough.Offset {
+		return a.CoversThrough.Offset > b.CoversThrough.Offset
+	}
+	if a.CoversThrough.Hash != b.CoversThrough.Hash {
+		return a.CoversThrough.Hash > b.CoversThrough.Hash
+	}
+	return a.ID < b.ID
 }
 
 func stop(tx Transaction, state *State, q Request) (Result, error) {
@@ -1147,7 +1221,7 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 			return Result{}, ErrConflict
 		}
 	}
-	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && cp.Recoverability != "verified") || cp.CoversThrough != q.Base) {
+	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !RecoveryAuthorized(cp)) || cp.CoversThrough != q.Base) {
 		return Result{}, ErrConflict
 	}
 	if q.CheckpointID == "" {

@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions/lineage"
 )
 
 // One Git/CAS transfer and one maintenance pass may run while the control
@@ -27,35 +28,47 @@ func configureCheckpointJobs(parent context.Context, p *runner.ProtocolRunner) (
 		}()
 	}
 	transfer := p.Publish
-	finished := map[string]error{}
+	type publication struct {
+		code           *lineage.CodeBinding
+		recoverability string
+		err            error
+	}
+	var mu sync.Mutex
+	finished := map[string]publication{}
 	var active string
-	var result chan error
+	var result chan publication
 	p.Publish = func(call context.Context, token string, r runner.ProtocolReceipt) error {
 		if r.Checkpoint.Workspace == nil {
 			return transfer(call, token, r)
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if active != "" {
 			select {
-			case err := <-result:
-				finished[active] = err
+			case completed := <-result:
+				finished[active] = completed
 				active = ""
 			default:
 			}
 		}
-		if err, ok := finished[r.Checkpoint.ID]; ok {
+		if completed, ok := finished[r.Checkpoint.ID]; ok {
 			delete(finished, r.Checkpoint.ID)
-			return err
+			r.Checkpoint.Code, r.Checkpoint.Recoverability = completed.code, completed.recoverability
+			return completed.err
 		}
 		if active != "" {
 			return runner.ErrCheckpointUploading
 		}
 		active = r.Checkpoint.ID
-		result = make(chan error, 1)
+		result = make(chan publication, 1)
+		cp := *r.Checkpoint
+		r.Checkpoint = &cp
 		done := result
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			done <- transfer(ctx, token, r)
+			err := transfer(ctx, token, r)
+			done <- publication{cp.Code, cp.Recoverability, err}
 		}()
 		return runner.ErrCheckpointUploading
 	}

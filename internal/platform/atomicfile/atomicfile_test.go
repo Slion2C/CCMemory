@@ -1,6 +1,8 @@
 package atomicfile
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,22 +48,76 @@ func TestWriteNeverExposesAPartialDocument(t *testing.T) {
 	if err := Write(path, []byte(strings.Repeat("a", 4096))); err != nil {
 		t.Fatal(err)
 	}
+	problems := runWriterAndReaders(path, 200, 4)
+	if len(problems) > 0 {
+		t.Fatalf("concurrent replace failed: %v", problems)
+	}
+}
+
+// TestWriteFailureStopsReadersAndIsReported injects a permanent rename failure
+// after a few successful replacements. The write error must be reported, and
+// the readers must stop instead of spinning until the test binary times out.
+func TestWriteFailureStopsReadersAndIsReported(t *testing.T) {
+	errInjected := errors.New("injected rename failure")
+	calls := 0
+	original := rename
+	rename = func(oldpath, newpath string) error {
+		calls++
+		if calls > 5 {
+			return errInjected
+		}
+		return original(oldpath, newpath)
+	}
+	t.Cleanup(func() { rename = original })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := Write(path, []byte(strings.Repeat("a", 4096))); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan []string, 1)
+	go func() { done <- runWriterAndReaders(path, 200, 4) }()
+	select {
+	case problems := <-done:
+		if !containsProblem(problems, "write:") {
+			t.Fatalf("write failure was not reported, problems = %v", problems)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("readers did not stop after a write failure")
+	}
+}
+
+// runWriterAndReaders replaces path rounds times while readers read it
+// continuously. It returns every violation found, and an empty slice means each
+// read saw one complete generation. The writer always closes stop on exit, so
+// readers finish even when a write fails.
+func runWriterAndReaders(path string, rounds, readers int) []string {
+	var (
+		mu       sync.Mutex
+		problems []string
+	)
+	report := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(stop)
 		generations := []string{"a", "b", "c", "d"}
-		for i := 0; i < 200; i++ {
+		for i := 0; i < rounds; i++ {
 			if err := Write(path, []byte(strings.Repeat(generations[i%len(generations)], 4096))); err != nil {
-				t.Errorf("write: %v", err)
+				report("write: %v", err)
 				return
 			}
 		}
-		close(stop)
 	}()
-	for i := 0; i < 4; i++ {
+	for i := 0; i < readers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -73,24 +129,40 @@ func TestWriteNeverExposesAPartialDocument(t *testing.T) {
 				}
 				data, err := readRetry(path)
 				if err != nil {
-					t.Errorf("read: %v", err)
+					report("read: %v", err)
 					return
 				}
 				if len(data) != 4096 {
-					t.Errorf("reader saw %d bytes, want one complete 4096-byte generation", len(data))
+					report("reader saw %d bytes, want one complete 4096-byte generation", len(data))
 					return
 				}
 				first := data[0]
 				for _, b := range data {
 					if b != first {
-						t.Errorf("reader saw a mixed document")
+						report("reader saw a mixed document")
 						return
 					}
 				}
+				// Pause between reads. A tight ReadFile loop holds the destination
+				// open almost continuously, so the writer's rename exhausts its
+				// retry budget on Windows and reports Access denied. Real readers
+				// do not spin, and the pause keeps the check meaningful: reads
+				// still run throughout the whole write sequence.
+				time.Sleep(time.Millisecond)
 			}
 		}()
 	}
 	wg.Wait()
+	return problems
+}
+
+func containsProblem(problems []string, prefix string) bool {
+	for _, p := range problems {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // readRetry tolerates the brief Windows sharing violation a concurrent

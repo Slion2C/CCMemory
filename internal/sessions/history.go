@@ -54,6 +54,9 @@ type SyncedMessage struct {
 	Timestamp     string `json:"timestamp,omitempty"`
 }
 
+// HistoryCursor is the Hub's durable resume point for one native transcript.
+// The file head is part of the cursor because a byte offset is meaningful only
+// for the exact file version from which it was read.
 type HistoryCursor struct {
 	Offset        int64  `json:"offset"`
 	FileHeadHash  string `json:"fileHeadHash,omitempty"`

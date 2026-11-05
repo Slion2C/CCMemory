@@ -23,9 +23,14 @@ type Record struct {
 }
 
 type Transcript struct {
-	Lines    []string
-	Heads    []Head
-	Cut      NativeCut
+	Lines []string
+	Heads []Head
+	Cut   NativeCut
+	// Base is the protocol head at which Heads[0] sits. A zero Base is a transcript that
+	// starts at the beginning of the native file. A non-zero Base is an incremental
+	// transcript: Heads[0] is the head after Base.Records records, and Lines[i] is record
+	// Base.Records+i.
+	Base     Head
 	Complete bool
 }
 

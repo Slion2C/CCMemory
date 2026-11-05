@@ -22,6 +22,7 @@ func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) { testOffli
 func TestHubWorkspaceCheckpointOfflineSwitch(t *testing.T)           { testOfflineSwitch(t, true) }
 
 func testOfflineSwitch(t *testing.T, workspace bool) {
+	installSyntheticVerifier(t)
 	dir := t.TempDir()
 	worker := filepath.Join(dir, "agentrepo.exe")
 	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")
@@ -48,7 +49,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
 	homeA, homeB := t.TempDir(), t.TempDir()
-	cwd := t.TempDir()
+	cwd := makeGitRepo(t)
 	targetRepo := ""
 	if workspace {
 		remote := filepath.Join(dir, "remote.git")
@@ -90,7 +91,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if workspace && spec.name == "A" {
 			interval = 3 * time.Second
 		}
-		p := start(t, rc, Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		p := start(t, rc, Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}, RefreshInterval: 100 * time.Millisecond})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}
@@ -306,7 +307,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
 			if v.State.ID == "hub-fresh" {
-				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable
+				// A fresh workspace is not a Git worktree, so it has no code binding and cannot
+				// reach verified. Its stop evidence and a partial checkpoint are the correct end state.
+				partial := false
+				for _, cp := range v.State.Checkpoints {
+					if cp.Recoverability == "partial" {
+						partial = true
+					}
+				}
+				return v.State.Runs[v.State.CurrentRun].State == "stopped" && !v.State.Recoverable && partial
 			}
 		}
 		return false

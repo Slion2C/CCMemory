@@ -1,0 +1,781 @@
+{
+  "schema": "recovery-probe/claude/2",
+  "runId": "claude-2026-11-04T07-16-09-977Z",
+  "mode": "offline",
+  "generatedAt": "2026-11-04T07:16:09.980Z",
+  "os": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64"
+  },
+  "cli": {
+    "pinned": "2.1.317",
+    "binary": null,
+    "binarySha256": null,
+    "reported": null
+  },
+  "auth": {
+    "status": "not_checked",
+    "method": null
+  },
+  "liveGate": "not_requested",
+  "model": "haiku",
+  "profiles": {
+    "basic": {
+      "profile": "basic",
+      "status": "ok",
+      "provenance": "fixture_only",
+      "generation": null,
+      "toolEvidence": null,
+      "groups": {
+        "main": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "companion": {
+          "provenance": "fixture",
+          "files": 3
+        },
+        "file-history": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "session-env": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "shell-snapshots": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "unrelated-project": {
+          "provenance": "fixture",
+          "files": 1
+        },
+        "history": {
+          "provenance": "fixture",
+          "files": 1
+        }
+      },
+      "sourceTreeUnchanged": true,
+      "variants": [
+        {
+          "id": "full",
+          "note": "control: every group",
+          "expectation": "expected-to-pass",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-full-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1854,
+              "sha256": "648b1ec70b7f9789a17d794d0455b7e7aeed9b85d953be9e5175f8084a49f500"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-full-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1858,
+              "sha256": "de4f47c670b2fae7b8581d8a93f318d70dd2316fd58cf691d1fa3aef7662987f"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-full-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-full-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "main-only",
+          "note": "main transcript only",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion",
+            "file-history",
+            "session-env",
+            "shell-snapshots",
+            "unrelated-project",
+            "history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-main-only-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1874,
+              "sha256": "d3349fea0a96c2820277e0c1047c85b7bc8f13476f04332f4270da72a72b3e6f"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-companion",
+          "note": "withhold subagents and tool-results (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "companion"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-companion-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1894,
+              "sha256": "da10094a859c4dc5c33b0e18508836a1612c78944a1ebe638b7a95cc47f8ac16"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-file-history",
+          "note": "withhold file-history/<id> (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "file-history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-file-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1906,
+              "sha256": "98593fd3d47a859dc563df04c62459ed150231bfedaeabf717a6b15886c8aaa4"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-file-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "2450d2db734e88502b312fb407348aba3b10eda51653cba45c98bc5c0893b713"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-file-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-file-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-session-env",
+          "note": "withhold session-env/<id> (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "session-env"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-session-env-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1902,
+              "sha256": "0243daeb264dde4ccf0b7ab5b2be7f1d4340d5f3c3a0d4885d7e21ab2d1ce372"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-session-env-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1906,
+              "sha256": "3c55b5f60cd4c31ae8c29a22fd889579a26349957e5c9503731c3d6724a21993"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-session-env-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-session-env-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-shell-snapshots",
+          "note": "withhold shell-snapshots (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "shell-snapshots"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-shell-snapshots-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1918,
+              "sha256": "89fb03d805b2376c7156fad29e72c1259c37492d398c4d3f4dd4efaf172b39e7"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-shell-snapshots-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1922,
+              "sha256": "2506192a4c41e5737f339950315192455d139e20459428bd934a7e9460aae969"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-shell-snapshots-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-shell-snapshots-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-unrelated-project",
+          "note": "withhold another project's transcript (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "unrelated-project"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-unrelated-project-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1926,
+              "sha256": "8e8a490ed8ae6806215fc4843015a26fc6cb6fd0c9e119172b03e6206aad91a7"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-unrelated-project-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1930,
+              "sha256": "c56d3e2ae9a7fe44e9fb5d5abe42f4e820017ab203e623d95dd195d4671794e8"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-unrelated-project-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-unrelated-project-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-home-history",
+          "note": "withhold home-level history.jsonl (fixture)",
+          "expectation": "expected-to-pass",
+          "omitted": [
+            "history"
+          ],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-home-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1906,
+              "sha256": "1fc81d2b3f1e5d20e75e25aa885c5631bc952cf9615e4b44c31f9b1d2d68c8c4"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-home-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "5c955917c616d5a500531c4a07f74eceb38345a0c02ea4cb04b088670611c57d"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-home-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-home-history-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        },
+        {
+          "id": "omit-main",
+          "note": "withhold the main transcript",
+          "expectation": "expected-to-fail",
+          "omitted": [
+            "main"
+          ],
+          "placed": [
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-main-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1878,
+              "sha256": "69ae4da3a2c6b142b22d88dd1310e775ab2091d07c05090c177c05b360fec50d"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-main-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-variants-omit-main-Target-Work-v2/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": false,
+            "reason": "main_omitted"
+          },
+          "history": {
+            "ok": false,
+            "records": 0,
+            "dangling": null
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "unreadable"
+        },
+        {
+          "id": "wrong-project-dir",
+          "note": "main placed under the source cwd encoding",
+          "expectation": "expected-to-fail",
+          "omitted": [],
+          "placed": [
+            {
+              "group": "main",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Source-Work-v1/2148d3bd-798a-423a-9812-973661101b46.jsonl",
+              "size": 1906,
+              "sha256": "c5cf4aaf7f7d852f9bf45582ca8025d0cb38343f0ce4f75af6dc040d2886aea2"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Source-Work-v1/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.jsonl",
+              "size": 1910,
+              "sha256": "f52eb788de4aef586e9f9b61a56afd07538bdd6ed5af89eabfe73372a3f40a81"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Source-Work-v1/2148d3bd-798a-423a-9812-973661101b46/subagents/agent-synth.meta.json",
+              "size": 32,
+              "sha256": "1318c5e72343a434d16f60a2939ca1b6ba973bce2cd1948d99f388d42d9c5b88"
+            },
+            {
+              "group": "companion",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Source-Work-v1/2148d3bd-798a-423a-9812-973661101b46/tool-results/tr-synth.txt",
+              "size": 23,
+              "sha256": "e3d85a001c6129e95c3e0ab1d6c55b0791423be9014102639c7c20c98b4ec55c"
+            },
+            {
+              "group": "file-history",
+              "rel": "file-history/2148d3bd-798a-423a-9812-973661101b46/synth-0001@v1",
+              "size": 31,
+              "sha256": "02ee5420404c53029c434027a047e88069081c6e8b35eba78892cfb65ea86990"
+            },
+            {
+              "group": "session-env",
+              "rel": "session-env/2148d3bd-798a-423a-9812-973661101b46/synthetic.txt",
+              "size": 30,
+              "sha256": "e23437da8f216a08d17fb43ca2f18e92016b3f665b78be39c5bcdb98b1fdc11b"
+            },
+            {
+              "group": "shell-snapshots",
+              "rel": "shell-snapshots/snapshot-synth-2148d3bd-798a-423a-9812-973661101b46.sh",
+              "size": 34,
+              "sha256": "bbebf3c88d025bcec128a78e326b9c0c4d00702d1a87200136f663791082d325"
+            },
+            {
+              "group": "unrelated-project",
+              "rel": "projects/C--Users-Administrator-AppData-Local-Temp-rp-claude-IYS2I4-basic-src-Other-Project/9cceb62e-8f75-4896-91ff-69f7c0e370ff.jsonl",
+              "size": 1814,
+              "sha256": "1942441f096f9efb4a33eed006125c8f26f31e673c2f846495dc3c31420d625b"
+            },
+            {
+              "group": "history",
+              "rel": "history.jsonl",
+              "size": 26,
+              "sha256": "699aecd10cf10107a2b8107b09d1f2658e6a1c774b1870cfd149663b6078bcea"
+            }
+          ],
+          "readable": {
+            "ok": true,
+            "reason": null
+          },
+          "history": {
+            "ok": true,
+            "records": 4,
+            "dangling": 0
+          },
+          "companionReferencedByMain": false,
+          "native_resume": {
+            "status": "not_run_offline"
+          },
+          "new_turn": {
+            "status": "not_run_offline"
+          },
+          "outcome": "readable_and_history_only"
+        }
+      ],
+      "summary": {
+        "variantCount": 10,
+        "outcomes": {
+          "readable_and_history_only": 9,
+          "unreadable": 1
+        }
+      }
+    }
+  }
+}

@@ -88,6 +88,9 @@ func (t *protocolTx) PutCopy(c lineage.Copy) error {
 func (t *protocolTx) State(id string) (lineage.State, error) {
 	var s lineage.State
 	err := t.read(&s, `SELECT state_json FROM protocol_lineages WHERE lineage_id=?`, id)
+	if err == nil {
+		lineage.NormalizeLegacyState(&s)
+	}
 	return s, err
 }
 func (t *protocolTx) PutState(s lineage.State) error {
@@ -116,7 +119,12 @@ func (t *protocolTx) DeleteState(id string) error {
 	// session can be imported again.
 	for _, query := range []string{
 		`DELETE FROM protocol_history WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_items WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_batches WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_heads WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_status WHERE lineage_id=?`,
 		`DELETE FROM protocol_object_pins WHERE lineage_id=?`,
+		`DELETE FROM protocol_live_pins WHERE lineage_id=?`,
 		`DELETE FROM protocol_entity_ids WHERE lineage_id=?`,
 		`DELETE FROM execution_operation_journal WHERE lineage_id=?`,
 		`DELETE FROM protocol_copies WHERE lineage_id=?`,
@@ -146,6 +154,7 @@ func (t *protocolTx) States() ([]lineage.State, error) {
 		if err := json.Unmarshal([]byte(raw), &s); err != nil {
 			return nil, err
 		}
+		lineage.NormalizeLegacyState(&s)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -266,6 +275,11 @@ func (t *protocolTx) UnpinWorkspace(st lineage.State, cp lineage.Checkpoint) err
 }
 func (t *protocolTx) Pin(state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) error {
 	objects := append([]string{cp.Manifest}, cp.Objects...)
+	// A code binding names two more CAS objects. They are pinned in this transaction,
+	// so the code evidence cannot be collected while the checkpoint exists.
+	if cp.Code != nil {
+		objects = append(objects, cp.Code.ManifestSHA256, cp.Code.BundleSHA256)
+	}
 	if len(objects) > 4096 {
 		return lineage.ErrConflict
 	}

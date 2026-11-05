@@ -49,6 +49,11 @@ type BlobClient struct {
 	// Attempts bounds how many times one part request is tried. Values below
 	// one mean the default of three.
 	Attempts int
+	// OnSend is called with the bytes of each request body before it is sent,
+	// including every retry. A non-nil error stops the transfer before the send.
+	// Live uploads charge their budget here. A dedupe hit sends no part, so it
+	// is never charged as payload.
+	OnSend func(n int64) error
 }
 
 var blobTransferClient = &http.Client{}
@@ -120,6 +125,11 @@ func (c *BlobClient) init(ctx context.Context, digest string, size int64, meta B
 	})
 	if err != nil {
 		return blobUploadState{}, err
+	}
+	if c.OnSend != nil {
+		if err := c.OnSend(int64(len(body))); err != nil {
+			return blobUploadState{}, err
+		}
 	}
 	req, err := c.request(ctx, http.MethodPost, "/api/hub/blob-uploads", bytes.NewReader(body))
 	if err != nil {
@@ -197,6 +207,12 @@ func (c *BlobClient) putPart(ctx context.Context, uploadID string, partNo int, c
 		req, err := c.request(ctx, http.MethodPut, path, bytes.NewReader(chunk))
 		if err != nil {
 			return err
+		}
+		// Every attempt puts the chunk on the wire, so every attempt is charged.
+		if c.OnSend != nil {
+			if err := c.OnSend(int64(len(chunk))); err != nil {
+				return err
+			}
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("X-Part-SHA256", digest)

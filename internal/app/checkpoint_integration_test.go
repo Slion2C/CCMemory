@@ -33,6 +33,7 @@ func TestCheckpointRejectsStructuredCredentials(t *testing.T) {
 // Exercise the production Runner capture, native manifest verifier, SQLite/CAS
 // backup and restore and the delegated Git check against one immutable version.
 func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
+	installSyntheticVerifier(t)
 	ctx := context.Background()
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	repoGit(t, filepath.Dir(remote), "init", "--bare", remote)
@@ -56,7 +57,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err = source.Scan(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	p := runnerProtocol(Config{DataDir: data}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
+	p := runnerProtocol(Config{DataDir: data, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
 	canonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +69,9 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.ID = "checkpoint-fixture"
+	if cp.Code == nil {
+		t.Fatal("missing code evidence")
+	}
 	if cp.Workspace == nil || cp.Workspace.Redactions == 0 {
 		t.Fatal("missing workspace or redaction")
 	}
@@ -81,7 +84,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, digest := range append([]string{cp.Manifest}, cp.Objects...) {
+	for _, digest := range append([]string{cp.Manifest, cp.Code.ManifestSHA256, cp.Code.BundleSHA256}, cp.Objects...) {
 		raw, err := os.ReadFile(filepath.Join(data, "runner", "checkpoint-objects", digest))
 		if err != nil {
 			t.Fatal(err)
@@ -130,7 +133,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	svc := lineage.New(db, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(restored)})
+	svc := lineage.New(db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifier(restored)})
 	actor := lineage.Caller{Principal: "device-a", DeviceID: "a", Repos: []string{"*"}}
 	s, err := svc.Get(ctx, actor, state.ID)
 	if err != nil || s.Recoverable || s.Checkpoints[cp.ID].Recoverability != "git_pending" {
@@ -149,7 +152,29 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err = gitcheckpoint.Verify(ctx, cwd, "origin", ref, cp.Workspace.Commit); err != nil {
 		t.Fatal(err)
 	}
-	_, err = svc.Apply(ctx, actor, lineage.Request{Version: lineage.Version, Runtime: rt, LineageID: state.ID, Action: "checkpoint.audit", CheckpointID: cp.ID, RequestID: "audit", Stage: "verified"})
+	audit := lineage.Request{Version: lineage.Version, Runtime: rt, LineageID: state.ID, Action: "checkpoint.audit", CheckpointID: cp.ID, RequestID: "audit", Stage: "verified"}
+	t.Run("Git audit alone leaves native recovery partial", func(t *testing.T) {
+		other := t.TempDir()
+		if _, err := restoreCheckpointBundle(ctx, Config{DataDir: other, RestorePath: backup}); err != nil {
+			t.Fatal(err)
+		}
+		unproved, err := sqlite.Open(databasePath(other))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unproved.Close()
+		restoreProof := lineage.SetRecoveryProofForTest(nil)
+		defer restoreProof()
+		production := lineage.New(unproved, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(other)})
+		if _, err = production.Apply(ctx, actor, audit); err != nil {
+			t.Fatal(err)
+		}
+		st, err := production.Get(ctx, actor, state.ID)
+		if err != nil || st.Recoverable || st.Checkpoints[cp.ID].Recoverability != "partial" {
+			t.Fatal("Git alone authorized recovery", err)
+		}
+	})
+	_, err = svc.Apply(ctx, actor, audit)
 	if err != nil {
 		t.Fatal(err)
 	}

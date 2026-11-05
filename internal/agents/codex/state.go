@@ -48,6 +48,18 @@ func (State) VersionArgs() []string { return []string{"--version"} }
 
 func (State) AuthArgs() []string { return []string{"login", "status"} }
 
+// knownCodexWriterVersions lists prerelease builds whose rollout format has been checked
+// against a supported release. A prerelease is never inferred from its numeric prefix: the
+// record format can change between alphas, so only exact versions listed here are accepted.
+// Add an entry only after exporting a real session written by that build and seeing zero
+// malformed records; remove it if a later export reports malformed records.
+var knownCodexWriterVersions = map[string]bool{
+	"0.163.0-alpha.10.2": true,
+	"0.163.0-alpha.11":   true,
+	"0.165.0-alpha.1.2":  true,
+	"0.166.0-alpha.5.1":  true,
+}
+
 func (State) ParseVersion(text string) (agentstate.Version, bool) {
 	text = strings.TrimSpace(text)
 	// The CLI may print a helper-alias warning on stderr before its version.
@@ -59,10 +71,7 @@ func (State) ParseVersion(text string) (agentstate.Version, bool) {
 		}
 	}
 	v, ok := agentstate.ParseVersion(text)
-	// Pin observed desktop builds explicitly; arbitrary prerelease formats
-	// are not inferred to be compatible from the numeric prefix.
-	pinned := text == "0.163.0-alpha.11" || text == "0.166.0-alpha.5.1"
-	return v, ok && (v.String() == text || pinned)
+	return v, ok && (v.String() == text || knownCodexWriterVersions[text])
 }
 
 func (State) ParseAuth(text string) (agentstate.AuthStatus, error) {

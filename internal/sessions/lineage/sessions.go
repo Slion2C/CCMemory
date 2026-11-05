@@ -559,10 +559,15 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		} else if !errors.Is(e, ErrMissing) {
 			return e
 		}
-		if checkpointID == "" {
-			checkpointID = state.RecoverableCheckpoint
+		var cp Checkpoint
+		for _, v := range state.Checkpoints {
+			if (checkpointID != "" && v.ID != checkpointID) || !RecoveryAuthorized(v) {
+				continue
+			}
+			if cp.ID == "" || betterBranchCheckpoint(v, cp) {
+				cp = v
+			}
 		}
-		cp := state.Checkpoints[checkpointID]
 		if cp.Workspace != nil {
 			for _, run := range state.Runs {
 				if run.State == "stop_unknown" {
@@ -570,7 +575,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 				}
 			}
 		}
-		if cp.ID == "" || cp.Archived || cp.Recoverability != "verified" {
+		if cp.ID == "" || !RecoveryAuthorized(cp) {
 			return ErrCheckpointLag
 		}
 		copy, err := tx.Copy(cp.Claim.CopyID)

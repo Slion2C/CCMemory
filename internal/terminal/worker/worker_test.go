@@ -321,6 +321,53 @@ func TestFakeAgentProcess(t *testing.T) {
 	if pidPath := os.Getenv("AGENTREPO_FAKE_AGENT_PID"); pidPath != "" {
 		_ = os.WriteFile(pidPath, []byte(fmt.Sprint(os.Getpid())), 0o600)
 	}
+	if mode == "ctrl-c-raw" {
+		state, err := term.MakeRaw(int(os.Stdin.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer term.Restore(int(os.Stdin.Fd()), state)
+		fmt.Println("FAKE-READY")
+		reader := bufio.NewReader(os.Stdin)
+		var line strings.Builder
+		for {
+			b, err := reader.ReadByte()
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch b {
+			case 3:
+				fmt.Println("FAKE-RAW-INTERRUPT:03")
+			case '\r', '\n':
+				if line.String() == "quit" {
+					fmt.Println("FAKE-BYEBYE")
+					return
+				}
+				fmt.Println("ECHO:" + line.String())
+				line.Reset()
+			default:
+				line.WriteByte(b)
+			}
+		}
+	}
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	defer signal.Stop(interrupts)
+	if err := configureFakeInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := make(chan struct{})
+	go func() {
+		for range interrupts {
+			fmt.Println("FAKE-SIGINT")
+			if mode == "ctrl-c" {
+				close(interrupted)
+				// Unix may restart the cooked read instead of returning EOF.
+				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
+			}
+		}
+	}()
 	fmt.Println("FAKE-READY")
 	if mode == "hang" {
 		// Deliberately never reads stdin and leaves the console: closing the PTY
@@ -344,25 +391,12 @@ func TestFakeAgentProcess(t *testing.T) {
 		writeFakeFlood(26)
 		fmt.Println("FLOOD-END")
 	}
-	// Ctrl+C arrives through the PTY as the console's interrupt event. A real
-	// Agent traps it (or dies); the fake reports it and keeps running so the
-	// test can prove both delivery and continued liveness.
-	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt)
-	go func() {
-		for range interrupts {
-			fmt.Println("FAKE-SIGINT")
-			if mode == "ctrl-c" {
-				// Let the worker relay the marker, then exit so the test can
-				// observe the worker reporting a clean Agent exit.
-				time.Sleep(300 * time.Millisecond)
-				os.Exit(0)
-			}
-		}
-	}()
+	// This cooked fixture expects the console's interrupt event; the separate
+	// raw fixture above instead interprets Ctrl+C as a terminal key.
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
 		switch line {
 		case "quit":
 			fmt.Println("FAKE-BYEBYE")
@@ -383,13 +417,22 @@ func TestFakeAgentProcess(t *testing.T) {
 			fmt.Printf("SIZE:%d %d\n", cols, rows)
 		default:
 			fmt.Println("ECHO:" + line)
+			// The byte-exact receipt: length and full SHA-256 of the raw line the
+			// Agent read. It is 73 columns, so ConPTY never wraps it, unlike the
+			// echoed payload, which wraps at the console width.
+			sum := sha256.Sum256([]byte(raw))
+			fmt.Printf("RECV:%d %s\n", len(raw), hex.EncodeToString(sum[:]))
 		}
 	}
 	if mode == "ctrl-c" {
 		// A Windows console read is aborted by the Ctrl+C event, so the scanner
 		// can end before the queued interrupt is observed. Keep the process
 		// alive briefly so the signal path (the point of the test) can print.
-		<-time.After(5 * time.Second)
+		select {
+		case <-interrupted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("console read ended without an interrupt")
+		}
 	}
 }
 
