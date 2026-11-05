@@ -39,6 +39,12 @@ func redactRecord(line []byte) ([]byte, int, error) {
 		key := len(rest) > 0 && rest[0] == ':'
 		if key {
 			sensitive = redact.SecretKey(value)
+			if sensitive {
+				token := bytes.TrimSpace(rest[1:])
+				if len(token) == 0 || token[0] != '"' {
+					return nil, 0, fmt.Errorf("原生记录包含无法安全脱敏的结构化凭据")
+				}
+			}
 			out.Write(raw)
 		} else {
 			cleaned := redact.Text(value)

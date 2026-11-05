@@ -474,11 +474,16 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, ErrConflict
 			}
 			switch w.Status {
+			case "restored":
+				if run.State != "pending" {
+					return Result{}, ErrConflict
+				}
 			case "clean", "modified", "blocked", "removed":
 			default:
 				return Result{}, ErrConflict
 			}
-			if run.Worktree.Status == "removed" || (w.Status == "removed" && run.Worktree.Status != "cleanup_requested" && run.Worktree.Status != "discard_requested") {
+			pendingCleanup := run.Worktree.Status == "cleanup_requested" || run.Worktree.Status == "discard_requested"
+			if run.Worktree.Status == "removed" || (w.Status == "removed" && !pendingCleanup) || (pendingCleanup && w.Status != "blocked" && w.Status != "removed") {
 				return Result{}, ErrConflict
 			}
 		}
@@ -978,6 +983,9 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		return Result{}, ErrFenced
 	}
 	if existing, exists := state.Checkpoints[cp.ID]; exists {
+		if existing.Manifest != cp.Manifest || existing.Recoverability == "deleting" {
+			return Result{}, ErrConflict
+		}
 		// The checkpoint identity is derived from the lineage, copy, claim and
 		// frozen cut. Re-uploading that exact cut is idempotent: a retry after a
 		// lost ACK, or a manual save of an already-captured cut, must succeed.

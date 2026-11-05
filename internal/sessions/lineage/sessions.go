@@ -364,6 +364,9 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 		}
 		now := s.now().UTC()
 		out = Run{ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
+			out.RestoreCheckpointID = state.RecoverableCheckpoint
+		}
 		state.Runs[runID] = out
 		state.CurrentRun = runID
 		state.UpdatedAt = now

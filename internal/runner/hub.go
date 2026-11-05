@@ -45,7 +45,7 @@ func (p *ProtocolRunner) Fail(ctx context.Context, lineageID string, run lineage
 		f = acquisition.Failure
 		f.Message = cause.Error()
 	}
-	_, err := p.action(ctx, lineage.Request{Action: "run.fail", LineageID: lineageID, RunID: run.ID, Failure: &f, RequestID: digestID(run.ID, "run.fail")})
+	_, err := p.action(ctx, lineage.Request{Action: "run.fail", LineageID: lineageID, RunID: run.ID, Failure: &f, RequestID: digestID(run.ID, "run.fail", fmt.Sprint(run.PreparationAttempt))})
 	return err
 }
 func (p *ProtocolRunner) Reserve(ctx context.Context, s lineage.State, c lineage.Copy, run string, recovery bool) error {

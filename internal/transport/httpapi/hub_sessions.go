@@ -100,6 +100,15 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		response(w, map[string]bool{"ok": true})
 		return
+	case "retry_restore":
+		if err := s.Protocol.RetryWorkspaceStart(r.Context(), c, id, q.RunID); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, map[string]bool{"ok": true})
+		return
 	case "cleanup_worktree", "discard_worktree":
 		if err := s.Protocol.RequestWorktreeCleanup(r.Context(), c, id, q.RunID, q.Action == "discard_worktree"); err != nil {
 			protocolError(w, err)

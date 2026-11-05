@@ -1,16 +1,6 @@
 package app
 
 import (
-	"agentrepo/internal/agents"
-	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/platform/fileidentity"
-	"agentrepo/internal/runner"
-	"agentrepo/internal/sessions"
-	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/sessions/redact"
-	"agentrepo/internal/storage/gitcheckpoint"
-	"agentrepo/internal/storage/sessionfs"
-	"agentrepo/internal/transport/hubclient"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,9 +11,20 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"agentrepo/internal/agents"
+	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/transport/hubclient"
 )
 
-func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSource, transport *hubclient.ControlClient, x *runner.Executor) {
+func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSource, transport *hubclient.ControlClient, x *runner.Executor, schedule func(func(context.Context))) {
 	p.OnActivated = x.ResetStream
 	p.ObservationBudget = 100 * time.Millisecond
 	var reportedRevision uint64
@@ -50,9 +51,9 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSour
 		if err != nil {
 			return err
 		}
-		if err := maintainCheckpointWorkspaces(ctx, cfg.DataDir, transport, token, rt, snap.States, spaces, auditAfter); err != nil {
-			return err
-		}
+		schedule(func(job context.Context) {
+			_ = maintainCheckpointWorkspaces(job, cfg.DataDir, transport, token, rt, snap.States, spaces, auditAfter)
+		})
 		in := []lineage.Listening{}
 		byID := map[string]sessions.Session{}
 		for _, item := range items {
@@ -192,6 +193,9 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		}
 	}
 	selectedCheckpoint := state.Checkpoints[state.RecoverableCheckpoint]
+	if run.RestoreCheckpointID != "" && run.RestoreCheckpointID != selectedCheckpoint.ID {
+		return lineage.ErrCheckpointLag
+	}
 	for _, candidate := range candidates {
 		if selectedCheckpoint.Workspace != nil {
 			break
@@ -250,7 +254,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		if err := gitcheckpoint.Restore(ctx, repo, w.Remote, ref, w.Commit, cwd); err != nil {
 			return err
 		}
-		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: "worktree-" + run.ID, Worktree: &lineage.RunWorktree{CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
+		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("worktree-%s-%d", run.ID, run.PreparationAttempt), Worktree: &lineage.RunWorktree{CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
 		if err != nil {
 			return err
 		}

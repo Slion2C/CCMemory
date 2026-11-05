@@ -25,6 +25,7 @@ import LiveTerminal from "./LiveTerminal";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
+  restoreCheckpointId?: string;
   worktree?: { path: string; status: string; checkpointId: string };
   id: string;
   state: string;
@@ -42,6 +43,7 @@ type Lease = {
 };
 type Checkpoint = {
   savedAt?: string;
+  claim?: { runtime: Runtime };
   workspace?: {
     codeBytes: number;
     redactions?: number;
@@ -364,6 +366,11 @@ export default function HubWorkspace({
   const latestCheckpoint = checkpointList.find(
     (cp) => !cp.archived && cp.recoverability === "verified",
   );
+  const checkpointSourceOffline =
+    latestCheckpoint?.workspace &&
+    devices.some(
+      (d) => d.id === latestCheckpoint.claim?.runtime.deviceId && !d.online,
+    );
   const live =
     run &&
     ["running", "starting", "initializing", "stopping"].includes(run.state);
@@ -815,14 +822,17 @@ export default function HubWorkspace({
               </section>
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">
-                  <strong>原生检查点</strong>
+                  <strong>
+                    {v.repoKey.startsWith("git:")
+                      ? "代码与会话检查点"
+                      : "原生检查点"}
+                  </strong>
                   {admin && (
                     <>
                       <p>
-                        手动保存会把当前原生会话文件和已同步历史打包上传，供其他
-                        Runner
-                        恢复。运行中的会话在两次写入之间保存；若此刻正在写入，
-                        Runner 会自动重试。
+                        {v.repoKey.startsWith("git:")
+                          ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
+                          : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
                       </p>
                       <button
                         disabled={
@@ -836,7 +846,9 @@ export default function HubWorkspace({
                         <Save size={14} />
                         {checkpointRequest
                           ? "等待 Runner 保存"
-                          : "保存原生检查点"}
+                          : v.repoKey.startsWith("git:")
+                            ? "保存代码与会话检查点"
+                            : "保存原生检查点"}
                       </button>
                       {checkpointRequest && (
                         <p role="status">
@@ -863,6 +875,11 @@ export default function HubWorkspace({
                         }）。`
                       : "还没有已上传的原生检查点。"}
                   </p>
+                  {checkpointSourceOffline && (
+                    <p>
+                      源设备已离线。可恢复范围以最后确认的检查点为准，离线后的本地修改尚无法核实。
+                    </p>
+                  )}
                   {v.state.checkpointSync && (
                     <p>
                       {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
@@ -1063,6 +1080,19 @@ export default function HubWorkspace({
                     </details>
                   );
                 })}
+              {admin &&
+                run?.state === "not_started" &&
+                run.failure?.reason === "preparation_failed" &&
+                run.restoreCheckpointId && (
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void act("retry_restore", false, undefined, run.id)
+                    }
+                  >
+                    重试此工作区恢复
+                  </button>
+                )}
               <details className="hub-copies">
                 <summary>本地副本（{v.copies.length}）</summary>
                 {v.copies.map((c) => (

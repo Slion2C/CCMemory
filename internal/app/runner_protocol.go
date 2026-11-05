@@ -1,9 +1,6 @@
 package app
 
 import (
-	"agentrepo/internal/agentstate"
-	"agentrepo/internal/storage/gitcheckpoint"
-	"agentrepo/internal/storage/gitmeta"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -17,10 +14,13 @@ import (
 	"time"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -277,6 +277,17 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		return lineage.Transcript{}, lineage.ErrCheckpointLag
 	}
+	p.ReleaseCheckpointPin = func(ctx context.Context, r runner.ProtocolReceipt) error {
+		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+		if err != nil {
+			return err
+		}
+		m, err := agents.StateEngine().ReadManifest(raw)
+		if err != nil {
+			return err
+		}
+		return gitcheckpoint.ReleasePin(ctx, m.SourceCWD, r.Checkpoint.Manifest, r.Checkpoint.Workspace.Commit)
+	}
 	p.Publish = func(ctx context.Context, token string, r runner.ProtocolReceipt) error {
 		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
 		if err != nil {
@@ -292,11 +303,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				return err
 			}
 		}
-		if manifest.Workspace != nil {
-			if err := gitcheckpoint.ReleasePin(ctx, manifest.SourceCWD, r.Checkpoint.Manifest, manifest.Workspace.Commit); err != nil {
-				return err
-			}
-		}
+
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
 			if manifest.Workspace != nil {

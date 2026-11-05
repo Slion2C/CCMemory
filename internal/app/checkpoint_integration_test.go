@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,14 @@ import (
 	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/sqlite"
 )
+
+func TestCheckpointRejectsStructuredCredentials(t *testing.T) {
+	for _, raw := range []string{`{"api_key":2345}`, `{"password":{"cleartext":"abc"}}`} {
+		if _, _, err := redactRecord([]byte(raw)); err == nil {
+			t.Fatal("unsafe credential passed redaction")
+		}
+	}
+}
 
 // Exercise the production Runner capture, native manifest verifier, SQLite/CAS
 // backup and restore and the delegated Git check against one immutable version.
@@ -126,6 +136,10 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err != nil || s.Recoverable || s.Checkpoints[cp.ID].Recoverability != "git_pending" {
 		t.Fatalf("restore gate: %v %v", s, err)
 	}
+	admin := lineage.Caller{Admin: true}
+	if err := svc.DiscardWorkspace(ctx, admin, state.ID, cp.ID); !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("latest checkpoint deletion: %v", err)
+	}
 	bundle := filepath.Join(t.TempDir(), "checkpoint.bundle")
 	repoGit(t, remote, "bundle", "create", bundle, ref)
 	newRemote := filepath.Join(t.TempDir(), "restored-remote.git")
@@ -142,6 +156,40 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	s, err = svc.Get(ctx, actor, state.ID)
 	if err != nil || !s.Recoverable {
 		t.Fatal("audit did not restore readiness", err)
+	}
+	// An old version shares all CAS objects with the current version. Its
+	// source Runner may acknowledge deletion only after no fork needs it.
+	old := s.Checkpoints[cp.ID]
+	old.ID = "older-fixture"
+	old.SavedAt = old.SavedAt.Add(-time.Hour)
+	fork := lineage.State{ID: "child-fixture", RepoKey: s.RepoKey, Checkpoints: map[string]lineage.Checkpoint{old.ID: old}}
+	if err := db.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		s.Checkpoints[old.ID] = old
+		if err := tx.PutState(s); err != nil {
+			return err
+		}
+		if err := tx.PutState(fork); err != nil {
+			return err
+		}
+		return tx.Pin(s, copy, old)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DiscardWorkspace(ctx, admin, state.ID, old.ID); !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("fork protection: %v", err)
+	}
+	delete(fork.Checkpoints, old.ID)
+	if err := db.ProtocolTransaction(ctx, func(tx lineage.Transaction) error { return tx.PutState(fork) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DiscardWorkspace(ctx, admin, state.ID, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Apply(ctx, actor, lineage.Request{Version: lineage.Version, Runtime: rt, LineageID: state.ID, Action: "checkpoint.discarded", CheckpointID: old.ID, RequestID: "discard-old"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PruneUnreferenced(ctx, func(hash string) error { return fmt.Errorf("reclaimed shared object %s", hash) }); err != nil {
+		t.Fatal(err)
 	}
 	isolated := filepath.Join(t.TempDir(), "worktree")
 	if err := gitcheckpoint.Restore(ctx, cwd, "origin", ref, cp.Workspace.Commit, isolated); err != nil {

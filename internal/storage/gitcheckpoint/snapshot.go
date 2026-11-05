@@ -47,7 +47,11 @@ func (r repository) run(ctx context.Context, input []byte, args ...string) (stri
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w %s", args[0], err, strings.TrimSpace(stderr.String()))
+		// Remote and filter diagnostics may contain credential-bearing URLs.
+		if strings.Contains(strings.ToLower(stderr.String()), "git-lfs") {
+			return "", fmt.Errorf("检查点暂不支持 Git LFS: %w", err)
+		}
+		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
@@ -63,7 +67,7 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	index, err := r.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	index, err := r.run(ctx, nil, "ls-files", "--stage", "-z")
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -72,14 +76,7 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	defer os.RemoveAll(temp)
-	raw, err := os.ReadFile(index)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	r.index = filepath.Join(temp, "index")
-	if err = os.WriteFile(r.index, raw, 0600); err != nil {
-		return Snapshot{}, err
-	}
+
 	flags, err := r.run(ctx, nil, "ls-files", "-v", "-z")
 	if err != nil {
 		return Snapshot{}, err
@@ -88,6 +85,10 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 		if len(entry) > 1 && entry[0] != 'H' {
 			return Snapshot{}, fmt.Errorf("Git 特殊索引状态需要先处理：%s", entry)
 		}
+	}
+	r.index = filepath.Join(temp, "index")
+	if _, err := r.run(ctx, []byte(index), "update-index", "-z", "--index-info"); err != nil {
+		return Snapshot{}, err
 	}
 	paths, err := r.run(ctx, nil, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
@@ -225,7 +226,15 @@ func ReleasePin(ctx context.Context, dir, manifest, commit string) error {
 	if len(manifest) != 64 || !oid.MatchString(manifest) || !oid.MatchString(commit) {
 		return errors.New("无效的本地检查点")
 	}
-	_, err := (repository{dir: dir}).run(ctx, nil, "update-ref", "-d", "refs/agentrepo/pending/"+manifest)
+	_, err := (repository{dir: dir}).run(ctx, nil, "update-ref", "-d", "refs/agentrepo/pending/"+manifest, commit)
+	if err != nil {
+		// An ACK or its local receipt can be replayed after successful release.
+		_, probeErr := (repository{dir: dir}).run(ctx, nil, "show-ref", "--verify", "--quiet", "refs/agentrepo/pending/"+manifest)
+		var code *exec.ExitError
+		if errors.As(probeErr, &code) && code.ExitCode() == 1 {
+			return nil
+		}
+	}
 	return err
 }
 func Publish(ctx context.Context, dir, remote, ref, commit string) error {
@@ -337,8 +346,36 @@ func Remove(ctx context.Context, repo, dest, commit string, discard bool) error 
 	return err
 }
 
-func verifyCheckout(ctx context.Context, repo repository, dest, commit string) error {
+// RemoveSaved handles a detached worktree whose changes have since reached READY.
+func RemoveSaved(ctx context.Context, repo, dest, original, saved string) error {
+	if _, err := os.Lstat(dest); os.IsNotExist(err) {
+		return nil
+	}
+	if err := Remove(ctx, repo, dest, saved, false); err == nil {
+		return nil
+	}
 	w := repository{dir: dest}
+	if err := verifyRegistration(ctx, repository{dir: repo}, w, original); err != nil {
+		return err
+	}
+	snap, err := Capture(ctx, dest)
+	if err != nil || snap.Commit != saved || len(snap.Excluded) != 0 {
+		return errors.New("隔离工作区含有检查点未保存的内容")
+	}
+	// Preserve any intermediate version kept only in the real index.
+	if _, err = w.run(ctx, nil, "diff", "--cached", "--quiet", "HEAD"); err != nil {
+		return errors.New("隔离工作区含有独立的暂存修改")
+	}
+	// Move only the isolated HEAD and index. Keep all working bytes and let
+	// ordinary worktree removal detect edits made after this comparison.
+	if _, err = w.run(ctx, nil, "reset", "--mixed", "--no-refresh", saved); err != nil {
+		return err
+	}
+	return Remove(ctx, repo, dest, saved, false)
+}
+
+func verifyRegistration(ctx context.Context, repo, w repository, commit string) error {
+	dest := w.dir
 	// Both a registered linked worktree and its exact top-level path are required on retries.
 	common, err := repo.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
@@ -368,12 +405,29 @@ func verifyCheckout(ctx context.Context, repo repository, dest, commit string) e
 	if branch, err := w.run(ctx, nil, "rev-parse", "--abbrev-ref", "HEAD"); err != nil || branch != "HEAD" {
 		return errors.New("隔离目录必须为分离 HEAD")
 	}
+	return nil
+}
+
+func verifyCheckout(ctx context.Context, repo repository, dest, commit string) error {
+	w := repository{dir: dest}
+	if err := verifyRegistration(ctx, repo, w, commit); err != nil {
+		return err
+	}
 	status, err := w.run(ctx, nil, "status", "--porcelain", "--untracked-files=all", "--ignored")
 	if err != nil {
 		return err
 	}
 	if status != "" {
 		return errors.New("隔离工作区含有未保存的修改，已保留现场")
+	}
+	// A fresh index rehashes tracked bytes even when stat/assume-unchanged flags mask edits.
+	contents, err := Capture(ctx, dest)
+	if err != nil {
+		return err
+	}
+	tree, err := w.run(ctx, nil, "rev-parse", commit+"^{tree}")
+	if err != nil || contents.Tree != tree {
+		return errors.New("隔离目录的文件内容与检查点不符")
 	}
 	return nil
 }

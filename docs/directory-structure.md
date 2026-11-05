@@ -49,7 +49,8 @@ internal/
 │   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用、历史游标/消息和 Hub 事件；migrations/ 内嵌且只向前（历史同步为 0007）
 │   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
 │   ├── contentfs/        数据目录下的对象、上传分片与临时文件
-│   └── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│   ├── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│   └── gitcheckpoint/    采集代码、推送和校验隐藏引用、恢复及清理隔离 worktree
 │
 ├── transport/
 │   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口；/api/events 提供授权后的历史 SSE
@@ -146,7 +147,9 @@ docs/
 ├── runner/listening.json             候选监听选择
 ├── runner/workspaces/<lineageId>/    Hub 会话自动创建的工作目录
 ├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
-├── runner/checkpoint-objects/<sha256> 停止后在本地固定的检查点对象
+├── runner/checkpoint-objects/<sha256> 原生检查点采集与补传使用的本地对象
+├── runner/checkpoint-uploads/         等待 Hub 确认的冻结检查点收据
+├── runner/worktrees/<run-hash>/       代码检查点恢复使用的隔离 Git worktree
 ├── runner/homes/<run-hash>/<agent>/   接力恢复或 Hub 启动的独立原生 home
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```

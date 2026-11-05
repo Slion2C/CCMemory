@@ -1,14 +1,15 @@
 package app
 
 import (
-	"agentrepo/internal/sessions"
-	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/storage/gitcheckpoint"
-	"agentrepo/internal/transport/hubclient"
 	"context"
 	"fmt"
 	"path/filepath"
 	"time"
+
+	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/transport/hubclient"
 )
 
 func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport *hubclient.ControlClient, token string, rt lineage.Runtime, states []lineage.State, spaces []sessions.RepoWorkspace, auditAfter map[string]time.Time) error {
@@ -38,10 +39,18 @@ func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport
 					next = "blocked"
 				} else if cleanup {
 					safe := status == "discard_requested" || (cp.Recoverability == "verified" && gitcheckpoint.Verify(ctx, s.WorktreeRoot, cp.Workspace.Remote, workspaceRef(cp.Workspace.SourceLineage, cp.ID), cp.Workspace.Commit) == nil)
-					if !safe || gitcheckpoint.Remove(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit, status == "discard_requested") != nil {
-						next = "blocked"
-					} else {
-						next = "removed"
+					next = "blocked"
+					if safe {
+						err := gitcheckpoint.Remove(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit, status == "discard_requested")
+						latest := state.Checkpoints[state.RecoverableCheckpoint]
+						if err != nil && status == "cleanup_requested" && latest.Workspace != nil && latest.Recoverability == "verified" && latest.Workspace.RepoKey == s.RepoKey && latest.ID != cp.ID {
+							if gitcheckpoint.Verify(ctx, s.WorktreeRoot, latest.Workspace.Remote, workspaceRef(latest.Workspace.SourceLineage, latest.ID), latest.Workspace.Commit) == nil {
+								err = gitcheckpoint.RemoveSaved(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit, latest.Workspace.Commit)
+							}
+						}
+						if err == nil {
+							next = "removed"
+						}
 					}
 				} else if err := gitcheckpoint.CheckClean(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit); err != nil {
 					next = "modified"

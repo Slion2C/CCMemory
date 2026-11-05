@@ -86,17 +86,19 @@ type RunWorktree struct {
 	Status       string    `json:"status"`
 }
 type Run struct {
-	Worktree          *RunWorktree  `json:"worktree,omitempty"`
-	ID                string        `json:"id"`
-	Runtime           Runtime       `json:"runtime"`
-	CopyID            string        `json:"copyId"`
-	Epoch             int64         `json:"epoch"`
-	State             string        `json:"state"`
-	SessionAcquired   string        `json:"sessionAcquired"`
-	ProcessHandle     string        `json:"processHandle,omitempty"`
-	RecoveryConfirmed bool          `json:"recoveryConfirmed,omitempty"`
-	Failure           *StartFailure `json:"failure,omitempty"`
-	Evidence          *Evidence     `json:"evidence,omitempty"`
+	RestoreCheckpointID string        `json:"restoreCheckpointId,omitempty"`
+	PreparationAttempt  int           `json:"preparationAttempt,omitempty"`
+	Worktree            *RunWorktree  `json:"worktree,omitempty"`
+	ID                  string        `json:"id"`
+	Runtime             Runtime       `json:"runtime"`
+	CopyID              string        `json:"copyId"`
+	Epoch               int64         `json:"epoch"`
+	State               string        `json:"state"`
+	SessionAcquired     string        `json:"sessionAcquired"`
+	ProcessHandle       string        `json:"processHandle,omitempty"`
+	RecoveryConfirmed   bool          `json:"recoveryConfirmed,omitempty"`
+	Failure             *StartFailure `json:"failure,omitempty"`
+	Evidence            *Evidence     `json:"evidence,omitempty"`
 	// Origin marks who owns preparation of a pending start. Hub-requested
 	// starts are prepared by the Runner's managed-start path; a legacy transfer
 	// target stays with the transfer workflow.

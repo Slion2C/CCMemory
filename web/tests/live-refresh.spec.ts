@@ -18,7 +18,7 @@ test.afterAll(async () => {
   if (server) await stopServer(server);
   if (workspace) removeWorkspace(workspace);
 });
-async function mount(page: Page) {
+async function mount(page: Page, offlineWorkspace = false) {
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
   let state = "stopped",
@@ -71,6 +71,16 @@ async function mount(page: Page) {
         recoverableCheckpoint: "checkpoint-head",
         checkpoints: {
           "checkpoint-head": {
+            workspace: offlineWorkspace
+              ? {
+                  remote: "origin",
+                  commit: "ab".repeat(20),
+                  codeBytes: 1024,
+                  included: ["draft.ts"],
+                  excluded: ["build/"],
+                }
+              : undefined,
+            claim: { runtime: { deviceId: "a" } },
             coversThrough: { recordCount: 8 },
             recoverability: "verified",
             captureMode: "live",
@@ -148,7 +158,7 @@ async function mount(page: Page) {
           {
             id: "a",
             name: "Runner A",
-            online: true,
+            online: !offlineWorkspace,
             runtimeId: "rt-a",
             os: "windows",
           },
@@ -478,9 +488,9 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
   await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
 });
 
-test("手动保存原生检查点发送请求并显示等待", async ({ page }) => {
+test("手动保存代码与会话检查点发送请求并显示等待", async ({ page }) => {
   const f = await mount(page);
-  await page.getByRole("button", { name: "保存原生检查点" }).click();
+  await page.getByRole("button", { name: "保存代码与会话检查点" }).click();
   await expect(page.getByRole("status")).toContainText("已请求保存");
   expect(f.commands).toContainEqual(
     expect.objectContaining({ action: "checkpoint" }),
@@ -488,6 +498,15 @@ test("手动保存原生检查点发送请求并显示等待", async ({ page }) 
   await expect(
     page.getByRole("button", { name: "等待 Runner 保存" }),
   ).toBeDisabled();
+});
+
+test("源离线时显示已确认版本及 Git 收录范围", async ({ page }) => {
+  await mount(page, true);
+  await expect(page.getByText(/离线后的本地修改尚无法核实/)).toBeVisible();
+  await page.getByText("查看检查点（4）").click();
+  await page.getByText("代码快照 abababababab").click();
+  await expect(page.getByText(/纳入的新文件：draft.ts/)).toBeVisible();
+  await expect(page.getByText(/Git 忽略：build\//)).toBeVisible();
 });
 
 test("查看检查点并区分可恢复、落后、历史快照与归档", async ({ page }) => {

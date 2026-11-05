@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sqlite"
@@ -40,6 +41,10 @@ func copySnapshotObjects(ctx context.Context, dbPath, source, target string, mis
 		name := filepath.Join(o.SHA256[:2], o.SHA256)
 		if err := copyVerifiedObject(filepath.Join(source, name), filepath.Join(target, name), o.SHA256, o.Size); err != nil {
 			if missing != nil && (errors.Is(err, os.ErrNotExist) || errors.Is(err, errInvalidBackupObject)) {
+				valid, verifyErr := agentstate.HashFile(filepath.Join(target, name))
+				if verifyErr == nil && valid == o.SHA256 {
+					continue
+				}
 				missing[o.SHA256] = true
 				continue
 			}

@@ -13,6 +13,41 @@ func WorkspaceBlobKind(id string) string {
 	return fmt.Sprintf("workspace-%x", sha256.Sum256([]byte(id)))[:64]
 }
 
+// RetryWorkspaceStart reuses only a preparation attempt proven to have created no process.
+func (s *Service) RetryWorkspaceStart(ctx context.Context, caller Caller, id, runID string) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		st, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		r := st.Runs[runID]
+		if st.CurrentRun != runID || r.State != "not_started" || r.Failure == nil || r.Failure.ProcessState != "not_created" || r.Failure.Reason != "preparation_failed" || live(st) || st.Reservation != nil || r.RestoreCheckpointID == "" || r.RestoreCheckpointID != st.RecoverableCheckpoint || !st.Recoverable {
+			return ErrConflict
+		}
+		for _, other := range st.Runs {
+			if other.State == "stop_unknown" {
+				return ErrConflict
+			}
+		}
+		if r.Worktree != nil && r.Worktree.Status != "restored" && r.Worktree.Status != "clean" && r.Worktree.Status != "modified" {
+			return ErrConflict
+		}
+		rt, err := tx.Runtime(r.Runtime.DeviceID)
+		if err != nil {
+			return err
+		}
+		r.Runtime = rt
+		r.State = "pending"
+		r.Failure = nil
+		r.PreparationAttempt++
+		st.Runs[runID] = r
+		return tx.PutState(st)
+	})
+}
+
 func (s *Service) RequestWorktreeCleanup(ctx context.Context, caller Caller, id, runID string, discard bool) error {
 	if !caller.Admin {
 		return ErrForbidden

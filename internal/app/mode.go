@@ -452,7 +452,9 @@ func runRunner(ctx context.Context, cfg Config) error {
 	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
-	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
+	schedule, closeJobs := configureCheckpointJobs(ctx, client.Protocol)
+	defer closeJobs()
+	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor, schedule)
 	log.Print("Runner 正在连接 Hub")
 	return client.Run(ctx, func() {
 		if cfg.Ready != nil {

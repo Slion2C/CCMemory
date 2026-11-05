@@ -42,6 +42,8 @@ type AcquisitionError struct {
 func (e *AcquisitionError) Error() string { return e.Err.Error() }
 func (e *AcquisitionError) Unwrap() error { return e.Err }
 
+var ErrCheckpointUploading = errors.New("检查点上传中")
+
 type ProtocolReceipt struct {
 	CheckpointRequestID string                `json:"checkpointRequestId,omitempty"`
 	ManualCheckpoint    bool                  `json:"manualCheckpoint,omitempty"`
@@ -89,6 +91,7 @@ type ProtocolRunner struct {
 	StoppedHistory           func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	CapturedHistory          func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	Capture                  func(context.Context, ProtocolReceipt, string) (lineage.Checkpoint, error)
+	ReleaseCheckpointPin     func(context.Context, ProtocolReceipt) error
 	Publish                  func(context.Context, string, ProtocolReceipt) error
 	runtime                  lineage.Runtime
 	device, runtimeID, token string
@@ -97,6 +100,7 @@ type ProtocolRunner struct {
 	homeLocks                map[string]func()
 	transcriptCache          map[string]transcriptCache
 	lastCapture              map[string]time.Time
+	captureCursor            int
 }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -438,7 +442,14 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 		copies[c.ID] = c
 	}
 	now := time.Now()
-	for _, s := range snap.States {
+	start := p.captureCursor
+	for i := range snap.States {
+		index := (start + i) % len(snap.States)
+		p.captureCursor = index
+		if ctx.Err() != nil || time.Since(now) >= 8*time.Second {
+			return
+		}
+		s := snap.States[index]
 		request := s.CheckpointRequest
 		if request != nil && request.DeviceID != "" && request.DeviceID != p.device {
 			continue
@@ -451,7 +462,7 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			if os.IsNotExist(pendingErr) && p.CheckpointInterval <= 0 {
 				continue
 			}
-			if last, ok := p.lastCapture[s.ID]; ok && now.Sub(last) < p.CheckpointInterval {
+			if last, ok := p.lastCapture[s.ID]; os.IsNotExist(pendingErr) && ok && now.Sub(last) < p.CheckpointInterval {
 				continue
 			}
 		}
@@ -460,6 +471,9 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			continue
 		}
 		if err := p.captureCheckpoint(ctx, s, copy, request); err != nil {
+			if errors.Is(err, ErrCheckpointUploading) {
+				continue
+			}
 			log.Printf("Runner 检查点保存未完成（%s）：%v", s.ID, err)
 			id := ""
 			if request != nil {
@@ -499,6 +513,13 @@ func (p *ProtocolRunner) checkpointProgress(ctx context.Context, s lineage.State
 	_, _ = p.action(ctx, lineage.Request{Action: "checkpoint.progress", LineageID: s.ID, Copy: c, Claim: s.Lease.Claim, CheckpointRequestID: id, Stage: stage, Detail: detail})
 }
 
+func (p *ProtocolRunner) releasePin(ctx context.Context, r ProtocolReceipt) error {
+	if p.ReleaseCheckpointPin != nil && r.Checkpoint != nil && r.Checkpoint.Workspace != nil {
+		return p.ReleaseCheckpointPin(ctx, r)
+	}
+	return nil
+}
+
 func (p *ProtocolRunner) pendingCapturePath(id, copyID string) string {
 	return filepath.Join(p.Dir, "runner", "checkpoint-uploads", digestID(id, copyID)+".json")
 }
@@ -525,6 +546,9 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 			return lineage.ErrFenced
 		}
 		if cp, ok := s.Checkpoints[pending.Checkpoint.ID]; ok && cp.Manifest == pending.Checkpoint.Manifest {
+			if err := p.releasePin(ctx, pending); err != nil {
+				return err
+			}
 			return os.Remove(path)
 		}
 		// A fresh lease for this exact physical copy can finish a frozen upload.
@@ -548,6 +572,9 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		}
 		cp.ID = capturedID(r, cp)
 		r.Checkpoint = &cp
+		if existing, ok := s.Checkpoints[cp.ID]; ok && existing.Manifest == cp.Manifest && existing.Recoverability == "verified" && request == nil {
+			return p.releasePin(ctx, r)
+		}
 		if request != nil {
 			r.CheckpointRequestID = request.ID
 		}
@@ -579,7 +606,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 	if state.HistoryHead.Records < cp.CoversThrough.Records {
 		return lineage.ErrCheckpointLag
 	}
-	if cp.Workspace != nil {
+	if cp.Workspace != nil && (s.CheckpointSync == nil || s.CheckpointSync.Stage != "UPLOADING") {
 		p.checkpointProgress(ctx, s, c, r.CheckpointRequestID, "UPLOADING", "正在校验 Git 引用及会话对象")
 	}
 	if err = p.Publish(ctx, p.token, r); err != nil {
@@ -592,6 +619,9 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 	}
 	_, err = p.action(ctx, q)
 	if err == nil && cp.Workspace != nil {
+		if err = p.releasePin(ctx, r); err != nil {
+			return err
+		}
 		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
 			return removeErr
 		}
@@ -970,6 +1000,9 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			}
 			if !r.PendingCheckpoint {
 				r.Evidence.CheckpointID = cp.ID
+				if err := p.releasePin(ctx, r); err != nil {
+					return err
+				}
 			}
 		}
 		if err = p.save(r); err != nil {
@@ -1063,6 +1096,9 @@ func (p *ProtocolRunner) finishCheckpoint(ctx context.Context, r ProtocolReceipt
 	cp := *r.Checkpoint
 	cp.Claim = r.Claim
 	if _, err := p.action(ctx, lineage.Request{Action: "checkpoint.put", LineageID: r.LineageID, Copy: r.Copy, Claim: r.Claim, Checkpoint: &cp, RunID: r.Run.ID, Runtime: r.Run.Runtime, RequestID: digestID(r.Run.ID, "final-checkpoint")}); err != nil {
+		return err
+	}
+	if err := p.releasePin(ctx, r); err != nil {
 		return err
 	}
 	r.PendingCheckpoint = false

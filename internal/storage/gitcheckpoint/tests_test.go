@@ -76,6 +76,9 @@ func TestIsolatedContentCheckpoint(t *testing.T) {
 	if err := gitcheckpoint.ReleasePin(ctx, source, pin, snap.Commit); err != nil {
 		t.Fatal(err)
 	}
+	if err := gitcheckpoint.ReleasePin(ctx, source, pin, snap.Commit); err != nil {
+		t.Fatal("replayed ACK", err)
+	}
 	index, err := os.ReadFile(idx)
 	if err != nil || string(index) != string(old) {
 		t.Fatal("source index changed")
@@ -102,12 +105,28 @@ func TestIsolatedContentCheckpoint(t *testing.T) {
 	if err := gitcheckpoint.Restore(ctx, target, "origin", ref, snap.Commit, isolated); err != nil {
 		t.Fatalf("restore retry: %v", err)
 	}
+	git(t, isolated, "update-index", "--assume-unchanged", "tracked")
 	write(isolated, "tracked", "new work")
 	if err := gitcheckpoint.Remove(ctx, target, isolated, snap.Commit, false); err == nil {
 		t.Fatal("deleted dirty worktree")
 	}
 	if err := gitcheckpoint.Restore(ctx, target, "origin", ref, snap.Commit, isolated); err == nil {
 		t.Fatal("overwrote dirty worktree")
+	}
+	git(t, isolated, "update-index", "--no-assume-unchanged", "tracked")
+	newSnapshot, err := gitcheckpoint.Capture(ctx, isolated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(isolated, "ignored", "local only")
+	if err := gitcheckpoint.RemoveSaved(ctx, target, isolated, snap.Commit, newSnapshot.Commit); err == nil {
+		t.Fatal("deleted ignored edits")
+	}
+	if err := os.Remove(filepath.Join(isolated, "ignored")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitcheckpoint.RemoveSaved(ctx, target, isolated, snap.Commit, newSnapshot.Commit); err != nil {
+		t.Fatal(err)
 	}
 	if err := gitcheckpoint.Discard(ctx, source, "origin", ref, strings.Repeat("0", 40)); err == nil {
 		t.Fatal("deleted changed ref")

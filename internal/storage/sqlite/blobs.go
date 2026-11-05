@@ -163,7 +163,20 @@ func (s *Store) PruneUnreferenced(ctx context.Context, remove func(string) error
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT sha256 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_object_pins p WHERE p.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM blob_uploads u WHERE u.sha256=o.sha256)`)
+	// Another upload may have reclaimed a digest after an interrupted pass.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM checkpoint_gc_queue WHERE sha256 IN (SELECT sha256 FROM blob_objects UNION SELECT sha256 FROM blob_uploads)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoint_gc_queue SELECT sha256 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_object_pins p WHERE p.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM blob_uploads u WHERE u.sha256=o.sha256)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM blob_objects WHERE sha256 IN (SELECT sha256 FROM checkpoint_gc_queue)"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	rows, err := s.read.QueryContext(ctx, "SELECT sha256 FROM checkpoint_gc_queue")
 	if err != nil {
 		return err
 	}
@@ -187,11 +200,11 @@ func (s *Store) PruneUnreferenced(ctx context.Context, remove func(string) error
 		if err := remove(hash); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM blob_objects WHERE sha256=?", hash); err != nil {
+		if _, err := s.write.ExecContext(ctx, "DELETE FROM checkpoint_gc_queue WHERE sha256=?", hash); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListBlobObjects returns every published object.
