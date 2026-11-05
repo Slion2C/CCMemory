@@ -162,7 +162,7 @@ func (s *Service) LiveStatus(ctx context.Context, c Caller, id string) (LiveStat
 			view.Report = &rec.Report
 			view.ReceivedAt = &rec.ReceivedAt
 			view.Status = "current"
-			if !now.Before(rec.ReceivedAt.Add(90*time.Second)) || !now.Before(state.Lease.ExpiresAt) {
+			if !now.Before(rec.ReceivedAt.Add(90*time.Second)) || rec.Report.ObservedAt.Before(now.Add(-5*time.Minute)) || !now.Before(state.Lease.ExpiresAt) {
 				view.Status = "stale"
 			}
 			runtime, readErr := tx.Runtime(state.Lease.Runtime.DeviceID)
@@ -183,7 +183,7 @@ func (s *Service) LiveStatus(ctx context.Context, c Caller, id string) (LiveStat
 				}
 			}
 		}
-		if view.Report != nil {
+		if view.Report != nil && view.Status == "current" {
 			view.ProjectionBacklog = diagnosticBacklog(view.Report.Projection, view.ProjectionHead, true)
 			view.DeltaBacklog = diagnosticBacklog(view.Report.Delta, view.DeltaHead, false)
 		}

@@ -57,6 +57,18 @@ func TestLiveStatusReportIdempotencyRateScopeAndAuthority(t *testing.T) {
 		t.Fatalf("future sender time must not refresh: %+v %v", view, err)
 	}
 }
+func TestLiveStatusOldObservationIsStaleDespiteNewReceipt(t *testing.T) {
+	f := newProtocolFixture(t)
+	claim := f.observe(f.a)
+	q := diagnosticRequest(f, claim, 1)
+	q.Diagnostic.ObservedAt = q.Diagnostic.ObservedAt.Add(-10 * time.Minute)
+	f.apply(q)
+	view, err := f.svc.LiveStatus(context.Background(), actor(f.a), "x0")
+	if err != nil || view.Status != "stale" || view.ProjectionBacklog != nil {
+		t.Fatalf("old sample: %+v %v", view, err)
+	}
+}
+
 func TestLiveStatusRejectsOldFenceInvalidEnumsAndOversize(t *testing.T) {
 	f := newProtocolFixture(t)
 	claim := f.observe(f.a)
