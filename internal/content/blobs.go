@@ -335,7 +335,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 			continue
 		}
 		if ref.Project != normalized.Project || ref.SessionKey != normalized.SessionKey ||
-			ref.OwnerDeviceID != owner || ref.Kind != normalized.Kind {
+			ref.OwnerDeviceID != owner || (ref.Kind != normalized.Kind && !(strings.HasPrefix(ref.Kind, "workspace-") && strings.HasPrefix(normalized.Kind, "workspace-"))) {
 			continue
 		}
 		if ref.RepoKey != repoKey {
@@ -349,6 +349,13 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 			continue
 		}
 		if info, err := b.files.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
+			if ref.Kind != normalized.Kind {
+				ref.Kind = normalized.Kind
+				ref.CreatedAt = b.now()
+				if _, err = b.store.FinishBlobUpload(ctx, "", object, ref, b.now()); err != nil {
+					return UploadState{}, err
+				}
+			}
 			return UploadState{
 				SHA256:        normalized.SHA256,
 				Size:          object.Size,

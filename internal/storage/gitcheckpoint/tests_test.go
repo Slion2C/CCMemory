@@ -62,7 +62,18 @@ func TestIsolatedContentCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := "refs/agentrepo/checkpoints/session/cp1"
+	pin := strings.Repeat("a", 64)
+	if err := gitcheckpoint.Pin(ctx, source, pin, snap.Commit); err != nil {
+		t.Fatal(err)
+	}
+	git(t, source, "gc", "--prune=now")
 	if err := gitcheckpoint.Publish(ctx, source, "origin", ref, snap.Commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitcheckpoint.Publish(ctx, source, "origin", ref, snap.Commit); err != nil {
+		t.Fatal("failed idempotent publication", err)
+	}
+	if err := gitcheckpoint.ReleasePin(ctx, source, pin, snap.Commit); err != nil {
 		t.Fatal(err)
 	}
 	index, err := os.ReadFile(idx)
@@ -88,9 +99,42 @@ func TestIsolatedContentCheckpoint(t *testing.T) {
 	if got := git(t, isolated, "status", "--porcelain"); got != "" {
 		t.Fatal(got)
 	}
+	if err := gitcheckpoint.Restore(ctx, target, "origin", ref, snap.Commit, isolated); err != nil {
+		t.Fatalf("restore retry: %v", err)
+	}
+	write(isolated, "tracked", "new work")
+	if err := gitcheckpoint.Remove(ctx, target, isolated, snap.Commit, false); err == nil {
+		t.Fatal("deleted dirty worktree")
+	}
+	if err := gitcheckpoint.Restore(ctx, target, "origin", ref, snap.Commit, isolated); err == nil {
+		t.Fatal("overwrote dirty worktree")
+	}
+	if err := gitcheckpoint.Discard(ctx, source, "origin", ref, strings.Repeat("0", 40)); err == nil {
+		t.Fatal("deleted changed ref")
+	}
+	if err := gitcheckpoint.Discard(ctx, source, "origin", ref, snap.Commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitcheckpoint.Verify(ctx, source, "origin", ref, snap.Commit); err == nil {
+		t.Fatal("missing ref passed verification")
+	}
 	b, _ := os.ReadFile(filepath.Join(target, "tracked"))
 	if string(b) != "target edits" {
 		t.Fatal("target overwritten")
+	}
+	write(source, ".gitattributes", "*.asset filter=lfs\n")
+	write(source, "data.asset", "lfs data")
+	if _, err := gitcheckpoint.Capture(ctx, source); err == nil || !strings.Contains(err.Error(), "LFS") {
+		t.Fatalf("LFS preflight: %v", err)
+	}
+	if err := os.Remove(filepath.Join(source, ".gitattributes")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, source, "update-index", "--add", "--cacheinfo", "160000,"+git(t, source, "rev-parse", "HEAD")+",child")
+	git(t, source, "init", "child")
+	git(t, filepath.Join(source, "child"), "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "nested")
+	if _, err := gitcheckpoint.Capture(ctx, source); err == nil || !strings.Contains(err.Error(), "子模块") {
+		t.Fatalf("submodule preflight: %v", err)
 	}
 	if got := git(t, remote, "rev-parse", "refs/heads/main"); got != git(t, source, "rev-parse", "HEAD") {
 		t.Fatal("branch moved")

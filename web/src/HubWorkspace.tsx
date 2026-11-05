@@ -25,6 +25,7 @@ import LiveTerminal from "./LiveTerminal";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
+  worktree?: { path: string; status: string; checkpointId: string };
   id: string;
   state: string;
   runtime: Runtime;
@@ -40,7 +41,10 @@ type Lease = {
   expiresAt: string;
 };
 type Checkpoint = {
+  savedAt?: string;
   workspace?: {
+    codeBytes: number;
+    redactions?: number;
     commit: string;
     remote: string;
     included?: string[];
@@ -52,6 +56,12 @@ type Checkpoint = {
   archived: boolean;
 };
 type State = {
+  checkpointSync?: {
+    stage: string;
+    detail?: string;
+    deviceId: string;
+    createdAt: string;
+  };
   lineageId: string;
   currentRun?: string;
   runs: Record<string, Run>;
@@ -75,7 +85,15 @@ function checkpointStatus(
   cp: Checkpoint,
   head: number,
 ): { key: CheckpointStatus; label: string } {
+  if (cp.recoverability === "deleting")
+    return { key: "partial", label: "等待源 Runner 清理" };
+  if (cp.recoverability === "cas_unavailable")
+    return { key: "partial", label: "会话备份对象缺失或损坏" };
   if (cp.archived) return { key: "archived", label: "已归档" };
+  if (cp.recoverability === "git_pending")
+    return { key: "partial", label: "Git 待核验" };
+  if (cp.recoverability === "git_unavailable")
+    return { key: "partial", label: "Git 引用暂不可用" };
   if (cp.recoverability !== "verified")
     return { key: "partial", label: "仅历史快照" };
   if (cp.coversThrough.recordCount === head)
@@ -239,6 +257,7 @@ export default function HubWorkspace({
     action: string,
     recovery = false,
     checkpointId?: string,
+    runId?: string,
   ) => {
     if (!v) return;
     setBusy(true);
@@ -256,6 +275,7 @@ export default function HubWorkspace({
               : crypto.randomUUID(),
           recoveryConfirmed: recovery,
           checkpointId,
+          runId,
         },
       );
       if (action === "fork" && result.id) setSelected(result.id);
@@ -336,7 +356,11 @@ export default function HubWorkspace({
   const checkpointRequest = v?.state.checkpointRequest;
   const checkpointList = Object.entries(v?.state.checkpoints ?? {})
     .map(([id, cp]) => ({ id, ...cp }))
-    .sort((a, b) => b.coversThrough.recordCount - a.coversThrough.recordCount);
+    .sort(
+      (a, b) =>
+        b.coversThrough.recordCount - a.coversThrough.recordCount ||
+        (b.savedAt ?? "").localeCompare(a.savedAt ?? ""),
+    );
   const latestCheckpoint = checkpointList.find(
     (cp) => !cp.archived && cp.recoverability === "verified",
   );
@@ -839,6 +863,16 @@ export default function HubWorkspace({
                         }）。`
                       : "还没有已上传的原生检查点。"}
                   </p>
+                  {v.state.checkpointSync && (
+                    <p>
+                      {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
+                      {v.state.checkpointSync.detail}（
+                      {new Date(
+                        v.state.checkpointSync.createdAt,
+                      ).toLocaleTimeString()}
+                      ）
+                    </p>
+                  )}
                   {checkpointList.length > 0 && (
                     <details className="checkpoint-list">
                       <summary>查看检查点（{checkpointList.length}）</summary>
@@ -878,6 +912,26 @@ export default function HubWorkspace({
                                     的构建、测试和本机依赖需另行验证。
                                   </p>
                                   <p>
+                                    代码树{" "}
+                                    {(
+                                      cp.workspace.codeBytes / 1024
+                                    ).toLocaleString(undefined, {
+                                      maximumFractionDigits: 1,
+                                    })}{" "}
+                                    KiB · 原生文件脱敏{" "}
+                                    {cp.workspace.redactions ?? 0} 处 · 手动清理
+                                  </p>
+                                  <p>
+                                    {cp.savedAt &&
+                                      new Date(
+                                        cp.savedAt,
+                                      ).toLocaleString()}{" "}
+                                    ·{" "}
+                                    {cp.id === v.state.recoverableCheckpoint
+                                      ? "当前恢复点受保护"
+                                      : "历史版本"}
+                                  </p>
+                                  <p>
                                     纳入的新文件：
                                     {cp.workspace.included?.join("、") || "无"}
                                   </p>
@@ -895,6 +949,27 @@ export default function HubWorkspace({
                                         }
                                       >
                                         从此版本创建会话
+                                      </button>
+                                    )}
+                                  {admin &&
+                                    cp.recoverability === "verified" &&
+                                    cp.id !== v.state.recoverableCheckpoint && (
+                                      <button
+                                        disabled={busy}
+                                        onClick={() => {
+                                          if (
+                                            window.confirm(
+                                              "删除这个检查点及其 Git 引用？",
+                                            )
+                                          )
+                                            void act(
+                                              "discard_checkpoint",
+                                              false,
+                                              cp.id,
+                                            );
+                                        }}
+                                      >
+                                        清理此版本
                                       </button>
                                     )}
                                 </details>
@@ -929,6 +1004,65 @@ export default function HubWorkspace({
                   选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
                 </p>
               )}
+              {Object.values(v.state.runs)
+                .filter((r) => r.worktree && r.worktree.status !== "removed")
+                .map((r) => {
+                  const w = r.worktree!;
+                  const stopped = ["stopped", "failed", "not_started"].includes(
+                    r.state,
+                  );
+                  return (
+                    <details key={r.id} className="hub-copies">
+                      <summary>
+                        {stopped ? "历史隔离工作区" : "运行隔离工作区"} ·{" "}
+                        {deviceName(r.runtime.deviceId)}
+                      </summary>
+                      <p>{w.path}</p>
+                      <p>
+                        {
+                          {
+                            restored: "已检出检查点",
+                            clean: "内容与检出版本一致",
+                            modified: "有本地变化",
+                            blocked: "清理已阻止，请先保存修改",
+                            cleanup_requested: "等待设备安全清理",
+                            discard_requested: "等待设备丢弃目录",
+                          }[w.status]
+                        }
+                      </p>
+                      {admin && stopped && (
+                        <button
+                          disabled={busy}
+                          onClick={() =>
+                            void act("cleanup_worktree", false, undefined, r.id)
+                          }
+                        >
+                          安全清理
+                        </button>
+                      )}
+                      {admin && stopped && w.status === "blocked" && (
+                        <button
+                          disabled={busy}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "永久丢弃此隔离目录中的全部本地修改和忽略文件？",
+                              )
+                            )
+                              void act(
+                                "discard_worktree",
+                                false,
+                                undefined,
+                                r.id,
+                              );
+                          }}
+                        >
+                          确认丢弃修改
+                        </button>
+                      )}
+                    </details>
+                  );
+                })}
               <details className="hub-copies">
                 <summary>本地副本（{v.copies.length}）</summary>
                 {v.copies.map((c) => (

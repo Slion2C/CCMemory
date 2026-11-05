@@ -28,6 +28,7 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSour
 	p.ObservationBudget = 100 * time.Millisecond
 	var reportedRevision uint64
 	var savedSelection string
+	auditAfter := map[string]time.Time{}
 	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
 		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
 		if len(items) > 1 {
@@ -41,12 +42,15 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSour
 	}
 	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
 		rt := p.Runtime()
-		items, _, err := source.Snapshot(ctx, rt.DeviceID)
+		items, spaces, err := source.Snapshot(ctx, rt.DeviceID)
 		if err != nil {
 			return err
 		}
 		snap, err := transport.ProtocolSnapshot(ctx, token)
 		if err != nil {
+			return err
+		}
+		if err := maintainCheckpointWorkspaces(ctx, cfg.DataDir, transport, token, rt, snap.States, spaces, auditAfter); err != nil {
 			return err
 		}
 		in := []lineage.Listening{}
@@ -244,6 +248,10 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		}
 		ref := workspaceRef(w.SourceLineage, selectedCheckpoint.ID)
 		if err := gitcheckpoint.Restore(ctx, repo, w.Remote, ref, w.Commit, cwd); err != nil {
+			return err
+		}
+		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: "worktree-" + run.ID, Worktree: &lineage.RunWorktree{CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
+		if err != nil {
 			return err
 		}
 		sub := filepath.Join(cwd, filepath.FromSlash(w.Subdir))

@@ -139,6 +139,49 @@ func currentRuntime(tx Transaction, r Runtime) error {
 	return err
 }
 
+// RequireWorkspaceVerification invalidates source-side Git attestations after a database restore.
+func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[string]bool) error {
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		for _, state := range states {
+			changed := false
+			for id, r := range state.Runs {
+				if r.Worktree != nil && (r.Worktree.Status == "cleanup_requested" || r.Worktree.Status == "discard_requested") {
+					r.Worktree.Status = "blocked"
+					state.Runs[id] = r
+					changed = true
+				}
+			}
+			for id, cp := range state.Checkpoints {
+				if !cp.Archived && (cp.Recoverability == "verified" || cp.Recoverability == "git_pending" || cp.Recoverability == "git_unavailable" || cp.Recoverability == "cas_unavailable" || cp.Recoverability == "deleting") {
+					incomplete := missing[cp.Manifest]
+					for _, digest := range cp.Objects {
+						incomplete = incomplete || missing[digest]
+					}
+					if incomplete {
+						cp.Recoverability = "cas_unavailable"
+					} else if cp.Workspace != nil {
+						cp.Recoverability = "git_pending"
+					} else {
+						continue
+					}
+					state.Checkpoints[id] = cp
+					changed = true
+				}
+			}
+			if changed {
+				refreshRecoverable(&state)
+				if err := tx.PutState(state); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
 func (s *Service) Get(ctx context.Context, caller Caller, id string) (State, error) {
 	var state State
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
@@ -416,6 +459,68 @@ func grant(state *State, q Request, mode string, now time.Time) {
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
 	switch q.Action {
+	case "worktree.report":
+		run, ok := state.Runs[q.RunID]
+		w := q.Worktree
+		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || w == nil || len(w.Path) > 4096 || w.Path == "" {
+			return Result{}, ErrConflict
+		}
+		if run.Worktree == nil {
+			if run.State != "pending" || w.Status != "restored" || state.Checkpoints[w.CheckpointID].Workspace == nil {
+				return Result{}, ErrConflict
+			}
+		} else {
+			if run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
+				return Result{}, ErrConflict
+			}
+			switch w.Status {
+			case "clean", "modified", "blocked", "removed":
+			default:
+				return Result{}, ErrConflict
+			}
+			if run.Worktree.Status == "removed" || (w.Status == "removed" && run.Worktree.Status != "cleanup_requested" && run.Worktree.Status != "discard_requested") {
+				return Result{}, ErrConflict
+			}
+		}
+		run.Worktree = w
+		state.Runs[q.RunID] = run
+		return Result{}, nil
+	case "checkpoint.discarded":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Recoverability != "deleting" || cp.Claim.Runtime.DeviceID != q.Runtime.DeviceID {
+			return Result{}, ErrConflict
+		}
+		if err := tx.UnpinWorkspace(*state, cp); err != nil {
+			return Result{}, err
+		}
+		delete(state.Checkpoints, cp.ID)
+		refreshRecoverable(state)
+		return Result{}, nil
+	case "checkpoint.audit":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Archived || (cp.Recoverability != "git_pending" && cp.Recoverability != "git_unavailable") {
+			return Result{}, ErrConflict
+		}
+		switch q.Stage {
+		case "verified":
+			c, err := tx.Copy(cp.Claim.CopyID)
+			if err != nil {
+				return Result{}, err
+			}
+			if s.verify == nil {
+				return Result{}, ErrUnsupported
+			}
+			if err = s.verify(ctx, c, cp); err != nil {
+				return Result{}, err
+			}
+		case "git_unavailable":
+		default:
+			return Result{}, ErrConflict
+		}
+		cp.Recoverability = q.Stage
+		state.Checkpoints[cp.ID] = cp
+		refreshRecoverable(state)
+		return Result{}, nil
 	case "lineage.create":
 		if state.RepoKey != q.RepoKey {
 			return Result{}, ErrConflict
@@ -586,13 +691,16 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	case "start_failed":
 		return startFailed(state, q)
 	case "checkpoint.progress":
-		if owns(state, q) != nil || state.CheckpointRequest == nil || state.CheckpointRequest.ID != q.CheckpointRequestID {
+		if owns(state, q) != nil || (q.CheckpointRequestID != "" && (state.CheckpointRequest == nil || state.CheckpointRequest.ID != q.CheckpointRequestID)) {
 			return Result{}, ErrFenced
 		}
-		if (q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
+		if (q.Stage != "LOCAL_CAPTURED" && q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
 			return Result{}, ErrConflict
 		}
-		state.CheckpointRequest.Stage, state.CheckpointRequest.Detail = q.Stage, q.Detail
+		state.CheckpointSync = &CheckpointRequest{ID: q.CheckpointID, DeviceID: q.Runtime.DeviceID, CreatedAt: now, Stage: q.Stage, Detail: q.Detail}
+		if q.CheckpointRequestID != "" {
+			state.CheckpointRequest.Stage, state.CheckpointRequest.Detail = q.Stage, q.Detail
+		}
 		return Result{}, nil
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
@@ -688,7 +796,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 		if r.State != "stop_unknown" {
 			continue
 		}
-		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
+		if hasWorkspaceCheckpoint(*state) {
 			return Result{}, ErrConflict
 		}
 		// Same-copy observed upgrade is not recovery, but an earlier unknown
@@ -876,6 +984,9 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		if q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 			state.CheckpointRequest = nil
 		}
+		if owns(state, q) == nil {
+			state.CheckpointSync = nil
+		}
 		return Result{Archived: existing.Archived}, nil
 	}
 	cp.Archived = owns(state, q) != nil
@@ -915,6 +1026,9 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	if err := tx.Pin(*state, copy, cp); err != nil {
 		return Result{}, err
 	}
+	if !cp.Archived {
+		state.CheckpointSync = nil
+	}
 	cp.SavedAt = s.now().UTC()
 	state.Checkpoints[cp.ID] = cp
 	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
@@ -930,6 +1044,15 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 
 	refreshRecoverable(state)
 	return Result{Archived: cp.Archived}, nil
+}
+
+func hasWorkspaceCheckpoint(state State) bool {
+	for _, cp := range state.Checkpoints {
+		if cp.Workspace != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func refreshRecoverable(state *State) {
@@ -1001,7 +1124,12 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		return Result{}, ErrConflict
 	}
 	cp, ok := state.Checkpoints[q.CheckpointID]
-	if q.CheckpointID != "" && (!ok || cp.Archived || cp.CoversThrough != q.Base) {
+	for _, run := range state.Runs {
+		if run.State == "stop_unknown" && hasWorkspaceCheckpoint(*state) {
+			return Result{}, ErrConflict
+		}
+	}
+	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && cp.Recoverability != "verified") || cp.CoversThrough != q.Base) {
 		return Result{}, ErrConflict
 	}
 	if q.CheckpointID == "" {

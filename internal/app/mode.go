@@ -27,6 +27,7 @@ import (
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
@@ -59,6 +60,8 @@ type Info struct {
 type Config struct {
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
+	PruneObjects     bool
+	WorkspaceRoots   []string
 	// SessionAcquisition overrides the temporary default of accepting worker
 	// readiness as native acquisition. A configured verifier must still succeed.
 	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
@@ -279,6 +282,26 @@ func runVerify(ctx context.Context, cfg Config) error {
 		_ = lock.Close()
 	}()
 
+	if cfg.PruneObjects {
+		st, err := sqlite.Open(db)
+		if err != nil {
+			return err
+		}
+		err = st.PruneUnreferenced(ctx, func(digest string) error {
+			if !lineage.ValidHash(digest) {
+				return fmt.Errorf("无效的 CAS 摘要")
+			}
+			err := os.Remove(filepath.Join(contentfs.ObjectsDir(cfg.DataDir), digest[:2], digest))
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		})
+		closeErr := st.Close()
+		if err = errors.Join(err, closeErr); err != nil {
+			return err
+		}
+	}
 	svc, err := openResources(cfg.DataDir, nil, false, true)
 	if err != nil {
 		return err
@@ -315,7 +338,7 @@ func runBackup(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer st.Close()
-	if err := st.BackupTo(ctx, cfg.BackupPath); err != nil {
+	if err := backupCheckpointBundle(ctx, st, cfg); err != nil {
 		return err
 	}
 	report, err := sqlite.VerifyBackup(ctx, cfg.BackupPath)
@@ -334,7 +357,7 @@ func runRestore(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
-	report, err := sqlite.RestoreAndVerify(ctx, cfg.RestorePath, cfg.DataDir)
+	report, err := restoreCheckpointBundle(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -392,7 +415,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
+		Source:          &runnerSource{roots: roots, dir: cfg.DataDir, worktreeRoots: cfg.WorkspaceRoots},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,

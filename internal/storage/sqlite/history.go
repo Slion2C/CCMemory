@@ -281,13 +281,14 @@ func (s *Store) ResetDeviceSync(ctx context.Context, deviceID string) error {
 
 // BackupReport is emitted by backup/restore verification.
 type BackupReport struct {
-	Database           string `json:"database"`
-	Repositories       int    `json:"repositories"`
-	Sessions           int    `json:"sessions"`
-	Messages           int    `json:"messages"`
-	MaxCommittedOffset int64  `json:"maxCommittedOffset"`
-	Integrity          string `json:"integrityCheck"`
-	ForeignKeys        string `json:"foreignKeyCheck"`
+	UnavailableObjects []string `json:"unavailableObjects,omitempty"`
+	Database           string   `json:"database"`
+	Repositories       int      `json:"repositories"`
+	Sessions           int      `json:"sessions"`
+	Messages           int      `json:"messages"`
+	MaxCommittedOffset int64    `json:"maxCommittedOffset"`
+	Integrity          string   `json:"integrityCheck"`
+	ForeignKeys        string   `json:"foreignKeyCheck"`
 }
 
 // BackupTo creates an online consistent SQLite snapshot using VACUUM INTO.

@@ -59,7 +59,7 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		s.wakeHubRunners()
 	}
 	switch q.Action {
-	case "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
+	case "worktree.report", "checkpoint.discarded", "checkpoint.audit", "checkpoint.progress", "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
 		s.notifyChange("executions")
 	}
 	response(w, result)

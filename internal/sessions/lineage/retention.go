@@ -1,0 +1,84 @@
+package lineage
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"time"
+)
+
+// WorkspaceBlobKind gives each upload its own ownership row even if two
+// checkpoints refer to the same CAS digest.
+func WorkspaceBlobKind(id string) string {
+	return fmt.Sprintf("workspace-%x", sha256.Sum256([]byte(id)))[:64]
+}
+
+func (s *Service) RequestWorktreeCleanup(ctx context.Context, caller Caller, id, runID string, discard bool) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		st, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		r := st.Runs[runID]
+		if r.Worktree == nil || r.Worktree.Status == "removed" || (r.State != "stopped" && r.State != "not_started" && r.State != "failed") {
+			return ErrConflict
+		}
+		if discard && r.Worktree.Status != "blocked" {
+			return ErrConflict
+		}
+		r.Worktree.Status = "cleanup_requested"
+		if discard {
+			r.Worktree.DiscardUntil = s.now().Add(15 * time.Second)
+			r.Worktree.Status = "discard_requested"
+		}
+		st.Runs[runID] = r
+		return tx.PutState(st)
+	})
+}
+
+func (s *Service) DiscardWorkspace(ctx context.Context, caller Caller, id, cpID string) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		st, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		cp, ok := st.Checkpoints[cpID]
+		if !ok || cp.Workspace == nil || cp.Workspace.SourceLineage != id {
+			return ErrConflict
+		}
+		if cp.Recoverability == "deleting" {
+			return nil
+		}
+		if cp.Recoverability != "verified" || st.RecoverableCheckpoint == cpID || live(st) || st.Reservation != nil {
+			return ErrConflict
+		}
+		for _, r := range st.Runs {
+			if r.Worktree != nil && r.Worktree.Status != "removed" && r.Worktree.CheckpointID == cpID {
+				return ErrConflict
+			}
+			if r.State == "pending" || r.State == "stop_unknown" || r.Evidence != nil && r.Evidence.CheckpointID == cpID {
+				return ErrConflict
+			}
+		}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		for _, other := range states {
+			if other.ID != st.ID {
+				if _, exists := other.Checkpoints[cpID]; exists {
+					return ErrConflict
+				}
+			}
+		}
+		cp.Recoverability = "deleting"
+		st.Checkpoints[cpID] = cp
+		return tx.PutState(st)
+	})
+}

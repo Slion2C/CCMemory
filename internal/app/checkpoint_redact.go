@@ -75,7 +75,7 @@ func redactCheckpointFiles(manifest *agentstate.Manifest, path func(string) stri
 			return 0, err
 		}
 		if !utf8.Valid(raw) {
-			continue
+			return 0, fmt.Errorf("原生文件编码无法安全脱敏：%s", file.Path)
 		}
 		var safe []byte
 		if file.Kind == agentstate.KindTranscript || file.Kind == agentstate.KindSubagentTranscript || file.Kind == "history-base" {

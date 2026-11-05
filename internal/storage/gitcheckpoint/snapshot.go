@@ -12,10 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 type Snapshot struct {
+	Bytes    int64
 	Head     string
 	Tree     string
 	Commit   string
@@ -153,7 +155,21 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if ignored != "" {
 		excluded = strings.Split(strings.TrimSuffix(ignored, "\x00"), "\x00")
 	}
-	return Snapshot{Head: head, Tree: tree, Commit: commit, Included: included, Excluded: excluded}, nil
+	sizes, err := r.run(ctx, nil, "ls-tree", "-r", "--format=%(objectsize)", tree)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	var total int64
+	if sizes != "" {
+		for _, size := range strings.Split(sizes, "\n") {
+			n, err := strconv.ParseInt(size, 10, 64)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			total += n
+		}
+	}
+	return Snapshot{Head: head, Tree: tree, Commit: commit, Included: included, Excluded: excluded, Bytes: total}, nil
 }
 
 // PushRemote follows the configured push target without applying branch refspecs.
@@ -198,6 +214,20 @@ func validate(ctx context.Context, r repository, remote, ref, commit string) err
 	return errors.New("未配置检查点 Git 远程")
 }
 
+func Pin(ctx context.Context, dir, manifest, commit string) error {
+	if len(manifest) != 64 || !oid.MatchString(manifest) || !oid.MatchString(commit) {
+		return errors.New("无效的本地检查点")
+	}
+	_, err := (repository{dir: dir}).run(ctx, nil, "update-ref", "refs/agentrepo/pending/"+manifest, commit)
+	return err
+}
+func ReleasePin(ctx context.Context, dir, manifest, commit string) error {
+	if len(manifest) != 64 || !oid.MatchString(manifest) || !oid.MatchString(commit) {
+		return errors.New("无效的本地检查点")
+	}
+	_, err := (repository{dir: dir}).run(ctx, nil, "update-ref", "-d", "refs/agentrepo/pending/"+manifest)
+	return err
+}
 func Publish(ctx context.Context, dir, remote, ref, commit string) error {
 	r := repository{dir: dir}
 	if err := validate(ctx, r, remote, ref, commit); err != nil {
@@ -232,6 +262,39 @@ func fetch(ctx context.Context, r repository, remote, ref, commit string) error 
 	return nil
 }
 
+func Discard(ctx context.Context, dir, remote, ref, commit string) error {
+	r := repository{dir: dir}
+	if err := validate(ctx, r, remote, ref, commit); err != nil {
+		return err
+	}
+	push, err := r.run(ctx, nil, "remote", "get-url", "--all", "--push", remote)
+	if err != nil {
+		return err
+	}
+	fetch, err := r.run(ctx, nil, "remote", "get-url", remote)
+	if err != nil || push != fetch {
+		return errors.New("清理要求唯一且一致的推送和拉取地址")
+	}
+	out, err := r.run(ctx, nil, "ls-remote", "--refs", remote, ref)
+	if err != nil {
+		return err
+	}
+	if out == "" {
+		return nil
+	}
+	if out != commit+"\t"+ref {
+		return errors.New("检查点引用已改变，拒绝删除")
+	}
+	_, err = r.run(ctx, nil, "-c", "remote."+remote+".mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+commit, remote, ":"+ref)
+	return err
+}
+func Verify(ctx context.Context, dir, remote, ref, commit string) error {
+	r := repository{dir: dir}
+	if err := validate(ctx, r, remote, ref, commit); err != nil {
+		return err
+	}
+	return fetch(ctx, r, remote, ref, commit)
+}
 func Restore(ctx context.Context, dir, remote, ref, commit, dest string) error {
 	r := repository{dir: dir}
 	if err := validate(ctx, r, remote, ref, commit); err != nil {
@@ -240,9 +303,77 @@ func Restore(ctx context.Context, dir, remote, ref, commit, dest string) error {
 	if err := fetch(ctx, r, remote, ref, commit); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
-		return fmt.Errorf("隔离工作区路径已存在或无法访问: %s", dest)
+	info, err := os.Lstat(dest)
+	if os.IsNotExist(err) {
+		if _, err = r.run(ctx, nil, "worktree", "add", "--detach", "--", dest, commit); err != nil {
+			return err
+		}
+	} else if err != nil || !info.IsDir() {
+		return fmt.Errorf("隔离目录无法访问: %s", dest)
 	}
-	_, err := r.run(ctx, nil, "worktree", "add", "--detach", "--", dest, commit)
+	return verifyCheckout(ctx, r, dest, commit)
+}
+func CheckClean(ctx context.Context, repo, dest, commit string) error {
+	return verifyCheckout(ctx, repository{dir: repo}, dest, commit)
+}
+
+func Remove(ctx context.Context, repo, dest, commit string, discard bool) error {
+	if _, err := os.Lstat(dest); os.IsNotExist(err) {
+		return nil
+	}
+	r := repository{dir: repo}
+	args := []string{"worktree", "remove"}
+	if discard {
+		// Confirm this is still a linked worktree before an explicit discard.
+		root, err := (repository{dir: dest}).run(ctx, nil, "rev-parse", "--show-toplevel")
+		if err != nil || filepath.Clean(root) != filepath.Clean(dest) {
+			return errors.New("隔离目录登记不符")
+		}
+		args = append(args, "--force")
+	} else if err := verifyCheckout(ctx, r, dest, commit); err != nil {
+		return err
+	}
+	_, err := r.run(ctx, nil, append(args, "--", dest)...)
 	return err
+}
+
+func verifyCheckout(ctx context.Context, repo repository, dest, commit string) error {
+	w := repository{dir: dest}
+	// Both a registered linked worktree and its exact top-level path are required on retries.
+	common, err := repo.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	actual, err := w.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || actual != common {
+		return errors.New("隔离目录不属于目标仓库")
+	}
+	list, err := repo.run(ctx, nil, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, field := range strings.Split(list, "\x00") {
+		if path, ok := strings.CutPrefix(field, "worktree "); ok && filepath.Clean(path) == filepath.Clean(dest) {
+			found = true
+		}
+	}
+	if !found {
+		return errors.New("隔离目录未登记")
+	}
+	head, err := w.run(ctx, nil, "rev-parse", "--verify", "HEAD")
+	if err != nil || head != commit {
+		return errors.New("隔离目录的 HEAD 与检查点不符")
+	}
+	if branch, err := w.run(ctx, nil, "rev-parse", "--abbrev-ref", "HEAD"); err != nil || branch != "HEAD" {
+		return errors.New("隔离目录必须为分离 HEAD")
+	}
+	status, err := w.run(ctx, nil, "status", "--porcelain", "--untracked-files=all", "--ignored")
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return errors.New("隔离工作区含有未保存的修改，已保留现场")
+	}
+	return nil
 }

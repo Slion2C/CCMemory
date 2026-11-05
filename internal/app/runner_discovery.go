@@ -14,12 +14,13 @@ import (
 // Both the compatibility directory and the protocol view share discovery.
 // Snapshot is memory-only. Only Scan discovers files and probes Git.
 type runnerSource struct {
-	roots     []sessions.Root
-	dir       string
-	all       bool
-	fast      bool
-	discovery *runnerDiscovery
-	once      sync.Once
+	worktreeRoots []string
+	roots         []sessions.Root
+	dir           string
+	all           bool
+	fast          bool
+	discovery     *runnerDiscovery
+	once          sync.Once
 }
 type runnerDiscovery struct {
 	mu         sync.RWMutex
@@ -72,6 +73,12 @@ func (s *runnerSource) Scan(ctx context.Context, device string) error {
 		raw = append(raw, items...)
 	}
 	enriched, workspaces := gitmeta.Enrich(ctx, device, raw)
+	for _, dir := range s.worktreeRoots {
+		w := gitmeta.ProbeDirectory(ctx, device, dir)
+		if w.IsGit {
+			workspaces = append(workspaces, w)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -102,11 +109,9 @@ func (s *runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.
 	}
 	workspaces := append([]sessions.RepoWorkspace{}, d.workspaces...)
 	if s.fast {
-		workspaces = []sessions.RepoWorkspace{}
 		for i := range out {
 			w := sessions.ScopeWorkspace(device, sessions.RepoWorkspace{CWD: out[i].CWD})
 			out[i].RepoKey, out[i].RepoName, out[i].DeviceID = w.RepoKey, w.RepoName, device
-			workspaces = append(workspaces, w)
 		}
 	}
 	return out, workspaces, nil

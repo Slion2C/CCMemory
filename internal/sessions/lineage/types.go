@@ -79,7 +79,14 @@ type Reservation struct {
 	ExpiresAt    time.Time `json:"expiresAt"`
 }
 
+type RunWorktree struct {
+	DiscardUntil time.Time `json:"discardUntil,omitempty"`
+	Path         string    `json:"path"`
+	CheckpointID string    `json:"checkpointId"`
+	Status       string    `json:"status"`
+}
 type Run struct {
+	Worktree          *RunWorktree  `json:"worktree,omitempty"`
 	ID                string        `json:"id"`
 	Runtime           Runtime       `json:"runtime"`
 	CopyID            string        `json:"copyId"`
@@ -148,6 +155,7 @@ type CheckpointRequest struct {
 }
 
 type State struct {
+	CheckpointSync        *CheckpointRequest     `json:"checkpointSync,omitempty"`
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
 	Title                 string                 `json:"title,omitempty"`
@@ -219,6 +227,7 @@ type Caller struct {
 }
 
 type Request struct {
+	Worktree            *RunWorktree  `json:"worktree,omitempty"`
 	Stage               string        `json:"stage,omitempty"`
 	Detail              string        `json:"detail,omitempty"`
 	Version             int           `json:"version"`
@@ -308,6 +317,7 @@ type Transaction interface {
 	// Pin checks object ownership in the same transaction and retains the CAS
 	// references. A missing closure fails the entire checkpoint/fork operation.
 	Pin(State, Copy, Checkpoint) error
+	UnpinWorkspace(State, Checkpoint) error
 }
 
 type Store interface {

@@ -1,8 +1,8 @@
 package app
 
 import (
+	"agentrepo/internal/agents"
 	"bytes"
-	"encoding/json"
 	"os"
 	"time"
 
@@ -31,23 +31,5 @@ func turnEnded(item sessions.Session) bool {
 	if i < 0 && size != info.Size() {
 		return false
 	}
-	var record struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Type string `json:"type"`
-		} `json:"payload"`
-		Message struct {
-			StopReason string `json:"stop_reason"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(line[i+1:], &record) != nil {
-		return false
-	}
-	switch item.Agent {
-	case "codex":
-		return record.Type == "event_msg" && record.Payload.Type == "task_complete"
-	case "claude":
-		return record.Type == "assistant" && record.Message.StopReason == "end_turn"
-	}
-	return false
+	return agents.TurnEnded(item.Agent, line[i+1:])
 }

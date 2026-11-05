@@ -345,7 +345,7 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 			return ErrConflict
 		}
 		for _, run := range state.Runs {
-			if run.State == "stop_unknown" && state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
+			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) {
 				return ErrConflict
 			}
 			if run.State == "stop_unknown" && !recovery {
@@ -483,7 +483,7 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 		}
 		blocked := live(state) || state.Reservation != nil || state.Lease != nil
 		for _, run := range state.Runs {
-			if run.State == "pending" || run.State == "stop_unknown" {
+			if run.State == "pending" || run.State == "stop_unknown" || (run.Worktree != nil && run.Worktree.Status != "removed") {
 				blocked = true
 			}
 		}

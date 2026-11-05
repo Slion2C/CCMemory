@@ -4,7 +4,9 @@ import "time"
 
 // RepoWorkspace is one device's observation of a session working directory.
 // StatusKnown distinguishes a failed Git probe from a dirty working tree.
+// WorkspaceCheckpoint describes the immutable code tree bound to a native manifest.
 type WorkspaceCheckpoint struct {
+	CodeBytes     int64    `json:"codeBytes"`
 	Redactions    int      `json:"redactions,omitempty"`
 	SourceLineage string   `json:"sourceLineage"`
 	RepoKey       string   `json:"repoKey"`

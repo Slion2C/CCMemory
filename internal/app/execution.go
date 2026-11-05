@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"runtime"
+
 	"strings"
 	"time"
 
@@ -222,12 +222,7 @@ func (p *runnerProcess) Pause(ctx context.Context) error {
 	return nil
 }
 func (p *runnerProcess) idleTree() bool {
-	// Linux Active currently reports namespace liveness, not a descendant count.
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	n, err := p.job.Active()
-	return err == nil && n == 2 // worker and Agent only
+	return p.job.IdlePair()
 }
 func (p *runnerProcess) checkpointGate(ctx context.Context) (func(), error) {
 	ep, err := p.manager.Endpoint(p.id)

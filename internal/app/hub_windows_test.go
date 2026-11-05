@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) {
+func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) { testOfflineSwitch(t, false) }
+func TestHubWorkspaceCheckpointOfflineSwitch(t *testing.T)           { testOfflineSwitch(t, true) }
+
+func testOfflineSwitch(t *testing.T, workspace bool) {
 	dir := t.TempDir()
 	worker := filepath.Join(dir, "agentrepo.exe")
 	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")
@@ -46,10 +49,31 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	cookie := loginAdmin(t, addr)
 	homeA, homeB := t.TempDir(), t.TempDir()
 	cwd := t.TempDir()
+	targetRepo := ""
+	if workspace {
+		remote := filepath.Join(dir, "remote.git")
+		repoGit(t, dir, "init", "--bare", remote)
+		const url = "https://example.invalid/checkpoints"
+		cwd = repoFixture(t, url)
+		repoGit(t, cwd, "config", "url."+filepath.ToSlash(remote)+".insteadOf", url)
+		targetRepo = filepath.Join(dir, "target")
+		repoGit(t, dir, "clone", cwd, targetRepo)
+		repoGit(t, targetRepo, "remote", "set-url", "origin", url)
+		repoGit(t, targetRepo, "config", "url."+filepath.ToSlash(remote)+".insteadOf", url)
+		if err := os.WriteFile(filepath.Join(cwd, "wip.txt"), []byte("source only"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetRepo, "tracked.txt"), []byte("target edits"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	path := filepath.Join(homeA, "projects", claude.EncodeProjectDir(cwd), "11111111-1111-4111-8111-111111111111.jsonl")
 	os.MkdirAll(filepath.Dir(path), 0700)
 	encoded, _ := json.Marshal(cwd)
 	record := fmt.Sprintf("{\"type\":\"user\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"user\",\"content\":\"imported\"}}\n", encoded)
+	if workspace {
+		record += fmt.Sprintf("{\"type\":\"assistant\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":\"done\"}}\n", encoded)
+	}
 	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +83,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		var pair struct{ Token string }
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())
-		p := start(t, rc, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		var interval time.Duration
+		if workspace && spec.name == "A" {
+			interval = 3 * time.Second
+		}
+		var roots []string
+		if workspace && spec.name == "B" {
+			roots = []string{targetRepo}
+		}
+		p := start(t, rc, Config{Kind: Runner, WorkspaceRoots: roots, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}
@@ -121,6 +153,25 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	command(c.LineageID, "start", c.DeviceID, "hub-run-a")
 	wait(func() bool { v := get(); return v.State.Runs[v.State.CurrentRun].State == "running" })
+	if workspace {
+		command(c.LineageID, "checkpoint", "", "save-wip")
+		wait(func() bool {
+			st := get().State
+			return st.CheckpointRequest == nil && st.Checkpoints[st.RecoverableCheckpoint].Workspace != nil
+		})
+	}
+	if workspace {
+		st := get().State
+		saved := st.RecoverableCheckpoint
+		if err := os.WriteFile(filepath.Join(cwd, "wip.txt"), []byte("background edit"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		wait(func() bool {
+			st := get().State
+			cp := st.Checkpoints[st.RecoverableCheckpoint]
+			return cp.Workspace != nil && st.RecoverableCheckpoint != saved && cp.Workspace.Commit != st.Checkpoints[saved].Workspace.Commit
+		})
+	}
 	command(c.LineageID, "stop", "", "")
 	wait(func() bool {
 		v := get()
@@ -141,6 +192,24 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		v := get()
 		return v.State.Runs[v.State.CurrentRun].State == "running" && v.State.Runs[v.State.CurrentRun].Runtime.DeviceID == target
 	})
+	if workspace {
+		st := get().State
+		w := st.Runs[st.CurrentRun].Worktree
+		if w == nil {
+			t.Fatal("missing isolated worktree")
+		}
+		b, err := os.ReadFile(filepath.Join(w.Path, "wip.txt"))
+		if err != nil || string(b) != "background edit" {
+			t.Fatal("WIP missing", err)
+		}
+		b, err = os.ReadFile(filepath.Join(targetRepo, "tracked.txt"))
+		if err != nil || string(b) != "target edits" {
+			t.Fatal("target modified", err)
+		}
+		command(c.LineageID, "stop", "", "")
+		wait(func() bool { st := get().State; return st.Runs[st.CurrentRun].State == "stopped" })
+		return
+	}
 	// A fresh hub session must initialize without a physical copy and bind exactly once.
 	status, raw = hubJSON(t, addr, "POST", "/api/hub/sessions", cookie, `{"id":"hub-fresh","title":"fresh","agent":"claude"}`)
 	if status != 200 {

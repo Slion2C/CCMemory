@@ -72,6 +72,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		Action            string `json:"action"`
 		DeviceID          string `json:"deviceId"`
 		RequestID         string `json:"requestId"`
+		RunID             string `json:"runId,omitempty"`
 		CheckpointID      string `json:"checkpointId,omitempty"`
 		RecoveryConfirmed bool   `json:"recoveryConfirmed"`
 	}
@@ -92,6 +93,24 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	case "stop":
 		if err := s.Protocol.StopSession(r.Context(), c, id); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, map[string]bool{"ok": true})
+		return
+	case "cleanup_worktree", "discard_worktree":
+		if err := s.Protocol.RequestWorktreeCleanup(r.Context(), c, id, q.RunID, q.Action == "discard_worktree"); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, map[string]bool{"ok": true})
+		return
+	case "discard_checkpoint":
+		if err := s.Protocol.DiscardWorkspace(r.Context(), c, id, q.CheckpointID); err != nil {
 			protocolError(w, err)
 			return
 		}

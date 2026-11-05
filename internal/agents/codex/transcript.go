@@ -19,6 +19,14 @@ import (
 // <home>/session_index.jsonl for user-visible names.
 type Transcript struct{}
 
+func TurnEnded(raw []byte) bool {
+	var r struct {
+		Type    string
+		Payload struct{ Type string }
+	}
+	return json.Unmarshal(raw, &r) == nil && r.Type == "event_msg" && r.Payload.Type == "task_complete"
+}
+
 func (Transcript) Name() string { return "codex" }
 
 func (Transcript) RootDir(home string) string { return filepath.Join(home, "sessions") }

@@ -69,11 +69,21 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
 	}
 	if kind == app.Runner {
+		fs.Func("workspace", "本机用于检查点恢复的已有 Git 仓库路径，可重复指定", func(dir string) error {
+			path, err := filepath.Abs(dir)
+			if err == nil {
+				cfg.WorkspaceRoots = append(cfg.WorkspaceRoots, path)
+			}
+			return err
+		})
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
 		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 15*time.Minute, "定时保存原生检查点的间隔；0 表示关闭（Hub 手动保存不受影响）")
+	}
+	if kind == app.Verify {
+		fs.BoolVar(&cfg.PruneObjects, "prune-unreferenced", false, "在停止的 Hub 中清理没有引用、pin 或上传任务的 CAS 对象")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")

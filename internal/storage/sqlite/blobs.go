@@ -156,6 +156,44 @@ func (s *Store) GetBlobObject(ctx context.Context, sha256 string) (content.BlobO
 	return object, true, nil
 }
 
+// PruneUnreferenced is invoked with the Hub stopped and its directory lock held.
+func (s *Store) PruneUnreferenced(ctx context.Context, remove func(string) error) error {
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT sha256 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_object_pins p WHERE p.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM blob_uploads u WHERE u.sha256=o.sha256)`)
+	if err != nil {
+		return err
+	}
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return err
+		}
+		hashes = append(hashes, hash)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, hash := range hashes {
+		if err := remove(hash); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM blob_objects WHERE sha256=?", hash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ListBlobObjects returns every published object.
 func (s *Store) ListBlobObjects(ctx context.Context) ([]content.BlobObject, error) {
 	rows, err := s.read.QueryContext(ctx, `
