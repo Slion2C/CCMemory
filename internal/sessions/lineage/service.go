@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -43,7 +44,7 @@ const reservationDuration = 60 * time.Second
 const checkpointRequestDuration = 2 * time.Minute
 
 func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
-	out := Snapshot{States: []State{}, Copies: []Copy{}}
+	out := Snapshot{States: []State{}, Copies: []Copy{}, Replacements: []RuntimeReplacement{}}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
@@ -58,6 +59,28 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		states, err := tx.States()
 		if err != nil {
 			return err
+		}
+		if caller.Admin || caller.DeviceID != "" {
+			replacements, err := tx.Replacements(caller.DeviceID, s.now().UTC())
+			if err != nil {
+				return err
+			}
+			for _, replacement := range replacements {
+				current, err := tx.Runtime(replacement.OldRuntime.DeviceID)
+				if err != nil {
+					return err
+				}
+				if replacement.UsedAt == nil && current != replacement.OldRuntime {
+					continue
+				}
+				impacts := replacementImpacts(states, replacement.OldRuntime)
+				if replacement.UsedAt == nil && !reflect.DeepEqual(replacement.Affected, impacts) {
+					continue
+				}
+				if replacementVisible(caller, replacement, replacement.Affected) && replacementVisible(caller, replacement, impacts) {
+					out.Replacements = append(out.Replacements, replacement)
+				}
+			}
 		}
 		visible := map[string]bool{}
 		for _, state := range states {
@@ -170,6 +193,12 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	}
 	if caller.Principal == "" || !validID(q.RequestID) || !validID(q.Action) {
 		return Result{}, ErrForbidden
+	}
+	if q.Action == "runtime.register" && q.Replace {
+		return Result{}, ErrForbidden
+	}
+	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
+		return s.replacementAction(ctx, caller, q)
 	}
 	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" {
 		return Result{}, ErrForbidden

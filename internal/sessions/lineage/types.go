@@ -242,48 +242,66 @@ type Caller struct {
 }
 
 type Request struct {
-	Version             int           `json:"version"`
-	Action              string        `json:"action"`
-	RequestID           string        `json:"requestId"`
-	RequestHash         string        `json:"requestHash,omitempty"`
-	LineageID           string        `json:"lineageId,omitempty"`
-	RepoKey             string        `json:"repoKey,omitempty"`
-	Runtime             Runtime       `json:"runtime"`
-	Replace             bool          `json:"replace,omitempty"`
-	Copy                Copy          `json:"copy"`
-	Claim               Claim         `json:"claim"`
-	Base                Head          `json:"base"`
-	LocalHead           Head          `json:"localHead"`
-	ExpectedHead        Head          `json:"expectedHead"`
-	ResultingHead       Head          `json:"resultingHead"`
-	Lines               []string      `json:"lines,omitempty"`
-	BatchID             string        `json:"batchId,omitempty"`
-	WantLease           bool          `json:"wantLease,omitempty"`
-	RunID               string        `json:"runId,omitempty"`
-	ReservationID       string        `json:"reservationId,omitempty"`
-	CheckpointID        string        `json:"checkpointId,omitempty"`
-	SessionAcquired     string        `json:"sessionAcquired,omitempty"`
-	ProcessHandle       string        `json:"processHandle,omitempty"`
-	RecoveryConfirmed   bool          `json:"recoveryConfirmed,omitempty"`
-	Failure             *StartFailure `json:"failure,omitempty"`
-	Evidence            *Evidence     `json:"evidence,omitempty"`
-	Checkpoint          *Checkpoint   `json:"checkpoint,omitempty"`
-	CheckpointRequestID string        `json:"checkpointRequestId,omitempty"`
-	ForkID              string        `json:"forkId,omitempty"`
-	ForkCopyID          string        `json:"forkCopyId,omitempty"`
-	HistoryGap          bool          `json:"historyGap,omitempty"`
-	Live                *LivePublish  `json:"live,omitempty"`
+	Version             int                 `json:"version"`
+	Action              string              `json:"action"`
+	RequestID           string              `json:"requestId"`
+	RequestHash         string              `json:"requestHash,omitempty"`
+	LineageID           string              `json:"lineageId,omitempty"`
+	RepoKey             string              `json:"repoKey,omitempty"`
+	Runtime             Runtime             `json:"runtime"`
+	Replace             bool                `json:"replace,omitempty"`
+	Replacement         *RuntimeReplacement `json:"replacement,omitempty"`
+	Copy                Copy                `json:"copy"`
+	Claim               Claim               `json:"claim"`
+	Base                Head                `json:"base"`
+	LocalHead           Head                `json:"localHead"`
+	ExpectedHead        Head                `json:"expectedHead"`
+	ResultingHead       Head                `json:"resultingHead"`
+	Lines               []string            `json:"lines,omitempty"`
+	BatchID             string              `json:"batchId,omitempty"`
+	WantLease           bool                `json:"wantLease,omitempty"`
+	RunID               string              `json:"runId,omitempty"`
+	ReservationID       string              `json:"reservationId,omitempty"`
+	CheckpointID        string              `json:"checkpointId,omitempty"`
+	SessionAcquired     string              `json:"sessionAcquired,omitempty"`
+	ProcessHandle       string              `json:"processHandle,omitempty"`
+	RecoveryConfirmed   bool                `json:"recoveryConfirmed,omitempty"`
+	Failure             *StartFailure       `json:"failure,omitempty"`
+	Evidence            *Evidence           `json:"evidence,omitempty"`
+	Checkpoint          *Checkpoint         `json:"checkpoint,omitempty"`
+	CheckpointRequestID string              `json:"checkpointRequestId,omitempty"`
+	ForkID              string              `json:"forkId,omitempty"`
+	ForkCopyID          string              `json:"forkCopyId,omitempty"`
+	HistoryGap          bool                `json:"historyGap,omitempty"`
+	Live                *LivePublish        `json:"live,omitempty"`
+}
+
+type RuntimeReplacementImpact struct {
+	LineageID string   `json:"lineageId"`
+	RepoKey   string   `json:"repoKey"`
+	Title     string   `json:"title"`
+	RunIDs    []string `json:"runIds"`
+}
+
+type RuntimeReplacement struct {
+	ID         string                     `json:"id"`
+	OldRuntime Runtime                    `json:"oldRuntime"`
+	NewRuntime Runtime                    `json:"newRuntime"`
+	ExpiresAt  time.Time                  `json:"expiresAt"`
+	UsedAt     *time.Time                 `json:"usedAt,omitempty"`
+	Affected   []RuntimeReplacementImpact `json:"affected"`
 }
 
 type Result struct {
-	Event     *sessions.HubEvent `json:"event,omitempty"`
-	State     *State             `json:"state,omitempty"`
-	Runtime   *Runtime           `json:"runtime,omitempty"`
-	Copy      *Copy              `json:"copy,omitempty"`
-	Content   string             `json:"content,omitempty"`
-	Authority string             `json:"authority,omitempty"`
-	Archived  bool               `json:"archived,omitempty"`
-	Live      *LiveReceipt       `json:"live,omitempty"`
+	Replacement *RuntimeReplacement `json:"replacement,omitempty"`
+	Event       *sessions.HubEvent  `json:"event,omitempty"`
+	State       *State              `json:"state,omitempty"`
+	Runtime     *Runtime            `json:"runtime,omitempty"`
+	Copy        *Copy               `json:"copy,omitempty"`
+	Content     string              `json:"content,omitempty"`
+	Authority   string              `json:"authority,omitempty"`
+	Archived    bool                `json:"archived,omitempty"`
+	Live        *LiveReceipt        `json:"live,omitempty"`
 }
 
 type Receipt struct {
@@ -299,9 +317,10 @@ type HistoryPage struct {
 }
 
 type Snapshot struct {
-	Runtime Runtime `json:"runtime"`
-	States  []State `json:"states"`
-	Copies  []Copy  `json:"copies"`
+	Replacements []RuntimeReplacement `json:"replacements"`
+	Runtime      Runtime              `json:"runtime"`
+	States       []State              `json:"states"`
+	Copies       []Copy               `json:"copies"`
 }
 
 // Transaction includes every condition and durable write, including receipt
@@ -309,6 +328,9 @@ type Snapshot struct {
 type Transaction interface {
 	Runtime(string) (Runtime, error)
 	PutRuntime(Runtime) error
+	Replacement(string) (RuntimeReplacement, error)
+	Replacements(device string, after time.Time) ([]RuntimeReplacement, error)
+	PutReplacement(RuntimeReplacement) error
 	Copy(string) (Copy, error)
 	PutCopy(Copy) error
 	State(string) (State, error)

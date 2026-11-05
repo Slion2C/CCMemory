@@ -58,6 +58,13 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		s.wakeHubRunners()
 	}
+	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
+		s.notifyChange("devices")
+		s.notifyChange("executions")
+		if q.Action == "runtime.replacement.confirm" {
+			s.wakeHubRunners()
+		}
+	}
 	switch q.Action {
 	case "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
 		s.notifyChange("executions")
