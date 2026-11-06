@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -69,7 +70,7 @@ func TestLivePublishBudgetMatchesWireBytes(t *testing.T) {
 
 	short := &liveSync{dir: t.TempDir(), budgetMax: wire - 1, publisher: client}
 	before := bodies.Load()
-	if err := short.publishFunc("tok")(context.Background(), q); !errors.Is(err, errLiveBudget) {
+	if err := short.publishFunc("tok")(context.Background(), q); !errors.Is(err, livesync.ErrBudgetRequestTooLarge) {
 		t.Fatalf("one byte under the wire size must be refused: %v", err)
 	}
 	if bodies.Load() != before {

@@ -387,7 +387,11 @@ func TestLegacyDeltaTaskWithoutPublishIsDiscarded(t *testing.T) {
 		t.Fatalf("want one pending delta: %d %v", len(tasks), err)
 	}
 	legacy := tasks[0]
-	legacy.Publish = nil // what a task written before this change looks like
+	// A task written before this change: no publish request, no local version and
+	// no dependency-object cursor. Keep every other byte as the old format had it.
+	legacy.Publish = nil
+	legacy.LocalVersion = 0
+	legacy.DependencyObjects = nil
 	if err := ts.Save(legacy); err != nil {
 		t.Fatal(err)
 	}

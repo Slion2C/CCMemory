@@ -41,9 +41,23 @@ func (p *ProtocolRunner) deferredMetadata(ctx context.Context, s *lineage.State,
 // after the Hub confirmed it. A restart replays the Plan-ed request byte for
 // byte, and only Acked may discard it.
 type CanonicalHooks struct {
-	Plan  func(lineage.Request) error
-	Acked func(lineage.Request) error
+	// MaxRequestBytes caps the complete serialized request, not just its lines.
+	// Zero preserves the legacy batching behavior. The cap affects only new
+	// requests before Plan; callers must replay already persisted requests intact.
+	MaxRequestBytes int64
+	Plan            func(lineage.Request) error
+	Acked           func(lineage.Request) error
 }
+
+// CanonicalRequestLimitError means even a single complete canonical record and
+// its request envelope exceed the configured wire capacity. Canonical records
+// cannot be split or omitted to fit. No plan, charge or send occurs for it.
+type CanonicalRequestLimitError struct {
+	Size  int64
+	Limit int64
+}
+
+func (e *CanonicalRequestLimitError) Error() string { return "canonical_request_too_large" }
 
 // FlushCanonical sends the canonical record tail that DeferBodies held back. It
 // runs off the Step path with the token and runtime passed in, so it never reads
@@ -88,12 +102,23 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 			ExpectedHead: s.HistoryHead, ResultingHead: scan.Heads[end-base], Lines: scan.Lines[start-base : end-base],
 		}
 		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
+		var wire []byte
+		if hooks != nil && hooks.MaxRequestBytes > 0 {
+			var err error
+			q, wire, err = fitCanonicalRequest(q, scan, start, end, base, hooks.MaxRequestBytes)
+			if err != nil {
+				return err
+			}
+		}
 		// Charge the exact bytes the Hub receives: the JSON request body, not just the
 		// record lines. JSON escaping and the envelope both count.
 		if charge != nil {
-			wire, err := json.Marshal(q)
-			if err != nil {
-				return err
+			if wire == nil {
+				var err error
+				wire, err = json.Marshal(q)
+				if err != nil {
+					return err
+				}
 			}
 			if err := charge(int64(len(wire))); err != nil {
 				return err
@@ -119,4 +144,48 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		}
 	}
 	return nil
+}
+
+// fitCanonicalRequest chooses the largest complete-line prefix of the bounded
+// candidate whose entire JSON body fits. All candidates retain the same request
+// identity; only the end head, complete lines and their derived batch ID change.
+// This runs before persistence or outgoing work, never against a saved request.
+func fitCanonicalRequest(q lineage.Request, scan lineage.Transcript, start, end, base, limit int64) (lineage.Request, []byte, error) {
+	wire, err := json.Marshal(q)
+	if err != nil || int64(len(wire)) <= limit {
+		return q, wire, err
+	}
+	at := func(last int64) (lineage.Request, []byte, error) {
+		candidate := q
+		candidate.ResultingHead = scan.Heads[last-base]
+		candidate.Lines = scan.Lines[start-base : last-base]
+		candidate.BatchID = digestID(candidate.Claim.LeaseID, candidate.ExpectedHead.Hash, candidate.ResultingHead.Hash)
+		raw, err := json.Marshal(candidate)
+		return candidate, raw, err
+	}
+	best, bestWire, err := at(start + 1)
+	if err != nil {
+		return q, nil, err
+	}
+	if int64(len(bestWire)) > limit {
+		return q, nil, &CanonicalRequestLimitError{Size: int64(len(bestWire)), Limit: limit}
+	}
+	// Adding a nonempty complete line grows the JSON array. Head hashes and batch
+	// IDs have fixed widths, and the end counters cannot shrink. The raw candidate
+	// is already bounded by 256 records / 512 KiB, so the search is bounded too.
+	low, high := start+2, end-1
+	for low <= high {
+		mid := low + (high-low)/2
+		candidate, raw, err := at(mid)
+		if err != nil {
+			return q, nil, err
+		}
+		if int64(len(raw)) <= limit {
+			best, bestWire = candidate, raw
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	return best, bestWire, nil
 }

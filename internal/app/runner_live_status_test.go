@@ -107,7 +107,7 @@ func TestLiveChannelStatusProjectionLostAckRestart(t *testing.T) {
 	}
 }
 
-func TestLiveChannelStatusBudgetKeepsProjectionPendingWithoutAck(t *testing.T) {
+func TestLiveChannelStatusCapacityRefusesNewProjectionBeforePersistence(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	l := f.liveFor(t)
 	l.store = newRecordingStore()
@@ -117,8 +117,8 @@ func TestLiveChannelStatusBudgetKeepsProjectionPendingWithoutAck(t *testing.T) {
 	_ = l.syncLease(ctx, now, "tok", f.hub.snapshot(), f.hub.state)
 	_ = l.syncLease(ctx, now.Add(2*time.Minute), "tok", f.hub.snapshot(), f.hub.state)
 	s := statusFor(t, l, f.hub.state.ID)
-	if s.Projection.Pending != "unacknowledged" || s.Projection.LastAck != nil || s.Projection.AckOffset != 0 || s.Projection.Error == "" || s.Delta.Pending != "baseline-required" {
-		t.Fatalf("budget diagnostic: %+v", s)
+	if s.Projection.Pending != "none" || s.Projection.LastAck != nil || s.Projection.AckOffset != 0 || s.Projection.Error != livesync.ErrBudgetRequestTooLarge.Error() || s.Delta.Pending != "baseline-required" {
+		t.Fatalf("new work must be rejected before persistence while existing pending work remains replayable: %+v", s)
 	}
 }
 

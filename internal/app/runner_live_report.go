@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
 
@@ -35,6 +36,9 @@ func diagnosticChannel(c liveChannelStatus) lineage.LiveChannelDiagnostic {
 	}
 	if c.Error == errLiveBudget.Error() {
 		code = "budget"
+	}
+	if c.Error == livesync.ErrBudgetRequestTooLarge.Error() {
+		code = "budget_capacity"
 	}
 	return lineage.LiveChannelDiagnostic{Pending: c.Pending, SourceOffset: c.SourceOffset, AckOffset: c.AckOffset, Generation: c.Generation, GenerationKnown: c.GenerationKnown, BaselineID: c.BaselineID, LastAckObservedAt: c.LastAck, ErrorCode: code}
 }

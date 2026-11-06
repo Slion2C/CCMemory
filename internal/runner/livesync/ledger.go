@@ -142,6 +142,9 @@ func LooksCompressed(head []byte) bool {
 // ledger is saved before the task is removed, so a crash between the two steps
 // leaves a task that the next call sees as already committed.
 func CommitDelta(ts TaskStore, ls LedgerStore, key string, l Ledger, t DeltaTask, nativePath string) (Ledger, error) {
+	if err := validateDeltaTask(t, ts.Dir); err != nil {
+		return l, err
+	}
 	m := t.Manifest
 	// The cursor moves only after the Hub receipt for this delta (StatePublished).
 	if t.State != StatePublished {
@@ -220,6 +223,22 @@ func mergeDependencies(current, updates []DependencyRef) []DependencyRef {
 	return out
 }
 
+// ErrBudgetRequestTooLarge means one attempted reservation cannot fit even in
+// an empty budget window. Waiting for a new window cannot resolve this condition.
+// Most callers reserve a wire request; legacy baseline capture reserves a package.
+var ErrBudgetRequestTooLarge = errors.New("budget_request_too_large")
+
+// BudgetCapacityError records the request and configured capacity separately
+// from its stable public error string. Callers must retain pending work rather
+// than silently rewriting or dropping a request that may already have been sent.
+type BudgetCapacityError struct {
+	Requested int64
+	Limit     int64
+}
+
+func (e *BudgetCapacityError) Error() string { return ErrBudgetRequestTooLarge.Error() }
+func (e *BudgetCapacityError) Unwrap() error { return ErrBudgetRequestTooLarge }
+
 // BudgetStore persists a byte budget per window across restarts. Every upload
 // attempt charges its size here, including retries and baseline publication.
 type BudgetStore struct{ Path string }
@@ -229,9 +248,16 @@ type budgetState struct {
 	Used        int64     `json:"used"`
 }
 
-// Reserve charges n bytes when they fit in the current window. It reports false
-// without charging when the charge would exceed max.
+// Reserve charges n bytes when they fit in the current window. Insufficient
+// remaining allowance returns false, nil; a request larger than the capacity
+// returns BudgetCapacityError without touching the persisted window.
 func (b BudgetStore) Reserve(now time.Time, n, max int64, window time.Duration) (bool, error) {
+	if n < 0 || max < 0 || window <= 0 {
+		return false, fmt.Errorf("invalid budget parameters: request and limit must be nonnegative and window must be positive")
+	}
+	if n > max {
+		return false, &BudgetCapacityError{Requested: n, Limit: max}
+	}
 	var st budgetState
 	raw, err := os.ReadFile(b.Path)
 	switch {
@@ -243,10 +269,15 @@ func (b BudgetStore) Reserve(now time.Time, n, max int64, window time.Duration) 
 	default:
 		return false, err
 	}
+	if st.Used < 0 {
+		return false, fmt.Errorf("流量预算记录损坏：used must not be negative")
+	}
 	if st.WindowStart.IsZero() || now.Sub(st.WindowStart) >= window {
 		st = budgetState{WindowStart: now}
 	}
-	if n < 0 || st.Used+n > max {
+	// A reduced limit does not forgive usage from the current window. Subtract
+	// only after checking Used <= max, avoiding overflow in Used+n near MaxInt64.
+	if st.Used > max || n > max-st.Used {
 		return false, saveBudget(b.Path, st)
 	}
 	st.Used += n

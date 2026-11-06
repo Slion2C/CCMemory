@@ -40,7 +40,8 @@ func TestIndependentProjectionTruncationRebases(t *testing.T) {
 }
 
 // Retries are real outgoing traffic too. A durable canonical batch must remain
-// pending when the hourly budget is exhausted, even if the Hub already applied it.
+// pending when the hourly capacity is lowered below its wire size, even if the
+// Hub already applied it. Restoring capacity must replay the same durable batch.
 func TestIndependentCanonicalReplayHonorsBudget(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
@@ -49,14 +50,32 @@ func TestIndependentCanonicalReplayHonorsBudget(t *testing.T) {
 		t.Fatal("fixture must leave a durable lost-ACK request")
 	}
 	sends := len(f.hub.batchIDs)
+	pendingBefore, err := os.ReadFile(live.canonicalTaskPath(f.hub.state.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
 	live.budgetMax = 0
 	state := f.hub.state
-	err := live.replayCanonical(context.Background(), "tok", f.rt, &state)
-	if !errors.Is(err, errLiveBudget) || len(f.hub.batchIDs) != sends {
+	err = live.replayCanonical(context.Background(), "tok", f.rt, &state)
+	if !errors.Is(err, livesync.ErrBudgetRequestTooLarge) || len(f.hub.batchIDs) != sends {
 		t.Fatalf("canonical replay bypassed exhausted budget: err=%v sends=%d -> %d", err, sends, len(f.hub.batchIDs))
 	}
-	if _, err := os.Stat(live.canonicalTaskPath(state.ID)); err != nil {
-		t.Fatalf("budget denial discarded pending request: %v", err)
+	if refused(err) {
+		t.Fatal("capacity limits must not be treated as a Hub refusal")
+	}
+	pendingAfter, err := os.ReadFile(live.canonicalTaskPath(state.ID))
+	if err != nil || string(pendingBefore) != string(pendingAfter) {
+		t.Fatalf("capacity denial discarded or rewrote the pending request: %v", err)
+	}
+	live.budgetMax = 1 << 30
+	if err := live.replayCanonical(context.Background(), "tok", f.rt, &state); err != nil {
+		t.Fatalf("restoring capacity must allow the saved request to replay: %v", err)
+	}
+	if len(f.hub.batchIDs) != sends+1 || f.hub.batchIDs[sends] != f.hub.batchIDs[0] {
+		t.Fatalf("capacity recovery changed batch identity: %v", f.hub.batchIDs)
+	}
+	if _, err := os.Stat(live.canonicalTaskPath(state.ID)); !os.IsNotExist(err) {
+		t.Fatalf("acknowledged replay task must be removed: %v", err)
 	}
 }
 

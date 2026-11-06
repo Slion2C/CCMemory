@@ -65,6 +65,58 @@ export type RepositorySummary = {
 
 export type Message = { role: "user" | "assistant" | "tool"; text: string; time?: string };
 
+/** One decoded message inside a history-only projection record. */
+export type LiveMessage = {
+  role: string;
+  kind?: string;
+  text: string;
+  timestamp?: string;
+  lineOffset?: number;
+  lineEndOffset?: number;
+  msgIndex?: number;
+};
+
+/**
+ * One projected native record. `omitted` records keep their position and hash
+ * but carry no text, so a single oversized line never blocks the cursor.
+ */
+export type LiveProjectionRecord = {
+  recordId: string;
+  offset: number;
+  endOffset: number;
+  rawHash: string;
+  omitted?: boolean;
+  messages: LiveMessage[];
+};
+
+/** One accepted live item. Only `projection` items carry readable text. */
+export type LiveItem = {
+  seq: number;
+  kind: string;
+  copyId: string;
+  batchId: string;
+  authority?: string;
+  projection?: LiveProjectionRecord;
+  generation: number;
+  manifestSha256: string;
+};
+
+/** One page of one live kind. `authority` is never canonical. */
+export type LivePage = {
+  kind: string;
+  authority: string;
+  items: LiveItem[];
+  next: number;
+  hasMore: boolean;
+};
+
+/** Bounded projection-only search hits, never canonical or restorable. */
+export type LiveSearch = {
+  query: string;
+  authority: "history-only";
+  hits: LiveItem[];
+};
+
 export type WarningDetail = { kind: string; message: string };
 
 export type History = {
@@ -203,4 +255,32 @@ export async function api<T>(path: string, method = "GET", body?: unknown): Prom
     throw new ApiError(value.error ?? `HTTP ${response.status}`, response.status, value.launchId, value.status);
   }
   return response.json() as Promise<T>;
+}
+
+/**
+ * liveItems pages one live kind of one lineage. The projection kind is
+ * history-only text; its `after` cursor is the last item seq the caller saw.
+ */
+export function liveItems(
+  lineageId: string,
+  kind: "projection" | "delta",
+  after: number,
+  limit = 128,
+): Promise<LivePage> {
+  const query = `after=${after}&limit=${limit}`;
+  return api<LivePage>(
+    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/${kind}?${query}`,
+  );
+}
+
+/** Search only stored history-only projection text, with a bounded hit limit. */
+export function liveSearch(
+  lineageId: string,
+  query: string,
+  limit = 32,
+): Promise<LiveSearch> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return api<LiveSearch>(
+    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/search?${params}`,
+  );
 }

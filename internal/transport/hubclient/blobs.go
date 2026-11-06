@@ -54,6 +54,12 @@ type BlobClient struct {
 	// Live uploads charge their budget here. A dedupe hit sends no part, so it
 	// is never charged as payload.
 	OnSend func(n int64) error
+	// OnUploadPlan checks the actual upload state returned by the Hub before
+	// allocating or reading parts. initBodyBytes is the exact init JSON sent;
+	// maxUnsentPartBytes respects the Hub's part size and already stored parts.
+	// Nil preserves the existing transfer behavior. The hook must not change
+	// upload offsets or assume its requested part-size hint was accepted.
+	OnUploadPlan func(initBodyBytes, maxUnsentPartBytes int64) error
 }
 
 var blobTransferClient = &http.Client{}
@@ -105,6 +111,19 @@ func (c *BlobClient) Upload(ctx context.Context, path string, meta BlobMeta) (st
 	if state.SHA256 != digest || state.Size != info.Size() {
 		return "", errors.New("上传状态与本地文件不一致")
 	}
+	if c.OnUploadPlan != nil {
+		initBytes, err := meta.InitRequestSize(digest, info.Size())
+		if err != nil {
+			return "", err
+		}
+		maxUnsent, err := maxUnsentBlobPart(state)
+		if err != nil {
+			return "", err
+		}
+		if err := c.OnUploadPlan(initBytes, maxUnsent); err != nil {
+			return "", err
+		}
+	}
 	if err := c.uploadParts(ctx, path, state); err != nil {
 		return "", err
 	}
@@ -114,8 +133,15 @@ func (c *BlobClient) Upload(ctx context.Context, path string, meta BlobMeta) (st
 	return digest, nil
 }
 
-func (c *BlobClient) init(ctx context.Context, digest string, size int64, meta BlobMeta) (blobUploadState, error) {
-	body, err := json.Marshal(map[string]any{
+// InitRequestSize returns the exact JSON body size used to initiate an upload.
+// Planners may reserve this overhead without sending a request or charging it.
+func (m BlobMeta) InitRequestSize(digest string, size int64) (int64, error) {
+	body, err := blobInitBody(digest, size, m)
+	return int64(len(body)), err
+}
+
+func blobInitBody(digest string, size int64, meta BlobMeta) ([]byte, error) {
+	return json.Marshal(map[string]any{
 		"sha256":     digest,
 		"size":       size,
 		"partSize":   meta.PartSize,
@@ -123,6 +149,10 @@ func (c *BlobClient) init(ctx context.Context, digest string, size int64, meta B
 		"sessionKey": meta.SessionKey,
 		"kind":       meta.Kind,
 	})
+}
+
+func (c *BlobClient) init(ctx context.Context, digest string, size int64, meta BlobMeta) (blobUploadState, error) {
+	body, err := blobInitBody(digest, size, meta)
 	if err != nil {
 		return blobUploadState{}, err
 	}
@@ -152,6 +182,42 @@ func (c *BlobClient) init(ctx context.Context, digest string, size int64, meta B
 		return blobUploadState{}, errors.New("上传任务响应无效")
 	}
 	return state, nil
+}
+
+// maxUnsentBlobPart inspects the Hub's actual resume state, not the new init
+// hint. It does not allocate part-sized buffers or iterate over missing parts.
+func maxUnsentBlobPart(state blobUploadState) (int64, error) {
+	if state.Size < 0 || state.PartSize <= 0 || state.PartCount < 0 {
+		return 0, errors.New("上传任务分片状态无效")
+	}
+	expected := int64(0)
+	if state.Size > 0 {
+		expected = (state.Size-1)/state.PartSize + 1
+	}
+	if expected != int64(state.PartCount) {
+		return 0, errors.New("上传任务分片数与对象大小不一致")
+	}
+	stored := make(map[int]bool, len(state.UploadedParts))
+	fullStored := 0
+	for _, n := range state.UploadedParts {
+		if n < 1 || n > state.PartCount {
+			return 0, errors.New("上传任务已存分片编号无效")
+		}
+		if !stored[n] && n < state.PartCount {
+			fullStored++
+		}
+		stored[n] = true
+	}
+	if state.PartCount == 0 {
+		return 0, nil
+	}
+	if fullStored < state.PartCount-1 {
+		return state.PartSize, nil
+	}
+	if !stored[state.PartCount] {
+		return state.Size - int64(state.PartCount-1)*state.PartSize, nil
+	}
+	return 0, nil
 }
 
 func (c *BlobClient) uploadParts(ctx context.Context, path string, state blobUploadState) error {
@@ -249,6 +315,13 @@ func (c *BlobClient) complete(ctx context.Context, uploadID, digest string) erro
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Completion also has a request body. Charge every attempt before it leaves,
+	// including a repeated completion after an earlier response was lost.
+	if c.OnSend != nil {
+		if err := c.OnSend(int64(len("{}"))); err != nil {
+			return err
+		}
+	}
 	res, err := c.do(req)
 	if err != nil {
 		return err

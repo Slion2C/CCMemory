@@ -18,6 +18,10 @@ type View = {
   projectionBacklog?: number;
   deltaBacklog?: number;
 };
+const budgetErrorNames: Record<string, string> = {
+  budget: "本窗口预算已用尽，等待下个窗口重试",
+  budget_capacity: "预算容量不足：单次上传预留超过上限，需要调整配置",
+};
 const pendingNames: Record<string, string> = {
   none: "无待确认任务",
   unacknowledged: "等待上传确认",
@@ -66,7 +70,7 @@ export default function LiveSyncStatus({ lineageId }: { lineageId: string }) {
         <strong>{kind === "projection" ? "历史投影" : "事件增量"}</strong>
         <p>{pendingNames[channel.pending] ?? "状态未知"} · Runner 自报确认 {channel.ackOffset.toLocaleString()} B / 源 {channel.sourceOffset.toLocaleString()} B</p>
         <p>Hub 已接受：{accepted ? `${accepted.offset.toLocaleString()} B` : "未知"} · 待上传源字节：{backlog == null ? "未知（位置不可比较）" : `${backlog.toLocaleString()} B`}</p>
-        <p>Runner 自报确认时间：{channel.lastAckObservedAt ? new Date(channel.lastAckObservedAt).toLocaleString("zh-CN") : "未知"} · 错误码：{channel.errorCode}</p>
+        <p>Runner 自报确认时间：{channel.lastAckObservedAt ? new Date(channel.lastAckObservedAt).toLocaleString("zh-CN") : "未知"} · 错误码：{channel.errorCode}{budgetErrorNames[channel.errorCode] ? ` · ${budgetErrorNames[channel.errorCode]}` : ""}</p>
       </div>;
     })}
     {view?.report?.observedAt && <p>Runner 自报采样时间：{new Date(view.report.observedAt).toLocaleString("zh-CN")}</p>}

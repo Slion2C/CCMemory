@@ -9,8 +9,22 @@ import (
 	"testing"
 	"time"
 
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
+
+func TestLiveDiagnosticSeparatesCapacityFromWindowBudget(t *testing.T) {
+	for _, tc := range []struct{ message, code string }{
+		{errLiveBudget.Error(), "budget"},
+		{(&livesync.BudgetCapacityError{Requested: 4096, Limit: 1000}).Error(), "budget_capacity"},
+		{"budget_request_too_large /private/native-path", "unknown"},
+	} {
+		got := diagnosticChannel(liveChannelStatus{Pending: "unacknowledged", Error: tc.message})
+		if got.ErrorCode != tc.code || got.Pending != "unacknowledged" {
+			t.Fatalf("diagnostic %q = %+v, want %s", tc.message, got, tc.code)
+		}
+	}
+}
 
 type diagnosticFake struct {
 	calls []lineage.Request
