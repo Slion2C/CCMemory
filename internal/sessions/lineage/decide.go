@@ -79,6 +79,23 @@ type Effect struct {
 	PutCatalog   *CatalogEffect
 	PutCopy      *CopyEffect
 	PutListening []Listening
+	Append       *AppendEffect
+	PutReceipt   *ReceiptEffect
+}
+
+// AppendEffect appends complete history lines and returns the event.
+type AppendEffect struct {
+	LineageID string
+	Expected  Head
+	Lines     []string
+}
+
+// ReceiptEffect persists the idempotency receipt for one batch.
+type ReceiptEffect struct {
+	Key     string
+	Action  string
+	BatchID string
+	Receipt Receipt
 }
 
 // UnpinEffect releases the CAS references owned by one workspace checkpoint.
@@ -248,6 +265,45 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// DecideHistoryBatch accepts a canonical history batch. existing is the
+// durable receipt for the same batch ID, when one exists.
+func DecideHistoryBatch(state State, q Request, bound Copy, existing *Receipt, now time.Time) (Decision, bool, error) {
+	if q.Action != "history.batch" {
+		return Decision{}, false, nil
+	}
+	if err := owns(&state, q); err != nil {
+		return Decision{}, true, err
+	}
+	if !validID(q.BatchID) || len(q.Lines) == 0 {
+		return Decision{}, true, ErrConflict
+	}
+	batchHash := q
+	batchHash.RequestID, batchHash.RequestHash = "", ""
+	digest := HashRequest(batchHash)
+	key := state.ID + ":" + q.Claim.LeaseID
+	if existing != nil {
+		if existing.Hash != digest {
+			return Decision{}, true, ErrConflict
+		}
+		return Decision{State: state, Result: existing.Result}, true, nil
+	}
+	head, err := Advance(q.ExpectedHead, q.Lines)
+	if err != nil || head != q.ResultingHead || q.ExpectedHead != state.HistoryHead {
+		return Decision{}, true, ErrConflict
+	}
+	next := cloneRunState(state)
+	next.HistoryHead = head
+	next.UpdatedAt = now
+	refreshRecoverable(&next)
+	return Decision{
+		State: next,
+		Effects: []Effect{
+			{Append: &AppendEffect{LineageID: state.ID, Expected: q.ExpectedHead, Lines: q.Lines}},
+			{PutReceipt: &ReceiptEffect{Key: key, Action: "history.batch", BatchID: q.BatchID, Receipt: Receipt{Hash: digest}}},
+		},
+	}, true, nil
 }
 
 // DecideObserve handles observer.register and reconcile. headAt reads one

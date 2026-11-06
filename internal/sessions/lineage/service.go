@@ -634,6 +634,42 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if err != nil {
 		return Result{}, err
 	}
+	if q.Action == "history.batch" {
+		key := state.ID + ":" + q.Claim.LeaseID
+		existing, err := tx.Receipt(key, "history.batch", q.BatchID)
+		var previous *Receipt
+		if err == nil {
+			previous = &existing
+		} else if !errors.Is(err, ErrMissing) {
+			return Result{}, err
+		}
+		decision, handled, err := DecideHistoryBatch(*state, q, c, previous, now)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			result := decision.Result
+			for _, effect := range decision.Effects {
+				if effect.Append != nil {
+					event, err := tx.Append(effect.Append.LineageID, effect.Append.Expected, effect.Append.Lines)
+					if err != nil {
+						return Result{}, err
+					}
+					result.Event = event
+				}
+				if effect.PutReceipt != nil {
+					receipt := effect.PutReceipt.Receipt
+					receipt.Result = result
+					if err := tx.PutReceipt(effect.PutReceipt.Key, effect.PutReceipt.Action, effect.PutReceipt.BatchID, receipt); err != nil {
+						return Result{}, err
+					}
+				}
+			}
+			*state = decision.State
+			result.State = state
+			return result, nil
+		}
+	}
 	if q.Action == "observer.register" || q.Action == "reconcile" {
 		decision, handled, err := DecideObserve(*state, q, c, func(records int64) (Head, error) {
 			return tx.HeadAt(state.ID, records)
@@ -658,44 +694,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return Result{}, nil
 	}
 	switch q.Action {
-	case "history.batch":
-		if err := owns(state, q); err != nil {
-			return Result{}, err
-		}
-		if !validID(q.BatchID) || len(q.Lines) == 0 {
-			return Result{}, ErrConflict
-		}
-		// The batch key survives a changed outer requestId after an ACK loss.
-		batchHash := q
-		batchHash.RequestID, batchHash.RequestHash = "", ""
-		digest := HashRequest(batchHash)
-		key := state.ID + ":" + q.Claim.LeaseID
-		old, err := tx.Receipt(key, "history.batch", q.BatchID)
-		if err == nil {
-			if old.Hash != digest {
-				return Result{}, ErrConflict
-			}
-			return old.Result, nil
-		}
-		if !errors.Is(err, ErrMissing) {
-			return Result{}, err
-		}
-		head, err := Advance(q.ExpectedHead, q.Lines)
-		if err != nil || head != q.ResultingHead || q.ExpectedHead != state.HistoryHead {
-			return Result{}, ErrConflict
-		}
-		event, err := tx.Append(state.ID, q.ExpectedHead, q.Lines)
-		if err != nil {
-			return Result{}, err
-		}
-		state.HistoryHead = head
-		state.UpdatedAt = now
-		refreshRecoverable(state)
-		result := Result{State: state, Event: event}
-		if err := tx.PutReceipt(key, "history.batch", q.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
-			return Result{}, err
-		}
-		return result, nil
 	case "live.publish":
 		return s.livePublish(tx, state, c, q)
 	case "checkpoint.put":

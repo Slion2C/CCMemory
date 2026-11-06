@@ -368,3 +368,36 @@ func TestDecideObserveGrantsObservedLease(t *testing.T) {
 		t.Fatalf("missing base prefix = %v", err)
 	}
 }
+
+func TestDecideHistoryBatch(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	claim := Claim{LeaseID: "L", Runtime: rt, CopyID: "copy"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	state := State{ID: "lin", HistoryHead: EmptyHead(), Lease: &Lease{Claim: claim, Mode: "observed"}}
+	line := "{\"a\":1}\n"
+	head, err := Advance(EmptyHead(), []string{line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := Request{Action: "history.batch", BatchID: "batch", Runtime: rt, Copy: c, Claim: claim, ExpectedHead: EmptyHead(), ResultingHead: head, Lines: []string{line}}
+	d, handled, err := DecideHistoryBatch(state, q, c, nil, time.Now())
+	if err != nil || !handled || d.State.HistoryHead != head || len(d.Effects) != 2 {
+		t.Fatalf("batch = %+v, %v", d.State, err)
+	}
+	if d.Effects[0].Append == nil || d.Effects[1].PutReceipt == nil {
+		t.Fatalf("batch effects = %+v", d.Effects)
+	}
+
+	batchHash := q
+	batchHash.RequestID, batchHash.RequestHash = "", ""
+	digest := HashRequest(batchHash)
+	existing := &Receipt{Hash: digest, Result: Result{Content: "synced"}}
+	d, handled, err = DecideHistoryBatch(state, q, c, existing, time.Now())
+	if err != nil || !handled || len(d.Effects) != 0 || d.Result.Content != "synced" {
+		t.Fatalf("replay = %+v, %v", d, err)
+	}
+	existing.Hash = "other"
+	if _, _, err := DecideHistoryBatch(state, q, c, existing, time.Now()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("receipt mismatch = %v", err)
+	}
+}
