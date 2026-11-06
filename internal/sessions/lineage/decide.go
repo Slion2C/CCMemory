@@ -63,6 +63,79 @@ func DecideWorkspace(state State, q Request) (State, bool, error) {
 	return State{}, false, nil
 }
 
+// Effect is a store mutation produced by a decision. The caller applies it in
+// the transaction that surrounded the decision.
+type Effect struct {
+	Unpin *UnpinEffect
+	Audit *AuditEffect
+}
+
+// UnpinEffect releases the CAS references owned by one workspace checkpoint.
+type UnpinEffect struct {
+	State      State
+	Checkpoint Checkpoint
+}
+
+// AuditEffect asks the caller to verify the Git binding for one checkpoint
+// before the new state is persisted.
+type AuditEffect struct {
+	Checkpoint Checkpoint
+}
+
+// Decision is a pure state transition plus the effects it requires.
+type Decision struct {
+	State   State
+	Effects []Effect
+}
+
+// DecideCheckpoint handles checkpoint reports that only mutate the checkpoint
+// aggregate. handled is false for actions that still need transition.
+func DecideCheckpoint(state State, q Request) (Decision, bool, error) {
+	switch q.Action {
+	case "checkpoint.audit":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Archived || (cp.Recoverability != "git_pending" && cp.Recoverability != "git_unavailable") {
+			return Decision{}, true, ErrConflict
+		}
+		var effects []Effect
+		switch q.Stage {
+		case "verified":
+			// The Git audit enables another restore attempt, without claiming native resume.
+			cp.Recoverability = "partial"
+			effects = append(effects, Effect{Audit: &AuditEffect{Checkpoint: cp}})
+		case "git_unavailable":
+			cp.Recoverability = q.Stage
+		default:
+			return Decision{}, true, ErrConflict
+		}
+		next := state
+		next.Checkpoints = make(map[string]Checkpoint, len(state.Checkpoints))
+		for k, v := range state.Checkpoints {
+			next.Checkpoints[k] = v
+		}
+		next.Checkpoints[cp.ID] = cp
+		refreshRecoverable(&next)
+		return Decision{State: next, Effects: effects}, true, nil
+	case "checkpoint.discarded":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Recoverability != "deleting" || cp.Claim.Runtime.DeviceID != q.Runtime.DeviceID {
+			return Decision{}, true, ErrConflict
+		}
+		next := state
+		next.Checkpoints = make(map[string]Checkpoint, len(state.Checkpoints))
+		for k, v := range state.Checkpoints {
+			next.Checkpoints[k] = v
+		}
+		delete(next.Checkpoints, cp.ID)
+		refreshRecoverable(&next)
+		return Decision{
+			State:   next,
+			Effects: []Effect{{Unpin: &UnpinEffect{State: state, Checkpoint: cp}}},
+		}, true, nil
+	}
+	return Decision{}, false, nil
+}
+
 func cloneRun(state State, id string) (State, Run, bool) {
 	run, ok := state.Runs[id]
 	if !ok {

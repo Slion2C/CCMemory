@@ -515,6 +515,32 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		*state = next
 		return Result{}, nil
 	}
+	if decision, handled, err := DecideCheckpoint(*state, q); handled {
+		if err != nil {
+			return Result{}, err
+		}
+		for _, effect := range decision.Effects {
+			if effect.Unpin != nil {
+				if err := tx.UnpinWorkspace(effect.Unpin.State, effect.Unpin.Checkpoint); err != nil {
+					return Result{}, err
+				}
+			}
+			if effect.Audit != nil {
+				c, err := tx.Copy(effect.Audit.Checkpoint.Claim.CopyID)
+				if err != nil {
+					return Result{}, err
+				}
+				if s.verify == nil {
+					return Result{}, ErrUnsupported
+				}
+				if err := s.verify(ctx, c, effect.Audit.Checkpoint); err != nil {
+					return Result{}, err
+				}
+			}
+		}
+		*state = decision.State
+		return Result{}, nil
+	}
 	switch q.Action {
 	case "workspace.bind":
 		run, ok := state.Runs[q.RunID]
@@ -548,44 +574,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, err
 			}
 		}
-		return Result{}, nil
-	case "checkpoint.discarded":
-		cp, ok := state.Checkpoints[q.CheckpointID]
-		if !ok || cp.Workspace == nil || cp.Recoverability != "deleting" || cp.Claim.Runtime.DeviceID != q.Runtime.DeviceID {
-			return Result{}, ErrConflict
-		}
-		if err := tx.UnpinWorkspace(*state, cp); err != nil {
-			return Result{}, err
-		}
-		delete(state.Checkpoints, cp.ID)
-		refreshRecoverable(state)
-		return Result{}, nil
-	case "checkpoint.audit":
-		cp, ok := state.Checkpoints[q.CheckpointID]
-		if !ok || cp.Workspace == nil || cp.Archived || (cp.Recoverability != "git_pending" && cp.Recoverability != "git_unavailable") {
-			return Result{}, ErrConflict
-		}
-		switch q.Stage {
-		case "verified":
-			// The Git audit enables another restore attempt, without claiming native resume.
-			cp.Recoverability = "partial"
-			c, err := tx.Copy(cp.Claim.CopyID)
-			if err != nil {
-				return Result{}, err
-			}
-			if s.verify == nil {
-				return Result{}, ErrUnsupported
-			}
-			if err = s.verify(ctx, c, cp); err != nil {
-				return Result{}, err
-			}
-		case "git_unavailable":
-			cp.Recoverability = q.Stage
-		default:
-			return Result{}, ErrConflict
-		}
-		state.Checkpoints[cp.ID] = cp
-		refreshRecoverable(state)
 		return Result{}, nil
 	case "lineage.create":
 		if state.RepoKey != q.RepoKey {

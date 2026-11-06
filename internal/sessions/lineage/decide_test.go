@@ -85,3 +85,62 @@ func TestDecideWorkspaceUnhandled(t *testing.T) {
 		t.Fatalf("bind must remain in transition: handled %v, err %v", handled, err)
 	}
 }
+
+func TestDecideCheckpointDiscarded(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	cp := Checkpoint{ID: "cp", Workspace: &sessions.WorkspaceCheckpoint{}, Recoverability: "deleting", Claim: Claim{Runtime: rt}}
+	state := State{Checkpoints: map[string]Checkpoint{"cp": cp}}
+	q := Request{Action: "checkpoint.discarded", CheckpointID: "cp", Runtime: rt}
+	d, handled, err := DecideCheckpoint(state, q)
+	if err != nil || !handled {
+		t.Fatalf("discard = handled %v, err %v", handled, err)
+	}
+	if _, ok := d.State.Checkpoints["cp"]; ok {
+		t.Fatal("discarded checkpoint stayed in the next state")
+	}
+	if _, ok := state.Checkpoints["cp"]; !ok {
+		t.Fatal("discard mutated the original state")
+	}
+	if len(d.Effects) != 1 || d.Effects[0].Unpin == nil || d.Effects[0].Unpin.Checkpoint.ID != "cp" {
+		t.Fatalf("discard effects = %+v", d.Effects)
+	}
+
+	q.Runtime = Runtime{DeviceID: "B"}
+	if _, _, err := DecideCheckpoint(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign device = %v", err)
+	}
+	state.Checkpoints["cp"] = Checkpoint{ID: "cp", Workspace: &sessions.WorkspaceCheckpoint{}, Recoverability: "partial", Claim: Claim{Runtime: rt}}
+	q.Runtime = rt
+	if _, _, err := DecideCheckpoint(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-deleting checkpoint = %v", err)
+	}
+}
+
+func TestDecideCheckpointAudit(t *testing.T) {
+	cp := Checkpoint{ID: "cp", Workspace: &sessions.WorkspaceCheckpoint{}, Recoverability: "git_pending", Claim: Claim{Runtime: Runtime{DeviceID: "A"}}}
+	state := State{Checkpoints: map[string]Checkpoint{"cp": cp}}
+	q := Request{Action: "checkpoint.audit", CheckpointID: "cp", Stage: "verified", Runtime: Runtime{DeviceID: "A"}}
+	d, handled, err := DecideCheckpoint(state, q)
+	if err != nil || !handled {
+		t.Fatalf("audit = handled %v, err %v", handled, err)
+	}
+	if d.State.Checkpoints["cp"].Recoverability != "partial" {
+		t.Fatalf("audit recoverability = %q", d.State.Checkpoints["cp"].Recoverability)
+	}
+	if len(d.Effects) != 1 || d.Effects[0].Audit == nil || d.Effects[0].Audit.Checkpoint.ID != "cp" {
+		t.Fatalf("audit effects = %+v", d.Effects)
+	}
+	if state.Checkpoints["cp"].Recoverability != "git_pending" {
+		t.Fatal("audit mutated the original state")
+	}
+
+	q.Stage = "git_unavailable"
+	d, _, err = DecideCheckpoint(state, q)
+	if err != nil || d.State.Checkpoints["cp"].Recoverability != "git_unavailable" || len(d.Effects) != 0 {
+		t.Fatalf("git unavailable = %+v, %v", d, err)
+	}
+	q.Stage = "other"
+	if _, _, err := DecideCheckpoint(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("invalid audit stage = %v", err)
+	}
+}
