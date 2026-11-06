@@ -130,7 +130,7 @@ func TestSubcommandSkipsGlobalOptions(t *testing.T) {
 }
 
 func TestDiagnosticRedactsEchoedCredentials(t *testing.T) {
-	secrets := []string{"hunter2", "ZmFrZXRva2Vu", "abcdef123456", "dXNlcjpwYXNz", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"}
+	secrets := []string{"hunter2", "ZmFrZXRva2Vu", "abcdef123456", "dXNlcjpwYXNz", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ssw0rd", "pa/ss"}
 	inputs := []string{
 		"fatal: unable to access 'https://user:hunter2@host/x.git/': denied",
 		"fatal: unable to access 'https://host/x.git?access_token=ZmFrZXRva2Vu&v=1': denied",
@@ -138,6 +138,8 @@ func TestDiagnosticRedactsEchoedCredentials(t *testing.T) {
 		"remote: rejected password=hunter2 for host",
 		"https://host/x?token=abcdef123456#frag",
 		"push failed using ghp_abcdefghijklmnopqrstuvwxyz0123456789 credentials",
+		"fatal: unable to access 'https://user:p@ssw0rd@host/x.git/': denied",
+		"fatal: unable to access 'https://user:pa/ss@host/x.git/': denied",
 	}
 	for _, in := range inputs {
 		got := diagnostic(in)
@@ -155,7 +157,7 @@ func TestDiagnosticRedactsEchoedCredentials(t *testing.T) {
 // deepFixture builds a bare receiver whose ref lock paths exceed the Windows
 // 260-character MAX_PATH limit. With receiverLongPaths the receiver repo opts in
 // to long paths, which is the setting that lets the push complete.
-func deepFixture(t *testing.T, receiverLongPaths bool) (dir, a string) {
+func deepFixture(t *testing.T, receiverLongPaths bool) (dir, remote, a string) {
 	t.Helper()
 	base, err := os.MkdirTemp("", "gc-deep-")
 	if err != nil {
@@ -166,7 +168,7 @@ func deepFixture(t *testing.T, receiverLongPaths bool) (dir, a string) {
 	if err := os.MkdirAll(nested, 0700); err != nil {
 		t.Fatal(err)
 	}
-	remote := filepath.Join(nested, "r.git")
+	remote = filepath.Join(nested, "r.git")
 	pushGit(t, nested, "init", "--bare", remote)
 	if receiverLongPaths {
 		pushGit(t, remote, "config", "core.longpaths", "true")
@@ -178,11 +180,11 @@ func deepFixture(t *testing.T, receiverLongPaths bool) (dir, a string) {
 	pushGit(t, dir, "init")
 	a = commitFile(t, dir, "a.txt", "one\n")
 	pushGit(t, dir, "remote", "add", "origin", remote)
-	return dir, a
+	return dir, remote, a
 }
 
 func TestPublishDeepLocalRemoteWithLongPathsReceiver(t *testing.T) {
-	dir, a := deepFixture(t, true)
+	dir, _, a := deepFixture(t, true)
 	ctx := context.Background()
 	ref := legacyRef()
 	if err := Publish(ctx, dir, "origin", ref, a); err != nil {
@@ -196,16 +198,82 @@ func TestPublishDeepLocalRemoteWithLongPathsReceiver(t *testing.T) {
 	}
 }
 
-func TestPublishDeepLocalRemoteWithoutLongPathsReportsGit(t *testing.T) {
+// A receiver that never opted in to long paths must still accept a deep push, and the
+// fetch/verify path must read the ref back correctly. Without the helper option,
+// ls-remote reports a zero OID and fetch fails with "not our ref".
+func TestPublishDeepLocalRemoteWithDefaultReceiverConfigSucceeds(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("MAX_PATH limit applies to Windows ref locks")
 	}
-	dir, a := deepFixture(t, false)
+	dir, remote, a := deepFixture(t, false)
+	ctx := context.Background()
+	ref := legacyRef()
+	if err := Publish(ctx, dir, "origin", ref, a); err != nil {
+		t.Fatalf("deep push without receiver config must succeed: %v", err)
+	}
+	if err := Publish(ctx, dir, "origin", ref, a); err != nil {
+		t.Fatalf("identical retry must stay idempotent: %v", err)
+	}
+	if err := Verify(ctx, dir, "origin", ref, a); err != nil {
+		t.Fatalf("remote checkpoint must verify: %v", err)
+	}
+	if err := Discard(ctx, dir, "origin", ref, a); err != nil {
+		t.Fatalf("discard must remove the deep ref: %v", err)
+	}
+	// The temporary option must not be written to either repository.
+	for _, repo := range []string{remote, dir} {
+		cmd := exec.Command("git", "config", "--get", "core.longpaths")
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.Output(); err == nil {
+			t.Fatalf("core.longpaths was persisted in %s: %q", repo, out)
+		}
+	}
+}
+
+// An explicit receiver setting of false is overridden for the push and fetch commands.
+func TestPublishDeepLocalRemoteExplicitFalseReceiverSucceeds(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("MAX_PATH limit applies to Windows ref locks")
+	}
+	dir, remote, a := deepFixture(t, false)
+	pushGit(t, remote, "config", "core.longpaths", "false")
+	if err := Publish(context.Background(), dir, "origin", legacyRef(), a); err != nil {
+		t.Fatalf("command-line option must override the receiver's false setting: %v", err)
+	}
+	if err := Verify(context.Background(), dir, "origin", legacyRef(), a); err != nil {
+		t.Fatalf("verify after deep push: %v", err)
+	}
+}
+
+// Git's stderr must still reach the error when the remote cannot be used.
+func TestPublishMissingLocalRemoteReportsGitStderr(t *testing.T) {
+	dir, remote, a := deepFixture(t, false)
+	if err := os.RemoveAll(remote); err != nil {
+		t.Fatal(err)
+	}
 	err := Publish(context.Background(), dir, "origin", legacyRef(), a)
 	if err == nil {
-		t.Fatal("expected the MAX_PATH ref lock failure without core.longpaths on the receiver")
+		t.Fatal("publish to a removed remote must fail")
 	}
-	if !strings.Contains(err.Error(), "Filename too long") {
-		t.Fatalf("git's lock failure must reach the error text, got %q", err)
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "git push: ") || !strings.Contains(msg, "git repository") {
+		t.Fatalf("error must name push and carry git's stderr, got %q", msg)
+	}
+}
+
+// URL remotes keep Git's default helper commands; only local paths get the option.
+func TestGitOptionsAddsHelperOnlyForLocalRemotes(t *testing.T) {
+	dir, _, _ := publishFixture(t)
+	ctx := context.Background()
+	r := repository{dir: dir}
+	local := strings.Join(remoteCommand(ctx, r, "origin", "receive-pack", "push"), " ")
+	if !strings.Contains(local, "push --receive-pack=git -c core.longpaths=true receive-pack") {
+		t.Fatalf("local remote must carry the helper option after push, got %q", local)
+	}
+	pushGit(t, dir, "remote", "set-url", "origin", "https://example.invalid/x.git")
+	urlOpts := strings.Join(remoteCommand(ctx, r, "origin", "receive-pack", "push"), " ")
+	if strings.Contains(urlOpts, "--receive-pack") || !strings.Contains(urlOpts, longPathsOption) {
+		t.Fatalf("URL remote must keep the default helper, got %q", urlOpts)
 	}
 }

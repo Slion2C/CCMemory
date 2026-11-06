@@ -79,8 +79,9 @@ func subcommand(args []string) string {
 
 var (
 	// Order matters: query strings are removed before userinfo so an "@" inside a token cannot leak.
-	urlQuery     = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"?#]*)\?[^\s'"#]*`)
-	urlUserinfo  = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s/@'"]*@`)
+	urlQuery = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"?#]*)\?[^\s'"#]*`)
+	// Userinfo may contain "@" or "/" inside a password, so the match runs to the last "@" in the token.
+	urlUserinfo  = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s'"]*@`)
 	authHeader   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-access-token)\s*[:=][^\r\n]*`)
 	secretParam  = regexp.MustCompile(`(?i)\b(password|passwd|pwd|token|secret|access_token|api[_-]?key|sig)=[^\s&'"]*`)
 	tokenLiteral = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}`)
@@ -322,11 +323,48 @@ func Publish(ctx context.Context, dir, remote, ref, commit string) error {
 		return err
 	}
 	// An empty expected value permits creation and an already-identical retry.
-	_, err := r.run(ctx, nil, "-c", "remote."+remote+".mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":", remote, commit+":"+ref)
+	args := remoteCommand(ctx, r, remote, "receive-pack", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":", remote, commit+":"+ref)
+	_, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return err
 	}
 	return fetch(ctx, r, remote, ref, commit)
+}
+
+// longPathsOption lets git open ref paths longer than the Windows MAX_PATH limit.
+// Git ignores it elsewhere. It applies only to the commands that receive it, so no
+// repository config is written.
+const longPathsOption = "core.longpaths=true"
+
+// remoteCommand builds the arguments for sub (push, fetch, or ls-remote) against remote.
+// The ref lock on a bare remote is created by its helper process (receive-pack or
+// upload-pack), so for a local path the option is repeated on that helper's command
+// line, after the subcommand. A client "-c" alone does not reach the helper. URL
+// remotes keep Git's default helper, because a remote host may restrict its commands.
+func remoteCommand(ctx context.Context, r repository, remote, helper, sub string, args ...string) []string {
+	out := []string{"-c", longPathsOption}
+	if sub == "push" {
+		out = append(out, "-c", "remote."+remote+".mirror=false")
+	}
+	out = append(out, sub)
+	if localRemote(ctx, r, remote) {
+		out = append(out, "--"+helper+"=git -c "+longPathsOption+" "+helper)
+	}
+	return append(out, args...)
+}
+
+// localRemote reports whether remote is a path on this machine rather than a URL.
+func localRemote(ctx context.Context, r repository, remote string) bool {
+	url, err := r.run(ctx, nil, "remote", "get-url", remote)
+	if err != nil || strings.Contains(url, "://") {
+		return false
+	}
+	path := url
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(r.dir, path)
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func fetch(ctx context.Context, r repository, remote, ref, commit string) error {
@@ -335,7 +373,8 @@ func fetch(ctx context.Context, r repository, remote, ref, commit string) error 
 		return err
 	}
 	tempRef := "refs/agentrepo/verify/" + hex.EncodeToString(nonce[:])
-	_, err := r.run(ctx, nil, "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", remote, ref+":"+tempRef)
+	args := remoteCommand(ctx, r, remote, "upload-pack", "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", remote, ref+":"+tempRef)
+	_, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return err
 	}
@@ -363,7 +402,7 @@ func Discard(ctx context.Context, dir, remote, ref, commit string) error {
 	if err != nil || push != fetch {
 		return errors.New("清理要求唯一且一致的推送和拉取地址")
 	}
-	out, err := r.run(ctx, nil, "ls-remote", "--refs", remote, ref)
+	out, err := r.run(ctx, nil, remoteCommand(ctx, r, remote, "upload-pack", "ls-remote", "--refs", remote, ref)...)
 	if err != nil {
 		return err
 	}
@@ -373,7 +412,8 @@ func Discard(ctx context.Context, dir, remote, ref, commit string) error {
 	if out != commit+"\t"+ref {
 		return errors.New("检查点引用已改变，拒绝删除")
 	}
-	_, err = r.run(ctx, nil, "-c", "remote."+remote+".mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+commit, remote, ":"+ref)
+	args := remoteCommand(ctx, r, remote, "receive-pack", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+commit, remote, ":"+ref)
+	_, err = r.run(ctx, nil, args...)
 	return err
 }
 func Verify(ctx context.Context, dir, remote, ref, commit string) error {
