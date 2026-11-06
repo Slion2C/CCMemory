@@ -19,6 +19,9 @@ func TestProductionDependencies(t *testing.T) {
 	graph := map[string]map[string]bool{}
 	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true}
 	legacy := map[string]bool{"service": true, "repository": true, "handler": true, "mode": true, "model": true, "atomicfile": true, "adapters": true}
+	// Orchestration engines may see core, agents, storage and transport, but only
+	// the composition root may import them, and they never import each other.
+	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true}
 	peripheral := func(pkg string) bool {
 		return strings.HasPrefix(pkg, "internal/transport/") || strings.HasPrefix(pkg, "internal/storage/")
 	}
@@ -70,6 +73,14 @@ func TestProductionDependencies(t *testing.T) {
 				dp := strings.Split(dep, "/")
 				if len(dp) > 1 && dp[0] == "internal" {
 					bad = bad || legacy[dp[1]]
+				}
+				// Only the composition root may import an orchestration engine.
+				// Engines never import each other or app.
+				if len(dp) > 1 && dp[0] == "internal" && orchestration[dp[1]] && pkg != "internal/app" {
+					bad = true
+				}
+				if len(parts) > 1 && parts[0] == "internal" && orchestration[parts[1]] && dep == "internal/app" {
+					bad = true
 				}
 				if business {
 					bad = bad || dep == "internal/app" || peripheral(dep) || strings.HasPrefix(dep, "internal/terminal/worker")

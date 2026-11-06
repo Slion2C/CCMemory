@@ -20,6 +20,7 @@ import (
 
 	"agentrepo/internal/content"
 	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -35,13 +36,13 @@ func blobPlanCost(t *testing.T, size, part int64, meta hubclient.BlobMeta) int64
 
 func TestLiveBlobPartPlannerBoundsAndEscapedMetadata(t *testing.T) {
 	meta := hubclient.BlobMeta{Project: "project", SessionKey: "session", Kind: "event-delta-scope"}
-	part, err := planLiveBlobPartSize(1<<20, 1<<20, meta)
-	if err != nil || part != liveBlobPartTarget {
+	part, err := runnerengine.PlanLiveBlobPartSize(1<<20, 1<<20, meta)
+	if err != nil || part != runnerengine.LiveBlobPartTarget {
 		t.Fatalf("default target = %d, %v", part, err)
 	}
 	// The minimum part is determined by the protocol's object/part-count bounds.
 	minimum := (content.MaxObjectSize-1)/int64(content.MaxParts) + 1
-	part, err = planLiveBlobPartSize(content.MaxObjectSize, 8<<20, meta)
+	part, err = runnerengine.PlanLiveBlobPartSize(content.MaxObjectSize, 8<<20, meta)
 	if err != nil || part != minimum || (content.MaxObjectSize-1)/part+1 > content.MaxParts {
 		t.Fatalf("max-parts planning = %d, %v; minimum=%d", part, err, minimum)
 	}
@@ -49,7 +50,7 @@ func TestLiveBlobPartPlannerBoundsAndEscapedMetadata(t *testing.T) {
 		t.Fatal("fixture must exercise the minimum part-count boundary")
 	}
 	tooSmall := blobPlanCost(t, content.MaxObjectSize, minimum, meta) - 1
-	_, err = planLiveBlobPartSize(content.MaxObjectSize, tooSmall, meta)
+	_, err = runnerengine.PlanLiveBlobPartSize(content.MaxObjectSize, tooSmall, meta)
 	var capacity *livesync.BudgetCapacityError
 	if !errors.As(err, &capacity) || capacity.Requested != tooSmall+1 || capacity.Limit != tooSmall {
 		t.Fatalf("impossible max-parts capacity must be explicit: %+v (%v)", capacity, err)
@@ -58,14 +59,14 @@ func TestLiveBlobPartPlannerBoundsAndEscapedMetadata(t *testing.T) {
 	meta.Project = strings.Repeat("<\"中文>\\", 40)
 	initMinimum := blobPlanCost(t, 1000, 1, meta)
 	limit := initMinimum + 17
-	part, err = planLiveBlobPartSize(1000, limit, meta)
+	part, err = runnerengine.PlanLiveBlobPartSize(1000, limit, meta)
 	if err != nil || part < 1 || part >= limit/4 || blobPlanCost(t, 1000, part, meta) > limit {
 		t.Fatalf("escaped metadata must reduce the soft target: part=%d limit=%d err=%v", part, limit, err)
 	}
 	if blobPlanCost(t, 1000, part+1, meta) <= limit {
 		t.Fatal("planner did not choose the largest feasible part below its soft target")
 	}
-	_, err = planLiveBlobPartSize(1000, initMinimum-1, meta)
+	_, err = runnerengine.PlanLiveBlobPartSize(1000, initMinimum-1, meta)
 	if !errors.As(err, &capacity) || capacity.Requested != initMinimum {
 		t.Fatalf("escaped init overhead was not counted exactly: %+v (%v)", capacity, err)
 	}
@@ -74,12 +75,12 @@ func TestLiveBlobPartPlannerBoundsAndEscapedMetadata(t *testing.T) {
 func TestLiveBlobPartPlannerZeroAndInvalidSizes(t *testing.T) {
 	meta := hubclient.BlobMeta{Project: "p", SessionKey: "k", Kind: "event-delta-scope"}
 	limit := blobPlanCost(t, 0, 1, meta)
-	part, err := planLiveBlobPartSize(0, limit, meta)
+	part, err := runnerengine.PlanLiveBlobPartSize(0, limit, meta)
 	if err != nil || part < 1 || blobPlanCost(t, 0, part, meta) > limit {
 		t.Fatalf("empty object must allow init+complete without a payload: %d, %v", part, err)
 	}
 	for _, tc := range []struct{ size, capacity int64 }{{-1, 1024}, {content.MaxObjectSize + 1, 1024}, {1, -1}} {
-		if _, err := planLiveBlobPartSize(tc.size, tc.capacity, meta); err == nil {
+		if _, err := runnerengine.PlanLiveBlobPartSize(tc.size, tc.capacity, meta); err == nil {
 			t.Fatalf("invalid planner input accepted: %+v", tc)
 		}
 	}
@@ -105,7 +106,7 @@ func TestLiveBlobPartDedupeProbePreservesInitOnlyCASAndBlocksMissingPayload(t *t
 					t.Fatalf("arranging completed CAS object = %s, %v", got, err)
 				}
 			}
-			minimum, err := minimumLiveBlobPart(int64(len(payload)))
+			minimum, err := runnerengine.MinimumLiveBlobPart(int64(len(payload)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,13 +125,13 @@ func TestLiveBlobPartDedupeProbePreservesInitOnlyCASAndBlocksMissingPayload(t *t
 					return err
 				}
 				if !ok {
-					return errLiveBudget
+					return runnerengine.ErrLiveBudget
 				}
 				charged += n
 				return nil
 			}
-			store := &liveBlobStore{client: client, sessionKey: sessionKey, capacity: capacity}
-			if _, err := store.planMeta(meta.Kind, int64(len(payload))); !errors.Is(err, livesync.ErrBudgetRequestTooLarge) {
+			store := &runnerengine.LiveBlobStore{Client: client, SessionKey: sessionKey, Capacity: capacity}
+			if _, err := store.PlanMeta(meta.Kind, int64(len(payload))); !errors.Is(err, livesync.ErrBudgetRequestTooLarge) {
 				t.Fatalf("new-upload planner should remain conservative: %v", err)
 			}
 			before := len(trace.requests)
@@ -163,7 +164,7 @@ func TestLiveBlobPartPlannerRefusesBeforeNetworkInit(t *testing.T) {
 	if err := os.WriteFile(path, []byte("payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := &liveBlobStore{client: &hubclient.BlobClient{HubURL: server.URL, Project: "<escaped>"}, sessionKey: "session", capacity: 1}
+	store := &runnerengine.LiveBlobStore{Client: &hubclient.BlobClient{HubURL: server.URL, Project: "<escaped>"}, SessionKey: "session", Capacity: 1}
 	if _, err := store.PutFile(context.Background(), "event-delta-scope", path); !errors.Is(err, livesync.ErrBudgetRequestTooLarge) {
 		t.Fatalf("pre-init capacity refusal = %v", err)
 	}
@@ -224,13 +225,13 @@ func TestLiveBlobPartsResumeAcrossBudgetWindowsOverRealHTTP(t *testing.T) {
 			return err
 		}
 		if !ok {
-			return errLiveBudget
+			return runnerengine.ErrLiveBudget
 		}
 		charged += n
 		return nil
 	}
-	store := &liveBlobStore{client: client, sessionKey: "device:" + f.runtime.DeviceID + ":" + f.copy.NativeKey, capacity: capacity}
-	meta, err := store.planMeta("event-delta-scope", int64(len(payload)))
+	store := &runnerengine.LiveBlobStore{Client: client, SessionKey: "device:" + f.runtime.DeviceID + ":" + f.copy.NativeKey, Capacity: capacity}
+	meta, err := store.PlanMeta("event-delta-scope", int64(len(payload)))
 	if err != nil || meta.PartSize != 256 {
 		t.Fatalf("window fixture part plan = %+v, %v", meta, err)
 	}
@@ -252,7 +253,7 @@ func TestLiveBlobPartsResumeAcrossBudgetWindowsOverRealHTTP(t *testing.T) {
 			completedWindow = window
 			break
 		}
-		if !errors.Is(err, errLiveBudget) {
+		if !errors.Is(err, runnerengine.ErrLiveBudget) {
 			t.Fatalf("window %d must pause only on remaining budget: %v", window, err)
 		}
 	}
@@ -337,7 +338,7 @@ func TestLiveBlobPartsRespectOldResumeStateAndCompletedParts(t *testing.T) {
 			if _, err := client.Upload(f.ctx, path, meta); !errors.Is(err, stop) {
 				t.Fatalf("failed to arrange the old pending upload: %v", err)
 			}
-			// A new process/config asks for small parts, but the real Hub must
+			// A new process/config asks for small parts, but the real liveHub must
 			// retain its old state. The hook checks that state before any PUT.
 			client.OnSend = func(n int64) error {
 				if n > capacity {
@@ -345,7 +346,7 @@ func TestLiveBlobPartsRespectOldResumeStateAndCompletedParts(t *testing.T) {
 				}
 				return nil
 			}
-			store := &liveBlobStore{client: client, sessionKey: sessionKey, capacity: capacity}
+			store := &runnerengine.LiveBlobStore{Client: client, SessionKey: sessionKey, Capacity: capacity}
 			before := len(trace.requests)
 			digest, err := store.PutFile(f.ctx, meta.Kind, path)
 			if tc.allStored {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/runner/livesync"
 )
 
@@ -65,7 +66,7 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	cut := int64(len(original))
-	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, maxPrefixVerifyBytes)
+	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, checkpointengine.MaxPrefixVerifyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,12 +76,12 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	objectDir := t.TempDir()
-	binding, err := captureCodeEvidence(context.Background(), codeEvidenceInput{
-		sourceRoot: makeGitRepo(t), checkpointID: "ckpt-abort", sessionKey: "codex-session", nativeFile: native,
-		cutOffset: cut, cutPrefix: prefix,
-		objectDir: objectDir, adapterVersion: "test",
-	})
-	if !errors.Is(err, errNativeChanged) || binding != nil {
+	binding, err := checkpointengine.CaptureEvidence(context.Background(), checkpointengine.EvidenceInput{
+		SourceRoot: makeGitRepo(t), CheckpointID: "ckpt-abort", SessionKey: "codex-session", NativeFile: native,
+		CutOffset: cut, CutPrefix: prefix,
+		ObjectDir: objectDir, AdapterVersion: "test",
+	}, codeBundleAdapter{})
+	if !errors.Is(err, checkpointengine.ErrNativeChanged) || binding != nil {
 		t.Fatalf("a native change must abort code capture: binding=%v err=%v", binding, err)
 	}
 	entries, _ := os.ReadDir(objectDir)

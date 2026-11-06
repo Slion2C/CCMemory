@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions/lineage"
 )
 
@@ -15,7 +16,7 @@ func TestRemoteStartRejectsMissingObjectsBeforePreparingWorkspace(t *testing.T) 
 	cp := lineage.Checkpoint{ID: "unavailable", CoversThrough: head, Recoverability: "cas_unavailable"}
 	state := lineage.State{ID: "session", HistoryHead: head, Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp}}
 	dir := t.TempDir()
-	err := prepareHubStart(context.Background(), Config{DataDir: dir}, nil, &runner.ProtocolRunner{}, nil, "", state,
+	err := runnerengine.PrepareHubStart(context.Background(), runnerengine.Options{DataDir: dir}, nil, &runner.ProtocolRunner{}, nil, "", state,
 		lineage.Run{ID: "run", Runtime: lineage.Runtime{DeviceID: "B"}}, lineage.Snapshot{}, nil)
 	if !errors.Is(err, lineage.ErrCheckpointLag) {
 		t.Fatalf("remote start error = %v, want unavailable checkpoint", err)

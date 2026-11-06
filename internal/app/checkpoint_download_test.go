@@ -9,17 +9,19 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"agentrepo/internal/checkpointengine"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/transport/hubclient"
 )
 
 func TestCheckpointDownloadReusesVerifiedObjectsAndRepairsCorruptCache(t *testing.T) {
 	raw := []byte("native checkpoint contents")
-	digest := sha256Hex(raw)
+	digest := checkpointengine.SHA256Hex(raw)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); _, _ = w.Write(raw) }))
 	defer server.Close()
 	dir := t.TempDir()
-	download := cachedCheckpointDownload(dir, &hubclient.BlobClient{HubURL: server.URL})
+	download := runnerengine.CachedCheckpointDownload(dir, &hubclient.BlobClient{HubURL: server.URL})
 	for i := 0; i < 2; i++ {
 		dest := filepath.Join(t.TempDir(), "object")
 		if err := download(context.Background(), digest, dest); err != nil {

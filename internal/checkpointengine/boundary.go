@@ -1,0 +1,36 @@
+package checkpointengine
+
+import (
+	"bytes"
+	"os"
+	"time"
+
+	"agentrepo/internal/agents"
+	"agentrepo/internal/sessions"
+)
+
+// TurnEnded reports whether the native transcript's last record closes a turn.
+// It reads only the tail. A partial or unrecognized final record cannot
+// establish an idle boundary, even when the file has stopped changing.
+func TurnEnded(item sessions.Session) bool {
+	f, err := os.Open(item.File)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || time.Since(info.ModTime()) < 2*time.Second || info.Size() == 0 {
+		return false
+	}
+	size := min(info.Size(), int64(1<<20))
+	tail := make([]byte, size)
+	if _, err = f.ReadAt(tail, info.Size()-size); err != nil || tail[len(tail)-1] != '\n' {
+		return false
+	}
+	line := bytes.TrimRight(tail, "\r\n")
+	i := bytes.LastIndexByte(line, '\n')
+	if i < 0 && size != info.Size() {
+		return false
+	}
+	return agents.TurnEnded(item.Agent, line[i+1:])
+}

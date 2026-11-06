@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"agentrepo/internal/sessions"
 )
 
 // WriterLocksDir is the per-home directory Codex uses for its thread writer locks.
@@ -33,4 +35,16 @@ func WriterHold(path string) (bool, error) {
 		return false, err
 	}
 	return probeWriterLock(path)
+}
+
+// NativeSessionOccupied reports whether another Codex client holds the thread
+// writer lock for item. It probes the actual native ID, never the opaque catalog
+// key. Probe errors leave occupancy unknown, so only a proven holder blocks a
+// launch.
+func NativeSessionOccupied(home string, item sessions.Session) bool {
+	if home == "" || item.Agent != CodexAgent || item.ID == "" {
+		return false
+	}
+	held, err := WriterHold(WriterLockPath(home, item.ID))
+	return err == nil && held
 }

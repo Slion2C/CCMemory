@@ -3,12 +3,10 @@ package runner
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"time"
 
 	"agentrepo/internal/devices"
-	"agentrepo/internal/sessions"
 )
 
 // ErrUnauthorized means the hub rejected the pairing code or the device token.
@@ -32,9 +30,6 @@ type Client struct {
 	ClaudeBin         string
 	CodexHome         string
 	ClaudeHome        string
-	HistoryAdapters   map[string]sessions.TranscriptAdapter
-	ReadIncremental   func(string, int64) (IncrementalRead, error)
-	DecodeIncremental func(sessions.TranscriptAdapter, []IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail)
 	RedactText        func(string) string
 	Heartbeat         time.Duration
 }
@@ -126,7 +121,6 @@ func (c *Client) session(ctx context.Context, id *Identity, runtimeID string, on
 	}
 	// The saved token was revoked. A new pairing code may replace it while
 	// the stable device id stays on disk.
-	syncer.resetHistory()
 	id.Token = ""
 	if err := c.ensureToken(ctx, id, runtimeID); err != nil {
 		return err
@@ -199,7 +193,6 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		return err
 	}
 	log.Printf("Runner 已连接 Hub（设备：%s，运行实例：%s）", id.DeviceID, runtimeID)
-	syncer.seedHistory(ack.HistoryCursors)
 	// hello_ack requests the initial directory; accepting the old ack shape
 	// preserves connections to Hubs predating the explicit flag.
 	if ack.ScanRequested || ack.Type == "hello_ack" || ack.Type == "hello" {
@@ -216,7 +209,6 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 	errCh := make(chan error, 1)
 	refreshCh := make(chan struct{}, 1)
 	scanCh := make(chan struct{}, 1)
-	historyAckCh := make(chan historyAck, 8)
 	readCtx, stopRead := context.WithCancel(ctx)
 	fencedCh := make(chan devices.Presence, 8)
 	readDone := make(chan struct{})
@@ -256,29 +248,10 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				case <-readCtx.Done():
 					return
 				}
-				select {
-				case historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: sessions.ErrExecutionFenced}:
-				case <-readCtx.Done():
-					return
-				}
 			case "refresh":
 				select {
 				case refreshCh <- struct{}{}:
 				default:
-				}
-			case "history_ack":
-				select {
-				case historyAckCh <- historyAck{sessionKey: frame.SessionKey, offset: frame.CommittedOffset, records: frame.SyncedRecords}:
-				default:
-				}
-			case "error":
-				if frame.Error == "" {
-					frame.Error = "Hub 拒绝了历史批次"
-				}
-				select {
-				case historyAckCh <- historyAck{sessionKey: frame.SessionKey, err: fmt.Errorf("Hub 拒绝历史批次：%s", frame.Error)}:
-				case <-readCtx.Done():
-					return
 				}
 			}
 		}
@@ -287,16 +260,12 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		if c.Executor == nil {
 			return nil
 		}
-		var err error
-		if c.Protocol != nil {
-			err = c.Protocol.Step(ctx, id.Token)
-			if err == nil {
-				err = c.Executor.Orchestrate(ctx, id.Token, c.Protocol)
-			}
-		} else {
-			err = c.Executor.Step(ctx, id.Token, func(ctx context.Context, key string) (sessions.HistoryCursor, error) {
-				return syncer.flush(ctx, conn, historyAckCh, key)
-			})
+		if c.Protocol == nil {
+			return errors.New("Runner 缺少协议执行器")
+		}
+		err := c.Protocol.Step(ctx, id.Token)
+		if err == nil {
+			err = c.Executor.Orchestrate(ctx, id.Token, c.Protocol)
 		}
 		if errors.Is(err, ErrReplacementPending) {
 			return nil
@@ -310,27 +279,10 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		log.Printf("Runner 执行推进暂未确认：%v；下次推进重新查询", err)
 		return nil
 	}
-	sendHistory := func() error {
-		if c.Protocol != nil {
-			return nil
-		}
-		return syncer.sendHistory(ctx, conn, historyAckCh)
-	}
 	if err := step(); err != nil {
 		return err
 	}
 	onReady()
-	if err := sendHistory(); err != nil {
-		if errors.Is(err, sessions.ErrExecutionFenced) && c.Executor != nil {
-			select {
-			case frame := <-fencedCh:
-				_ = c.Executor.FenceRejected(ctx, frame.SessionKey, frame.RunClaim)
-			default:
-			}
-		} else {
-			return err
-		}
-	}
 	ticker := time.NewTicker(c.Heartbeat)
 	defer ticker.Stop()
 	stepTicker := time.NewTicker(c.RefreshInterval)
@@ -364,19 +316,9 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			if err := step(); err != nil {
 				return err
 			}
-			if err := sendHistory(); err != nil {
-				if !errors.Is(err, sessions.ErrExecutionFenced) {
-					return err
-				}
-			}
 		case <-refreshCh:
 			if err := step(); err != nil {
 				return err
-			}
-			if err := sendHistory(); err != nil {
-				if !errors.Is(err, sessions.ErrExecutionFenced) {
-					return err
-				}
 			}
 		case <-scanCh:
 			if scanner, ok := c.Source.(WorkspaceScanner); ok {
@@ -389,9 +331,6 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				return err
 			}
 			if err := syncer.send(ctx, conn, true); err != nil {
-				return err
-			}
-			if err := sendHistory(); err != nil && !errors.Is(err, sessions.ErrExecutionFenced) {
 				return err
 			}
 		case <-ticker.C:

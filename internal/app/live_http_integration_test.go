@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,13 +21,14 @@ import (
 	"agentrepo/internal/devices"
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/transport/hubclient"
 )
 
-// These tests exercise the app's actual liveSync scheduler and its production
+// These tests exercise the app's actual LiveSync scheduler and its production
 // capture/publish hooks against a real app Hub listener, SQLite and filesystem
 // CAS. Only the native transcript is synthetic. The Hub is in this test process;
 // no CLI/model, real credential, synthetic recovery verifier or native resume is
@@ -234,14 +236,22 @@ func (f *liveHTTPFixture) action(action string, change func(*lineage.Request)) l
 	return result
 }
 
-func (f *liveHTTPFixture) worker() *liveSync {
+func (f *liveHTTPFixture) worker() *runnerengine.LiveSync {
+	f.t.Helper()
+	return f.workerWithBootstrap(f.cfg.LiveBootstrap)
+}
+
+func (f *liveHTTPFixture) workerWithBootstrap(bootstrap bool) *runnerengine.LiveSync {
 	f.t.Helper()
 	source := fixedSource{items: []sessions.Session{f.item}}
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
 	protocol := runnerProtocol(f.cfg, source, f.client, nil, adapters)
 	protocol.DeferBodies = true
-	// No test overrides of store, Publish, Capture, resumeProbe or stateEngine.
-	return newLiveSync(f.cfg, protocol, source, f.client, adapters)
+	return runnerengine.NewLiveSync(runnerengine.Options{
+		DataDir: f.cfg.DataDir, HubURL: f.cfg.HubURL, State: f.cfg.recoveryEngine(),
+		DeltaInterval: f.cfg.DeltaInterval, DeltaBytesPerHour: f.cfg.DeltaBytesPerHour,
+		LiveBootstrap: bootstrap,
+	}, protocol, source, f.client, adapters)
 }
 
 func (f *liveHTTPFixture) snapshot() (lineage.Snapshot, lineage.State) {
@@ -259,7 +269,7 @@ func (f *liveHTTPFixture) snapshot() (lineage.Snapshot, lineage.State) {
 	return lineage.Snapshot{}, lineage.State{}
 }
 
-func (f *liveHTTPFixture) pass(worker *liveSync, now time.Time) error {
+func (f *liveHTTPFixture) pass(worker *runnerengine.LiveSync, now time.Time) error {
 	f.t.Helper()
 	_, state := f.snapshot()
 	if state.Lease == nil {
@@ -269,7 +279,7 @@ func (f *liveHTTPFixture) pass(worker *liveSync, now time.Time) error {
 	// simulated; the lease and epoch come from genuine Hub heartbeat actions.
 	f.action("observer.heartbeat", func(q *lineage.Request) { q.Claim = state.Lease.Claim })
 	snapshot, state := f.snapshot()
-	return worker.syncLease(f.ctx, now, f.token, snapshot, state)
+	return worker.SyncLease(f.ctx, now, f.token, snapshot, state)
 }
 
 func (f *liveHTTPFixture) page(kind string) lineage.LivePage {
@@ -310,18 +320,18 @@ func (f *liveHTTPFixture) append(role string, content any) {
 	}
 }
 
-func (f *liveHTTPFixture) ledger(worker *liveSync) livesync.Ledger {
+func (f *liveHTTPFixture) ledger(worker *runnerengine.LiveSync) livesync.Ledger {
 	f.t.Helper()
-	ledger, ok, err := (livesync.LedgerStore{Dir: worker.dir}).Load(f.copy.LineageID)
+	ledger, ok, err := (livesync.LedgerStore{Dir: worker.Dir()}).Load(f.copy.LineageID)
 	if err != nil || !ok {
 		f.t.Fatalf("durable live ledger absent: %v", err)
 	}
 	return ledger
 }
 
-func (f *liveHTTPFixture) bootstrap(worker *liveSync, now time.Time) lineage.Checkpoint {
+func (f *liveHTTPFixture) bootstrap(worker *runnerengine.LiveSync, now time.Time) lineage.Checkpoint {
 	f.t.Helper()
-	worker.bootstrap = true // Explicit opt-in to this synthetic fixture's full capture.
+	worker.SetBootstrap(true)
 	if err := f.pass(worker, now); err != nil {
 		f.t.Fatal(err)
 	}
@@ -378,7 +388,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 	}
 	// No baseline was authorized. The due pass flushes canonical bodies but the
 	// delta channel remains blocked, independently of the successful projection.
-	if err := f.pass(worker, now.Add(61*time.Second)); !errors.Is(err, errNeedBaseline) {
+	if err := f.pass(worker, now.Add(61*time.Second)); !errors.Is(err, runnerengine.ErrNeedBaseline) {
 		t.Fatalf("delta without a native baseline must remain partial/unavailable: %v", err)
 	}
 	_, state = f.snapshot()
@@ -392,10 +402,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 
 	// Bootstrap is explicit and uses production capture, BlobClient uploads and
 	// production Hub verification. No test verifier upgrades partial to verified.
-	worker.bootstrap = true
-	if err := f.pass(worker, now.Add(62*time.Second)); err != nil {
-		t.Fatalf("explicit bootstrap after baseline-required: %v", err)
-	}
+	f.bootstrap(worker, now.Add(62*time.Second))
 	_, state = f.snapshot()
 	if len(state.Checkpoints) != 1 || !state.Recoverable {
 		t.Fatalf("production partial baseline = %+v", state)
@@ -423,7 +430,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 		t.Fatal("new projection must not prematurely flush deferred canonical bodies")
 	}
 	if err := f.pass(worker, now.Add(181*time.Second)); err != nil {
-		t.Fatalf("canonical flush + delta from actual liveSync: %v", err)
+		t.Fatalf("canonical flush + delta from actual LiveSync: %v", err)
 	}
 	ledger := f.ledger(worker)
 	if ledger.Offset != mustSize(t, f.item.File) || ledger.LivePublished != cp.ID {
@@ -474,7 +481,7 @@ func TestLiveSyncHTTPIntegrationLostDeltaACKReplaysAfterWorkerRestart(t *testing
 	if len(page.Items) != 1 || page.Items[0].BaselineCheckpointID != cp.ID {
 		t.Fatalf("real Hub must have committed the delta before response loss: %+v", page)
 	}
-	tasks := livesync.TaskStore{Dir: filepath.Join(worker.dir, "deltas")}
+	tasks := livesync.TaskStore{Dir: filepath.Join(worker.Dir(), "deltas")}
 	pending, err := tasks.Load()
 	if err != nil || len(pending) != 1 || pending[0].State != livesync.StateManifestUploaded {
 		t.Fatalf("lost-ACK task was not persisted for replay: %+v, %v", pending, err)
@@ -499,4 +506,10 @@ func TestLiveSyncHTTPIntegrationLostDeltaACKReplaysAfterWorkerRestart(t *testing
 	if after := f.page(lineage.KindDelta); len(after.Items) != 1 || after.Items[0].Seq != page.Items[0].Seq {
 		t.Fatalf("replay duplicated a real Hub live item: before %+v, after %+v", page, after)
 	}
+}
+
+func newRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }

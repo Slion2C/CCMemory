@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"agentrepo/internal/devices"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitcheckpoint"
 )
@@ -239,24 +240,24 @@ func TestSessionWorkspaceBindingsAreIndependent(t *testing.T) {
 	dataDir := t.TempDir()
 	first := sessions.WorkspaceCheckpoint{Remote: "origin", RemoteURL: "https://example.invalid/Org/First.git", RepoKey: "git:example.invalid/org/first"}
 	second := sessions.WorkspaceCheckpoint{Remote: "fork", RemoteURL: "git@example.invalid:me/Second.git", IdentityURL: "https://example.invalid/Org/Second.git", RepoKey: "git:example.invalid/org/second"}
-	a, err := checkpointRepository(ctx, dataDir, "first-session", "B", "", first)
+	a, err := runnerengine.CheckpointRepository(ctx, dataDir, "first-session", "B", "", first)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := checkpointRepository(ctx, dataDir, "second-session", "B", "", second)
+	b, err := runnerengine.CheckpointRepository(ctx, dataDir, "second-session", "B", "", second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a == b || gitcheckpoint.RemoteURL(ctx, b, "fork") != second.RemoteURL {
 		t.Fatal("sessions shared or lost their repository")
 	}
-	if _, err := checkpointRepository(ctx, dataDir, "first-session", "B", b, first); err == nil {
+	if _, err := runnerengine.CheckpointRepository(ctx, dataDir, "first-session", "B", b, first); err == nil {
 		t.Fatal("accepted a different repository")
 	}
-	if _, err := checkpointRepository(ctx, dataDir, "first-session", "B", "relative", first); err == nil {
+	if _, err := runnerengine.CheckpointRepository(ctx, dataDir, "first-session", "B", "relative", first); err == nil {
 		t.Fatal("accepted relative path")
 	}
-	bound, err := checkpointRepository(ctx, dataDir, "first-session", "B", a, first)
+	bound, err := runnerengine.CheckpointRepository(ctx, dataDir, "first-session", "B", a, first)
 	if err != nil || bound != a {
 		t.Fatalf("saved path did not resolve: %q %v", bound, err)
 	}

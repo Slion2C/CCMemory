@@ -23,13 +23,15 @@ import (
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
+	"agentrepo/internal/checkpointengine"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/contentfs"
-	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
@@ -131,6 +133,14 @@ type Config struct {
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
 // file before returning so a caller can remove the data directory, including
 // on Windows where an open database cannot be deleted.
+// recoveryEngine is the production engine unless a test injected one.
+func (c Config) recoveryEngine() *agentstate.Engine {
+	if c.stateEngine != nil {
+		return c.stateEngine
+	}
+	return agents.StateEngine()
+}
+
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Kind == "" {
 		cfg.Kind = Local
@@ -164,7 +174,13 @@ func Run(ctx context.Context, cfg Config) error {
 	case RunnerStop:
 		return stopRunner(ctx, cfg)
 	case CodeReclaim:
-		return runCodeReclaim(ctx, cfg)
+		return checkpointengine.Reclaim(ctx, checkpointengine.ReclaimOptions{
+			DataDir:            cfg.DataDir,
+			Retire:             cfg.ReclaimRetire,
+			Attempt:            cfg.ReclaimAttempt,
+			ExpectedLedgerHash: cfg.ReclaimExpectedLedgerHash,
+			Output:             cfg.Output,
+		})
 	case Verify:
 		return runVerify(ctx, cfg)
 	case Backup:
@@ -447,7 +463,7 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 		adapterMap[adapter.Name()] = adapter
 	}
 	client := &runner.Client{
-		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
+		Source:          &runnerengine.Source{Roots: roots, Dir: cfg.DataDir},
 		RefreshInterval: cfg.RefreshInterval,
 		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
 		DataDir:         cfg.DataDir,
@@ -455,46 +471,62 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 		DeviceName:      cfg.DeviceName,
 		CodexBin:        cfg.CodexBin,
 		ClaudeBin:       cfg.ClaudeBin,
-		HistoryAdapters: adapterMap,
-		ReadIncremental: func(path string, offset int64) (runner.IncrementalRead, error) {
-			r, err := sessionfs.ReadIncrementalLines(path, offset)
-			if err != nil {
-				return runner.IncrementalRead{}, err
-			}
-			out := runner.IncrementalRead{NextOffset: r.NextOffset, FileHeadHash: r.FileHeadHash, Reset: r.Reset, Warnings: r.Warnings}
-			for _, line := range r.Lines {
-				out.Lines = append(out.Lines, runner.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data})
-			}
-			return out, nil
-		},
-		DecodeIncremental: func(adapter sessions.TranscriptAdapter, lines []runner.IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail) {
-			converted := make([]sessionfs.IncrementalLine, len(lines))
-			for i, line := range lines {
-				converted[i] = sessionfs.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data}
-			}
-			return sessionfs.DecodeIncremental(adapter, converted)
-		},
-		RedactText: redact.Text,
+		RedactText:      redact.Text,
 	}
 	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), cfg.WorkerExecutable)
 	if err != nil {
 		return err
 	}
 	client.Executor = executor
-	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
-	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
+	protocolSource := client.Source.(*runnerengine.Source).ProtocolView()
+	transport := client.Transport.(*hubclient.ControlClient)
+	checkpoints := checkpointengine.New(checkpointengine.Options{
+		DataDir:          cfg.DataDir,
+		HubURL:           cfg.HubURL,
+		State:            cfg.recoveryEngine(),
+		Source:           protocolSource,
+		Adapters:         adapterMap,
+		Workspaces:       workspaceSnapshotAdapter{},
+		Bundles:          codeBundleAdapter{},
+		ResumeProbe:      cfg.resumeProbe,
+		Transport:        transport,
+		WorkspaceRef:     runnerengine.WorkspaceRef,
+		PublishWorkspace: gitcheckpoint.Publish,
+		TestUpload:       testCheckpointUploadHook,
+	})
+	client.Protocol = runnerengine.NewProtocolRunner(runnerengine.Options{
+		DataDir:            cfg.DataDir,
+		CodexHome:          cfg.CodexHome,
+		SessionAcquisition: cfg.SessionAcquisition,
+		Checkpoints:        checkpointService{engine: checkpoints},
+		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
+			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
+				return captureQuiescence{receipt: r}
+			}
+			return nil
+		},
+	}, protocolSource, transport, executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
-	schedule, closeJobs := configureCheckpointJobs(ctx, client.Protocol)
+	schedule, closeJobs := runnerengine.ConfigureCheckpointJobs(ctx, client.Protocol)
 	defer closeJobs()
-	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor, schedule)
+	runnerengine.ConfigureHubRunner(runnerengine.Options{
+		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
+		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
+		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
+		CheckpointRestorer: checkpointRestorer{},
+	}, client.Protocol, protocolSource, transport, executor, schedule)
 	// Bodies wait for the live worker's delta schedule only when that worker runs.
 	// Otherwise canonical history would never advance.
 	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
-	var live *liveSync
+	var live *runnerengine.LiveSync
 	liveCtx, cancelLive := context.WithCancel(ctx)
 	defer cancelLive()
 	if cfg.DeltaInterval > 0 {
-		live = newLiveSync(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), adapterMap)
+		live = runnerengine.NewLiveSync(runnerengine.Options{
+			DataDir: cfg.DataDir, HubURL: cfg.HubURL, State: cfg.recoveryEngine(),
+			DeltaInterval: cfg.DeltaInterval, DeltaBytesPerHour: cfg.DeltaBytesPerHour,
+			LiveBootstrap: cfg.LiveBootstrap,
+		}, client.Protocol, protocolSource, transport, adapterMap)
 		client.Protocol.Live = live.Offer
 		go live.Run(liveCtx)
 	}

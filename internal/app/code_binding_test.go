@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
@@ -16,7 +17,7 @@ import (
 // writeCAS stores bytes at their digest in the same CAS layout the verifier reads.
 func writeCAS(t *testing.T, dir string, raw []byte) string {
 	t.Helper()
-	sum := sha256Hex(raw)
+	sum := checkpointengine.SHA256Hex(raw)
 	path := filepath.Join(contentfs.ObjectsDir(dir), sum[:2], sum)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func TestVerifiedCodeBindingIsRequired(t *testing.T) {
 	}
 
 	unreadable := *good
-	unreadable.BundleSHA256 = sha256Hex([]byte("bundle never stored"))
+	unreadable.BundleSHA256 = checkpointengine.SHA256Hex([]byte("bundle never stored"))
 	if err := verifyCodeBinding(dir, lineage.Checkpoint{ID: "ckpt-v", Code: &unreadable}); err == nil {
 		t.Fatal("an unreadable bundle must be refused")
 	}
