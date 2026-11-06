@@ -23,6 +23,7 @@ import (
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
+	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
@@ -506,7 +507,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	return engine.Run(ctx)
 }
 
-func refreshLoop(ctx context.Context, svc *sessions.Service, every time.Duration) {
+func refreshLoop(ctx context.Context, svc *catalog.Service, every time.Duration) {
 	if every <= 0 {
 		every = 5 * time.Second
 	}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
@@ -14,7 +15,7 @@ import (
 )
 
 type resources struct {
-	*sessions.Service
+	*catalog.Service
 	db      *sqlite.Store
 	blobs   *content.Blobs
 	devices *devices.Devices
@@ -46,7 +47,7 @@ func openResources(dir string, roots []sessions.Root, local, readOnly bool) (*re
 		support.Online = deviceHub.Online
 		support.Refreshed = deviceHub.BroadcastRefresh
 	}
-	svc := sessions.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	blobs := content.NewBlobs(st, dir)
 	if !readOnly {
 		_, _ = blobs.CleanupExpired(context.Background())

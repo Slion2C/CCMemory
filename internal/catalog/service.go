@@ -1,4 +1,4 @@
-package sessions
+package catalog
 
 import (
 	"context"

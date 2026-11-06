@@ -7,6 +7,7 @@ import (
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/auth"
+	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
@@ -16,7 +17,7 @@ import (
 )
 
 type Service struct {
-	*sessions.Service
+	*catalog.Service
 	DB      *sqlite.Store
 	DataDir string
 	blobs   *content.Blobs
@@ -60,7 +61,7 @@ func open(dir string, roots []sessions.Root, local, readonly bool) (*Service, er
 			fixture.devices.BroadcastRefresh()
 		}
 	}}
-	svc := sessions.New(db, src, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(db, src, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	fixture.Service = svc
 	return fixture, nil
 }

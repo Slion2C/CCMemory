@@ -2,7 +2,7 @@
 
 状态：接受，分阶段实施。日期：2026-11-06。
 
-实施进度：Phase A 已完成，`runnerengine` 与 `checkpointengine` 已落地并由 `app` 组合；`lineage` 的决策面已纯化，`kernel/history` 与 `workspace` 的首批类型已抽出。Phase B–E 的 `access`、`catalog`/`execution` 与 `protocol/live` 尚未开始。
+实施进度：Phase A 已完成，`runnerengine` 与 `checkpointengine` 已落地并由 `app` 组合；`lineage` 的决策面已纯化，`kernel/history`、`workspace` 与 `catalog` 已抽出首批职责。Phase B–E 的 `access`、`execution` 与 `protocol/live` 尚未开始。
 
 ## 背景
 
