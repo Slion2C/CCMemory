@@ -519,62 +519,28 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		if err != nil {
 			return Result{}, err
 		}
-		for _, effect := range decision.Effects {
-			if effect.Unpin != nil {
-				if err := tx.UnpinWorkspace(effect.Unpin.State, effect.Unpin.Checkpoint); err != nil {
-					return Result{}, err
-				}
-			}
-			if effect.Audit != nil {
-				c, err := tx.Copy(effect.Audit.Checkpoint.Claim.CopyID)
-				if err != nil {
-					return Result{}, err
-				}
-				if s.verify == nil {
-					return Result{}, ErrUnsupported
-				}
-				if err := s.verify(ctx, c, effect.Audit.Checkpoint); err != nil {
-					return Result{}, err
-				}
-			}
+		if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+			return Result{}, err
 		}
-		*state = decision.State
 		return Result{}, nil
 	}
-	switch q.Action {
-	case "workspace.bind":
-		run, ok := state.Runs[q.RunID]
-		if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
-			return Result{}, ErrConflict
-		}
-		if state.DeviceWorkspaces == nil {
-			state.DeviceWorkspaces = map[string]string{}
-		}
-		state.DeviceWorkspaces[q.Runtime.DeviceID] = q.WorkspacePath
-		c, err := tx.WorkspaceCatalog()
+	if q.Action == "workspace.bind" {
+		catalog, err := tx.WorkspaceCatalog()
 		if err != nil {
 			return Result{}, err
 		}
-		if p, ok := c.Projects[state.ProjectID]; ok {
-			w := registerWorkspace(&c, p, q.Runtime.DeviceID, q.WorkspacePath, now)
-			if w.ProjectID != p.ID {
-				return Result{}, ErrConflict
-			}
-			run.WorkspaceID = w.ID
-			state.Runs[q.RunID] = run
-			if state.WorkspaceBindings == nil {
-				state.WorkspaceBindings = map[string]string{}
-			}
-			if run.WorkspaceMode == "default" || (run.WorkspaceMode == "bound" && !run.CreateWorkspace && run.RequestedWorkspacePath == "" && state.WorkspaceBindings[q.Runtime.DeviceID] == "") {
-				state.WorkspaceBindings[q.Runtime.DeviceID] = ""
-			} else {
-				state.WorkspaceBindings[q.Runtime.DeviceID] = w.ID
-			}
-			if err = tx.PutWorkspaceCatalog(c); err != nil {
+		decision, handled, err := DecideWorkspaceBind(*state, q, catalog, now)
+		if handled {
+			if err != nil {
 				return Result{}, err
 			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return Result{}, nil
 		}
-		return Result{}, nil
+	}
+	switch q.Action {
 	case "lineage.create":
 		if state.RepoKey != q.RepoKey {
 			return Result{}, ErrConflict
@@ -778,6 +744,34 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return Result{}, ErrUnsupported
 	}
 	return Result{}, nil
+}
+
+func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *State, d Decision) error {
+	for _, effect := range d.Effects {
+		switch {
+		case effect.Unpin != nil:
+			if err := tx.UnpinWorkspace(effect.Unpin.State, effect.Unpin.Checkpoint); err != nil {
+				return err
+			}
+		case effect.Audit != nil:
+			c, err := tx.Copy(effect.Audit.Checkpoint.Claim.CopyID)
+			if err != nil {
+				return err
+			}
+			if s.verify == nil {
+				return ErrUnsupported
+			}
+			if err := s.verify(ctx, c, effect.Audit.Checkpoint); err != nil {
+				return err
+			}
+		case effect.PutCatalog != nil:
+			if err := tx.PutWorkspaceCatalog(effect.PutCatalog.Catalog); err != nil {
+				return err
+			}
+		}
+	}
+	*state = d.State
+	return nil
 }
 
 func reconcile(tx Transaction, state *State, q Request, now time.Time) (Result, error) {

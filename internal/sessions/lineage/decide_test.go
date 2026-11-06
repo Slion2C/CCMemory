@@ -3,6 +3,7 @@ package lineage
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"agentrepo/internal/sessions"
 )
@@ -142,5 +143,35 @@ func TestDecideCheckpointAudit(t *testing.T) {
 	q.Stage = "other"
 	if _, _, err := DecideCheckpoint(state, q); !errors.Is(err, ErrConflict) {
 		t.Fatalf("invalid audit stage = %v", err)
+	}
+}
+
+func TestDecideWorkspaceBind(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	state := State{
+		ProjectID: "p",
+		Runs: map[string]Run{"run": {
+			ID: "run", Runtime: rt, State: "pending", Origin: "hub", WorkspaceMode: "default",
+		}},
+	}
+	catalog := WorkspaceCatalog{Projects: map[string]Project{"p": {ID: "p"}}, Workspaces: map[string]ProjectWorkspace{}}
+	q := Request{Action: "workspace.bind", RunID: "run", Runtime: rt, WorkspacePath: `C:\work`}
+	d, handled, err := DecideWorkspaceBind(state, q, catalog, time.Now())
+	if err != nil || !handled {
+		t.Fatalf("bind = handled %v, err %v", handled, err)
+	}
+	if d.State.DeviceWorkspaces["A"] != `C:\work` || d.State.Runs["run"].WorkspaceID == "" {
+		t.Fatalf("bind state = %+v", d.State)
+	}
+	if len(d.Effects) != 1 || d.Effects[0].PutCatalog == nil {
+		t.Fatalf("bind effects = %+v", d.Effects)
+	}
+	if _, ok := state.DeviceWorkspaces["A"]; ok {
+		t.Fatal("bind mutated the original device workspace map")
+	}
+
+	q.Runtime = Runtime{DeviceID: "B"}
+	if _, _, err := DecideWorkspaceBind(state, q, catalog, time.Now()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign runtime = %v", err)
 	}
 }

@@ -1,5 +1,10 @@
 package lineage
 
+import (
+	"strings"
+	"time"
+)
+
 // DecideWorkspace handles workspace and worktree reports that only mutate one
 // Run. It returns a new State and never touches the store. handled is false for
 // actions that still need the transactional transition path.
@@ -66,8 +71,9 @@ func DecideWorkspace(state State, q Request) (State, bool, error) {
 // Effect is a store mutation produced by a decision. The caller applies it in
 // the transaction that surrounded the decision.
 type Effect struct {
-	Unpin *UnpinEffect
-	Audit *AuditEffect
+	Unpin      *UnpinEffect
+	Audit      *AuditEffect
+	PutCatalog *CatalogEffect
 }
 
 // UnpinEffect releases the CAS references owned by one workspace checkpoint.
@@ -82,6 +88,11 @@ type AuditEffect struct {
 	Checkpoint Checkpoint
 }
 
+// CatalogEffect persists a workspace catalog snapshot after a binding change.
+type CatalogEffect struct {
+	Catalog WorkspaceCatalog
+}
+
 // Decision is a pure state transition plus the effects it requires.
 type Decision struct {
 	State   State
@@ -90,6 +101,48 @@ type Decision struct {
 
 // DecideCheckpoint handles checkpoint reports that only mutate the checkpoint
 // aggregate. handled is false for actions that still need transition.
+// DecideWorkspaceBind handles the catalog-dependent workspace bind. The caller
+// supplies the current catalog and persists the returned snapshot.
+func DecideWorkspaceBind(state State, q Request, catalog WorkspaceCatalog, now time.Time) (Decision, bool, error) {
+	if q.Action != "workspace.bind" {
+		return Decision{}, false, nil
+	}
+	run, ok := state.Runs[q.RunID]
+	if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
+		return Decision{}, true, ErrConflict
+	}
+	next := state
+	next.Runs = cloneRuns(state.Runs)
+	next.DeviceWorkspaces = cloneStrings(state.DeviceWorkspaces)
+	next.WorkspaceBindings = cloneStrings(state.WorkspaceBindings)
+	if next.DeviceWorkspaces == nil {
+		next.DeviceWorkspaces = map[string]string{}
+	}
+	next.DeviceWorkspaces[q.Runtime.DeviceID] = q.WorkspacePath
+	var effects []Effect
+	if catalog.Workspaces == nil {
+		catalog.Workspaces = map[string]ProjectWorkspace{}
+	}
+	if p, ok := catalog.Projects[next.ProjectID]; ok {
+		w := registerWorkspace(&catalog, p, q.Runtime.DeviceID, q.WorkspacePath, now)
+		if w.ProjectID != p.ID {
+			return Decision{}, true, ErrConflict
+		}
+		run.WorkspaceID = w.ID
+		next.Runs[q.RunID] = run
+		if next.WorkspaceBindings == nil {
+			next.WorkspaceBindings = map[string]string{}
+		}
+		if run.WorkspaceMode == "default" || (run.WorkspaceMode == "bound" && !run.CreateWorkspace && run.RequestedWorkspacePath == "" && next.WorkspaceBindings[q.Runtime.DeviceID] == "") {
+			next.WorkspaceBindings[q.Runtime.DeviceID] = ""
+		} else {
+			next.WorkspaceBindings[q.Runtime.DeviceID] = w.ID
+		}
+		effects = append(effects, Effect{PutCatalog: &CatalogEffect{Catalog: catalog}})
+	}
+	return Decision{State: next, Effects: effects}, true, nil
+}
+
 func DecideCheckpoint(state State, q Request) (Decision, bool, error) {
 	switch q.Action {
 	case "checkpoint.audit":
@@ -134,6 +187,25 @@ func DecideCheckpoint(state State, q Request) (Decision, bool, error) {
 		}, true, nil
 	}
 	return Decision{}, false, nil
+}
+
+func cloneRuns(runs map[string]Run) map[string]Run {
+	out := make(map[string]Run, len(runs))
+	for k, v := range runs {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStrings(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func cloneRun(state State, id string) (State, Run, bool) {
