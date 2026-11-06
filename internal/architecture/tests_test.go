@@ -23,6 +23,22 @@ func TestProductionDependencies(t *testing.T) {
 	// Orchestration engines may see core, agents, storage and transport, but only
 	// the composition root may import them, and they never import each other.
 	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true}
+	// The legacy execution presentation is quarantined to these compatibility
+	// files until its HTTP window closes.
+	legacyExecutionFiles := map[string]bool{
+		"internal/app/execution.go":                      true,
+		"internal/app/transfer.go":                       true,
+		"internal/runner/execution.go":                   true,
+		"internal/sessions/execution.go":                 true,
+		"internal/sessions/input.go":                     true,
+		"internal/sessions/transfer.go":                  true,
+		"internal/storage/sqlite/execution.go":           true,
+		"internal/storage/sqlite/execution_migration.go": true,
+		"internal/storage/sqlite/execution_view.go":      true,
+		"internal/transport/httpapi/execution.go":        true,
+		"internal/transport/httpapi/remote_terminal.go":  true,
+		"internal/transport/hubclient/execution.go":      true,
+	}
 	peripheral := func(pkg string) bool {
 		return strings.HasPrefix(pkg, "internal/transport/") || strings.HasPrefix(pkg, "internal/storage/")
 	}
@@ -58,16 +74,14 @@ func TestProductionDependencies(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			// The legacy execution presentation must not leak into the new
-			// orchestration engines while its compatibility window is open.
-			if pkg == "internal/runnerengine" || pkg == "internal/checkpointengine" {
-				raw, readErr := os.ReadFile(path)
-				if readErr != nil {
-					return readErr
-				}
-				if strings.Contains(string(raw), "ExecutionView") {
-					t.Errorf("legacy execution type leaked into orchestration engine: %s", rel)
-				}
+			// The legacy execution presentation must not spread beyond its
+			// compatibility files while the HTTP window is open.
+			raw, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			if strings.Contains(string(raw), "ExecutionView") && !legacyExecutionFiles[rel] {
+				t.Errorf("legacy execution type used outside compatibility files: %s", rel)
 			}
 			if graph[pkg] == nil {
 				graph[pkg] = map[string]bool{}

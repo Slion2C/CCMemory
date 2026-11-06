@@ -42,14 +42,6 @@ type Copy struct {
 	LineageID      string `json:"lineageId"`
 }
 
-// Head hashes complete UTF-8 JSON records, including their newline. Offset is
-// the protocol stream byte offset, not an Agent's native file offset.
-type Head struct {
-	Offset  int64  `json:"historyOffset"`
-	Records int64  `json:"recordCount"`
-	Hash    string `json:"chainHash"`
-}
-
 type NativeCut struct {
 	Offset         int64  `json:"offset"`
 	Records        int64  `json:"recordCount"`
