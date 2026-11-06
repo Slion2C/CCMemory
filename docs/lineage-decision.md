@@ -21,6 +21,12 @@
 | `PutCatalog` | 持久化工作区目录快照 |
 | `PutCopy` | 持久化物理副本 |
 | `PutListening` | 持久化监听选择行 |
+| `Append` | 追加历史批次并返回事件 |
+| `PutReceipt` | 持久化幂等回执 |
+| `Verify` | 校验检查点绑定 |
+| `Pin` | 钉住检查点的 CAS 引用 |
+| `PutState` | 持久化一个完整聚合状态 |
+| `ForkHistory` | 把历史前缀复制到子 lineage |
 
 ## 已迁移
 
@@ -34,18 +40,18 @@
 - `lease.upgrade`、`lease.activate`
 - `start_failed`、`checkpoint.progress`
 - `start.reserve`（`DecideReserve`）
+- `observer.register`、`reconcile`（`DecideObserve`）
+- `history.batch`（`DecideHistoryBatch`）
+- `checkpoint.put`（`DecideCheckpointPut`）
+- `stop.evidence`、`archive.stale`（`DecideStop`）
+- `fork.create`、`branch.capture`（`DecideFork`）
 
-包内覆盖率从约 2.8% 提升到约 13.6%。
+包内覆盖率从约 2.8% 提升到约 16.7%。
 
 ## 仍需事务读写
 
-这些动作依赖历史链、回执、事件或外部校验，迁移前需要先定义对应的 effect：
+只剩实时发布：
 
-- `observer.register`、`reconcile`：需要 `HeadAt` 读取与历史前缀判断。
-- `history.batch`：需要 Append、Receipt、Event effect。
-- `live.publish`：需要实时发布校验与回执。
-- `checkpoint.put`：需要检查点接受与 CAS 钉住。
-- `stop.evidence`、`archive.stale`：需要停止证明与历史围栏。
-- `fork.create`、`branch.capture`：需要历史 fork 与回执。
+- `live.publish`：需要 live 批次回执、对象所有权读取、`PinLive` / `AppendLive` / `PutLiveHead` 与回执写入。迁移前先定义这几个 effect。
 
 不要在 `Decide*` 里直接调用 `Transaction`；新增存储操作时先增加 effect，并让 `applyDecision` 执行它。测试直接调用决策函数，覆盖成功、拒绝与 copy-on-write 不修改原状态三种情况。

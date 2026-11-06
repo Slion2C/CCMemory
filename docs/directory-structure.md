@@ -28,10 +28,12 @@ AgentRepo/
 ```text
 internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
+├── kernel/history/       协议历史链原语：Head、EmptyHead、ValidHash、Advance
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
 │   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容；纯决策见 [lineage-decision.md](lineage-decision.md)
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
+├── workspace/            项目与工作区目录类型、稳定身份与纯规则；事务仍由 lineage 持有
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
 ├── content/              内容寻址对象：分片上传、哈希校验、发布与引用
