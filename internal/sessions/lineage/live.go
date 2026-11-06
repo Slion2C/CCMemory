@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"strings"
 	"unicode/utf8"
@@ -309,112 +308,6 @@ func checkBaseline(state *State, copy Copy, id, previous, manifestBase string) e
 
 // livePublish validates one batch inside the Apply transaction. It writes items
 // and the live head, or nothing. The canonical HistoryHead is never touched.
-func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request) (Result, error) {
-	l := q.Live
-	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) {
-		return Result{}, ErrConflict
-	}
-	if l.Object.Size != int64(len(l.Manifest)) || l.Object.Size <= 0 || l.Object.Size > maxLiveManifest || !ValidHash(l.Object.SHA256) {
-		return Result{}, ErrConflict
-	}
-	if sum := sha256.Sum256(l.Manifest); hex.EncodeToString(sum[:]) != l.Object.SHA256 {
-		return Result{}, ErrConflict
-	}
-	// A baseline ID belongs only to a rebase. A delta rebase must name one: deltas
-	// are native-byte ranges. A projection rebase needs none, because the projection
-	// is history-only text and never depends on a native checkpoint.
-	if (!l.Rebase && l.BaselineCheckpointID != "") || (l.Rebase && l.BaselineCheckpointID == "" && l.Kind == KindDelta) {
-		return Result{}, ErrConflict
-	}
-	// A lost ACK can arrive after the canonical head moved on. The batch was
-	// fully validated when it was accepted, so an identical replay returns that
-	// receipt. Lease and runtime fences were already checked by Apply.
-	batch := q
-	batch.RequestID, batch.RequestHash = "", ""
-	digest := HashRequest(batch)
-	old, err := tx.LiveBatch(state.ID, l.Kind, l.BatchID)
-	if err == nil {
-		if old.Hash != digest {
-			return Result{}, ErrConflict
-		}
-		return old.Result, nil
-	}
-	if !errors.Is(err, ErrMissing) {
-		return Result{}, err
-	}
-	if state.Lease == nil {
-		return Result{}, ErrFenced
-	}
-	if q.RunID != "" {
-		run, ok := state.Runs[q.RunID]
-		if state.Lease.RunID != q.RunID || state.CurrentRun != q.RunID || !ok || run.Runtime != q.Runtime || run.CopyID != copy.ID {
-			return Result{}, ErrFenced
-		}
-		if run.State != "running" && run.State != "stopping" {
-			return Result{}, ErrConflict
-		}
-	} else if state.Lease.Mode != "observed" || state.Lease.RunID != "" {
-		return Result{}, ErrFenced
-	}
-	if q.ExpectedHead != state.HistoryHead {
-		return Result{}, ErrConflict
-	}
-	head, err := tx.LiveHead(state.ID, copy.ID, l.Kind)
-	exists := err == nil
-	if err != nil && !errors.Is(err, ErrMissing) {
-		return Result{}, err
-	}
-	if !exists {
-		head = LiveHead{LineageID: state.ID, CopyID: copy.ID, Kind: l.Kind}
-	}
-	var next LiveHead
-	var items []LiveItem
-	var needs []objectRef
-	if l.Kind == KindProjection {
-		next, items, needs, err = projectionPublish(state, copy, l, head, exists)
-	} else {
-		next, items, needs, err = deltaPublish(state, copy, l, head, exists)
-	}
-	if err != nil {
-		return Result{}, err
-	}
-	needs = append([]objectRef{{sha: l.Object.SHA256, size: l.Object.Size, kind: manifestKind(l.Kind)}}, needs...)
-	for _, ref := range needs {
-		ok, err := tx.ObjectOwned(*state, copy, ref.sha, ref.size, ref.kind)
-		if err != nil {
-			return Result{}, err
-		}
-		if !ok {
-			// Missing, mis-sized, or owned by another copy: fail closed.
-			return Result{}, ErrConflict
-		}
-	}
-	shas := make([]string, 0, len(needs))
-	for _, ref := range needs {
-		shas = append(shas, ref.sha)
-	}
-	// Pins are written with the batch, so no accepted object can be deleted later.
-	if err := tx.PinLive(*state, l.Kind, l.BatchID, shas); err != nil {
-		return Result{}, err
-	}
-	if err := tx.AppendLive(state.ID, items); err != nil {
-		return Result{}, err
-	}
-	if err := tx.PutLiveHead(next); err != nil {
-		return Result{}, err
-	}
-	result := Result{Live: &LiveReceipt{
-		Kind: l.Kind, BatchID: l.BatchID, Authority: authorityOf(l.Kind),
-		Generation: next.Generation, Offset: next.Offset, Records: next.Records, Hash: next.Hash, Items: len(items),
-	}}
-	if err := tx.PutLiveBatch(state.ID, l.Kind, l.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
-		return Result{}, err
-	}
-	return result, nil
-}
-
-// projectionPublish checks the envelope against the projection head and the
-// records it carries. Each record must continue the Runner's offset and chain.
 func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool) (LiveHead, []LiveItem, []objectRef, error) {
 	var m LiveProjectionManifest
 	if err := decodeStrict(l.Manifest, &m); err != nil {

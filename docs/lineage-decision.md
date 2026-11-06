@@ -45,13 +45,19 @@
 - `checkpoint.put`（`DecideCheckpointPut`）
 - `stop.evidence`、`archive.stale`（`DecideStop`）
 - `fork.create`、`branch.capture`（`DecideFork`）
+- `live.publish`（`DecideLivePublish`）
 
-包内覆盖率从约 2.8% 提升到约 16.7%。
+包内覆盖率从约 2.8% 提升到约 16.2%。
 
-## 仍需事务读写
+## 现状
 
-只剩实时发布：
+`transition` 已不再按 action 分支处理业务规则；它只负责准备读取输入（`HeadAt`、`LiveBatch`、`LiveHead`、`ObjectOwned`、父状态）、调用对应的 `Decide*`，并由 `applyDecision` 执行 effects。
 
-- `live.publish`：需要 live 批次回执、对象所有权读取、`PinLive` / `AppendLive` / `PutLiveHead` 与回执写入。迁移前先定义这几个 effect。
+新增协议动作时：
+
+1. 在 `decide.go` 增加或扩展 `Decide*`，保持输入显式、返回新 `State` 与 effects；
+2. 只读事实通过参数或读取闭包传入；
+3. 写操作新增 effect，并在 `applyDecision` 中实现；
+4. 用 table-driven 测试覆盖接受、拒绝和 copy-on-write。
 
 不要在 `Decide*` 里直接调用 `Transaction`；新增存储操作时先增加 effect，并让 `applyDecision` 执行它。测试直接调用决策函数，覆盖成功、拒绝与 copy-on-write 不修改原状态三种情况。

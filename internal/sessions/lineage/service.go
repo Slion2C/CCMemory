@@ -731,14 +731,39 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return decision.Result, nil
 		}
 	}
-	switch q.Action {
-	case "live.publish":
-		return s.livePublish(tx, state, c, q)
-	default:
-		// Unknown operations never fall back to a compatibility reducer.
-		return Result{}, ErrUnsupported
+	if q.Action == "live.publish" {
+		var previous *Receipt
+		head := LiveHead{}
+		headExists := false
+		if q.Live != nil {
+			old, err := tx.LiveBatch(state.ID, q.Live.Kind, q.Live.BatchID)
+			if err == nil {
+				previous = &old
+			} else if !errors.Is(err, ErrMissing) {
+				return Result{}, err
+			}
+			head, err = tx.LiveHead(state.ID, c.ID, q.Live.Kind)
+			if err == nil {
+				headExists = true
+			} else if !errors.Is(err, ErrMissing) {
+				return Result{}, err
+			}
+		}
+		decision, handled, err := DecideLivePublish(*state, q, c, previous, head, headExists, func(sha string, size int64, kind string) (bool, error) {
+			return tx.ObjectOwned(*state, c, sha, size, kind)
+		}, now)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return decision.Result, nil
+		}
 	}
-	return Result{}, nil
+	// Unknown operations never fall back to a compatibility reducer.
+	return Result{}, ErrUnsupported
 }
 
 func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *State, d Decision) error {
@@ -783,6 +808,24 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 			}
 		case effect.Pin != nil:
 			if err := tx.Pin(effect.Pin.State, effect.Pin.Copy, effect.Pin.Checkpoint); err != nil {
+				return err
+			}
+		case effect.PinLive != nil:
+			if err := tx.PinLive(effect.PinLive.State, effect.PinLive.Kind, effect.PinLive.BatchID, effect.PinLive.SHAs); err != nil {
+				return err
+			}
+		case effect.AppendLive != nil:
+			if err := tx.AppendLive(effect.AppendLive.LineageID, effect.AppendLive.Items); err != nil {
+				return err
+			}
+		case effect.PutLiveHead != nil:
+			if err := tx.PutLiveHead(effect.PutLiveHead.Head); err != nil {
+				return err
+			}
+		case effect.PutLiveBatch != nil:
+			receipt := effect.PutLiveBatch.Receipt
+			receipt.Result = d.Result
+			if err := tx.PutLiveBatch(effect.PutLiveBatch.LineageID, effect.PutLiveBatch.Kind, effect.PutLiveBatch.BatchID, receipt); err != nil {
 				return err
 			}
 		case effect.PutState != nil:

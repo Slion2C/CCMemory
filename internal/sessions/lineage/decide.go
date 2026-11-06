@@ -1,6 +1,8 @@
 package lineage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -85,6 +87,33 @@ type Effect struct {
 	Pin          *PinEffect
 	PutState     *PutStateEffect
 	ForkHistory  *ForkHistoryEffect
+	PinLive      *PinLiveEffect
+	AppendLive   *AppendLiveEffect
+	PutLiveHead  *PutLiveHeadEffect
+	PutLiveBatch *PutLiveBatchEffect
+}
+
+type PinLiveEffect struct {
+	State   State
+	Kind    string
+	BatchID string
+	SHAs    []string
+}
+
+type AppendLiveEffect struct {
+	LineageID string
+	Items     []LiveItem
+}
+
+type PutLiveHeadEffect struct {
+	Head LiveHead
+}
+
+type PutLiveBatchEffect struct {
+	LineageID string
+	Kind      string
+	BatchID   string
+	Receipt   Receipt
 }
 
 // PutStateEffect persists one full aggregate state.
@@ -295,6 +324,97 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// DecideLivePublish validates one live batch. existing is the durable receipt
+// for the same batch ID; head is the current live head, and owned checks CAS
+// ownership inside the caller's transaction.
+func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, head LiveHead, headExists bool, owned func(sha string, size int64, kind string) (bool, error), now time.Time) (Decision, bool, error) {
+	if q.Action != "live.publish" {
+		return Decision{}, false, nil
+	}
+	l := q.Live
+	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) {
+		return Decision{}, true, ErrConflict
+	}
+	if l.Object.Size != int64(len(l.Manifest)) || l.Object.Size <= 0 || l.Object.Size > maxLiveManifest || !ValidHash(l.Object.SHA256) {
+		return Decision{}, true, ErrConflict
+	}
+	if sum := sha256.Sum256(l.Manifest); hex.EncodeToString(sum[:]) != l.Object.SHA256 {
+		return Decision{}, true, ErrConflict
+	}
+	if (!l.Rebase && l.BaselineCheckpointID != "") || (l.Rebase && l.BaselineCheckpointID == "" && l.Kind == KindDelta) {
+		return Decision{}, true, ErrConflict
+	}
+	batch := q
+	batch.RequestID, batch.RequestHash = "", ""
+	digest := HashRequest(batch)
+	if existing != nil {
+		if existing.Hash != digest {
+			return Decision{}, true, ErrConflict
+		}
+		return Decision{State: state, Result: existing.Result}, true, nil
+	}
+	if state.Lease == nil {
+		return Decision{}, true, ErrFenced
+	}
+	if q.RunID != "" {
+		run, ok := state.Runs[q.RunID]
+		if state.Lease.RunID != q.RunID || state.CurrentRun != q.RunID || !ok || run.Runtime != q.Runtime || run.CopyID != copy.ID {
+			return Decision{}, true, ErrFenced
+		}
+		if run.State != "running" && run.State != "stopping" {
+			return Decision{}, true, ErrConflict
+		}
+	} else if state.Lease.Mode != "observed" || state.Lease.RunID != "" {
+		return Decision{}, true, ErrFenced
+	}
+	if q.ExpectedHead != state.HistoryHead {
+		return Decision{}, true, ErrConflict
+	}
+	if !headExists {
+		head = LiveHead{LineageID: state.ID, CopyID: copy.ID, Kind: l.Kind}
+	}
+	var next LiveHead
+	var items []LiveItem
+	var needs []objectRef
+	var err error
+	if l.Kind == KindProjection {
+		next, items, needs, err = projectionPublish(&state, copy, l, head, headExists)
+	} else {
+		next, items, needs, err = deltaPublish(&state, copy, l, head, headExists)
+	}
+	if err != nil {
+		return Decision{}, true, err
+	}
+	needs = append([]objectRef{{sha: l.Object.SHA256, size: l.Object.Size, kind: manifestKind(l.Kind)}}, needs...)
+	for _, ref := range needs {
+		ok, err := owned(ref.sha, ref.size, ref.kind)
+		if err != nil {
+			return Decision{}, true, err
+		}
+		if !ok {
+			return Decision{}, true, ErrConflict
+		}
+	}
+	shas := make([]string, 0, len(needs))
+	for _, ref := range needs {
+		shas = append(shas, ref.sha)
+	}
+	result := Result{Live: &LiveReceipt{
+		Kind: l.Kind, BatchID: l.BatchID, Authority: authorityOf(l.Kind),
+		Generation: next.Generation, Offset: next.Offset, Records: next.Records, Hash: next.Hash, Items: len(items),
+	}}
+	return Decision{
+		State:  state,
+		Result: result,
+		Effects: []Effect{
+			{PinLive: &PinLiveEffect{State: state, Kind: l.Kind, BatchID: l.BatchID, SHAs: shas}},
+			{AppendLive: &AppendLiveEffect{LineageID: state.ID, Items: items}},
+			{PutLiveHead: &PutLiveHeadEffect{Head: next}},
+			{PutLiveBatch: &PutLiveBatchEffect{LineageID: state.ID, Kind: l.Kind, BatchID: l.BatchID, Receipt: Receipt{Hash: digest}}},
+		},
+	}, true, nil
 }
 
 // DecideFork creates a child lineage and re-binds the physical copy. stateAt
