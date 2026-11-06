@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "binary": "/usr/local/bin/agentrepo",
+  "data_dir": "/home/REPLACE_WITH_USER/.local/share/agentrepo/runner-data",
+  "hub_url": "https://REPLACE_WITH_HUB_FQDN.ts.net",
+  "device_name": "REPLACE_WITH_DEVICE_NAME",
+  "path": [
+    "/usr/local/bin",
+    "/usr/bin"
+  ]
+}
