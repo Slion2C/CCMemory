@@ -66,6 +66,7 @@ internal/
 │
 ├── protocol/
 │   ├── hub/              Hub 与 Runner 之间的控制帧和配对消息
+│   ├── live/             Hub 与 Runner 共用的 live kind, schema, fence, cursor 与 dependency
 │   └── terminal/         网页终端 WebSocket 帧协议（前端 web/src/protocol.ts 与之对应）
 │
 ├── platform/
