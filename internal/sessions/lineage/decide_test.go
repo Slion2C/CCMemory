@@ -349,3 +349,22 @@ func TestDecideReserve(t *testing.T) {
 		t.Fatalf("mismatched head = %v", err)
 	}
 }
+
+func TestDecideObserveGrantsObservedLease(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	state := State{ID: "lin", HistoryHead: EmptyHead(), Runs: map[string]Run{}}
+	q := Request{Action: "observer.register", Runtime: rt, Copy: c, Base: EmptyHead(), LocalHead: EmptyHead(), WantLease: true}
+	headAt := func(int64) (Head, error) { return EmptyHead(), nil }
+	d, handled, err := DecideObserve(state, q, c, headAt, time.Now())
+	if err != nil || !handled || d.Result.Content != "synced" || d.Result.Authority != "claim" || d.State.Lease == nil {
+		t.Fatalf("observe = %+v, %v", d, err)
+	}
+	if state.Lease != nil {
+		t.Fatal("observe mutated the original state")
+	}
+	headAt = func(int64) (Head, error) { return Head{Offset: 5, Records: 1, Hash: "deadbeef"}, nil }
+	if _, _, err := DecideObserve(state, q, c, headAt, time.Now()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("missing base prefix = %v", err)
+	}
+}

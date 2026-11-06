@@ -1,6 +1,7 @@
 package lineage
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -106,6 +107,7 @@ type CopyEffect struct {
 type Decision struct {
 	State   State
 	Effects []Effect
+	Result  Result
 }
 
 // DecideCheckpoint handles checkpoint reports that only mutate the checkpoint
@@ -248,6 +250,92 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 	return Decision{State: next, Effects: effects}, true, nil
 }
 
+// DecideObserve handles observer.register and reconcile. headAt reads one
+// durable history head; every other fact comes from the aggregate.
+func DecideObserve(state State, q Request, bound Copy, headAt func(int64) (Head, error), now time.Time) (Decision, bool, error) {
+	if q.Action != "observer.register" && q.Action != "reconcile" {
+		return Decision{}, false, nil
+	}
+	if got := state.DeviceCopies[q.Runtime.DeviceID]; got != "" && got != bound.ID {
+		return Decision{}, true, ErrFenced
+	}
+	next := cloneRunState(state)
+	result, err := reconcileAt(&next, headAt, q, now)
+	if err != nil {
+		return Decision{}, true, err
+	}
+	return Decision{State: next, Result: result}, true, nil
+}
+
+func prefixAt(headAt func(int64) (Head, error), id string, head Head) (bool, error) {
+	return prefixWith(headAt, id, head)
+}
+
+func prefixWith(headAt func(int64) (Head, error), id string, head Head) (bool, error) {
+	if !head.Valid() {
+		return false, ErrConflict
+	}
+	h, err := headAt(head.Records)
+	if errors.Is(err, ErrMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return h == head, nil
+}
+
+func reconcileAt(state *State, headAt func(int64) (Head, error), q Request, now time.Time) (Result, error) {
+	base, err := prefixAt(headAt, state.ID, q.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	if !base || !q.LocalHead.Valid() {
+		return Result{}, ErrConflict
+	}
+	local, err := Advance(q.Base, q.Lines)
+	if err != nil || local != q.LocalHead {
+		return Result{}, ErrConflict
+	}
+	isPrefix, err := prefixAt(headAt, state.ID, local)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Content: "fork", Authority: "none"}
+	if local == state.HistoryHead {
+		result.Content = "synced"
+	} else if isPrefix {
+		result.Content = "stale"
+	}
+	if state.Lease != nil {
+		if state.Lease.Runtime == q.Runtime && state.Lease.CopyID == q.Copy.ID {
+			covers := q.Base.Records <= state.HistoryHead.Records && local.Records >= state.HistoryHead.Records
+			if covers {
+				n := state.HistoryHead.Records - q.Base.Records
+				at, err := Advance(q.Base, q.Lines[:int(n)])
+				if err != nil {
+					return Result{}, err
+				}
+				if at == state.HistoryHead {
+					result.Content, result.Authority = "synced", "claim"
+				}
+			}
+		}
+		return result, nil
+	}
+	if state.Reservation != nil {
+		return result, nil
+	}
+	if q.Base == state.HistoryHead && local != q.Base {
+		result.Content = "adopt"
+	}
+	if q.WantLease && (result.Content == "synced" || result.Content == "adopt") {
+		grant(state, q, "observed", now)
+		result.Authority = "claim"
+	}
+	return result, nil
+}
+
 // DecideRun handles run, observer, lease, start-failure and progress reports
 // that only mutate the aggregate. bound is the copy already validated by the
 // caller. Store reads and writes remain in the transaction.
@@ -329,11 +417,9 @@ func cloneRunState(state State) State {
 		reservation := *state.Reservation
 		next.Reservation = &reservation
 	}
-	if state.IssuedClaims != nil {
-		next.IssuedClaims = make(map[string]Claim, len(state.IssuedClaims))
-		for k, v := range state.IssuedClaims {
-			next.IssuedClaims[k] = v
-		}
+	next.IssuedClaims = make(map[string]Claim, len(state.IssuedClaims))
+	for k, v := range state.IssuedClaims {
+		next.IssuedClaims[k] = v
 	}
 	if state.CheckpointSync != nil {
 		sync := *state.CheckpointSync

@@ -634,6 +634,20 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if err != nil {
 		return Result{}, err
 	}
+	if q.Action == "observer.register" || q.Action == "reconcile" {
+		decision, handled, err := DecideObserve(*state, q, c, func(records int64) (Head, error) {
+			return tx.HeadAt(state.ID, records)
+		}, now)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return decision.Result, nil
+		}
+	}
 	if decision, handled, err := DecideRun(*state, q, c, now); handled {
 		if err != nil {
 			return Result{}, err
@@ -644,11 +658,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return Result{}, nil
 	}
 	switch q.Action {
-	case "observer.register", "reconcile":
-		if bound := state.DeviceCopies[q.Runtime.DeviceID]; bound != "" && bound != c.ID {
-			return Result{}, ErrFenced
-		}
-		return reconcile(tx, state, q, now)
 	case "history.batch":
 		if err := owns(state, q); err != nil {
 			return Result{}, err
@@ -740,60 +749,6 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 	return nil
 }
 
-func reconcile(tx Transaction, state *State, q Request, now time.Time) (Result, error) {
-	base, err := prefix(tx, state.ID, q.Base)
-	if err != nil {
-		return Result{}, err
-	}
-	if !base || !q.LocalHead.Valid() {
-		return Result{}, ErrConflict
-	}
-	// Prove the local tail, not a caller-supplied content relationship.
-	local, err := Advance(q.Base, q.Lines)
-	if err != nil || local != q.LocalHead {
-		return Result{}, ErrConflict
-	}
-	isPrefix, err := prefix(tx, state.ID, local)
-	if err != nil {
-		return Result{}, err
-	}
-	result := Result{Content: "fork", Authority: "none"}
-	if local == state.HistoryHead {
-		result.Content = "synced"
-	} else if isPrefix {
-		result.Content = "stale"
-	}
-	if state.Lease != nil {
-		if state.Lease.Runtime == q.Runtime && state.Lease.CopyID == q.Copy.ID {
-			covers := q.Base.Records <= state.HistoryHead.Records && local.Records >= state.HistoryHead.Records
-			if covers {
-				n := state.HistoryHead.Records - q.Base.Records
-				at, err := Advance(q.Base, q.Lines[:int(n)])
-				if err != nil {
-					return Result{}, err
-				}
-				if at == state.HistoryHead {
-					result.Content, result.Authority = "synced", "claim"
-				}
-			}
-		}
-		return result, nil
-	}
-	if state.Reservation != nil {
-		return result, nil
-	}
-	if q.Base == state.HistoryHead && local != q.Base {
-		result.Content = "adopt"
-	}
-	if q.WantLease && (result.Content == "synced" || result.Content == "adopt") {
-		grant(state, q, "observed", now)
-		result.Authority = "claim"
-	}
-	return result, nil
-}
-
-// A managed binding chooses one upload copy per logical session and device.
-// Retained files from older runs remain available without competing for leases.
 func bindDeviceCopy(tx Transaction, state *State, copy Copy) error {
 	if state.DeviceCopies == nil {
 		state.DeviceCopies = map[string]string{}
