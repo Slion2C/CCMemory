@@ -137,7 +137,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	t.Helper()
 	hubCtx, cancelHub := context.WithCancel(context.Background())
 	hubDir := t.TempDir()
-	hub := start(t, hubCtx, Config{Kind: Hub, Port: 0, DataDir: hubDir, AdminPassword: hubPassword, Assets: testAssets()})
+	hub := start(t, hubCtx, Config{Kind: Hub, Port: 0, DataDir: hubDir, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
 	t.Cleanup(func() { cancelHub(); hub.wait(t) })
 	forwarder := &liveHTTPForwarder{target: "http://" + hub.info.Addr}
 	proxy := httptest.NewServer(forwarder)
@@ -184,7 +184,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	}
 	copy := lineage.Copy{ID: "live-http-copy", DeviceID: runtime.DeviceID, HomeID: home, FileInstanceID: identity, NativeKey: item.Key, LineageID: "live-http-lineage"}
 	f := &liveHTTPFixture{t: t, ctx: ctx, hubDir: hubDir, item: item, copy: copy, runtime: runtime, client: client, token: token, forwarder: forwarder,
-		cfg: Config{DataDir: t.TempDir(), HubURL: proxy.URL, DeltaInterval: time.Minute, DeltaBytesPerHour: 32 << 20}}
+		cfg: Config{DataDir: t.TempDir(), RunnerConfig: RunnerConfig{HubURL: proxy.URL, DeltaInterval: time.Minute, DeltaBytesPerHour: 32 << 20}}}
 	result := f.action("runtime.register", nil)
 	if result.Runtime == nil {
 		t.Fatal("runtime.register did not return a runtime")

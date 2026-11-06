@@ -59,7 +59,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err = source.Scan(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	p := runnerProtocol(Config{DataDir: data, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
+	p := runnerProtocol(Config{DataDir: data, RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
 	canonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		t.Fatal(err)

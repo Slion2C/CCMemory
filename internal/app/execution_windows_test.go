@@ -50,7 +50,7 @@ func main(){if len(os.Args)>1 && os.Args[1]=="child" {time.Sleep(time.Minute);re
 	if err := os.WriteFile(file, []byte(writeJSONLine), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{DataDir: dir, ClaudeHome: home, ClaudeBin: fakeBin}
+	cfg := Config{DataDir: dir, AgentConfig: AgentConfig{ClaudeHome: home, ClaudeBin: fakeBin}}
 	scanner := sessionfs.WorkspaceScanner{Catalog: sessionfs.New([]sessions.Root{{Agent: "claude", Home: home}}, agents.Transcripts()...), Enrich: gitmeta.Enrich}
 	x, err := runnerExecutor(cfg, scanner, &hubclient.ControlClient{}, workerBin)
 	if err != nil {

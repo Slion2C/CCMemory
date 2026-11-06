@@ -62,7 +62,7 @@ type repoHub struct{ addr, cookie string }
 func startRepoHub(t *testing.T) repoHub {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	p := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword})
+	p := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
 	t.Cleanup(func() { cancel(); p.wait(t) })
 	return repoHub{p.info.Addr, loginAdmin(t, p.info.Addr)}
 }
@@ -79,7 +79,7 @@ func (h repoHub) runner(t *testing.T, name, cwd string, interval time.Duration) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	missing := filepath.Join(t.TempDir(), "missing.exe")
-	p := start(t, ctx, Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "http://" + h.addr, PairToken: pairing.Token, DeviceName: name, CodexHome: home, CodexBin: missing, ClaudeBin: missing, RefreshInterval: interval})
+	p := start(t, ctx, Config{Kind: Runner, DataDir: t.TempDir(), RefreshInterval: interval, AgentConfig: AgentConfig{CodexHome: home, CodexBin: missing, ClaudeBin: missing}, RunnerConfig: RunnerConfig{HubURL: "http://" + h.addr, PairToken: pairing.Token, DeviceName: name}})
 	t.Cleanup(func() { cancel(); p.wait(t) })
 }
 

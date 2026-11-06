@@ -71,7 +71,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword})
+	hub := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
@@ -115,7 +115,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		}
 		runnerCtx, stop := context.WithCancel(context.Background())
 		// Test-only fixtures: protocol flow with a simulated CLI, not real resume evidence.
-		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: hubURL, PairToken: pairing.Token, DeviceName: spec.name, DataDir: t.TempDir(), ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: interval, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}})
+		p := start(t, runnerCtx, Config{Kind: Runner, DataDir: t.TempDir(), RefreshInterval: interval, AgentConfig: AgentConfig{ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing")}, RunnerConfig: RunnerConfig{HubURL: hubURL, PairToken: pairing.Token, DeviceName: spec.name, WorkerExecutable: workerBin, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}})
 		defer func() { stop(); p.wait(t) }()
 	}
 	var ds struct{ Devices []devices.Device }

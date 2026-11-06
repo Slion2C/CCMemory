@@ -34,12 +34,12 @@ func TestLocalHubAndRunnerStartAndStop(t *testing.T) {
 			data := t.TempDir()
 			ctx, cancel := context.WithCancel(context.Background())
 			proc := start(t, ctx, Config{
-				Kind:       kind,
-				Port:       0,
-				DataDir:    data,
-				CodexHome:  t.TempDir(),
-				ClaudeHome: t.TempDir(),
-				Assets:     testAssets(),
+				Kind:    kind,
+				Port:    0,
+				DataDir: data,
+
+				Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: t.TempDir(),
+					ClaudeHome: t.TempDir()},
 			})
 			if proc.info.Kind != kind {
 				t.Fatalf("kind = %s", proc.info.Kind)
@@ -75,8 +75,7 @@ func TestRunnerDoesNotDialHub(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := start(t, ctx, Config{
 		Kind:    Runner,
-		DataDir: t.TempDir(),
-		HubURL:  "http://" + ln.Addr().String() + "/pair",
+		DataDir: t.TempDir(), RunnerConfig: RunnerConfig{HubURL: "http://" + ln.Addr().String() + "/pair"},
 	})
 	time.Sleep(100 * time.Millisecond)
 	cancel()
@@ -87,7 +86,7 @@ func TestRunnerDoesNotDialHub(t *testing.T) {
 }
 
 func TestRunnerRejectsBadHubURL(t *testing.T) {
-	err := Run(context.Background(), Config{Kind: Runner, DataDir: t.TempDir(), HubURL: "not a url"})
+	err := Run(context.Background(), Config{Kind: Runner, DataDir: t.TempDir(), RunnerConfig: RunnerConfig{HubURL: "not a url"}})
 	if err == nil {
 		t.Fatal("expected an invalid hub url error")
 	}
@@ -109,7 +108,7 @@ func TestLocalModePersistsAttributesAndLeavesNativeFiles(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := start(t, ctx, Config{
-		Kind: Local, Port: 0, DataDir: data, CodexHome: home, Assets: testAssets(),
+		Kind: Local, Port: 0, DataDir: data, Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: home},
 	})
 	listed := getSessions(t, proc.info.Addr)
 	if listed.MetadataError != "" || len(listed.Sessions) != 1 || listed.Sessions[0].Title != "来自旧文件" || !listed.Sessions[0].Favorite {
@@ -123,7 +122,7 @@ func TestLocalModePersistsAttributesAndLeavesNativeFiles(t *testing.T) {
 
 	ctx, cancel = context.WithCancel(context.Background())
 	hubProc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword},
 	})
 	cookie := loginAdmin(t, hubProc.info.Addr)
 	listed = getSessionsAuth(t, hubProc.info.Addr, cookie)
@@ -143,7 +142,7 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	localProc := start(t, ctx, Config{
-		Kind: Local, Port: 0, DataDir: data, CodexHome: home, Assets: testAssets(),
+		Kind: Local, Port: 0, DataDir: data, Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: home},
 	})
 	seeded := getSessions(t, localProc.info.Addr)
 	if len(seeded.Sessions) != 1 || seeded.Sessions[0].ID != nativeID {
@@ -154,7 +153,7 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 
 	ctx, cancel = context.WithCancel(context.Background())
 	hubProc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword},
 	})
 	defer cancel()
 	cookie := loginAdmin(t, hubProc.info.Addr)
@@ -165,11 +164,11 @@ func TestLocalFailsWithoutTouchingDBWhileHubHoldsLock(t *testing.T) {
 	dbBefore := snapshotTree(t, filepath.Dir(testsupport.DatabasePath(data)))
 
 	err := Run(context.Background(), Config{
-		Kind:      Local,
-		Port:      0,
-		DataDir:   data,
-		CodexHome: t.TempDir(),
-		Assets:    testAssets(),
+		Kind:    Local,
+		Port:    0,
+		DataDir: data,
+
+		Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: t.TempDir()},
 	})
 	if err == nil || !strings.Contains(err.Error(), "已被另一个 AgentRepo 服务占用") {
 		t.Fatalf("local must fail while hub holds the lock, err = %v", err)
@@ -197,14 +196,15 @@ func TestShutdownWaitsForInFlightRefresh(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- Run(ctx, Config{
-			Kind:            Local,
-			Port:            0,
-			DataDir:         data,
-			CodexHome:       home,
-			ClaudeHome:      t.TempDir(),
+			Kind:    Local,
+			Port:    0,
+			DataDir: data,
+
 			Assets:          testAssets(),
 			RefreshInterval: 20 * time.Millisecond,
-			BeforePersist: func(items []sessions.Session) {
+
+			Ready: func(Info) { close(ready) }, AgentConfig: AgentConfig{CodexHome: home,
+				ClaudeHome: t.TempDir()}, LocalConfig: LocalConfig{BeforePersist: func(items []sessions.Session) {
 				for _, item := range items {
 					if item.ID != secondID {
 						continue
@@ -213,8 +213,7 @@ func TestShutdownWaitsForInFlightRefresh(t *testing.T) {
 					<-release
 					return
 				}
-			},
-			Ready: func(Info) { close(ready) },
+			}},
 		})
 	}()
 
@@ -283,8 +282,8 @@ func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
 	defer cancel()
 	data := t.TempDir()
 	proc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
-		PublicOrigins: []string{"https://hub.example.com"},
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword,
+			PublicOrigins: []string{"https://hub.example.com"}},
 	})
 	status := requestAs(t, proc.info.Addr, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "")
 	if status != http.StatusOK {
@@ -302,8 +301,7 @@ func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
 	proc.wait(t)
 
 	err := Run(context.Background(), Config{
-		Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(),
-		PublicOrigins: []string{"https://hub.example.com/app"},
+		Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{PublicOrigins: []string{"https://hub.example.com/app"}},
 	})
 	if err == nil || !strings.Contains(err.Error(), "公开来源") {
 		t.Fatalf("bad origin err = %v", err)
@@ -315,8 +313,7 @@ func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
 	home := t.TempDir()
 	writeCodex(t, home, t.TempDir())
 	localProc := start(t, localCtx, Config{
-		Kind: Local, Port: 0, DataDir: localData, CodexHome: home, Assets: testAssets(),
-		PublicOrigins: []string{"https://hub.example.com"},
+		Kind: Local, Port: 0, DataDir: localData, Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: home}, HubConfig: HubConfig{PublicOrigins: []string{"https://hub.example.com"}},
 	})
 	if got := requestAs(t, localProc.info.Addr, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", ""); got != http.StatusForbidden {
 		t.Fatalf("local external origin = %d", got)
@@ -358,7 +355,7 @@ func TestHubShutdownClosesRunnersBeforeDatabase(t *testing.T) {
 	data := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword},
 	})
 	addr := proc.info.Addr
 	cookie := loginAdmin(t, addr)
@@ -421,7 +418,7 @@ func TestShutdownJoinsHTTPServerBeforeClosingDatabase(t *testing.T) {
 	data := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
+		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword},
 	})
 	conn, err := net.Dial("tcp", proc.info.Addr)
 	if err != nil {
@@ -451,7 +448,7 @@ func TestShutdownJoinsHTTPServerBeforeClosingDatabase(t *testing.T) {
 
 func TestRunnerRequiresHubWhenPairing(t *testing.T) {
 	err := Run(context.Background(), Config{
-		Kind: Runner, DataDir: t.TempDir(), PairToken: "arp_example",
+		Kind: Runner, DataDir: t.TempDir(), RunnerConfig: RunnerConfig{PairToken: "arp_example"},
 	})
 	if err == nil || !strings.Contains(err.Error(), "缺少 Hub 地址") {
 		t.Fatalf("err = %v", err)
@@ -462,7 +459,7 @@ func TestRunnerPairRestartAndRevoke(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hubProc := start(t, ctx, Config{
-		Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AdminPassword: hubPassword,
+		Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword},
 	})
 	defer func() { cancel(); hubProc.wait(t) }()
 	addr := hubProc.info.Addr
@@ -480,9 +477,8 @@ func TestRunnerPairRestartAndRevoke(t *testing.T) {
 	runnerData := t.TempDir()
 	runnerCtx, runnerCancel := context.WithCancel(context.Background())
 	runnerProc := start(t, runnerCtx, Config{
-		Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
-		PairToken: pairing.Token, DeviceName: "desk",
-		CodexBin: missing, ClaudeBin: missing,
+		Kind: Runner, DataDir: runnerData, AgentConfig: AgentConfig{CodexBin: missing, ClaudeBin: missing}, RunnerConfig: RunnerConfig{HubURL: "http://" + addr,
+			PairToken: pairing.Token, DeviceName: "desk"},
 	})
 	first := waitDevice(t, addr, cookie, func(device deviceView) bool {
 		return device.Online && device.OS != "" && device.RuntimeID != "" && device.Status == "active"
@@ -505,8 +501,7 @@ func TestRunnerPairRestartAndRevoke(t *testing.T) {
 	restartCtx, restartCancel := context.WithCancel(context.Background())
 	defer restartCancel()
 	restart := start(t, restartCtx, Config{
-		Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
-		CodexBin: missing, ClaudeBin: missing,
+		Kind: Runner, DataDir: runnerData, AgentConfig: AgentConfig{CodexBin: missing, ClaudeBin: missing}, RunnerConfig: RunnerConfig{HubURL: "http://" + addr},
 	})
 	second := waitDevice(t, addr, cookie, func(device deviceView) bool {
 		return device.ID == first.ID && device.Online && device.RuntimeID != "" && device.RuntimeID != first.RuntimeID
@@ -537,9 +532,9 @@ func TestRunnerPairRestartAndRevoke(t *testing.T) {
 	rejected := make(chan error, 1)
 	go func() {
 		rejected <- Run(rejectedCtx, Config{
-			Kind: Runner, DataDir: runnerData, HubURL: "http://" + addr,
-			CodexBin: missing, ClaudeBin: missing,
-			Ready: func(info Info) { ready <- info },
+			Kind: Runner, DataDir: runnerData,
+
+			Ready: func(info Info) { ready <- info }, AgentConfig: AgentConfig{CodexBin: missing, ClaudeBin: missing}, RunnerConfig: RunnerConfig{HubURL: "http://" + addr},
 		})
 	}()
 	select {
@@ -566,7 +561,7 @@ func TestCorruptMetadataSurfacesOnLocalHTTP(t *testing.T) {
 	before := snapshot(t, meta)
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := start(t, ctx, Config{
-		Kind: Local, Port: 0, DataDir: data, CodexHome: home, Assets: testAssets(),
+		Kind: Local, Port: 0, DataDir: data, Assets: testAssets(), AgentConfig: AgentConfig{CodexHome: home},
 	})
 	listed := getSessions(t, proc.info.Addr)
 	if len(listed.Sessions) != 1 || !strings.Contains(listed.MetadataError, "损坏") {

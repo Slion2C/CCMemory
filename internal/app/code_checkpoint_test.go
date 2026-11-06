@@ -37,7 +37,7 @@ func makeGitRepo(t *testing.T) string {
 // The positive path. A Git-backed session produces a code binding, the checkpoint is
 // verified, and the production verifier accepts the binding once its objects are in CAS.
 func TestCodeEvidenceAttachedAndAcceptedByVerifier(t *testing.T) {
-	cp, dataDir := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
+	cp, dataDir := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, makeGitRepo(t))
 	if cp.Recoverability != "verified" || cp.Code == nil {
 		t.Fatalf("want verified with a code binding: recoverability=%q code=%v", cp.Recoverability, cp.Code)
 	}
@@ -93,7 +93,7 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 // A working tree that is not a Git repository cannot be captured. The checkpoint stays
 // partial, carries no code binding, and the reason is recorded in the log.
 func TestNonGitWorkingTreeDowngradesToPartial(t *testing.T) {
-	cp, _ := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, t.TempDir())
+	cp, _ := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, t.TempDir())
 	if cp.Recoverability != "partial" {
 		t.Fatalf("recoverability = %q, want partial when code cannot be captured", cp.Recoverability)
 	}

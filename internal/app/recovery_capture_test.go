@@ -165,7 +165,7 @@ func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
 func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
 	// verified needs a code binding. The session's working tree is a Git repository, so
 	// the capture produces one. Without it the checkpoint would be downgraded.
-	cp, _ := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
+	cp, _ := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, makeGitRepo(t))
 	if cp.Recoverability != "verified" {
 		t.Fatalf("recoverability = %q, want verified with injected fixtures and a code binding", cp.Recoverability)
 	}
@@ -175,7 +175,7 @@ func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
 }
 
 func TestTestProbeWithoutVerifiedDependenciesStaysPartial(t *testing.T) {
-	cp := captureCheckpoint(t, Config{resumeProbe: testVerifier{}})
+	cp := captureCheckpoint(t, Config{RunnerConfig: RunnerConfig{resumeProbe: testVerifier{}}})
 	if cp.Recoverability != "partial" {
 		t.Fatalf("passed resume alone must not verify history, got %q", cp.Recoverability)
 	}

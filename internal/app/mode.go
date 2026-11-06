@@ -61,7 +61,37 @@ type Info struct {
 }
 
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
-type Config struct {
+// AgentConfig is shared by local and runner modes: native homes and binaries.
+type AgentConfig struct {
+	CodexHome  string
+	ClaudeHome string
+	CodexBin   string
+	ClaudeBin  string
+}
+
+// LocalConfig is local-mode-only configuration.
+type LocalConfig struct {
+	NativeTerminal bool
+	HiddenTerminal bool
+	// BeforePersist, if set, runs inside each Refresh after the scan and
+	// before the snapshot is written. The service lock is held, so the hook
+	// must not call back into the Service. Tests use it to hold a refresh
+	// open across shutdown.
+	BeforePersist func([]sessions.Session)
+}
+
+// HubConfig is hub-mode-only configuration.
+type HubConfig struct {
+	// AdminPassword is the hub administrator password. Empty disables password
+	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
+	AdminPassword string
+	// PublicOrigins are trusted browser origins for hub mode behind a TLS
+	// proxy, for example https://hub.example.com. Local mode ignores them.
+	PublicOrigins []string
+}
+
+// RunnerConfig is runner-mode-only configuration.
+type RunnerConfig struct {
 	// resumeProbe runs native resume in an isolated home. Production leaves it
 	// nil, which keeps every checkpoint partial. Only tests may inject one.
 	resumeProbe agentstate.ResumeProbe
@@ -70,29 +100,12 @@ type Config struct {
 	stateEngine *agentstate.Engine
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
-	PruneObjects     bool
 	// SessionAcquisition overrides the temporary default of accepting worker
 	// readiness as native acquisition. A configured verifier must still succeed.
 	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
-	Kind               Kind
-	Port               int
-	DataDir            string
-	CodexHome          string
-	ClaudeHome         string
-	CodexBin           string
-	ClaudeBin          string
-	WebDir             string
-	NativeTerminal     bool
-	HiddenTerminal     bool
 	// HubURL is the runner's hub. It is dialed only when a pairing code or a
 	// saved device token is present.
 	HubURL string
-	// AdminPassword is the hub administrator password. Empty disables password
-	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
-	AdminPassword string
-	// PublicOrigins are trusted browser origins for hub mode behind a TLS
-	// proxy, for example https://hub.example.com. Local mode ignores them.
-	PublicOrigins []string
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
@@ -109,17 +122,28 @@ type Config struct {
 	// new one after a rewrite, automatically. Off by default: without it the
 	// operator must save a full checkpoint, and live capture waits for it.
 	LiveBootstrap bool
-	Assets        fs.FS
-	Ready         func(Info)
+}
+
+// Config is the command-line input. Mode-specific fields are embedded so the
+// parser and existing call sites keep direct field access.
+type Config struct {
+	AgentConfig
+	LocalConfig
+	HubConfig
+	RunnerConfig
+
+	// PruneObjects is only used by verify.
+	PruneObjects bool
+	Kind         Kind
+	Port         int
+	DataDir      string
+	WebDir       string
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
 	RefreshInterval time.Duration
-	// BeforePersist, if set, runs inside each Refresh after the scan and
-	// before the snapshot is written. The service lock is held, so the hook
-	// must not call back into the Service. Tests use it to hold a refresh
-	// open across shutdown.
-	BeforePersist func([]sessions.Session)
+	Assets          fs.FS
+	Ready           func(Info)
 	// Output receives the verify report. Nil means stdout.
 	Output                    io.Writer
 	BackupPath                string

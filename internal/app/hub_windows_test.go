@@ -69,7 +69,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), AdminPassword: hubPassword, Assets: testAssets()})
+	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
@@ -131,7 +131,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if workspace && spec.name == "A" && !real {
 			interval = 3 * time.Second
 		}
-		runnerConfig := Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}, RefreshInterval: 100 * time.Millisecond}
+		runnerConfig := Config{Kind: Runner, DataDir: t.TempDir(), RefreshInterval: 100 * time.Millisecond, AgentConfig: AgentConfig{ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing")}, RunnerConfig: RunnerConfig{CheckpointInterval: interval, HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}
 		if real {
 			runnerConfig.stateEngine = nil
 			runnerConfig.resumeProbe = nil
