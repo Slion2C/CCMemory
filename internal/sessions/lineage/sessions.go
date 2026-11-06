@@ -9,7 +9,7 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-// Sessions lists logical sessions. A lineage is the session; product metadata
+// Sessions lists promoted and original sessions, excluding parked streams. Product metadata
 // lives in its state so there is no parallel session table.
 func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, error) {
 	out := []SessionView{}
@@ -33,7 +33,7 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			return err
 		}
 		for _, state := range states {
-			if !visible(caller, state.RepoKey) {
+			if state.HiddenBranch() || !visible(caller, state.RepoKey) {
 				continue
 			}
 			if err = inheritForkMetadata(tx, &state); err != nil {
@@ -45,7 +45,7 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
-			view := SessionView{State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
+			view := SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
 			view.ID = state.ID
 			view.Title, view.Agent = sessionMetadata(state)
 			view.UpdatedAt = state.UpdatedAt
@@ -74,6 +74,9 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if err != nil {
 			return err
 		}
+		if state.HiddenBranch() {
+			return ErrMissing
+		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
 		}
@@ -94,7 +97,11 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if err != nil {
 			return err
 		}
-		view = SessionView{ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		view = SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
 		view.Title, view.Agent = sessionMetadata(state)
 		view.UpdatedAt = state.UpdatedAt
 		for _, copy := range copies {
@@ -301,6 +308,9 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 			if err != nil {
 				return err
 			}
+			if selected && state.DiscardedBranch() {
+				return ErrConflict
+			}
 			if !selected && live(state) {
 				return ErrConflict
 			}
@@ -368,6 +378,9 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 		state, err := tx.State(lineageID)
 		if err != nil {
 			return err
+		}
+		if state.HiddenBranch() {
+			return ErrConflict
 		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
@@ -570,6 +583,9 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 		if err != nil {
 			return err
 		}
+		if state.HiddenBranch() {
+			return ErrConflict
+		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
 		}
@@ -588,7 +604,7 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 				return err
 			}
 			for _, other := range states {
-				if other.Parent != nil && other.Parent.LineageID == id {
+				if !other.DiscardedBranch() && other.Parent != nil && other.Parent.LineageID == id {
 					blocked = true
 					break
 				}
@@ -629,6 +645,9 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		state, err := tx.State(parent)
 		if err != nil {
 			return err
+		}
+		if state.HiddenBranch() {
+			return ErrConflict
 		}
 		if old, e := tx.State(id); e == nil {
 			if old.Parent == nil || old.Parent.LineageID != parent || (checkpointID != "" && old.Parent.CheckpointID != checkpointID) {

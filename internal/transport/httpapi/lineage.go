@@ -64,6 +64,10 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		s.wakeHubRunners()
 	}
+	if q.Action == "branch.capture" || q.Action == "fork.create" {
+		s.notifyChange("directory")
+		s.notifyChange("executions")
+	}
 	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
 		s.notifyChange("devices")
 		s.notifyChange("executions")

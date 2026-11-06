@@ -28,6 +28,9 @@ func TestAutomaticForkInheritsSessionMetadata(t *testing.T) {
 			if result.State.Agent != agent || result.State.Title != "Local conversation（分支）" || result.State.UpdatedAt.IsZero() {
 				t.Fatalf("fork metadata: agent=%q title=%q updated=%v", result.State.Agent, result.State.Title, result.State.UpdatedAt)
 			}
+			if err := f.svc.ResolveBranch(ctx, lineage.Caller{Principal: "admin", Admin: true}, "x0", "child", "promote"); err != nil {
+				t.Fatal(err)
+			}
 			view, err := f.svc.Session(ctx, actor(f.a), "child")
 			if err != nil {
 				t.Fatal(err)

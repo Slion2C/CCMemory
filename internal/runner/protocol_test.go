@@ -714,6 +714,73 @@ func TestForkObservationKeepsLeaseForSelectedPhysicalCopy(t *testing.T) {
 	}
 }
 
+func TestRunnerDivergenceWaitsForBranchDecision(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s := snapshotState(t, tr, id)
+	claim := s.Lease.Claim
+	cloud := []string{"{\"remote\":true}\n"}
+	head, _ := lineage.Advance(s.HistoryHead, cloud)
+	_, err := tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "history.batch", RequestID: "remote-tail", BatchID: "remote-tail", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim, ExpectedHead: s.HistoryHead, ResultingHead: head, Lines: cloud})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "release-for-divergence", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := p.Source.(protocolSource).item.File
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"local divergence\"}}\n")
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := p.Step(ctx, "token"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := tr.service.Sessions(ctx, protocolActor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 || len(views[0].Branches) != 1 {
+		t.Fatalf("automatic visible fork: %+v", views)
+	}
+	branch := views[0].Branches[0]
+	if branch.Head.Records != 2 || views[0].State.HistoryHead != head {
+		t.Fatal("divergent histories were mixed")
+	}
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tr.service.ResolveBranch(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, branch.ID, "discard"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := p.Step(ctx, "token"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err = tr.service.Sessions(ctx, protocolActor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 || len(views[0].Branches) != 0 || string(before) != string(after) {
+		t.Fatal("discard recreated branch or changed native file")
+	}
+}
+
 func TestSupersededCopyCannotReclaimObservation(t *testing.T) {
 	p, tr, id := protocolSetup(t)
 	defer p.Close()

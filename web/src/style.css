@@ -1752,3 +1752,12 @@ code {
 .integration-result, .worktree-alternative { flex-basis: 100%; border-left: 3px solid var(--line); padding: .8rem 1rem; }
 .integration-result small { display: block; margin-top: .5rem; }
 .integration-result code { overflow-wrap: anywhere; }
+
+.checkpoint-branches h3 { margin: 0; font-size: 1rem; }
+.checkpoint-branches > ul { list-style: none; padding: 0; margin: 1rem 0 0; }
+.checkpoint-branches > ul > li { padding: 1rem 0; border-top: 1px solid var(--line); }
+.branch-summary, .branch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.branch-summary { justify-content: space-between; }
+.branch-summary time { font-size: .85rem; color: var(--muted); }
+.branch-discard { margin-top: 1rem; }
+.branch-discard button + button { margin-left: .5rem; }

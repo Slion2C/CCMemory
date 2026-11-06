@@ -291,6 +291,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			} else if err != nil {
 				return err
 			}
+			if state.DiscardedBranch() {
+				return ErrFenced
+			}
 			if !allowed(caller, state.RepoKey) {
 				return ErrForbidden
 			}
@@ -502,6 +505,9 @@ func grant(state *State, q Request, mode string, now time.Time) {
 }
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
+	if state.HiddenBranch() && (q.Action == "start.reserve" || q.Action == "init.reserve") {
+		return Result{}, ErrConflict
+	}
 	switch q.Action {
 	case "workspace.aborted":
 		run, ok := state.Runs[q.RunID]
@@ -821,7 +827,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return s.checkpoint(ctx, tx, state, c, q)
 	case "stop.evidence", "archive.stale":
 		return stop(tx, state, q)
-	case "fork.create":
+	case "fork.create", "branch.capture":
 		return fork(tx, state, c, caller, q, now)
 	default:
 		// Unknown operations never fall back to a compatibility reducer.
@@ -1302,6 +1308,9 @@ func stop(tx Transaction, state *State, q Request) (Result, error) {
 }
 
 func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now time.Time) (Result, error) {
+	if state.HiddenBranch() {
+		return Result{}, ErrConflict
+	}
 	if !validID(q.ForkID) || !validID(q.ForkCopyID) || q.ForkID == state.ID || q.ForkCopyID == copy.ID {
 		return Result{}, ErrConflict
 	}
@@ -1350,6 +1359,10 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 	}
 	title, agent := sessionMetadata(*state)
 	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if q.Action == "branch.capture" || !caller.Admin {
+		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}
+		child.CheckpointRequest = &CheckpointRequest{ID: newID(), DeviceID: copy.DeviceID, CreatedAt: now}
+	}
 	child.ProjectID = state.ProjectID
 	if path := state.DeviceWorkspaces[copy.DeviceID]; path != "" {
 		child.DeviceWorkspaces = map[string]string{copy.DeviceID: path}

@@ -311,6 +311,75 @@ async function signal(page: Page, resource: string, times = 1) {
   );
 }
 
+test("分歧显示为原会话的检查点分支，显式创建或丢弃", async ({ page }) => {
+  const f = await mount(page);
+  const views = await page.evaluate(async () =>
+    (await fetch("/api/hub/sessions")).json(),
+  );
+  const root = views[0];
+  root.branches = [
+    {
+      id: "branch-b",
+      deviceId: "b",
+      createdAt: "2026-11-06T05:00:00Z",
+      head: { historyOffset: 140, recordCount: 14, chainHash: "branch" },
+      base: { historyOffset: 100, recordCount: 10, chainHash: "base" },
+      checkpoint: {
+        coversThrough: {
+          historyOffset: 140,
+          recordCount: 14,
+          chainHash: "branch",
+        },
+        recoverability: "partial",
+        captureMode: "live",
+        archived: false,
+      },
+    },
+  ];
+  f.setProjectViews([root]);
+  await signal(page, "directory");
+  const section = page.getByRole("region", { name: "检查点分支", exact: true });
+  await expect(section.getByText("Runner B 的分歧")).toBeVisible();
+  await expect(page.locator(".hub-session-button")).toHaveCount(1);
+  await expect(section.getByText(/仅原生会话，不含工作区代码/)).toBeVisible();
+  for (const [name, width] of [
+    ["desktop", 1440],
+    ["mobile", 390],
+  ] as const) {
+    await page.setViewportSize({ width, height: 960 });
+    await section.scrollIntoViewIfNeeded();
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({ path: `../work/checkpoint-branches-${name}.png` });
+  }
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await section.getByRole("button", { name: "保存最新检查点" }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_checkpoint",
+    branchId: "branch-b",
+  });
+  await section.getByRole("button", { name: "丢弃", exact: true }).click();
+  await expect(section.getByText(/本地代码和原生会话文件保留/)).toBeVisible();
+  await section.getByRole("button", { name: "取消", exact: true }).click();
+  expect(f.commands.filter((c) => c.action === "branch_discard")).toHaveLength(
+    0,
+  );
+  await section.getByRole("button", { name: "丢弃", exact: true }).click();
+  await section.getByRole("button", { name: "确认丢弃", exact: true }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_discard",
+    branchId: "branch-b",
+  });
+  await section.getByRole("button", { name: "创建分支会话" }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_promote",
+    branchId: "branch-b",
+  });
+});
+
 test("项目默认按 Runner 共享，分支无需重选目录；工作区显示所有使用者", async ({
   page,
 }) => {

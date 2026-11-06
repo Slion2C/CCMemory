@@ -199,6 +199,7 @@ type CheckpointRequest struct {
 }
 
 type State struct {
+	Branch                *CheckpointBranch      `json:"branch,omitempty"`
 	ProjectID             string                 `json:"projectId,omitempty"`
 	WorkspaceBindings     map[string]string      `json:"workspaceBindings,omitempty"`
 	DeviceCopies          map[string]string      `json:"deviceCopies,omitempty"`
@@ -251,6 +252,7 @@ type Listening struct {
 // physical copies. A pending Run is the start intent; there is no separate
 // order record.
 type SessionView struct {
+	Branches  []CheckpointBranchView  `json:"branches,omitempty"`
 	ID        string                  `json:"id"`
 	Title     string                  `json:"title"`
 	Agent     string                  `json:"agent"`

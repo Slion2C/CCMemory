@@ -70,6 +70,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	var q struct {
 		Action            string `json:"action"`
+		BranchID          string `json:"branchId"`
 		WorkspaceID       string `json:"workspaceId"`
 		WorkspaceMode     string `json:"workspaceMode"`
 		SourceRunID       string `json:"sourceRunId"`
@@ -87,6 +88,17 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 	c := protocolCaller(r)
 	id := r.PathValue("id")
 	switch q.Action {
+	case "branch_promote", "branch_discard", "branch_checkpoint":
+		action := map[string]string{"branch_promote": "promote", "branch_discard": "discard", "branch_checkpoint": "checkpoint"}[q.Action]
+		if err := s.Protocol.ResolveBranch(r.Context(), c, id, q.BranchID, action); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("directory")
+		s.notifyChange("executions")
+		response(w, map[string]string{"id": q.BranchID})
+		return
 	case "abort_merge":
 		if err := s.Protocol.RequestIntegrationAbort(r.Context(), c, id, q.RunID); err != nil {
 			protocolError(w, err)

@@ -78,6 +78,9 @@ func TestProjectForkDefaultsAliasesAndAuthorization(t *testing.T) {
 	if child.ProjectID != project.ID || child.DeviceWorkspaces["b"] != "C:/B/repo" || child.DeviceWorkspaces["a"] != "" {
 		t.Fatalf("fork bindings: %+v", child)
 	}
+	if err := f.svc.ResolveBranch(ctx, admin, "x0", "child", "promote"); err != nil {
+		t.Fatal(err)
+	}
 	run, err := f.svc.StartInWorkspace(ctx, admin, "child", "a", "child-on-a", false, f.a.ID, "", false, lineage.WorkspaceSelection{Mode: "bound"})
 	if err != nil || run.WorkspacePath != "C:/A/repo" {
 		t.Fatalf("%+v %v", run, err)

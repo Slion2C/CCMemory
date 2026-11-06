@@ -23,6 +23,7 @@ import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
+import CheckpointBranches from "./CheckpointBranches";
 import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
@@ -139,6 +140,15 @@ function checkpointStatus(
   return { key: "behind", label: "落后历史头" };
 }
 type View = {
+  branches?: {
+    id: string;
+    deviceId: string;
+    createdAt: string;
+    head: HistoryPosition;
+    base: HistoryPosition;
+    checkpoint?: Checkpoint;
+    progress?: State["checkpointRequest"];
+  }[];
   id: string;
   title: string;
   agent: Agent;
@@ -457,7 +467,8 @@ export default function HubWorkspace({
           ...extra,
         },
       );
-      if (action === "fork" && result.id) setSelected(result.id);
+      if ((action === "fork" || action === "branch_promote") && result.id)
+        setSelected(result.id);
       await reload(() => true);
     } catch (e) {
       setError(failure(e));
@@ -710,6 +721,11 @@ export default function HubWorkspace({
                           }}
                         >
                           <strong>{sessionTitle(v)}</strong>
+                          {!!v.branches?.length && (
+                            <small>
+                              {v.branches.length} 个检查点分支待处理
+                            </small>
+                          )}
                           {v.state.parent ? (
                             <small
                               className="hub-session-relation"
@@ -1260,6 +1276,28 @@ export default function HubWorkspace({
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
               </section>
+              <CheckpointBranches
+                branches={(v.branches ?? []).map((branch) => ({
+                  id: branch.id,
+                  source: deviceName(branch.deviceId),
+                  createdAt: branch.createdAt,
+                  records: branch.head.recordCount,
+                  baseRecords: branch.base.recordCount,
+                  checkpointLabel: branch.checkpoint
+                    ? checkpointStatus(branch.checkpoint, branch.head).label
+                    : "恢复检查点尚未保存",
+                  savedRecords: branch.checkpoint?.coversThrough.recordCount,
+                  hasCode: !!branch.checkpoint?.workspace,
+                  saving:
+                    !!branch.progress && branch.progress.stage !== "FAILED",
+                  detail: branch.progress?.detail,
+                }))}
+                admin={admin}
+                busy={busy}
+                onAction={(action, branchId) =>
+                  act(action, false, undefined, undefined, { branchId })
+                }
+              />
               <LiveSyncStatus lineageId={v.state.lineageId} />
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">

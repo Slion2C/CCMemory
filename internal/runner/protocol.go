@@ -846,6 +846,9 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 }
 
 func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript) error {
+	if s.DiscardedBranch() {
+		return nil
+	}
 	if bound := s.DeviceCopies[p.device]; bound != "" && bound != c.ID {
 		return nil
 	}
@@ -924,7 +927,7 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 		}
 		// A live lease on this physical copy cannot be forked underneath its
 		// process. Stop/reconcile first; external writers stay untouched.
-		res, err := p.action(ctx, lineage.Request{Action: "fork.create", LineageID: s.ID, Copy: *c, Base: base, ForkID: "fork-" + protocolID(), ForkCopyID: protocolID()})
+		res, err := p.action(ctx, lineage.Request{Action: "branch.capture", LineageID: s.ID, Copy: *c, Base: base, ForkID: "branch-" + protocolID(), ForkCopyID: protocolID()})
 		if err != nil {
 			return err
 		}

@@ -432,7 +432,10 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 	bad := f.q("observer.register", f.a)
 	bad.WantLease = true
 	f.reject(bad, lineage.ErrFenced)
-	// A fork with a stored native package can now attempt recovery at its exact head.
+	// Only an explicitly promoted branch can attempt recovery at its exact head.
+	if err := f.svc.ResolveBranch(context.Background(), lineage.Caller{Principal: "admin", Admin: true}, "x0", "x1", "promote"); err != nil {
+		t.Fatal(err)
+	}
 	release := f.q("observer.release", f.a)
 	release.LineageID, release.Copy, release.Claim = "x1", *result.Copy, result.State.Lease.Claim
 	f.apply(release)
