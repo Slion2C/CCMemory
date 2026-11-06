@@ -17,6 +17,12 @@ endif
 GO      ?= go
 NPM     ?= npm
 NPX     ?= npx
+PYTHON  ?= python3
+
+# Official release host: Linux/Python 3.12+. The isolated driver pins Go/Node.
+RELEASE_REF ?=
+RELEASE_OUT ?= dist/release
+export RELEASE_REF RELEASE_OUT
 
 BIN_DIR ?= bin
 BIN     := $(BIN_DIR)/agentrepo$(EXE)
@@ -33,7 +39,7 @@ DEVICE_NAME     ?=
 export HUB_DATA_DIR RUNNER_DATA_DIR HUB_URL PAIR_TOKEN DEVICE_NAME
 
 .DEFAULT_GOAL := help
-.PHONY: e2e-containers e2e-containers-up e2e-containers-logs e2e-containers-down
+.PHONY: e2e-containers e2e-containers-up e2e-containers-logs e2e-containers-down release
 .PHONY: help all deps web-deps web-build go-build build vet test test-race e2e e2e-acceptance check fmt fmt-web run run-hub run-runner dev-web clean clean-web tests-entry tests-entry-check
 
 help: ## 显示可用目标
@@ -55,6 +61,9 @@ go-build: ## 仅编译服务端二进制
 	$(GO) build -trimpath -o $(BIN) ./cmd/agentrepo
 
 build: web-build go-build ## 构建前端并编译二进制（完整构建）
+
+release: ## 从 RELEASE_REF（版本 tag 或完整 commit）隔离构建六平台归档；仅 Linux
+	@"$(PYTHON)" scripts/release/build.py --ref "$$RELEASE_REF" --out "$$RELEASE_OUT"
 
 vet: ## 运行 go vet
 	$(GO) vet ./...

@@ -1,0 +1,113 @@
+name: Manual release candidate
+
+# No push, tag or pull_request trigger. Adding this file does not run a build.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Full commit or vMAJOR.MINOR.PATCH[-prerelease] tag containing release support'
+        required: true
+        type: string
+      publish:
+        description: 'Create NEW draft Release (tag only; workflow must run from main)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted workflow driver
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate dispatch policy and load exact toolchain
+        id: policy
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          PUBLISH_REQUESTED: ${{ inputs.publish }}
+          WORKFLOW_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import json, os, re
+          from scripts.release.publish import valid_tag
+          if os.environ['PUBLISH_REQUESTED'] == 'true':
+              if os.environ['WORKFLOW_REF'] != 'refs/heads/main' or not valid_tag(os.environ['SOURCE_REF']):
+                  raise SystemExit('Draft publication requires a main workflow and a semantic version tag')
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          if policy.get('format_version') != 1:
+              raise SystemExit('Unsupported toolchain policy')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for key in ('go', 'node'):
+                  value = policy[key]
+                  if not isinstance(value, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value):
+                      raise SystemExit('Invalid exact toolchain pin')
+                  output.write(f'{key}={value}\n')
+          PY
+      - name: Set up pinned Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.policy.outputs.go }}
+          check-latest: false
+          cache: false
+      - name: Set up pinned Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ steps.policy.outputs.node }}
+          check-latest: false
+      - name: Build isolated six-target bundle
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        shell: bash
+        run: python3 scripts/release/build.py --ref "$SOURCE_REF" --out dist/release
+      - name: Upload candidate bundle (not a public Release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentrepo-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    # Configure required reviewers/deployment branch protections BEFORE using publish.
+    # Naming an environment alone does not configure those protections.
+    environment: release
+    concurrency:
+      group: agentrepo-draft-${{ inputs.source_ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout same trusted publisher driver
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Download only this run's build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: agentrepo-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release
+      - name: Validate and create draft (never execute downloaded programs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.source_ref }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python3 scripts/release/publish.py --ref "$RELEASE_TAG" \
+            --repo "$RELEASE_REPOSITORY" --directory dist/release
