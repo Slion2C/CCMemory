@@ -2,6 +2,8 @@
 
 说明仓库各目录和 Go 包的职责，以及运行时数据目录的布局。包之间允许和禁止的依赖由 `internal/architecture/tests_test.go` 强制检查，新增 import 前先看该测试。
 
+本文描述**当前**目录。目标模块结构（能力模块与读写分离）见 [module-architecture.md](module-architecture.md)；Phase A 的 app 拆分见 [app-orchestration.md](app-orchestration.md)。
+
 ## 顶层
 
 ```text
@@ -39,6 +41,9 @@ internal/
 │   └── internal/records/ Manager / Worker 共用的落盘记录、原子占位与会话锁
 ├── runner/               设备端客户端：配对、控制连接、能力上报、工作区同步
 │
+├── runnerengine/         设备侧编排（Phase A 迁移中，当前只有包骨架）
+├── checkpointengine/     设备端 Checkpoint 生命周期（Phase A 迁移中，当前只有包骨架）
+│
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
 │   ├── codex/            Codex rollout 解析、history_base 链、状态导出与偏移重写
@@ -75,6 +80,7 @@ internal/
 依赖规则要点：
 
 - 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
+- Orchestration（迁移中：`runnerengine`、`checkpointengine`）是设备侧工作流，可以引用 core、agents、storage 与 transport；只有 `app` 可以引用它们，且它们不得互相 import。规则已加入 `architecture/tests_test.go`，目标职责见 [module-architecture.md](module-architecture.md)。
 - `storage` 不引用 `transport` 和 `agents`；`transport` 不引用 `storage`，所需能力由 `app` 注入。
 - `protocol`、`platform` 只放通信格式和底层工具，不引用 `app`、`transport`、`storage`。
 - 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。

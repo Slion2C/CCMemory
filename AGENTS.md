@@ -23,7 +23,10 @@ Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): 
 
 `internal/architecture/tests_test.go` fails on forbidden imports and cycles across all build tags. Check it before adding an import.
 
+Target module boundaries (capability modules + read models) are recorded in `docs/module-architecture.md`; the five-slice composition-root migration is in `docs/app-orchestration.md`. The architecture test enforces the current tree; new module rules are added as each phase lands.
+
 - **Core** (`sessions`, `auth`, `devices`, `content`, `agentstate`, `terminal`, `runner`): business logic and interfaces (e.g. `sessions.TranscriptAdapter`). Must not import `app`, `transport/*`, `storage/*`, `terminal/worker`, `agents/*` (except `agents/command`), `database/sql`, `net/http`, websocket or sqlite.
+- **Orchestration** (`runnerengine`, `checkpointengine`): device-side workflows that may span core, agents, storage and transport. Only `app` may import them, and they never import each other. See `docs/module-architecture.md`.
 - **Agents** (`internal/agents/{claude,codex}`): native formats, layout, state export, cwd rewriting. Factory helpers in `internal/agents/adapters.go` supply explicit adapter instances; there is no global registry.
 - **Storage** (`storage/{sqlite,sessionfs,contentfs,gitmeta}`): must not import transport or agents.
 - Repository identity and alias rules live in `sessions`; `storage/gitmeta` performs read-only Git probes. `app` injects the probe into local and Runner scans.
