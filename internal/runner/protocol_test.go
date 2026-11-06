@@ -653,6 +653,9 @@ func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
 
 func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protocolTransport, item sessions.Session) *[]string {
 	t.Helper()
+	// TEST-ONLY structural verifier: it admits the synthetic capture's verified label so
+	// checkpoint.put can be exercised. It is not native resume evidence, and the store
+	// still resolves recovery only from signed acceptance (see assertLabelOnlyCheckpoint).
 	tr.service = lineage.New(tr.store, lineage.Options{VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
 	modes := &[]string{}
 	scan := func(ctx context.Context) (lineage.Transcript, error) {
@@ -687,13 +690,49 @@ func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protoc
 	return modes
 }
 
+// onlyCheckpoint returns the single committed checkpoint, failing when the capture
+// produced none or more than one.
+func onlyCheckpoint(t *testing.T, s lineage.State, what string) lineage.Checkpoint {
+	t.Helper()
+	if len(s.Checkpoints) != 1 {
+		t.Fatalf("%s checkpoint missing: %+v", what, s.Checkpoints)
+	}
+	for _, cp := range s.Checkpoints {
+		return cp
+	}
+	return lineage.Checkpoint{}
+}
+
+// assertLabelOnlyCheckpoint proves the committed checkpoint is exact while the stored
+// "verified" label grants nothing. The store resolves accepted evidence only; a capture
+// that merely labelled itself verified leaves the default-closed store non-recoverable.
+// The immutable checkpoint keeps its label, cut and covered head, so this is not a
+// weaker data check: it pins both the bytes and the absence of authority.
+func assertLabelOnlyCheckpoint(t *testing.T, s lineage.State, cp lineage.Checkpoint, mode string) {
+	t.Helper()
+	if cp.Recoverability != "verified" || cp.CaptureMode != mode {
+		t.Fatalf("stored checkpoint identity changed: %+v", cp)
+	}
+	if cp.Archived {
+		t.Fatalf("an exact committed checkpoint must stay live: %+v", cp)
+	}
+	if s.Recoverable || s.RecoverableCheckpoint != "" {
+		t.Fatalf("a label-only checkpoint advertised recovery: recoverable=%v checkpoint=%q",
+			s.Recoverable, s.RecoverableCheckpoint)
+	}
+	hint, ok := s.Recovery[cp.ID]
+	if !ok || hint.EffectiveRecoverability != "partial" ||
+		len(hint.EvidenceIDs) != 0 || len(hint.Targets) != 0 {
+		t.Fatalf("label-only checkpoint must resolve to partial without evidence: %+v", hint)
+	}
+}
+
 func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
-	modes := configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
+	item := p.Source.(protocolSource).item
+	modes := configureProtocolCapture(t, p, tr, item)
 	admin := lineage.Caller{Principal: "admin", Admin: true}
 	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual"); err != nil {
 		t.Fatal(err)
@@ -710,22 +749,21 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	if s.CheckpointRequest != nil {
 		t.Fatal("answered manual request was not cleared")
 	}
-	if len(s.Checkpoints) != 1 || !s.Recoverable {
-		t.Fatalf("manual checkpoint missing: %+v", s.Checkpoints)
+	cp := onlyCheckpoint(t, s, "manual")
+	if cp.CoversThrough != s.HistoryHead || cp.CaptureMode != "live" {
+		t.Fatalf("checkpoint does not cover head: %+v", cp)
 	}
-	for _, cp := range s.Checkpoints {
-		if cp.CoversThrough != s.HistoryHead || cp.CaptureMode != "live" {
-			t.Fatalf("checkpoint does not cover head: %+v", cp)
-		}
+	native := readNativeTranscript(t, item.File)
+	if cp.NativeCut != native.Cut || cp.CoversThrough != native.Heads[len(native.Heads)-1] {
+		t.Fatalf("checkpoint does not freeze the exact native tail: cp=%+v native=%+v", cp, native)
 	}
+	assertLabelOnlyCheckpoint(t, s, cp, "live")
 	if len(*modes) != 1 || (*modes)[0] != "live" {
 		t.Fatalf("capture modes: %v", *modes)
 	}
 }
 
 func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -748,14 +786,15 @@ func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Checkpoints) != 1 || !s.Recoverable {
-		t.Fatalf("periodic checkpoint missing: %+v", s.Checkpoints)
+	cp := onlyCheckpoint(t, s, "periodic")
+	if cp.CoversThrough != s.HistoryHead || cp.CoversThrough.Records != 2 {
+		t.Fatalf("periodic checkpoint did not cover the new record: %+v", cp)
 	}
-	for _, cp := range s.Checkpoints {
-		if cp.CoversThrough.Records != 2 {
-			t.Fatalf("periodic checkpoint did not cover the new record: %+v", cp)
-		}
+	native := readNativeTranscript(t, item.File)
+	if cp.NativeCut != native.Cut || cp.CoversThrough != native.Heads[len(native.Heads)-1] {
+		t.Fatalf("periodic checkpoint does not freeze the exact native tail: cp=%+v native=%+v", cp, native)
 	}
+	assertLabelOnlyCheckpoint(t, s, cp, "live")
 	if len(*modes) != 1 || (*modes)[0] != "live" {
 		t.Fatalf("capture modes: %v", *modes)
 	}

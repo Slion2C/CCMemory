@@ -16,6 +16,9 @@ type Service struct {
 	now           func() time.Time
 	verify        CheckpointVerifier
 	allowRecovery func(string) bool
+	// capabilities is the complete Snapshot list: the built-in live behavior
+	// first, then the validated extras this process actually implements.
+	capabilities []string
 }
 
 type Options struct {
@@ -23,6 +26,12 @@ type Options struct {
 	VerifyCheckpoint CheckpointVerifier
 	// A deployment can prohibit unproven recovery for selected repositories.
 	AllowRecovery func(repoKey string) bool
+	// ExtraCapabilities names optional behavior implemented by the composition
+	// root, such as a native-state engine that can read a v2 attachment closure.
+	// Names are opaque here: core validates only their portable plain-ID shape,
+	// never a fixed catalogue, so it does not import app or transport packages.
+	// Empty keeps the historical two-capability Snapshot exactly.
+	ExtraCapabilities []string
 }
 
 func New(store Store, opts Options) *Service {
@@ -32,7 +41,72 @@ func New(store Store, opts Options) *Service {
 	if opts.AllowRecovery == nil {
 		opts.AllowRecovery = func(string) bool { return true }
 	}
-	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery}
+	capabilities := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
+	for _, capability := range normalizeExtraCapabilities(opts.ExtraCapabilities) {
+		if capability == CapabilityLivePrefixFence || capability == CapabilityLiveQuotaStatus {
+			continue
+		}
+		capabilities = append(capabilities, capability)
+	}
+	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery, capabilities: capabilities}
+}
+
+const (
+	// maxCapabilityNameBytes bounds one advertised capability, and
+	// maxExtraCapabilities bounds how many a composition root may add.
+	maxCapabilityNameBytes = 96
+	maxExtraCapabilities   = 32
+)
+
+// normalizeExtraCapabilities copies and deduplicates the extras, keeping the
+// first occurrence of each valid plain ID. Invalid values are omitted from the
+// wire rather than echoed: a source path or an arbitrary diagnostic string must
+// never become an advertised capability.
+func normalizeExtraCapabilities(extra []string) []string {
+	if len(extra) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(extra))
+	seen := map[string]bool{}
+	for _, capability := range extra {
+		if len(out) == maxExtraCapabilities {
+			break
+		}
+		if !validCapabilityName(capability) || seen[capability] {
+			continue
+		}
+		seen[capability] = true
+		out = append(out, capability)
+	}
+	return out
+}
+
+// validCapabilityName accepts the portable plain-ID shape used by every
+// existing capability: lowercase ASCII letters, digits, '-', '.', '_' and '/',
+// bounded in length, alphanumeric at both ends, and without a parent path
+// segment. Unknown but well-formed names are valid because the name is an
+// opt-in contract, not a core catalogue.
+func validCapabilityName(name string) bool {
+	if len(name) == 0 || len(name) > maxCapabilityNameBytes {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '.', c == '_', c == '/':
+		default:
+			return false
+		}
+	}
+	first, last := name[0], name[len(name)-1]
+	if !capabilityAlnum(first) || !capabilityAlnum(last) || strings.Contains(name, "..") {
+		return false
+	}
+	return true
+}
+
+func capabilityAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
 const leaseDuration = 60 * time.Second
@@ -44,7 +118,13 @@ const reservationDuration = 60 * time.Second
 const checkpointRequestDuration = 2 * time.Minute
 
 func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
-	out := Snapshot{States: []State{}, Copies: []Copy{}, Replacements: []RuntimeReplacement{}}
+	capabilities := append([]string(nil), s.capabilities...)
+	if len(capabilities) == 0 {
+		// A Service constructed by a test without New still advertises the
+		// historical behavior instead of silently dropping it.
+		capabilities = []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
+	}
+	out := Snapshot{States: []State{}, Copies: []Copy{}, Replacements: []RuntimeReplacement{}, Capabilities: capabilities}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
@@ -620,9 +700,9 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	case "live.publish":
 		return s.livePublish(tx, state, c, q)
 	case "start.reserve":
-		return s.reserve(tx, caller, state, q, now)
+		return s.reserve(tx, caller, state, c, q, now)
 	case "lease.upgrade", "lease.activate":
-		return activate(state, q, now)
+		return activate(tx, state, q, now)
 	case "start_failed":
 		return startFailed(state, q)
 	case "checkpoint.put":
@@ -690,7 +770,7 @@ func reconcile(tx Transaction, state *State, q Request, now time.Time) (Result, 
 	return result, nil
 }
 
-func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
+func (s *Service) reserve(tx Transaction, caller Caller, state *State, copy Copy, q Request, now time.Time) (Result, error) {
 	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
 		return Result{}, ErrConflict
 	}
@@ -700,7 +780,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 			return Result{}, ErrConflict
 		}
 	}
-	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: now.Add(reservationDuration)}
+	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: now.Add(reservationDuration)}
 	if state.Lease != nil {
 		if err := owns(state, q); err != nil {
 			return Result{}, err
@@ -711,7 +791,9 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 		claim := state.Lease.Claim
 		p.Observed = &claim
 	} else if state.HistoryHead != EmptyHead() {
-		if err := covered(state, q.CheckpointID); err != nil {
+		// The reserved copy is the registered descriptor tx returned, never the request body.
+		// A proof for another copy never authorizes this execution.
+		if err := coveredForTarget(state, q.CheckpointID, q.Runtime, copy); err != nil {
 			return Result{}, err
 		}
 	}
@@ -721,7 +803,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 		}
 		// Same-copy observed upgrade is not recovery, but an earlier unknown
 		// managed Run on another runtime still needs explicit acknowledgement.
-		if r.Runtime == q.Runtime && r.CopyID == q.Copy.ID && p.Observed != nil {
+		if r.Runtime == q.Runtime && r.CopyID == copy.ID && p.Observed != nil {
 			continue
 		}
 		if !s.allowRecovery(state.RepoKey) {
@@ -733,9 +815,9 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 	}
 	state.Reservation = p
 	if exists {
-		run.State, run.CopyID, run.SessionAcquired = "starting", q.Copy.ID, "unknown"
+		run.State, run.CopyID, run.SessionAcquired = "starting", copy.ID, "unknown"
 	} else {
-		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: copy.ID, State: "starting", SessionAcquired: "unknown"}
 	}
 	state.Runs[q.RunID] = run
 	state.CurrentRun = q.RunID
@@ -743,15 +825,18 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 	return Result{}, nil
 }
 
-func covered(state *State, id string) error {
+// coveredForTarget requires accepted evidence for the exact checkpoint identity on this exact
+// runtime and copy. It replaces the old label-based gate: a stored "verified" string, a proof for
+// another copy, or a partial checkpoint never authorizes execution.
+func coveredForTarget(state *State, id string, target Runtime, copy Copy) error {
 	cp, ok := state.Checkpoints[id]
-	if !ok || cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
+	if !ok || cp.CoversThrough != state.HistoryHead || !state.CanRecoverTarget(cp, target, copy) {
 		return ErrCheckpointLag
 	}
 	return nil
 }
 
-func activate(state *State, q Request, now time.Time) (Result, error) {
+func activate(tx Transaction, state *State, q Request, now time.Time) (Result, error) {
 	p := state.Reservation
 	if p == nil || p.ID != q.ReservationID || p.RunID != q.RunID || p.CopyID != q.Copy.ID || p.Runtime != q.Runtime {
 		return Result{}, ErrFenced
@@ -777,7 +862,17 @@ func activate(state *State, q Request, now time.Time) (Result, error) {
 			return Result{}, ErrCheckpointLag
 		}
 		if state.HistoryHead != EmptyHead() {
-			if err := covered(state, p.CheckpointID); err != nil {
+			copy, err := tx.Copy(p.CopyID)
+			if errors.Is(err, ErrMissing) {
+				return Result{}, ErrFenced
+			}
+			if err != nil {
+				return Result{}, err
+			}
+			if copy.ID != p.CopyID {
+				return Result{}, ErrFenced
+			}
+			if err := coveredForTarget(state, p.CheckpointID, p.Runtime, copy); err != nil {
 				return Result{}, err
 			}
 		}
@@ -986,15 +1081,15 @@ func linkStoppedCheckpoint(state *State, copy Copy, cp Checkpoint) {
 	state.Runs[r.ID] = r
 }
 
-// refreshRecoverable names the checkpoint that makes the current head recoverable.
-// Only a verified, unarchived checkpoint whose CoversThrough equals HistoryHead
-// exactly qualifies, comparing offset, record count and chain hash. If several
-// qualify, the smallest ID wins. Without an exact match, nothing is named. A
-// checkpoint covering an older head is never named as the recoverable one.
+// refreshRecoverable names the checkpoint that makes the current head recoverable. Only a
+// checkpoint backed by accepted evidence on some current target, unarchived, whose CoversThrough
+// equals HistoryHead exactly qualifies, comparing offset, record count and chain hash. If several
+// qualify, the smallest ID wins. Without an exact match, nothing is named. This is snapshot
+// readiness only; execution gates additionally require the exact target copy.
 func refreshRecoverable(state *State) {
 	state.RecoverableCheckpoint, state.Recoverable = "", false
 	for id, cp := range state.Checkpoints {
-		if cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
+		if cp.Archived || !state.CanRecover(cp) || cp.CoversThrough != state.HistoryHead {
 			continue
 		}
 		if state.RecoverableCheckpoint == "" || id < state.RecoverableCheckpoint {
@@ -1077,6 +1172,11 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 	cp, ok := state.Checkpoints[q.CheckpointID]
 	if q.CheckpointID != "" && (!ok || cp.Archived || cp.CoversThrough != q.Base) {
 		return Result{}, ErrConflict
+	}
+	if q.CheckpointID != "" && !state.CanRecover(cp) {
+		// A fork may reuse the artifact copy, but the parent checkpoint must carry accepted
+		// evidence for some current target. The proof itself is not copied to the child.
+		return Result{}, ErrCheckpointLag
 	}
 	if q.CheckpointID == "" {
 		ok, err := prefix(tx, state.ID, q.Base)

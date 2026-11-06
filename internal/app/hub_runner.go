@@ -146,6 +146,9 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSour
 				}
 
 				if err = prepareHubStart(ctx, cfg, source, p, transport, token, st, run, snap, byID); err != nil {
+					if errors.Is(err, runner.ErrObservationPending) {
+						continue
+					}
 					if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
 						return err
 					}
@@ -233,7 +236,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
 	}
 	cp, ok := state.Checkpoints[state.RecoverableCheckpoint]
-	if !ok || cp.Archived || !lineage.RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
+	if !ok || !recoveryPreparationHint(state, cp, run.Runtime) {
 		return lineage.ErrCheckpointLag
 	}
 	scratch, err := os.MkdirTemp(filepath.Join(cfg.DataDir, "runner"), "hub-restore-")
@@ -269,7 +272,7 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if err != nil {
 		return err
 	}
-	engine := agents.StateEngine()
+	engine := cfg.recoveryEngine()
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
 		return err

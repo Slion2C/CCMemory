@@ -18,9 +18,14 @@ const maxLiveRequestBytes int64 = 1 << 20
 // The final, stamped manifest and base64 publish envelope both count. Replays
 // never enter here: an already published request may only be retried unchanged.
 func (l *liveSync) fitProjectionRequest(ctx context.Context, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session, state livesync.ProjectionState, batch livesync.ProjectionBatch, size int64) (livesync.ProjectionBatch, lineage.Request, error) {
+	return l.fitProjectionRequestWithProofs(ctx, store, s, c, item, state, batch, size, nil)
+}
+
+func (l *liveSync) fitProjectionRequestWithProofs(ctx context.Context, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session, state livesync.ProjectionState, batch livesync.ProjectionBatch, size int64, proofs map[int64]livesync.PrefixProof) (livesync.ProjectionBatch, lineage.Request, error) {
 	batch.Fence = fenceOf(s)
 	identity, originalPrefix, originalEnd := batch.Identity, batch.PrefixSHA256, batch.End.Offset
-	q := liveRequest(s, c, lineage.KindProjection, batch.BatchID, nil, batch.Rebase, "")
+	q := l.liveRequest(s, c, lineage.KindProjection, batch.BatchID, nil, batch.Rebase, "")
+	fenceMode := q.Live.FenceMode
 	for {
 		if err := ctx.Err(); err != nil {
 			return batch, q, err
@@ -30,6 +35,7 @@ func (l *liveSync) fitProjectionRequest(ctx context.Context, store livesync.Obje
 			return batch, q, err
 		}
 		q.Live = lineage.NewLivePublish(lineage.KindProjection, batch.BatchID, manifest, batch.Rebase, "")
+		q.Live.FenceMode = fenceMode
 		cost, wireSize, reservationErr := projectionReservationCost(store, q, manifest)
 		var partCapacity *livesync.BudgetCapacityError
 		if reservationErr != nil && !errors.As(reservationErr, &partCapacity) {
@@ -40,16 +46,24 @@ func (l *liveSync) fitProjectionRequest(ctx context.Context, store livesync.Obje
 				// The sizing placeholder is fixed-width. Hash the chosen native cut
 				// only once, after fitting, rather than rehashing the whole prefix
 				// for every smaller candidate. No placeholder ever leaves this helper.
-				prefix, _, err := livesync.PrefixDigest(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
-				if err != nil {
-					return batch, q, err
+				if proof, ok := proofs[batch.End.Offset]; ok && lineage.ValidHash(proof.SHA256) {
+					batch.PrefixSHA256 = proof.SHA256
+				} else {
+					if proofs != nil {
+						return batch, q, fmt.Errorf("projection cut lacks its prepared exact-byte proof")
+					}
+					prefix, _, err := livesync.PrefixDigest(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
+					if err != nil {
+						return batch, q, err
+					}
+					batch.PrefixSHA256 = prefix
 				}
-				batch.PrefixSHA256 = prefix
 				manifest, err = batch.Marshal()
 				if err != nil {
 					return batch, q, err
 				}
 				q.Live = lineage.NewLivePublish(lineage.KindProjection, batch.BatchID, manifest, batch.Rebase, "")
+				q.Live.FenceMode = fenceMode
 			}
 			return batch, q, nil
 		}
@@ -85,19 +99,32 @@ func (l *liveSync) fitProjectionRequest(ctx context.Context, store livesync.Obje
 	}
 }
 
-// A complete new projection cycle must fit an otherwise empty window, including
-// the CAS object and publish. Otherwise even a fitting publish can starve forever
-// behind the dedupe init charged again on every retry. Retry overhead can still
-// exhaust a window; its durable request is then retained for the next window.
+// Scheduled uploads fit the largest single request, not an aggregate cycle:
+// object ACKs and Blob cursors now persist across the publish boundary, so the
+// cycle can legally span windows. Unlimited compatibility callers retain their
+// conservative complete-cycle estimate.
 func projectionReservationCost(store livesync.ObjectStore, q lineage.Request, manifest []byte) (int64, int64, error) {
 	wire, err := json.Marshal(q)
 	if err != nil {
 		return 0, 0, err
 	}
 	wireSize := int64(len(wire))
+	stepped := false
+	if blob, ok := store.(*liveBlobStore); ok {
+		stepped = blob.scheduled != nil && blob.scheduled()
+	} else if budgeted, ok := store.(*budgetedStore); ok {
+		stepped = budgeted.scheduled != nil && budgeted.scheduled()
+	}
 	cost := int64(len(manifest)) + wireSize
+	if stepped {
+		cost = max(int64(len(manifest)), wireSize)
+	}
 	if blob, ok := store.(*liveBlobStore); ok {
 		meta, err := blob.planMeta(livesync.ProjectionKind, int64(len(manifest)))
+		var capacity *livesync.BudgetCapacityError
+		if stepped && errors.As(err, &capacity) {
+			meta, err = blob.dedupeProbeMeta(livesync.ProjectionKind, int64(len(manifest)))
+		}
 		if err != nil {
 			return cost, wireSize, err
 		}
@@ -105,7 +132,11 @@ func projectionReservationCost(store livesync.ObjectStore, q lineage.Request, ma
 		if err != nil {
 			return 0, 0, err
 		}
-		cost += initSize + 2 // complete request body is {}.
+		if stepped {
+			cost = max(wireSize, initSize, min(meta.PartSize, int64(len(manifest))), 2)
+		} else {
+			cost += initSize + 2 // complete request body is {}.
+		}
 	}
 	return cost, wireSize, nil
 }

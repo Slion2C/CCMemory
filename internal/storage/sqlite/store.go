@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -32,8 +33,21 @@ type Store struct {
 	write *sql.DB
 	read  *sql.DB
 
+	// recoveryEnabled is the explicit recovery-verification policy. It defaults to false, so a
+	// store built by Open does not read trusted evidence until the composition root enables it.
+	// ProtocolTransaction samples it once, so one transaction sees one policy.
+	recoveryEnabled atomic.Bool
+
 	closeMu sync.Mutex
 	closed  bool
+}
+
+// SetRecoveryVerificationEnabled turns resolution of accepted recovery evidence on or off. It is
+// disabled by default. Enabling it never grants authority by itself: every read still recomputes
+// against current accepted evidence, keys, profiles, runtimes and copies. Disabling it makes every
+// resolved read fall back to the empty proof set, which authorizes nothing.
+func (s *Store) SetRecoveryVerificationEnabled(enabled bool) {
+	s.recoveryEnabled.Store(enabled)
 }
 
 // Open creates the database file if needed, applies embedded migrations, and

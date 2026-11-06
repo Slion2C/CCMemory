@@ -14,23 +14,11 @@ import (
 func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "migration.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Schema 9 is the layout before the execution entity change. Migration 10 and later then run
+	// on it, as they would on an upgraded legacy database. Nothing is dropped by hand.
+	s := openSchemaAt(t, path, 9)
 	ctx := context.Background()
-	for _, table := range []string{"protocol_listening", "execution_operation_journal", "protocol_entity_ids", "protocol_live_items", "protocol_live_batches", "protocol_live_heads", "protocol_live_pins", "protocol_runtime_replacements", "protocol_live_status"} {
-		if _, err = s.write.ExecContext(ctx, `DROP TABLE `+table); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err = s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=10`); err != nil {
-		t.Fatal(err)
-	}
-	migrations, _ := EmbeddedMigrations()
-	if _, err = s.write.ExecContext(ctx, migrations[7].SQL); err != nil {
-		t.Fatal(err)
-	}
+	var err error
 	if _, err = s.write.ExecContext(ctx, `INSERT INTO executions VALUES('old',?)`, raw); err != nil {
 		t.Fatal(err)
 	}

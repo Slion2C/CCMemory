@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"math"
 	"os"
 
 	"agentrepo/internal/sessions"
@@ -47,7 +50,41 @@ func ReadRawRecords(ctx context.Context, path string, from int64, lim ReadLimits
 	if from > info.Size() {
 		return nil, ErrPrefixShort
 	}
-	br := bufio.NewReaderSize(io.NewSectionReader(file, from, info.Size()-from), 64<<10)
+	return readRawRecordsFrom(ctx, io.NewSectionReader(file, from, info.Size()-from), from, lim, decode, nil)
+}
+
+// ReadRawRecordsHashed reads from an already opened/size-bounded source that
+// starts at from. The caller must have strictly verified prefix on that same
+// source; an old persisted hash state is not proof of a mutable file. Per-record
+// EndProof snapshots describe EXACTLY the bytes used by this parse, not a later
+// independent read. Empty prefix is allowed with a zero proof when from==0.
+func ReadRawRecordsHashed(ctx context.Context, src io.Reader, from int64, lim ReadLimits, decode DecodeFunc, prefix PrefixProof) ([]SourceRecord, error) {
+	h := sha256.New()
+	if len(prefix.Hasher) > 0 {
+		if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(prefix.Hasher); err != nil {
+			return nil, fmt.Errorf("%w: invalid prefix hash state", ErrPrefixInvalid)
+		}
+		if sumHex(h) != prefix.SHA256 {
+			return nil, fmt.Errorf("%w: prefix digest and hash state differ", ErrPrefixInvalid)
+		}
+	} else if from != 0 || prefix.SHA256 != "" {
+		return nil, fmt.Errorf("%w: verified prefix state required", ErrPrefixInvalid)
+	}
+	if from == 0 && sumHex(h) != sumHex(sha256.New()) {
+		return nil, fmt.Errorf("%w: nonempty initial state", ErrPrefixInvalid)
+	}
+	out, err := readRawRecordsFrom(ctx, src, from, lim, decode, h)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func readRawRecordsFrom(ctx context.Context, src io.Reader, from int64, lim ReadLimits, decode DecodeFunc, prefix hash.Hash) ([]SourceRecord, error) {
+	if src == nil || from < 0 || lim.MaxRecords <= 0 || lim.MaxBytes <= 0 || lim.HeadBytes <= 0 {
+		return nil, fmt.Errorf("投影读取参数无效")
+	}
+	br := bufio.NewReaderSize(src, 64<<10)
 	var out []SourceRecord
 	var consumed int64
 	offset := from
@@ -55,15 +92,28 @@ func ReadRawRecords(ctx context.Context, path string, from int64, lim ReadLimits
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		rec, n, complete, err := readOneRecord(br, lim.HeadBytes)
+		rec, n, complete, err := readOneRecord(ctx, br, lim.HeadBytes, prefix)
 		if err != nil {
 			return out, err
 		}
 		if !complete {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		if n < 0 || offset > math.MaxInt64-n {
+			return out, ErrPrefixInvalid
+		}
 		rec.Offset = offset
 		rec.EndOffset = offset + n
+		if prefix != nil {
+			proof, err := snapshotPrefix(prefix)
+			if err != nil {
+				return out, err
+			}
+			rec.EndProof = &proof
+		}
 		rec.Omitted = n > int64(lim.HeadBytes)
 		if !rec.Omitted && decode != nil {
 			rec.Messages = projectable(decode(rec.Raw))
@@ -78,13 +128,19 @@ func ReadRawRecords(ctx context.Context, path string, from int64, lim ReadLimits
 // readOneRecord reads one line. It returns the hashed bytes, the number of bytes
 // read and whether the line ended with a newline. Only the first headBytes are
 // kept in Raw. The full line is hashed as it streams.
-func readOneRecord(br *bufio.Reader, headBytes int) (SourceRecord, int64, bool, error) {
+func readOneRecord(ctx context.Context, br *bufio.Reader, headBytes int, prefix hash.Hash) (SourceRecord, int64, bool, error) {
 	h := sha256.New()
 	var head []byte
 	var n int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return SourceRecord{}, n, false, err
+		}
 		chunk, err := br.ReadSlice('\n')
 		h.Write(chunk)
+		if prefix != nil {
+			prefix.Write(chunk)
+		}
 		n += int64(len(chunk))
 		if room := headBytes - len(head); room > 0 {
 			take := len(chunk)

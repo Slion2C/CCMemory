@@ -6,9 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"agentrepo/internal/agentstate"
 	app "agentrepo/internal/app"
+	"agentrepo/internal/content"
 	"agentrepo/internal/runner/livesync"
 )
 
@@ -17,6 +20,12 @@ func parseArgs(args []string) (app.Config, error) {
 }
 
 func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
+	// baseline-tasks is an offline operator command with an explicit data
+	// directory. It is parsed before the generic parser so no home, native
+	// environment, credential or server default is ever resolved for it.
+	if len(args) > 0 && args[0] == string(app.BaselineTasks) {
+		return parseBaselineArgs(args[1:], output)
+	}
 	kind := app.Local
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -67,6 +76,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	if kind == app.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
+		fs.BoolVar(&cfg.RecoveryVerificationEnabled, "recovery-verification-enabled", false, "允许 Hub 为恢复包签发验证挑战（默认关闭；管理员仍可注册信任密钥与配置）")
 	}
 	if kind == app.Runner {
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
@@ -89,6 +99,38 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	if kind == app.Restore {
 		fs.StringVar(&cfg.RestorePath, "backup", "", "待恢复的备份文件")
 	}
+	// Native attachment closure v2 is opt-in. local and runner are the only
+	// export-capable modes, so they are the only ones that may name source
+	// roots. Hub and verify read a package without a source root: their policy
+	// is forced read-only before the engine is built.
+	attachmentMode := kind == app.Local || kind == app.Hub || kind == app.Runner || kind == app.Verify
+	var attachments attachmentFlags
+	attachmentMaxCount := agentstate.DefaultMaxAttachments
+	attachmentTotalBytes := agentstate.DefaultMaxAttachmentTotalBytes
+	attachmentFileBytes := agentstate.DefaultMaxAttachmentFileBytes
+	attachmentDepth := agentstate.DefaultMaxAttachmentDepth
+	if attachmentMode {
+		fs.BoolVar(&attachments.enabled, "native-attachments-enabled", false, "启用原生附件闭包 v2（默认关闭；hub/verify 只读，不含源目录）")
+		if kind == app.Local || kind == app.Runner {
+			fs.Var(&attachments.roots, "attachment-root", "允许导出的本地附件根目录，必须是绝对路径，可重复")
+		}
+		fs.Var(decimalIntValue{&attachmentMaxCount}, "attachment-max-count", "附件声明与对象数量上限，十进制（默认 64）")
+		fs.Var(decimalInt64Value{&attachmentTotalBytes}, "attachment-total-bytes", "全部附件对象总量上限，十进制字节数（默认 67108864，即 64MiB）")
+		fs.Var(decimalInt64Value{&attachmentFileBytes}, "attachment-file-bytes", "单个附件对象上限，十进制字节数（默认 16777216，即 16MiB）")
+		fs.Var(decimalIntValue{&attachmentDepth}, "attachment-depth", "附件相对允许根目录的最大层级（默认 16）")
+	}
+	// Upload retention flags exist only where the Hub stores uploads. Other
+	// modes reject them as undefined flags, like the other mode-specific flags.
+	var policy content.UploadPolicy
+	uploadMode := kind == app.Hub || kind == app.Local
+	if uploadMode {
+		policy = content.DefaultUploadPolicy()
+		fs.DurationVar(&policy.IdleTTL, "upload-idle-ttl", policy.IdleTTL, "未完成上传的闲置保留时长，超过后可被清理（默认 24h）")
+		fs.DurationVar(&policy.AbsoluteTTL, "upload-absolute-ttl", policy.AbsoluteTTL, "未完成上传从创建起的最长保留时长（默认 168h，即 7 天）")
+		fs.Var(decimalInt64Value{&policy.DeviceMaxBytes}, "upload-device-bytes", "单设备未完成上传的声明字节总上限，十进制字节数（默认 17179869184，即 16GiB）")
+		fs.Var(decimalIntValue{&policy.DeviceMaxUploads}, "upload-device-count", "单设备未完成上传数量上限，十进制（默认 32）")
+		fs.Var(decimalInt64Value{&policy.GlobalMaxBytes}, "upload-global-bytes", "全部未完成上传的声明字节总上限，十进制字节数（默认 68719476736，即 64GiB）；0 表示关闭该上限")
+	}
 	if err := fs.Parse(rest); err != nil {
 		return app.Config{}, err
 	}
@@ -105,9 +147,135 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	if fs.NArg() != 0 {
 		return app.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
 	}
+	if uploadMode {
+		if err := policy.Validate(); err != nil {
+			return app.Config{}, err
+		}
+		cfg.UploadPolicy = &policy
+	}
+	if attachmentMode {
+		seen := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+		changed := seen["attachment-root"] || seen["attachment-max-count"] ||
+			seen["attachment-total-bytes"] || seen["attachment-file-bytes"] || seen["attachment-depth"]
+		if !attachments.enabled {
+			if changed {
+				return app.Config{}, fmt.Errorf("附件参数需要同时启用 --native-attachments-enabled")
+			}
+		} else {
+			if (kind == app.Local || kind == app.Runner) && len(attachments.roots) == 0 {
+				return app.Config{}, fmt.Errorf("%s 模式启用原生附件时必须显式提供至少一个 --attachment-root", kind)
+			}
+			for _, root := range attachments.roots {
+				if !filepath.IsAbs(strings.TrimSpace(root)) {
+					return app.Config{}, fmt.Errorf("--attachment-root 必须是绝对路径：%s", root)
+				}
+			}
+			if attachmentMaxCount < 0 || attachmentTotalBytes < 0 || attachmentFileBytes < 0 || attachmentDepth < 0 {
+				return app.Config{}, fmt.Errorf("附件上限不能为负数")
+			}
+			fileBytes := attachmentFileBytes
+			if fileBytes == 0 {
+				fileBytes = agentstate.DefaultMaxAttachmentFileBytes
+			}
+			totalBytes := attachmentTotalBytes
+			if totalBytes == 0 {
+				totalBytes = agentstate.DefaultMaxAttachmentTotalBytes
+			}
+			if fileBytes > totalBytes {
+				return app.Config{}, fmt.Errorf("--attachment-file-bytes 不能超过 --attachment-total-bytes")
+			}
+			// Zero means "use the documented default" in the engine. Make the
+			// resolved value explicit in the Config so callers never have to
+			// re-interpret it.
+			if attachmentMaxCount == 0 {
+				attachmentMaxCount = agentstate.DefaultMaxAttachments
+			}
+			if attachmentTotalBytes == 0 {
+				attachmentTotalBytes = agentstate.DefaultMaxAttachmentTotalBytes
+			}
+			if attachmentFileBytes == 0 {
+				attachmentFileBytes = agentstate.DefaultMaxAttachmentFileBytes
+			}
+			if attachmentDepth == 0 {
+				attachmentDepth = agentstate.DefaultMaxAttachmentDepth
+			}
+			attachmentPolicy := &agentstate.AttachmentPolicy{
+				MaxCount:      attachmentMaxCount,
+				MaxTotalBytes: attachmentTotalBytes,
+				MaxFileBytes:  attachmentFileBytes,
+				MaxDepth:      attachmentDepth,
+			}
+			if kind == app.Hub || kind == app.Verify {
+				// A reader never receives a source root, explicit or implicit.
+				attachmentPolicy.ReadOnly = true
+			} else {
+				attachmentPolicy.AllowedRoots = append([]string(nil), attachments.roots...)
+			}
+			cfg.AttachmentPolicy = attachmentPolicy
+		}
+	}
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
 	return cfg, nil
+}
+
+// attachmentFlags groups the opt-in attachment closure switches. Roots are kept
+// verbatim and never split: a path may contain a comma.
+type attachmentFlags struct {
+	enabled bool
+	roots   repeatedStrings
+}
+
+type repeatedStrings []string
+
+func (r *repeatedStrings) String() string { return strings.Join(*r, ",") }
+
+func (r *repeatedStrings) Set(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("--attachment-root 不能为空")
+	}
+	*r = append(*r, value)
+	return nil
+}
+
+// decimalInt64Value parses a base-10 integer. The standard integer flags also
+// accept 0x and leading-zero octal, which would read "010" as 8 bytes.
+type decimalInt64Value struct{ value *int64 }
+
+func (v decimalInt64Value) String() string {
+	if v.value == nil {
+		return "0"
+	}
+	return strconv.FormatInt(*v.value, 10)
+}
+
+func (v decimalInt64Value) Set(raw string) error {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("需要十进制整数：%s", raw)
+	}
+	*v.value = n
+	return nil
+}
+
+// decimalIntValue is decimalInt64Value for counts.
+type decimalIntValue struct{ value *int }
+
+func (v decimalIntValue) String() string {
+	if v.value == nil {
+		return "0"
+	}
+	return strconv.Itoa(*v.value)
+}
+
+func (v decimalIntValue) Set(raw string) error {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fmt.Errorf("需要十进制整数：%s", raw)
+	}
+	*v.value = n
+	return nil
 }
 
 // originList accepts repeated flags and comma-separated values.

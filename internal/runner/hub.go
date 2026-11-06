@@ -3,6 +3,7 @@ package runner
 import (
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/processjob"
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"context"
@@ -60,8 +61,11 @@ func (p *ProtocolRunner) RegisterCopy(ctx context.Context, c lineage.Copy) error
 	_, err := p.action(ctx, lineage.Request{Action: "copy.register", LineageID: c.LineageID, Copy: c})
 	return err
 }
+
+// ObserveItem always reads synchronously, even when NativeReadAsync is set. The
+// managed start path reserves right after it, so the copy must be observed first.
 func (p *ProtocolRunner) ObserveItem(ctx context.Context, item sessions.Session, s lineage.State, copies map[string]lineage.Copy) error {
-	return p.observe(ctx, item, map[string]lineage.State{s.ID: s}, copies)
+	return p.observeMode(ctx, item, map[string]lineage.State{s.ID: s}, copies, false)
 }
 func (p *ProtocolRunner) ReleaseUnselected(ctx context.Context, snap lineage.Snapshot) error {
 	if p.Selection == nil {
@@ -191,14 +195,32 @@ func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) 
 // CanResumeLocal checks the target before observation is allowed to mutate a
 // lineage. A stale or divergent local copy must be preserved and restored aside.
 func (p *ProtocolRunner) CanResumeLocal(ctx context.Context, item sessions.Session, c lineage.Copy, s lineage.State) (bool, error) {
-	scan, err := p.readObserved(ctx, item, c.ID)
+	// The window starts exactly at the Hub head. A native file that does not
+	// reproduce that head is a conflict: the copy is not current.
+	var win livesync.NativeWindow
+	var err error
+	if p.NativeReadAsync {
+		// A pending proof is not a mismatch. Returning false here would restore the
+		// local copy aside, so the caller must retry instead.
+		res, ready, pollErr := p.asyncResult(item, observationOpResume, c.ID, s)
+		if pollErr != nil {
+			return false, pollErr
+		}
+		if !ready {
+			return false, ErrObservationPending
+		}
+		win = livesync.NativeWindow{Transcript: res.scan, More: res.more}
+		err = res.err
+	} else {
+		win, err = p.readObservedWindow(ctx, item, c.ID, s.HistoryHead)
+	}
+	if errors.Is(err, lineage.ErrConflict) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if s.HistoryHead.Records >= int64(len(scan.Heads)) || scan.Heads[s.HistoryHead.Records] != s.HistoryHead {
-		return false, nil
-	}
-	if scan.Heads[len(scan.Heads)-1] == s.HistoryHead {
+	if len(win.Transcript.Lines) == 0 && !win.More {
 		return true, nil
 	}
 	return s.Lease == nil || (s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID), nil

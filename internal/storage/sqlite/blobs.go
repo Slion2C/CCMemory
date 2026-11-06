@@ -97,6 +97,12 @@ func (s *Store) ListBlobParts(ctx context.Context, uploadID string) ([]content.B
 // PutBlobPart records a verified part. Re-uploading the same part replaces the
 // row; the whole object is re-checked at completion.
 func (s *Store) PutBlobPart(ctx context.Context, p content.BlobPart) error {
+	// The content service passes its injected clock. A zero CreatedAt is only
+	// seen from legacy callers, which keep the wall-clock behaviour.
+	created := p.CreatedAt
+	if created.IsZero() {
+		created = time.Now()
+	}
 	_, err := s.write.ExecContext(ctx, `
 		INSERT INTO blob_parts (upload_id, part_no, sha256, size, created_at)
 		VALUES (?, ?, ?, ?, ?)
@@ -104,7 +110,7 @@ func (s *Store) PutBlobPart(ctx context.Context, p content.BlobPart) error {
 			sha256 = excluded.sha256,
 			size = excluded.size,
 			created_at = excluded.created_at
-	`, p.UploadID, p.PartNo, p.SHA256, p.Size, stamp(time.Now()))
+	`, p.UploadID, p.PartNo, p.SHA256, p.Size, stamp(created))
 	if err != nil {
 		return fmt.Errorf("无法保存上传分片：%w", err)
 	}
@@ -119,6 +125,143 @@ func (s *Store) DeleteBlobUpload(ctx context.Context, uploadID string) error {
 		return fmt.Errorf("无法删除上传任务：%w", err)
 	}
 	return nil
+}
+
+// AdmitBlobUpload decides one upload admission inside one immediate write
+// transaction. The writer pool has one connection and opens transactions with
+// BEGIN IMMEDIATE, so concurrent admissions run one at a time and each sees the
+// others' inserts. A matching unexpired upload is reused and renewed, and
+// requested.PartSize is ignored so a resume keeps the original part layout.
+// Quotas are checked only before a new row is inserted, so a pending upload can
+// always be resumed. Quotas sum the declared sizes of unexpired rows. Expired
+// rows are excluded here and removed by cleanup.
+func (s *Store) AdmitBlobUpload(ctx context.Context, requested content.BlobUpload, now time.Time, policy content.UploadPolicy) (content.BlobUpload, bool, error) {
+	if err := policy.Validate(); err != nil {
+		return content.BlobUpload{}, false, err
+	}
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return content.BlobUpload{}, false, fmt.Errorf("无法开始上传准入：%w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanBlobUpload(tx.QueryRowContext(ctx, `
+		SELECT upload_id, sha256, size, part_size, owner_device_id, repo_key, project,
+			session_key, kind, created_at, expires_at
+		FROM blob_uploads
+		WHERE sha256 = ? AND owner_device_id = ? AND repo_key = ? AND project = ?
+			AND session_key = ? AND kind = ? AND size = ? AND expires_at > ?
+		ORDER BY created_at DESC, upload_id DESC
+		LIMIT 1
+	`, requested.SHA256, requested.OwnerDeviceID, requested.RepoKey, requested.Project,
+		requested.SessionKey, requested.Kind, requested.Size, stamp(now)))
+	switch {
+	case err == nil:
+		// The newest match has the latest absolute deadline, so an older match
+		// cannot be resumed either. A match past its absolute deadline falls
+		// through to create a new upload.
+		if now.Before(policy.AbsoluteDeadline(existing.CreatedAt)) {
+			expires := policy.RenewedExpiry(existing.CreatedAt, existing.ExpiresAt, now)
+			if _, err := tx.ExecContext(ctx, `UPDATE blob_uploads SET expires_at = ? WHERE upload_id = ?`,
+				stamp(expires), existing.UploadID); err != nil {
+				return content.BlobUpload{}, false, fmt.Errorf("无法续期上传任务：%w", err)
+			}
+			existing.ExpiresAt = expires
+			if err := tx.Commit(); err != nil {
+				return content.BlobUpload{}, false, fmt.Errorf("无法提交上传准入：%w", err)
+			}
+			return existing, true, nil
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return content.BlobUpload{}, false, fmt.Errorf("无法读取上传任务：%w", err)
+	}
+
+	if err := admitQuota(ctx, tx, requested, now, policy); err != nil {
+		return content.BlobUpload{}, false, err
+	}
+	upload := requested
+	upload.CreatedAt = now
+	upload.ExpiresAt = policy.InitialExpiry(now)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO blob_uploads (
+			upload_id, sha256, size, part_size, owner_device_id, repo_key, project,
+			session_key, kind, created_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, upload.UploadID, upload.SHA256, upload.Size, upload.PartSize, upload.OwnerDeviceID,
+		upload.RepoKey, upload.Project, upload.SessionKey, upload.Kind,
+		stamp(upload.CreatedAt), stamp(upload.ExpiresAt)); err != nil {
+		return content.BlobUpload{}, false, fmt.Errorf("无法创建上传任务：%w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return content.BlobUpload{}, false, fmt.Errorf("无法提交上传准入：%w", err)
+	}
+	return upload, false, nil
+}
+
+// admitQuota rejects a new upload that would exceed the owner-count, owner-bytes
+// or global-bytes quota. It runs inside the admission transaction. Subtraction
+// instead of addition keeps the size comparison free of int64 overflow.
+func admitQuota(ctx context.Context, tx *sql.Tx, requested content.BlobUpload, now time.Time, policy content.UploadPolicy) error {
+	var ownerCount, ownerBytes int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blob_uploads
+		WHERE owner_device_id = ? AND expires_at > ?
+	`, requested.OwnerDeviceID, stamp(now)).Scan(&ownerCount, &ownerBytes); err != nil {
+		return fmt.Errorf("无法统计上传配额：%w", err)
+	}
+	if ownerCount+1 > int64(policy.DeviceMaxUploads) {
+		return &content.BlobQuotaError{Scope: content.QuotaScopeDeviceUploads,
+			Limit: int64(policy.DeviceMaxUploads), InUse: ownerCount, Requested: 1}
+	}
+	if requested.Size > policy.DeviceMaxBytes-ownerBytes {
+		return &content.BlobQuotaError{Scope: content.QuotaScopeDeviceBytes,
+			Limit: policy.DeviceMaxBytes, InUse: ownerBytes, Requested: requested.Size}
+	}
+	if policy.GlobalMaxBytes == 0 {
+		return nil
+	}
+	var globalBytes int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(size), 0) FROM blob_uploads WHERE expires_at > ?
+	`, stamp(now)).Scan(&globalBytes); err != nil {
+		return fmt.Errorf("无法统计上传配额：%w", err)
+	}
+	if requested.Size > policy.GlobalMaxBytes-globalBytes {
+		return &content.BlobQuotaError{Scope: content.QuotaScopeGlobalBytes,
+			Limit: policy.GlobalMaxBytes, InUse: globalBytes, Requested: requested.Size}
+	}
+	return nil
+}
+
+// RefreshBlobUploadExpiry raises an upload's expiry to expires when the upload
+// is still unexpired at now and expires is later. One conditional UPDATE keeps
+// the change atomic. It cannot shorten an expiry or revive an expired row. The
+// caller computes expires within the absolute deadline.
+func (s *Store) RefreshBlobUploadExpiry(ctx context.Context, uploadID string, now, expires time.Time) error {
+	target := stamp(expires)
+	if _, err := s.write.ExecContext(ctx, `
+		UPDATE blob_uploads SET expires_at = ?
+		WHERE upload_id = ? AND expires_at > ? AND expires_at < ?
+	`, target, uploadID, stamp(now), target); err != nil {
+		return fmt.Errorf("无法续期上传任务：%w", err)
+	}
+	return nil
+}
+
+// DeleteExpiredBlobUpload deletes an upload only if it is still expired at now.
+// A renewal that committed after the expiry list was read keeps the row. The
+// bool reports whether a row was deleted.
+func (s *Store) DeleteExpiredBlobUpload(ctx context.Context, uploadID string, now time.Time) (bool, error) {
+	res, err := s.write.ExecContext(ctx,
+		`DELETE FROM blob_uploads WHERE upload_id = ? AND expires_at <= ?`, uploadID, stamp(now))
+	if err != nil {
+		return false, fmt.Errorf("无法删除过期上传任务：%w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // ExpiredBlobUploads lists upload ids whose TTL has passed.

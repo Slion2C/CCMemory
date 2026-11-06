@@ -39,8 +39,6 @@ const (
 	// not accounting for disk usage.
 	MaxObjectSize int64 = 8 << 30
 	MaxParts            = 10000
-	// UploadTTL is how long an interrupted upload can be resumed.
-	UploadTTL = 24 * time.Hour
 
 	cleanupInterval = 5 * time.Minute
 	maxVerifyIssues = 1000
@@ -286,23 +284,112 @@ type Blobs struct {
 	uploadsDir string
 	store      Store
 	now        func() time.Time
+	policy     UploadPolicy
 
 	uploadLocks [256]sync.Mutex
 	objectLocks [256]sync.Mutex
 
 	cleanupMu   sync.Mutex
 	lastCleanup time.Time
+
+	renewMu       sync.Mutex
+	renewFailures uint64
+	lastRenewErr  error
+
+	// cleanupEvery is the pause between managed cleanup passes. It is set to
+	// cleanupInterval by newBlobs and is shortened only by tests.
+	cleanupEvery time.Duration
 }
 
-// NewBlobs attaches a CAS to an open store under dataDir.
+// NewBlobs attaches a CAS to an open store under dataDir with DefaultUploadPolicy.
+// It starts no goroutines; call RunCleanup to start the managed cleanup loop.
 func NewBlobs(store Store, files Files) *Blobs {
-	return &Blobs{
-		objectsDir: files.ObjectsDir(),
-		files:      files,
-		uploadsDir: files.UploadsDir(),
-		store:      store,
-		now:        time.Now,
+	return newBlobs(store, files, DefaultUploadPolicy())
+}
+
+// NewBlobsWithPolicy attaches a CAS with an explicit upload retention and quota
+// policy. It returns ErrUploadPolicyInvalid for a policy that cannot be enforced.
+func NewBlobsWithPolicy(store Store, files Files, policy UploadPolicy) (*Blobs, error) {
+	if err := policy.Validate(); err != nil {
+		return nil, err
 	}
+	return newBlobs(store, files, policy), nil
+}
+
+func newBlobs(store Store, files Files, policy UploadPolicy) *Blobs {
+	return &Blobs{
+		objectsDir:   files.ObjectsDir(),
+		files:        files,
+		uploadsDir:   files.UploadsDir(),
+		store:        store,
+		now:          time.Now,
+		policy:       policy,
+		cleanupEvery: cleanupInterval,
+	}
+}
+
+// Policy returns the validated upload retention and quota policy in force.
+func (b *Blobs) Policy() UploadPolicy { return b.policy }
+
+// CleanupRun is a cleanup loop started by RunCleanup. The caller owns it and
+// joins it with Wait or Done.
+type CleanupRun struct {
+	done chan struct{}
+	err  error
+}
+
+// Done is closed after the loop has exited and its final error is recorded.
+func (r *CleanupRun) Done() <-chan struct{} { return r.done }
+
+// Wait blocks until the loop exits and returns the error of its last pass. A
+// clean stop between passes returns nil. A pass interrupted by cancellation
+// returns the context error.
+func (r *CleanupRun) Wait() error {
+	<-r.done
+	return r.err
+}
+
+// RunCleanup starts one background loop. It runs a cleanup pass immediately,
+// then one every cleanup interval, until ctx is cancelled. A failed pass does not
+// stop the loop. onDone, when non-nil, receives the final pass error once, before
+// Done closes. Failures of earlier passes are reported only through
+// RunCleanupObserved.
+func (b *Blobs) RunCleanup(ctx context.Context, onDone func(error)) *CleanupRun {
+	return b.RunCleanupObserved(ctx, onDone, nil)
+}
+
+// RunCleanupObserved is RunCleanup with a per-pass observer. observe, when
+// non-nil, is called after every pass with the number of rows removed and that
+// pass's error. It runs on the loop goroutine, before the next pass and before
+// onDone. Use it to log intermediate failures, since onDone sees only the final
+// pass.
+func (b *Blobs) RunCleanupObserved(ctx context.Context, onDone func(error), observe func(removed int, err error)) *CleanupRun {
+	run := &CleanupRun{done: make(chan struct{})}
+	go func() {
+		var err error
+		defer func() {
+			run.err = err
+			if onDone != nil {
+				onDone(err)
+			}
+			close(run.done)
+		}()
+		ticker := time.NewTicker(b.cleanupEvery)
+		defer ticker.Stop()
+		for {
+			var removed int
+			removed, err = b.CleanupExpired(ctx)
+			if observe != nil {
+				observe(removed, err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return run
 }
 
 // Init admits an upload. It returns deduplicated when the caller already holds
@@ -360,21 +447,14 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 		}
 	}
 
-	upload, ok, err := b.store.FindReusableUpload(ctx, normalized.SHA256, owner, repoKey,
-		normalized.Project, normalized.SessionKey, normalized.Kind, normalized.Size, b.now())
-	if err != nil {
-		return UploadState{}, err
-	}
-	if ok {
-		return b.state(ctx, upload)
-	}
-
 	id, err := auth.NewID()
 	if err != nil {
 		return UploadState{}, err
 	}
 	now := b.now()
-	upload = BlobUpload{
+	// Reuse, quota and insert are one storage decision. Two identical Inits that
+	// race here must share one row, so this path never reads and then creates.
+	upload, reused, err := b.store.AdmitBlobUpload(ctx, BlobUpload{
 		UploadID:      id,
 		SHA256:        normalized.SHA256,
 		Size:          normalized.Size,
@@ -385,13 +465,15 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 		SessionKey:    normalized.SessionKey,
 		Kind:          normalized.Kind,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(UploadTTL),
-	}
-	if err := b.store.CreateBlobUpload(ctx, upload); err != nil {
+	}, now, b.policy)
+	if err != nil {
 		return UploadState{}, err
 	}
-	if err := b.files.MkdirAll(b.uploadDir(id), 0o700); err != nil {
-		_ = b.store.DeleteBlobUpload(ctx, id)
+	if reused {
+		return b.state(ctx, upload)
+	}
+	if err := b.files.MkdirAll(b.uploadDir(upload.UploadID), 0o700); err != nil {
+		_ = b.store.DeleteBlobUpload(ctx, upload.UploadID)
 		return UploadState{}, fmt.Errorf("无法创建上传目录：%w", err)
 	}
 	return b.state(ctx, upload)
@@ -466,16 +548,44 @@ func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller,
 		_ = b.files.Remove(tmpName)
 		return BlobPart{}, fmt.Errorf("无法保存分片：%w", err)
 	}
+	now := b.now()
 	part := BlobPart{
-		UploadID: uploadID,
-		PartNo:   partNo,
-		SHA256:   actual,
-		Size:     written,
+		UploadID:  uploadID,
+		PartNo:    partNo,
+		SHA256:    actual,
+		Size:      written,
+		CreatedAt: now,
 	}
 	if err := b.store.PutBlobPart(ctx, part); err != nil {
 		return BlobPart{}, err
 	}
+	b.renewUpload(ctx, upload, now)
 	return part, nil
+}
+
+// renewUpload extends a pending upload after one of its parts is committed. The
+// part is already durable, so PutPart still reports success. A failed renewal
+// leaves the previous expiry in place, and the failure is counted for
+// RenewalFailures rather than discarded.
+func (b *Blobs) renewUpload(ctx context.Context, upload BlobUpload, now time.Time) {
+	err := b.store.RefreshBlobUploadExpiry(ctx, upload.UploadID, now,
+		b.policy.RenewedExpiry(upload.CreatedAt, upload.ExpiresAt, now))
+	if err == nil {
+		return
+	}
+	b.renewMu.Lock()
+	b.renewFailures++
+	b.lastRenewErr = fmt.Errorf("无法续期上传 %s：%w", upload.UploadID, err)
+	b.renewMu.Unlock()
+}
+
+// RenewalFailures reports how many expiry renewals after a committed part have
+// failed, and the most recent failure. A failed renewal does not fail the part.
+// Status reports the expiry that is actually stored.
+func (b *Blobs) RenewalFailures() (uint64, error) {
+	b.renewMu.Lock()
+	defer b.renewMu.Unlock()
+	return b.renewFailures, b.lastRenewErr
 }
 
 // Complete merges every part, re-verifies each chunk and the whole object, and
@@ -799,25 +909,52 @@ func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
 	return report, nil
 }
 
-// CleanupExpired removes expired upload rows and their staging directories.
+// CleanupExpired removes expired upload rows and their staging directories. The
+// row is deleted first, which releases its declared quota. A row renewed after
+// it was listed is kept. A staging directory that cannot be removed is reported
+// in the returned error. Its quota is already released, but its bytes stay on
+// disk until a later pass or an operator removes them.
 func (b *Blobs) CleanupExpired(ctx context.Context) (int, error) {
-	ids, err := b.store.ExpiredBlobUploads(ctx, b.now())
+	now := b.now()
+	ids, err := b.store.ExpiredBlobUploads(ctx, now)
 	if err != nil {
 		return 0, err
 	}
 	removed := 0
+	var removeErr error
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return removed, joinCleanupErr(removeErr, err)
+		}
 		lock := b.uploadLock(id)
 		lock.Lock()
-		if err := b.store.DeleteBlobUpload(ctx, id); err != nil {
+		deleted, err := b.store.DeleteExpiredBlobUpload(ctx, id, now)
+		if err != nil {
 			lock.Unlock()
-			return removed, err
+			return removed, joinCleanupErr(removeErr, err)
 		}
-		_ = b.files.RemoveAll(b.uploadDir(id))
+		if deleted {
+			removed++
+			if rmErr := b.files.RemoveAll(b.uploadDir(id)); rmErr != nil {
+				removeErr = joinCleanupErr(removeErr, fmt.Errorf("无法删除上传暂存目录：%w", rmErr))
+			}
+		}
 		lock.Unlock()
-		removed++
 	}
-	return removed, nil
+	return removed, removeErr
+}
+
+// joinCleanupErr combines two cleanup errors without dropping either. A lone
+// error is returned unchanged, so a pure context cancellation still compares
+// equal to context.Canceled.
+func joinCleanupErr(a, b error) error {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	}
+	return errors.Join(a, b)
 }
 
 func (b *Blobs) maybeCleanup(ctx context.Context) {
@@ -905,7 +1042,10 @@ func (b *Blobs) loadUpload(ctx context.Context, uploadID string, caller BlobCall
 	}) {
 		return BlobUpload{}, ErrUploadNotFound
 	}
-	if !upload.ExpiresAt.After(b.now()) {
+	now := b.now()
+	// An upload past its absolute deadline stays unusable even if a policy
+	// change left its stored expiry in the future.
+	if !upload.ExpiresAt.After(now) || !now.Before(b.policy.AbsoluteDeadline(upload.CreatedAt)) {
 		b.dropUpload(ctx, uploadID)
 		return BlobUpload{}, ErrUploadNotFound
 	}

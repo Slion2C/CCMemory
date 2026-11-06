@@ -7,16 +7,40 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/codecheckpoint"
+	"agentrepo/internal/content"
+	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 )
 
+// maxCheckpointMetadataBytes bounds every metadata object the verifier reads whole: the
+// native state manifest and the code manifest. The size is checked before any buffer is
+// allocated. It equals the codecheckpoint manifest ceiling, so no larger code manifest
+// could be valid.
+const maxCheckpointMetadataBytes int64 = 16 << 20
+
+// manifestFileName is the name the code manifest takes inside its private verify directory.
+const manifestFileName = "manifest.json"
+
 func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
+	return protocolCheckpointVerifierWithEngine(dataDir, agents.StateEngine())
+}
+
+// protocolCheckpointVerifierWithEngine is the production verifier over the
+// engine this process actually built. A read-only Hub engine validates a v2
+// attachment closure without any source root; a v1 engine rejects a v2 manifest
+// explicitly instead of ignoring its fields.
+func protocolCheckpointVerifierWithEngine(dataDir string, engine *agentstate.Engine) lineage.CheckpointVerifier {
+	if engine == nil {
+		engine = agents.StateEngine()
+	}
 	return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
 		// A "verified" label is not proof. Proving it needs a trusted native resume and
 		// a package-bound code identity, and neither exists yet. The production verifier
@@ -25,7 +49,7 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		// checked below. A test may inject a clearly synthetic verifier, but production
 		// has no fallback.
 		if cp.Recoverability == "verified" {
-			if err := verifyCodeBinding(dataDir, cp); err != nil {
+			if err := verifyCodeBindingContext(ctx, dataDir, cp); err != nil {
 				return err
 			}
 			// The code evidence is sound, and it still does not prove a native resume. Trusted
@@ -38,25 +62,10 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
 			return lineage.ErrUnsupported
 		}
-		read := func(digest string) ([]byte, error) {
-			if !lineage.ValidHash(digest) {
-				return nil, lineage.ErrConflict
-			}
-			raw, err := os.ReadFile(filepath.Join(contentfs.ObjectsDir(dataDir), digest[:2], digest))
-			if err != nil {
-				return nil, err
-			}
-			sum := sha256.Sum256(raw)
-			if hex.EncodeToString(sum[:]) != digest {
-				return nil, fmt.Errorf("checkpoint object checksum mismatch")
-			}
-			return raw, nil
-		}
-		raw, err := read(cp.Manifest)
+		raw, err := casReadBounded(ctx, dataDir, cp.Manifest, maxCheckpointMetadataBytes)
 		if err != nil {
 			return err
 		}
-		engine := agents.StateEngine()
 		manifest, err := engine.ReadManifest(raw)
 		if err != nil {
 			return err
@@ -68,6 +77,7 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 		if !ok {
 			return lineage.ErrUnsupported
 		}
+		transcript := transcriptFor(manifest.Agent)
 		expected := map[string]bool{}
 		for _, digest := range cp.Objects {
 			expected[digest] = true
@@ -81,24 +91,14 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 			if !expected[file.SHA256] {
 				return lineage.ErrConflict
 			}
-			raw, err := read(file.SHA256)
+			obj, err := openCAS(dataDir, file.SHA256)
 			if err != nil {
 				return err
 			}
-			if file.Kind != adapter.MainKind() {
-				continue
-			}
-			for _, transcript := range agents.Transcripts() {
-				if transcript.Name() != manifest.Agent {
-					continue
-				}
-				scan, err := lineage.ReadTranscript(ctx, bytes.NewReader(raw), transcript)
-				if err != nil {
-					return err
-				}
-				if !scan.Complete || scan.Cut != cp.NativeCut || scan.Heads[len(scan.Heads)-1] != cp.CoversThrough {
-					return lineage.ErrCheckpointLag
-				}
+			err = verifyNativeObject(ctx, obj, file.Kind == adapter.MainKind(), transcript, cp)
+			obj.close()
+			if err != nil {
+				return err
 			}
 		}
 		if len(expected) != len(closure) {
@@ -108,45 +108,195 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 	}
 }
 
+// verifyNativeObject streams one closure object and checks its bytes against their digest.
+// For the main transcript, the parser reads the same stream, so the cut and head it reports
+// describe exactly the bytes the digest covers. The parse must end on a record boundary, and
+// it must match the checkpoint's native cut and covered history head.
+func verifyNativeObject(ctx context.Context, obj *casObject, main bool, transcript sessions.TranscriptAdapter, cp lineage.Checkpoint) error {
+	if !main || transcript == nil {
+		return obj.stream(ctx, func(io.Reader) error { return nil })
+	}
+	var stats lineage.TranscriptStats
+	if err := obj.stream(ctx, func(r io.Reader) error {
+		var err error
+		stats, err = lineage.ReadTranscriptStats(ctx, r, transcript)
+		return err
+	}); err != nil {
+		return err
+	}
+	if !stats.Complete || stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
+		return lineage.ErrCheckpointLag
+	}
+	return nil
+}
+
+// transcriptFor returns the transcript parser registered for agent, or nil when none is.
+func transcriptFor(agent string) sessions.TranscriptAdapter {
+	for _, t := range agents.Transcripts() {
+		if t.Name() == agent {
+			return t
+		}
+	}
+	return nil
+}
+
 // testVerifierFactory is the single hook a protocol-flow test may set to replace the
 // checkpoint verifier. Production never sets it, so the Hub always gets the production
 // verifier, which refuses "verified". A test that sets it must label its verifier as
 // synthetic, and must restore the previous value when it finishes.
 var testVerifierFactory func(dataDir string) lineage.CheckpointVerifier
 
-// hubCheckpointVerifier returns the verifier the Hub uses. It is the production
-// verifier unless a test has installed a synthetic one.
+// hubCheckpointVerifier returns the verifier the Hub uses with the v1 engine.
+// It is kept for protocol-flow tests and for the text-only recovery callback.
 func hubCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
+	return hubCheckpointVerifierWithEngine(dataDir, agents.StateEngine())
+}
+
+// hubCheckpointVerifierWithEngine returns the verifier for the Hub's configured
+// engine. It is the production verifier unless a test has installed a synthetic
+// one.
+func hubCheckpointVerifierWithEngine(dataDir string, engine *agentstate.Engine) lineage.CheckpointVerifier {
 	if testVerifierFactory != nil {
 		return testVerifierFactory(dataDir)
 	}
-	return protocolCheckpointVerifier(dataDir)
+	return protocolCheckpointVerifierWithEngine(dataDir, engine)
 }
 
-// casRead returns the CAS object for digest and checks that its bytes hash to it.
-func casRead(dataDir, digest string) ([]byte, error) {
+// casObject is one CAS object opened for reading. Only a regular file is accepted: a
+// symlink, a junction, a directory or another non-regular entry is refused before any byte
+// is read. size is the length of the file when it was opened.
+type casObject struct {
+	digest string
+	f      *os.File
+	size   int64
+}
+
+// openCAS opens the CAS object named by digest. The digest must be lowercase SHA-256 hex,
+// so the path is always objects/<2 hex>/<64 hex> under the objects directory and cannot
+// leave it. The caller must close the object.
+func openCAS(dataDir, digest string) (*casObject, error) {
 	if !lineage.ValidHash(digest) {
 		return nil, lineage.ErrConflict
 	}
-	raw, err := os.ReadFile(filepath.Join(contentfs.ObjectsDir(dataDir), digest[:2], digest))
+	path := filepath.Join(contentfs.ObjectsDir(dataDir), digest[:2], digest)
+	link, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(raw)
-	if hex.EncodeToString(sum[:]) != digest {
-		return nil, fmt.Errorf("checkpoint object checksum mismatch")
+	if !link.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: checkpoint object %s is not a regular file", lineage.ErrConflict, digest)
 	}
-	return raw, nil
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(link, fi) {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: checkpoint object %s changed while it was opened", lineage.ErrConflict, digest)
+	}
+	return &casObject{digest: digest, f: f, size: fi.Size()}, nil
 }
 
-// verifyCodeBinding checks a checkpoint's code evidence with the real codecheckpoint.Verify.
-// The binding must name this checkpoint and agree with its code manifest. The manifest and
-// the bundle are read from CAS, and checked by their digests. They are then staged under
-// the names the manifest records, and Verify confirms that the manifest matches its file,
-// that the bundle matches its digest, and that the bundle holds the snapshot the manifest
-// describes. Digest equality alone is not accepted: a byte string that is not a Git bundle
-// fails here. This check proves the code evidence only. It does not prove a native resume.
+func (o *casObject) close() {
+	_ = o.f.Close()
+}
+
+// stream passes the object's bytes to fn in one ordered read. The reader fn receives hashes
+// exactly the bytes fn consumes, so a parser that runs on that reader sees the bytes the
+// digest covers. After fn returns, the rest of the object is drained through the same hash.
+// The read stops at the size recorded when the object was opened plus one byte, so a file
+// that grows cannot read past the size that was checked. The stream fails when its length
+// differs from that size or when its SHA-256 differs from the digest. fn must not trust
+// its results until stream returns nil.
+func (o *casObject) stream(ctx context.Context, fn func(io.Reader) error) error {
+	h := sha256.New()
+	src := &countingReader{r: io.TeeReader(io.LimitReader(ctxReader{ctx: ctx, r: o.f}, o.size+1), h)}
+	if err := fn(src); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, src); err != nil {
+		return err
+	}
+	if src.n != o.size {
+		return fmt.Errorf("%w: checkpoint object %s changed size while it was read", lineage.ErrConflict, o.digest)
+	}
+	if hex.EncodeToString(h.Sum(nil)) != o.digest {
+		return fmt.Errorf("checkpoint object checksum mismatch")
+	}
+	return nil
+}
+
+// ctxReader fails a read as soon as ctx is done, so a long copy stops between chunks.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// countingReader counts the bytes that pass through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// casReadBounded reads a metadata object whole. It refuses an object larger than limit
+// before it allocates anything, and then checks the bytes against the digest.
+func casReadBounded(ctx context.Context, dataDir, digest string, limit int64) ([]byte, error) {
+	obj, err := openCAS(dataDir, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer obj.close()
+	if obj.size > limit {
+		return nil, fmt.Errorf("%w: checkpoint object %s is %d bytes, limit is %d", lineage.ErrConflict, digest, obj.size, limit)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(obj.size))
+	if err := obj.stream(ctx, func(r io.Reader) error {
+		_, err := io.Copy(&buf, r)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// casRead is the bounded compatibility form of casReadBounded for metadata objects.
+func casRead(dataDir, digest string) ([]byte, error) {
+	return casReadBounded(context.Background(), dataDir, digest, maxCheckpointMetadataBytes)
+}
+
+// verifyCodeBinding is verifyCodeBindingContext without a caller context.
 func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
+	return verifyCodeBindingContext(context.Background(), dataDir, cp)
+}
+
+// verifyCodeBindingContext checks a checkpoint's code evidence with the real codecheckpoint.Verify.
+// The binding must name this checkpoint and agree with its code manifest. The manifest is read
+// from CAS within maxCheckpointMetadataBytes and checked by its digest. The bundle is streamed
+// from CAS into a private temporary directory, hashed on the way, and then Verify confirms that
+// the manifest matches its file, that the bundle matches its digest, and that the bundle holds
+// the snapshot the manifest describes. Digest equality alone is not accepted: a byte string that
+// is not a Git bundle fails here. This check proves the code evidence only. It does not prove a
+// native resume.
+func verifyCodeBindingContext(ctx context.Context, dataDir string, cp lineage.Checkpoint) error {
 	c := cp.Code
 	if c == nil {
 		return lineage.ErrUnsupported
@@ -154,7 +304,7 @@ func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
 	if c.CheckpointID != cp.ID || c.SnapshotSHA == "" || c.TreeSHA == "" || c.AdapterVersion == "" || c.ExcludeRules == "" {
 		return lineage.ErrConflict
 	}
-	rawManifest, err := casRead(dataDir, c.ManifestSHA256)
+	rawManifest, err := casReadBounded(ctx, dataDir, c.ManifestSHA256, maxCheckpointMetadataBytes)
 	if err != nil {
 		return err
 	}
@@ -166,30 +316,71 @@ func verifyCodeBinding(dataDir string, cp lineage.Checkpoint) error {
 		m.BundleSHA256 != c.BundleSHA256 || m.SourceHEAD != c.SourceHEAD || m.ExcludeRules != c.ExcludeRules {
 		return lineage.ErrConflict
 	}
-	rawBundle, err := casRead(dataDir, c.BundleSHA256)
+	if !safeBundleFile(m.BundleFile) {
+		return lineage.ErrConflict
+	}
+	bundle, err := openCAS(dataDir, c.BundleSHA256)
 	if err != nil {
 		return err
 	}
-	if m.BundleFile == "" || filepath.Base(m.BundleFile) != m.BundleFile {
-		return lineage.ErrConflict
+	defer bundle.close()
+	if bundle.size > content.MaxObjectSize {
+		return fmt.Errorf("%w: code bundle is %d bytes, limit is %d", lineage.ErrConflict, bundle.size, content.MaxObjectSize)
 	}
 	dir, err := os.MkdirTemp("", "ccverify-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	manifestPath := filepath.Join(dir, "manifest.json")
+	manifestPath := filepath.Join(dir, manifestFileName)
 	bundlePath := filepath.Join(dir, m.BundleFile)
 	if err := os.WriteFile(manifestPath, rawManifest, 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(bundlePath, rawBundle, 0o600); err != nil {
+	if err := stageBundle(ctx, bundle, dir, m.BundleFile); err != nil {
 		return err
 	}
-	if err := codecheckpoint.Verify(context.Background(), codecheckpoint.Package{
+	if err := codecheckpoint.Verify(ctx, codecheckpoint.Package{
 		Manifest: m, BundlePath: bundlePath, ManifestPath: manifestPath,
 	}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("%w: 代码证据校验失败：%v", lineage.ErrConflict, err)
 	}
 	return nil
+}
+
+// safeBundleFile accepts one plain file name for the bundle inside the private directory. The
+// name must not escape that directory, and it must not replace the manifest file.
+func safeBundleFile(name string) bool {
+	return name != "" && name != manifestFileName && filepath.Base(name) == name && filepath.IsLocal(name)
+}
+
+// stageBundle copies the bundle object into dir under a private temporary name, hashes it on the
+// way, fsyncs it, and renames it to name. Bytes that do not match the digest fail before the
+// final name exists. The caller removes dir on every path.
+func stageBundle(ctx context.Context, obj *casObject, dir, name string) error {
+	tmp, err := os.CreateTemp(dir, ".bundle-*.partial")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	err = obj.stream(ctx, func(r io.Reader) error {
+		_, err := io.Copy(tmp, r)
+		return err
+	})
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmpPath, filepath.Join(dir, name))
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+	}
+	return err
 }

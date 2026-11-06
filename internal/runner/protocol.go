@@ -72,6 +72,11 @@ type ProtocolRunner struct {
 	// ObservationPaused lets application preparation yield update responsibility.
 	ObservationPaused map[string]bool
 	ObservationBudget time.Duration
+	// NativeReadAsync moves native reads for observation off the Step path. Step
+	// queues a bounded planning read per copy and applies it on a later tick, once
+	// the version (Hub head, lease claim, runtime, file size and mtime) still
+	// matches. Off by default: the synchronous path is unchanged.
+	NativeReadAsync bool
 	// CheckpointInterval captures a native checkpoint for each lease this
 	// Runner holds at most this often. Zero disables periodic capture; explicit
 	// Hub requests are still answered.
@@ -104,6 +109,8 @@ type ProtocolRunner struct {
 	// snapshot of a session whose process the Runner does not own.
 	StoppedHistory           func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
 	CapturedHistory          func(context.Context, ProtocolReceipt) (lineage.Transcript, error)
+	StoppedHistoryStream     TranscriptStream
+	CapturedHistoryStream    TranscriptStream
 	Capture                  func(context.Context, ProtocolReceipt, string) (lineage.Checkpoint, error)
 	Publish                  func(context.Context, string, ProtocolReceipt) error
 	runtime                  lineage.Runtime
@@ -122,6 +129,8 @@ type ProtocolRunner struct {
 	captureWG    sync.WaitGroup
 	captureStop  context.CancelFunc
 	captureDone  chan struct{}
+	// observations holds the asynchronous observation jobs; see observation_jobs.go.
+	observations *observationQueue
 }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -136,10 +145,34 @@ func digestID(parts ...string) string {
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }
+
+// ErrRebindBlocked means Bind refused to replace the state of a runner. A process
+// entry that remains may own a live native process, and an unconfirmed shutdown
+// leaves that state unknown. Bind neither stops nor adopts such a process.
+var ErrRebindBlocked = errors.New("runner cannot rebind: processes or an unconfirmed shutdown remain")
+
 func (p *ProtocolRunner) Bind(device, runtime string) error {
+	// Every check runs before the first reset or release. A rejected rebind leaves the
+	// process table, the home locks, the identity and the observation queue unchanged.
+	if n := len(p.processes); n > 0 {
+		return fmt.Errorf("%w: %d process entries remain", ErrRebindBlocked, n)
+	}
+	if p.ShutdownBlocked {
+		return fmt.Errorf("%w: a previous shutdown is unconfirmed", ErrRebindBlocked)
+	}
+	// Queued observations were planned for the previous device and runtime, so they
+	// are cancelled before the new identity takes effect.
+	if !p.stopObservations() {
+		return errors.New("observation workers did not stop before rebind")
+	}
 	p.device, p.runtimeID = device, runtime
 	p.processes = map[string]ManagedProcess{}
 	p.receipts = map[string]ProtocolReceipt{}
+	// Rebinding drops the previous home locks, so they are released first. Close
+	// releases the same locks, and a dropped lock would stay held until exit.
+	for _, release := range p.homeLocks {
+		release()
+	}
 	p.homeLocks = map[string]func(){}
 	p.lastCapture = map[string]time.Time{}
 	paths, err := filepath.Glob(filepath.Join(p.Dir, "runner", "protocol-runs", "*.json"))
@@ -490,7 +523,7 @@ type captureJob struct {
 // scheduleCapture queues one capture pass without blocking. Only the newest pass
 // matters, so a queued older pass is replaced. The worker runs it off the Step path.
 func (p *ProtocolRunner) scheduleCapture(token string, snap lineage.Snapshot) {
-	if p.Capture == nil || p.StoppedHistory == nil || p.CapturedHistory == nil || p.Publish == nil {
+	if p.Capture == nil || (p.StoppedHistory == nil && p.StoppedHistoryStream == nil) || (p.CapturedHistory == nil && p.CapturedHistoryStream == nil) || p.Publish == nil {
 		return
 	}
 	p.captureStart.Do(p.startCaptureWorker)
@@ -541,6 +574,7 @@ func (p *ProtocolRunner) captureClone(token string) *ProtocolRunner {
 	return &ProtocolRunner{
 		Transport: p.Transport, CheckpointInterval: p.CheckpointInterval, Dir: p.Dir, Adapters: p.Adapters,
 		StoppedHistory: p.StoppedHistory, CapturedHistory: p.CapturedHistory, Capture: p.Capture, Publish: p.Publish,
+		StoppedHistoryStream: p.StoppedHistoryStream, CapturedHistoryStream: p.CapturedHistoryStream,
 		Selection: p.Selection,
 		runtime:   p.runtime, device: p.device, runtimeID: p.runtimeID, token: token,
 		processes: map[string]ManagedProcess{}, receipts: map[string]ProtocolReceipt{},
@@ -581,7 +615,7 @@ func (p *ProtocolRunner) stopCaptureWorker() bool {
 // Runner's own leases. Capture failures are logged, never fatal: a session
 // being written right now usually makes the next scan succeed.
 func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) {
-	if p.Capture == nil || p.StoppedHistory == nil || p.CapturedHistory == nil || p.Publish == nil {
+	if p.Capture == nil || (p.StoppedHistory == nil && p.StoppedHistoryStream == nil) || (p.CapturedHistory == nil && p.CapturedHistoryStream == nil) || p.Publish == nil {
 		return
 	}
 	copies := map[string]lineage.Copy{}
@@ -644,13 +678,23 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		}
 	}
 	r.Checkpoint = &cp
-	scan, err := p.CapturedHistory(ctx, r)
-	if err != nil {
-		return err
-	}
 	state, copy := s, c
-	if err = p.upload(ctx, &state, &copy, scan); err != nil {
-		return err
+	if p.CapturedHistoryStream != nil {
+		stats, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.CapturedHistoryStream)
+		if err != nil {
+			return err
+		}
+		if stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
+			return lineage.ErrCheckpointLag
+		}
+	} else {
+		scan, err := p.CapturedHistory(ctx, r)
+		if err != nil {
+			return err
+		}
+		if err := p.upload(ctx, &state, &copy, scan); err != nil {
+			return err
+		}
 	}
 	if state.HistoryHead != cp.CoversThrough {
 		return lineage.ErrCheckpointLag
@@ -734,7 +778,16 @@ func (p *ProtocolRunner) storeStoppedCheckpoint(ctx context.Context, r *Protocol
 	return p.confirmCheckpoint(ctx, r.LineageID, *r.Checkpoint, result, true)
 }
 
+// observe runs one copy's observation with the read mode of this Runner. With
+// NativeReadAsync it applies only finished reads and never waits for a native file.
 func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy) error {
+	return p.observeMode(ctx, item, states, copies, p.NativeReadAsync)
+}
+
+// observeMode is observe with the read mode chosen by the caller. ObserveItem uses
+// the synchronous mode, because a prepared start must see its copy observed before
+// it reserves.
+func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy, async bool) error {
 	home, err := filepath.EvalSymlinks(item.Home)
 	if err != nil {
 		return err
@@ -781,12 +834,20 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 		}
 		copies[copy.ID] = copy
 	}
-	scan, err := p.readObserved(ctx, item, copy.ID)
-	if err != nil {
-		return err
-	}
-	if err = p.upload(ctx, &s, &copy, scan); err != nil {
-		return err
+	// The window starts at the Hub head, or at the common head when the native
+	// file diverged. Step publishes at most one window per call.
+	if async {
+		if err = p.advanceAsync(ctx, item, &s, &copy); err != nil {
+			return err
+		}
+	} else {
+		scan, err := p.observeWindow(ctx, item, copy.ID, s)
+		if err != nil {
+			return err
+		}
+		if err = p.uploadFromCommon(ctx, &s, &copy, scan, scan.Base, p.DeferBodies); err != nil {
+			return err
+		}
 	}
 	states[s.ID] = s
 	copies[copy.ID] = copy
@@ -804,139 +865,15 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 // A failed flush returns an error and leaves the durable evidence and the lease
 // in place, so a later step can retry before the stop is acknowledged.
 func (p *ProtocolRunner) uploadWith(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript, deferBodies bool) error {
-	if p.ObservationPaused[s.ID] && (s.Lease == nil || s.Lease.Mode == "observed") {
+	if p.observationYielded(*s) {
 		return nil
 	}
-	// An explicit Hub start on another runtime transfers update responsibility.
-	// Leave any local tail untouched until the chosen runtime takes over.
-	if next := s.Runs[s.CurrentRun]; next.Origin == "hub" && next.Runtime != p.runtime && (next.State == "pending" || next.State == "starting" || next.State == "initializing") {
-		return nil
+	base, err := p.commonWithScan(ctx, *s, scan)
+	if err != nil {
+		return err
 	}
-	local := scan.Heads[len(scan.Heads)-1]
-	// Find a common record boundary, never compare native offsets to hashes.
-	base := lineage.EmptyHead()
-	if s.HistoryHead.Records < int64(len(scan.Heads)) && scan.Heads[s.HistoryHead.Records] == s.HistoryHead {
-		base = s.HistoryHead
-	} else {
-		for base.Records < s.HistoryHead.Records && base.Records < local.Records {
-			page, err := p.Transport.ProtocolHistory(ctx, p.token, s.ID, base.Records)
-			if err != nil {
-				return err
-			}
-			if page.From != base || len(page.Lines) == 0 {
-				return lineage.ErrConflict
-			}
-			diverged := false
-			for _, line := range page.Lines {
-				next, err := lineage.Advance(base, []string{line})
-				if err != nil {
-					return err
-				}
-				if next.Records >= int64(len(scan.Heads)) || scan.Heads[next.Records] != next {
-					diverged = true
-					break
-				}
-				base = next
-			}
-			if diverged {
-				break
-			}
-		}
-	}
-	if run := s.Runs[s.CurrentRun]; run.State == "pending" && run.Runtime == p.runtime && run.CopyID == c.ID && base != s.HistoryHead {
-		return lineage.ErrCheckpointLag
-	}
-	if local == base && s.Lease == nil {
-		selected := p.Selection != nil && (p.Selection[c.ID] == s.ID || p.Selection[PhysicalCopyID(p.device, c.HomeID, c.FileInstanceID, c.NativeKey)] == s.ID)
-		if selected && local == s.HistoryHead {
-			res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: base, LocalHead: local, WantLease: true})
-			if err != nil {
-				return err
-			}
-			*s = *res.State
-			return nil
-		}
-		// A Hub start intent chooses its Copy only after checking local files.
-		// When this copy is already at the Hub head, explicitly acquire an
-		// observed lease before reserving its same-copy managed upgrade.
-		for _, run := range s.Runs {
-			pendingLocal := run.State == "pending" && run.ID == s.CurrentRun && run.Runtime == p.runtime && local == s.HistoryHead
-			sameCopy := run.CopyID == c.ID || (run.CopyID == "" && run.Origin == "hub" && pendingLocal)
-			if sameCopy && run.Runtime.DeviceID == p.device && (run.State == "not_started" || run.State == "failed" || pendingLocal) {
-				res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: base, LocalHead: local, WantLease: true})
-				if err != nil {
-					return err
-				}
-				*s = *res.State
-				break
-			}
-		}
-		return nil
-	}
-	if base != s.HistoryHead || (s.Lease != nil && (s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID)) {
-		if local == base {
-			return nil
-		}
-		// A live lease on this physical copy cannot be forked underneath its
-		// process. Stop/reconcile first; external writers stay untouched.
-		res, err := p.action(ctx, lineage.Request{Action: "fork.create", LineageID: s.ID, Copy: *c, Base: base, ForkID: "fork-" + protocolID(), ForkCopyID: protocolID()})
-		if err != nil {
-			return err
-		}
-		*s, *c = *res.State, *res.Copy
-	}
-	// With DeferBodies, record bodies never travel on this path. The lease is
-	// kept current with metadata only, and the tail waits for FlushCanonical.
-	// Managed leases defer too. Their tail goes out through the same budgeted
-	// FlushCanonical schedule, which binds to the lease and runtime, so a managed
-	// run never sends tool bodies on the Step path.
-	if deferBodies {
-		return p.deferredMetadata(ctx, s, c)
-	}
-	for s.HistoryHead.Records < local.Records || (s.Lease != nil && s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID) {
-		start := s.HistoryHead.Records
-		end := start
-		size := 0
-		for end < local.Records && end-start < 256 && size+len(scan.Lines[end]) <= 512*1024 {
-			size += len(scan.Lines[end])
-			end++
-		}
-		if end == start && start < local.Records {
-			return fmt.Errorf("protocol record exceeds batch limit")
-		}
-		if s.Lease == nil {
-			res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: s.ID, Copy: *c, Base: s.HistoryHead, LocalHead: scan.Heads[end], Lines: scan.Lines[start:end], WantLease: end > start})
-			if err != nil {
-				return err
-			}
-			*s = *res.State
-			if res.Authority != "claim" {
-				return nil
-			}
-		}
-		if s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID {
-			return lineage.ErrFenced
-		}
-		q := lineage.Request{Action: "observer.heartbeat", LineageID: s.ID, Copy: *c, Claim: s.Lease.Claim}
-		if end > start {
-			q.Action = "history.batch"
-			q.ExpectedHead = s.HistoryHead
-			q.ResultingHead = scan.Heads[end]
-			q.Lines = scan.Lines[start:end]
-			q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
-		}
-		res, err := p.action(ctx, q)
-		if err != nil {
-			return err
-		}
-		*s = *res.State
-		if s.HistoryHead == local {
-			return nil
-		}
-	}
-	return nil
+	return p.uploadFromCommon(ctx, s, c, scan, base, deferBodies)
 }
-
 func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.Copy) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1086,47 +1023,55 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			q.Claim = r.Claim
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
-		if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && p.StoppedHistory != nil {
-			scan, err := p.StoppedHistory(ctx, r)
-			if err != nil {
-				return err
-			}
-			if len(scan.Heads) == 0 || !scan.Complete {
-				return lineage.ErrCheckpointLag
-			}
+		if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && (p.StoppedHistory != nil || p.StoppedHistoryStream != nil) {
 			copy := r.Copy
-			// The stop is reported in the same transaction that releases the lease.
-			// A deferred tail must be flushed here, or the evidence would name the old
-			// Hub head as the final local head and those records would never enter
-			// canonical history. A refusal keeps both the evidence and the lease.
-			if err = p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
-				return err
-			}
-			local := scan.Heads[len(scan.Heads)-1]
-			if state.HistoryHead != local {
-				return lineage.ErrCheckpointLag
-			}
-			r.Evidence.FinalHistory = state.HistoryHead
-		}
-		if r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
-			if state.Lease != nil && state.Lease.RunID == run.ID && p.CapturedHistory != nil {
-				scan, err := p.CapturedHistory(ctx, r)
+			if p.StoppedHistoryStream != nil {
+				if _, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.StoppedHistoryStream); err != nil {
+					return err
+				}
+			} else {
+				scan, err := p.StoppedHistory(ctx, r)
 				if err != nil {
 					return err
 				}
-				if state.HistoryHead.Records >= int64(len(scan.Heads)) || scan.Heads[state.HistoryHead.Records] != state.HistoryHead {
+				if len(scan.Heads) == 0 || !scan.Complete {
 					return lineage.ErrCheckpointLag
 				}
-				copy := r.Copy
-				if err = p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
+				if err := p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
 					return err
 				}
-				// The frozen cut is the final head this evidence may name. An upload
-				// skipped for another reason (for example a paused observation) leaves
-				// the Hub behind, and the evidence must not claim it reached the cut.
-				cut := scan.Heads[len(scan.Heads)-1]
-				if state.HistoryHead != cut {
+				if state.HistoryHead != scan.Heads[len(scan.Heads)-1] {
 					return lineage.ErrCheckpointLag
+				}
+			}
+			// Final evidence names only the exact fully acknowledged native tail.
+			r.Evidence.FinalHistory = state.HistoryHead
+		}
+		if r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
+			if state.Lease != nil && state.Lease.RunID == run.ID && (p.CapturedHistory != nil || p.CapturedHistoryStream != nil) {
+				copy := r.Copy
+				if p.CapturedHistoryStream != nil {
+					stats, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.CapturedHistoryStream)
+					if err != nil {
+						return err
+					}
+					if stats.Cut != r.Checkpoint.NativeCut || stats.Head != r.Checkpoint.CoversThrough {
+						return lineage.ErrCheckpointLag
+					}
+				} else {
+					scan, err := p.CapturedHistory(ctx, r)
+					if err != nil {
+						return err
+					}
+					if _, ok := headIndex(scan, state.HistoryHead); !ok {
+						return lineage.ErrCheckpointLag
+					}
+					if err := p.uploadWith(ctx, &state, &copy, scan, false); err != nil {
+						return err
+					}
+					if state.HistoryHead != scan.Heads[len(scan.Heads)-1] {
+						return lineage.ErrCheckpointLag
+					}
 				}
 				r.Evidence.FinalHistory = state.HistoryHead
 			}
@@ -1180,6 +1125,10 @@ func (p *ProtocolRunner) Close() error {
 	if !captureJoined {
 		p.ShutdownBlocked = true
 	}
+	observationJoined := p.stopObservations()
+	if !observationJoined {
+		p.ShutdownBlocked = true
+	}
 	defer func() {
 		for _, release := range p.homeLocks {
 			release()
@@ -1191,6 +1140,9 @@ func (p *ProtocolRunner) Close() error {
 	var failures []error
 	if !captureJoined {
 		failures = append(failures, errors.New("capture worker did not join before shutdown"))
+	}
+	if !observationJoined {
+		failures = append(failures, errors.New("observation workers did not join before shutdown"))
 	}
 	for id := range p.processes {
 		if err := p.stopLocal(ctx, id); err != nil {

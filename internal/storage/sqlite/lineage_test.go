@@ -416,7 +416,7 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 	f.apply(f.batch(claim, batch.ResultingHead, "{\"n\":2}\n"))
 	f.clock.Add(61)
 	fork := f.q("fork.create", f.a)
-	fork.Base, fork.CheckpointID, fork.ForkID, fork.ForkCopyID = batch.ResultingHead, "checkpoint", "x1", "fork-copy"
+	fork.Base, fork.ForkID, fork.ForkCopyID = batch.ResultingHead, "x1", "fork-copy"
 	result := f.apply(fork)
 	if result.State.ID != "x1" || result.State.HistoryHead != batch.ResultingHead || result.State.Recoverable {
 		t.Fatalf("fork: %+v", result)
@@ -443,11 +443,9 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 }
 
 func TestProtocolVerifiedCheckpointCoverageCannotBeBypassed(t *testing.T) {
-	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
-	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
-	// Test adapter certifies exactly one synthetic JSON stream. Production
-	// defaults to no verifier until native format contracts are implemented.
+	// Test adapter certifies exactly one synthetic JSON stream. This is a wire-shape check, not
+	// native resume evidence, so the checkpoint is only proving its coverage rule here.
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(_ context.Context, _ lineage.Copy, cp lineage.Checkpoint) error {
 		if cp.NativeCut.Records != cp.CoversThrough.Records || cp.NativeCut.Hash != cp.CoversThrough.Hash {
 			return lineage.ErrConflict
@@ -457,17 +455,22 @@ func TestProtocolVerifiedCheckpointCoverageCannotBeBypassed(t *testing.T) {
 	claim := f.observe(f.a)
 	batch := f.batch(claim, lineage.EmptyHead(), "{}\n")
 	f.apply(batch)
-	q := f.checkpoint(claim, batch.ResultingHead)
+	q := f.checkpointWithCode(claim, batch.ResultingHead)
 	q.Checkpoint.Recoverability = "verified"
 	f.apply(q)
+	// Only a real accepted acceptance for this exact checkpoint and target makes it ready.
+	seedGateAcceptance(t, f, *q.Checkpoint, f.a, f.ca, "coverage-task")
+	f.store.SetRecoveryVerificationEnabled(true)
 	if !f.state().Recoverable {
-		t.Fatal("verified covering checkpoint unavailable")
+		t.Fatal("verified covering checkpoint with accepted evidence unavailable")
 	}
 	f.apply(f.batch(claim, batch.ResultingHead, "[]\n"))
 	if f.state().Recoverable {
 		t.Fatal("lagging checkpoint still recoverable")
 	}
-	f.clock.Add(61)
+	release := f.q("observer.release", f.a)
+	release.Claim = claim
+	f.apply(release)
 	start := f.q("start.reserve", f.b)
 	start.RunID, start.ReservationID, start.ExpectedHead, start.CheckpointID = "run-b", "res-b", f.state().HistoryHead, "checkpoint"
 	f.reject(start, lineage.ErrCheckpointLag)

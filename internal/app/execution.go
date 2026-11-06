@@ -128,7 +128,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				return "", err
 			}
 			client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token}
-			result, err := agents.StateEngine().Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
+			result, err := cfg.recoveryEngine().Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 				return client.Upload(ctx, path, hubclient.BlobMeta{Project: item.Project, SessionKey: "device:" + r.DeviceID + ":" + r.NativeKey, Kind: kind})
 			})
 			return result.ManifestSHA256, err

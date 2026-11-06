@@ -57,8 +57,18 @@ type BlobPart struct {
 
 // Store contains only persistence operations required by this capability.
 type Store interface {
-	CreateBlobUpload(ctx context.Context, u BlobUpload) error
-	FindReusableUpload(ctx context.Context, sha256, owner, repoKey, project, sessionKey, kind string, size int64, now time.Time) (BlobUpload, bool, error)
+	// AdmitBlobUpload decides one admission in a single write transaction. A
+	// matching unexpired upload (same owner, repo, project, session, kind, size
+	// and hash) is reused and renewed, and requested.PartSize is ignored. A new
+	// upload is inserted only after the owner-count, owner-bytes and global-bytes
+	// quotas pass. The bool reports reuse.
+	AdmitBlobUpload(ctx context.Context, requested BlobUpload, now time.Time, policy UploadPolicy) (BlobUpload, bool, error)
+	// RefreshBlobUploadExpiry raises the expiry of an upload that is still
+	// unexpired at now. It never lowers the expiry and never revives an expired row.
+	RefreshBlobUploadExpiry(ctx context.Context, uploadID string, now, expires time.Time) error
+	// DeleteExpiredBlobUpload deletes an upload only if it is still expired at
+	// now, so a renewal that lands first is kept. The bool reports deletion.
+	DeleteExpiredBlobUpload(ctx context.Context, uploadID string, now time.Time) (bool, error)
 	GetBlobUpload(ctx context.Context, uploadID string) (BlobUpload, bool, error)
 	ListBlobParts(ctx context.Context, uploadID string) ([]BlobPart, error)
 	PutBlobPart(ctx context.Context, p BlobPart) error

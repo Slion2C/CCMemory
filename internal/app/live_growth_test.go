@@ -60,6 +60,9 @@ type growthHub struct {
 	receipts  map[string]lineage.State
 	batchIDs  []string
 	loseAck   bool
+	// Opt-in fake support for the new Hub capability; legacy fixtures keep
+	// their exact-head behavior unless a test explicitly enables it.
+	livePrefix bool
 
 	// live.publish state, kept apart from the canonical head.
 	livePublishes []lineage.Request
@@ -92,7 +95,16 @@ func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.R
 		return rec, nil
 	}
 	if q.ExpectedHead != h.state.HistoryHead {
-		return lineage.LiveReceipt{}, lineage.ErrConflict
+		prefix := false
+		if h.livePrefix && q.Live.FenceMode == lineage.LiveFenceModePrefix {
+			prefix = q.ExpectedHead == lineage.EmptyHead()
+			for _, acknowledged := range h.receipts {
+				prefix = prefix || acknowledged.HistoryHead == q.ExpectedHead
+			}
+		}
+		if !prefix {
+			return lineage.LiveReceipt{}, lineage.ErrConflict
+		}
 	}
 	// A delta rebase must name a checkpoint this copy stored. A projection names none.
 	// A named checkpoint must be stored, as the Hub checks.
@@ -127,7 +139,11 @@ func (h *growthHub) ProtocolLivePublish(_ context.Context, _ string, q lineage.R
 
 // snapshot is the Hub's current view, read by the worker for fences.
 func (h *growthHub) snapshot() lineage.Snapshot {
-	return lineage.Snapshot{Runtime: h.rt, States: []lineage.State{h.state}, Copies: []lineage.Copy{h.copy}}
+	snap := lineage.Snapshot{Runtime: h.rt, States: []lineage.State{h.state}, Copies: []lineage.Copy{h.copy}}
+	if h.livePrefix {
+		snap.Capabilities = []string{lineage.CapabilityLivePrefixFence}
+	}
+	return snap
 }
 
 // ProtocolAction enforces the expectedHead compare-and-swap, as the Hub does. A

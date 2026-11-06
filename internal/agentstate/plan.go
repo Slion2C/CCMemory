@@ -129,6 +129,10 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	if projectDir == target.Home || !WithinDir(target.Home, projectDir) {
 		return plan, fmt.Errorf("%w：目标根目录越界：%s", ErrUnsafePath, projectDir)
 	}
+	attachmentRewrites, err := AttachmentRewritesFor(manifest, projectDir)
+	if err != nil {
+		return plan, err
+	}
 	var preparation RestorePreparation
 	if restorer, ok := adapter.(PackageRestorer); ok {
 		if err := verifyStagedFiles(manifest, staged); err != nil {
@@ -147,11 +151,18 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 
 	planned := make([]PlannedFile, 0, len(manifest.Files))
 	for _, mf := range manifest.Files {
-		rel, err := adapter.TargetRel(manifest, mf.Path, resolvedCWD)
-		if err != nil {
-			return plan, err
+		dst := ""
+		if mf.Kind == KindAttachment {
+			// Attachments live only below the adapter's target root, in the
+			// dedicated namespace. No adapter path or native auth path applies.
+			dst = filepath.Join(projectDir, filepath.FromSlash(mf.Path))
+		} else {
+			rel, err := adapter.TargetRel(manifest, mf.Path, resolvedCWD)
+			if err != nil {
+				return plan, err
+			}
+			dst = filepath.Join(target.Home, filepath.FromSlash(rel))
 		}
-		dst := filepath.Join(target.Home, filepath.FromSlash(rel))
 		contained := WithinDir(projectDir, dst)
 		for _, root := range preparation.TargetRoots {
 			contained = contained || WithinDir(root, dst)
@@ -174,6 +185,12 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return plan, fmt.Errorf("%w：暂存文件不是普通文件：%s", ErrUnsafePath, mf.Path)
 		}
+		if mf.Kind == KindAttachment {
+			declared, ok := AttachmentByPath(manifest, mf.Path)
+			if !ok || declared.Size != info.Size() {
+				return plan, ManifestError("附件 %s 的大小与声明不一致", mf.Path)
+			}
+		}
 		digest, err := HashFile(source)
 		if err != nil {
 			return plan, fmt.Errorf("无法校验暂存文件 %s：%w", mf.Path, err)
@@ -190,9 +207,13 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 			SourceSHA: mf.SHA256,
 		}
 		if adapter.Transforms(mf.Kind) {
-			opts := RewriteOptions{SessionID: manifest.NativeSessionID, CLIVersion: manifest.CLIVersion, SourceCWD: manifest.SourceCWD, SourceOS: manifest.SourceOS, TargetCWD: resolvedCWD}
+			opts := RewriteOptions{SessionID: manifest.NativeSessionID, CLIVersion: manifest.CLIVersion, SourceCWD: manifest.SourceCWD, SourceOS: manifest.SourceOS, TargetCWD: resolvedCWD, AttachmentMode: AttachmentAllowDeclared}
 			if specific, ok := preparation.Options[mf.Path]; ok {
 				opts = specific
+			}
+			opts.AttachmentMode = AttachmentAllowDeclared
+			if len(opts.Attachments) == 0 && len(attachmentRewrites[mf.Path]) > 0 {
+				opts.Attachments = attachmentRewrites[mf.Path]
 			}
 			pf.RewriteOptions = &opts
 			targetSHA, size, stats, err := targetRewriteOptions(source, adapter, opts)
@@ -216,22 +237,39 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 		planned = append(planned, pf)
 	}
 
-	// Companions first and the main record last: an interrupted apply is never
-	// mistaken for a resumable session.
+	// Attachments first, then companions and dependency bases, and the main
+	// record last: an interrupted apply is never mistaken for a resumable
+	// session.
+	rank := func(file PlannedFile) int {
+		switch {
+		case file.Kind == KindAttachment:
+			return 0
+		case file.Kind == adapter.MainKind():
+			return 2
+		default:
+			return 1
+		}
+	}
 	sort.SliceStable(planned, func(i, j int) bool {
-		iMain := planned[i].Kind == adapter.MainKind()
-		jMain := planned[j].Kind == adapter.MainKind()
-		if iMain != jMain {
-			return !iMain
+		ri, rj := rank(planned[i]), rank(planned[j])
+		if ri != rj {
+			return ri < rj
 		}
 		return planned[i].Logical < planned[j].Logical
 	})
 	if len(preparation.Order) != 0 {
-		if len(preparation.Order) != len(planned) {
+		ordered := make([]string, 0, len(planned))
+		for _, file := range planned {
+			if file.Kind == KindAttachment {
+				ordered = append(ordered, file.Logical)
+			}
+		}
+		ordered = append(ordered, preparation.Order...)
+		if len(ordered) != len(planned) {
 			return plan, ManifestError("原生依赖写入顺序不完整")
 		}
 		positions := map[string]int{}
-		for i, logical := range preparation.Order {
+		for i, logical := range ordered {
 			if _, exists := positions[logical]; exists {
 				return plan, ManifestError("原生依赖写入顺序重复")
 			}

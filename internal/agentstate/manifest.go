@@ -3,7 +3,9 @@ package agentstate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +22,9 @@ const (
 	KindToolResult         = "tool-result"
 	KindCompanion          = "companion"
 	KindManifest           = "session-manifest"
+	// KindAttachment is only valid in a v2 manifest. It never appears in the
+	// adapter file-kind map, so a v1 reader rejects it instead of ignoring it.
+	KindAttachment = "attachment"
 )
 
 var FileKinds = map[string]bool{
@@ -40,6 +45,31 @@ type File struct {
 	SHA256 string `json:"sha256"`
 }
 
+// Attachment is one declared external attachment object in a v2 manifest. Path
+// is a stable logical target path below the adapter's target root; the native
+// source path is deliberately absent so the manifest is portable and the wire
+// value never names a private source file.
+type Attachment struct {
+	Path   string `json:"path"`
+	Kind   string `json:"kind"` // image or audio
+	MIME   string `json:"mime"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// AttachmentReference is one explicitly declared rewrite of a native record's
+// string value. Record is the zero-based physical line index inside the
+// transcript named by Transcript; Pointer is an RFC 6901 JSON pointer to the
+// exact string node relative to the record object; Value is the source string
+// that the rewrite must match. Only these values are ever rewritten.
+type AttachmentReference struct {
+	Transcript string `json:"transcript"`
+	Record     int    `json:"record"`
+	Pointer    string `json:"pointer"`
+	Value      string `json:"value"`
+	Attachment string `json:"attachment"`
+}
+
 // Manifest is the explicit inventory of a native session package. It carries
 // no credentials and no path outside the session's own project subtree.
 type Manifest struct {
@@ -56,14 +86,27 @@ type Manifest struct {
 	// capped at maxAgentDataBytes and compacted before hashing.
 	AgentData json.RawMessage `json:"agentData,omitempty"`
 	Files     []File          `json:"files"`
-	CreatedAt time.Time       `json:"createdAt"`
+	// Attachments and References exist only in a v2 manifest. They are omitted
+	// from v1, so its bytes, digest and replay stay identical.
+	Attachments []Attachment          `json:"attachments,omitempty"`
+	References  []AttachmentReference `json:"references,omitempty"`
+	CreatedAt   time.Time             `json:"createdAt"`
 }
 
 // ValidateManifest checks every invariant a restore relies on. It must run on
 // bytes that crossed a process or machine boundary, so it treats the manifest
 // as untrusted input.
 func (e *Engine) ValidateManifest(m Manifest) error {
-	if m.Format != ManifestFormat {
+	switch m.Format {
+	case ManifestFormat:
+	case ManifestFormatV2:
+		if !e.AttachmentsEnabled() {
+			return fmt.Errorf("%w：需要启用附件闭包能力", ErrUnsupportedManifestFormat)
+		}
+	default:
+		if strings.HasPrefix(m.Format, "agentrepo.native-state/") {
+			return fmt.Errorf("%w：%s", ErrUnsupportedManifestFormat, m.Format)
+		}
 		return ManifestError("不支持的清单格式 %q", m.Format)
 	}
 	adapter, ok := e.For(m.Agent)
@@ -108,10 +151,22 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 	kinds := adapter.FileKinds()
 	mainKind := adapter.MainKind()
 	seen := make(map[string]bool, len(m.Files))
+	attachmentFiles := make(map[string]File)
 	mainFiles := 0
 	for _, f := range m.Files {
 		if err := ValidateLogicalPath(f.Path); err != nil {
 			return err
+		}
+		if f.Kind == KindAttachment {
+			if m.Format != ManifestFormatV2 {
+				return ManifestError("v1 清单不能包含附件文件 %s", f.Path)
+			}
+			if seen[f.Path] {
+				return ManifestError("重复的文件路径 %s", f.Path)
+			}
+			seen[f.Path] = true
+			attachmentFiles[f.Path] = f
+			continue
 		}
 		if !kinds[f.Kind] {
 			return ManifestError("未知的文件类型 %q", f.Kind)
@@ -132,6 +187,125 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 	}
 	if mainFiles != 1 {
 		return ManifestError("清单必须恰好包含一个主记录，实际 %d 个", mainFiles)
+	}
+	if m.Format == ManifestFormatV2 {
+		return e.validateAttachmentClosure(m, adapter, attachmentFiles)
+	}
+	if len(m.Attachments) != 0 || len(m.References) != 0 {
+		return ManifestError("v1 清单不能声明附件闭包")
+	}
+	return nil
+}
+
+// validateAttachmentClosure checks the v2 attachment objects and the explicit
+// reference-rewrite table against the local policy and the adapter's rewritable
+// transcript kinds. It never resolves a source path: the manifest only carries
+// portable target-relative paths.
+func (e *Engine) validateAttachmentClosure(m Manifest, adapter Adapter, attachmentFiles map[string]File) error {
+	policy := e.attachments
+	if !policy.enabled {
+		return fmt.Errorf("%w：需要启用附件闭包能力", ErrUnsupportedManifestFormat)
+	}
+	if len(m.Attachments) == 0 || len(m.References) == 0 {
+		return ManifestError("v2 清单必须声明附件对象与引用表")
+	}
+	if len(m.Attachments) > policy.maxCount || len(m.References) > policy.maxCount {
+		return fmt.Errorf("%w：附件数量超过上限", ErrAttachmentPolicy)
+	}
+	allowedKinds := adapter.FileKinds()
+	kinds := make(map[string]string, len(m.Files))
+	for _, f := range m.Files {
+		if f.Kind != KindAttachment {
+			kinds[f.Path] = f.Kind
+		}
+	}
+	objects := make(map[string]Attachment, len(m.Attachments))
+	var total int64
+	for _, a := range m.Attachments {
+		if err := ValidateLogicalPath(a.Path); err != nil {
+			return err
+		}
+		if _, exists := objects[a.Path]; exists {
+			return ManifestError("重复的附件路径 %s", a.Path)
+		}
+		objects[a.Path] = a
+		kind, ok := attachmentKind(a.MIME)
+		if !ok || kind != a.Kind {
+			return ManifestError("附件 %s 的 MIME 与类型不一致", a.Path)
+		}
+		ext, ok := canonicalAttachmentExt(a.MIME)
+		if !ok {
+			return ManifestError("附件 %s 的 MIME 不受支持", a.Path)
+		}
+		prefix := AttachmentNamespace + "/" + m.NativeSessionID + "/"
+		base, ok := strings.CutPrefix(a.Path, prefix)
+		if !ok {
+			return ManifestError("附件路径 %s 不在附件命名空间内", a.Path)
+		}
+		if base != a.SHA256+"."+ext || !validSHA256(a.SHA256) {
+			return ManifestError("附件路径 %s 与哈希或扩展名不一致", a.Path)
+		}
+		if a.Size < 0 || a.Size > policy.maxFileBytes {
+			return fmt.Errorf("%w：单个附件超过上限", ErrAttachmentTooLarge)
+		}
+		total += a.Size
+		if total > policy.maxTotalBytes {
+			return fmt.Errorf("%w：附件总量超过上限", ErrAttachmentTooLarge)
+		}
+		file, ok := attachmentFiles[a.Path]
+		if !ok {
+			return ManifestError("附件对象 %s 没有对应的文件条目", a.Path)
+		}
+		if file.Kind != KindAttachment || file.SHA256 != a.SHA256 {
+			return ManifestError("附件文件条目 %s 与声明不一致", a.Path)
+		}
+	}
+	for path, file := range attachmentFiles {
+		if _, ok := objects[path]; !ok {
+			return ManifestError("未声明的附件文件 %s", path)
+		}
+		if file.SHA256 != objects[path].SHA256 {
+			return ManifestError("附件文件条目 %s 与声明不一致", path)
+		}
+	}
+	referenced := make(map[string]bool, len(objects))
+	type referenceKey struct {
+		transcript string
+		record     int
+		pointer    string
+	}
+	seenRefs := make(map[referenceKey]bool, len(m.References))
+	for _, ref := range m.References {
+		if _, ok := objects[ref.Attachment]; !ok {
+			return ManifestError("引用指向未声明的附件 %s", ref.Attachment)
+		}
+		kind, ok := kinds[ref.Transcript]
+		if !ok || !adapter.Transforms(kind) {
+			return ManifestError("引用的转录 %s 不在可重写文件内", ref.Transcript)
+		}
+		if !allowedKinds[kind] {
+			return ManifestError("引用的转录 %s 类型未知", ref.Transcript)
+		}
+		if ref.Record < 0 {
+			return ManifestError("附件引用的记录序号无效")
+		}
+		if err := ValidateJSONPointer(ref.Pointer); err != nil {
+			return ManifestError("附件引用的 JSON 指针无效：%s", ref.Pointer)
+		}
+		if ref.Value == "" {
+			return ManifestError("附件引用的源值不能为空")
+		}
+		key := referenceKey{transcript: ref.Transcript, record: ref.Record, pointer: ref.Pointer}
+		if seenRefs[key] {
+			return ManifestError("重复的附件引用")
+		}
+		seenRefs[key] = true
+		referenced[ref.Attachment] = true
+	}
+	for path := range objects {
+		if !referenced[path] {
+			return ManifestError("附件对象 %s 没有任何引用", path)
+		}
 	}
 	return nil
 }
@@ -186,6 +360,23 @@ func (e *Engine) MarshalManifest(m Manifest) ([]byte, error) {
 	}
 	sorted := m
 	sorted.Files = append([]File(nil), m.Files...)
+	if len(sorted.Attachments) > 0 {
+		sorted.Attachments = append([]Attachment(nil), m.Attachments...)
+		sort.Slice(sorted.Attachments, func(i, j int) bool { return sorted.Attachments[i].Path < sorted.Attachments[j].Path })
+	}
+	if len(sorted.References) > 0 {
+		sorted.References = append([]AttachmentReference(nil), m.References...)
+		sort.Slice(sorted.References, func(i, j int) bool {
+			a, b := sorted.References[i], sorted.References[j]
+			if a.Transcript != b.Transcript {
+				return a.Transcript < b.Transcript
+			}
+			if a.Record != b.Record {
+				return a.Record < b.Record
+			}
+			return a.Pointer < b.Pointer
+		})
+	}
 	if len(sorted.AgentData) > 0 {
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, sorted.AgentData); err != nil {
@@ -201,11 +392,19 @@ func (e *Engine) MarshalManifest(m Manifest) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-// ReadManifest parses and validates manifest bytes from storage.
+// ReadManifest parses and validates manifest bytes from storage. Unknown
+// fields are rejected, so a reader can never silently ignore a newer v2 field
+// or an unknown file kind.
 func (e *Engine) ReadManifest(data []byte) (Manifest, error) {
 	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&m); err != nil {
 		return Manifest{}, fmt.Errorf("%w：%v", ErrInvalidManifest, err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return Manifest{}, fmt.Errorf("%w：清单后有多余数据", ErrInvalidManifest)
 	}
 	if err := e.ValidateManifest(m); err != nil {
 		return Manifest{}, err

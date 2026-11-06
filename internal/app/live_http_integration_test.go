@@ -241,7 +241,9 @@ func (f *liveHTTPFixture) worker() *liveSync {
 	protocol := runnerProtocol(f.cfg, source, f.client, nil, adapters)
 	protocol.DeferBodies = true
 	// No test overrides of store, Publish, Capture, resumeProbe or stateEngine.
-	return newLiveSync(f.cfg, protocol, source, f.client, adapters)
+	worker := newLiveSync(f.cfg, protocol, source, f.client, adapters)
+	f.t.Cleanup(func() { closeTestPreparations(f.t, worker) })
+	return worker
 }
 
 func (f *liveHTTPFixture) snapshot() (lineage.Snapshot, lineage.State) {

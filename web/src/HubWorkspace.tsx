@@ -24,6 +24,15 @@ import DeviceDrawer from "./DeviceDrawer";
 import HubLiveView from "./HubLiveView";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
+import {
+  checkpointStatus,
+  emptyHistoryPosition,
+  recoverySummary,
+  type Checkpoint,
+  type HistoryPosition,
+  type RecoveryMap,
+  type RecoveryTarget,
+} from "./recoveryCheckpoint";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
@@ -41,18 +50,6 @@ type Lease = {
   runtime: Runtime;
   expiresAt: string;
 };
-// A history position is the full triple. Record count alone does not identify a head.
-type HistoryPosition = {
-  historyOffset: number;
-  recordCount: number;
-  chainHash: string;
-};
-type Checkpoint = {
-  coversThrough: HistoryPosition;
-  recoverability: string;
-  captureMode: string;
-  archived: boolean;
-};
 type State = {
   lineageId: string;
   currentRun?: string;
@@ -61,36 +58,12 @@ type State = {
   historyHead: HistoryPosition;
   recoverable: boolean;
   recoverableCheckpoint?: string;
+  recovery?: RecoveryMap;
   historyGap?: boolean;
   parent?: { lineageId: string };
   checkpoints?: Record<string, Checkpoint>;
   checkpointRequest?: { id: string; deviceId?: string; createdAt: string };
 };
-// The four statuses mirror the server's derived states. "history-only" is a snapshot
-// without native resume evidence. "partial" is a partial package. "recoverable" needs an
-// exact head match on offset, record count and chain hash, all three at once.
-type CheckpointStatus =
-  | "recoverable"
-  | "behind"
-  | "partial"
-  | "history-only"
-  | "archived";
-function checkpointStatus(
-  cp: Checkpoint,
-  head: HistoryPosition,
-): { key: CheckpointStatus; label: string } {
-  if (cp.archived) return { key: "archived", label: "已归档" };
-  if (cp.recoverability === "partial")
-    return { key: "partial", label: "部分证据" };
-  if (cp.recoverability !== "verified")
-    return { key: "history-only", label: "仅历史快照" };
-  const exact =
-    cp.coversThrough.historyOffset === head.historyOffset &&
-    cp.coversThrough.recordCount === head.recordCount &&
-    cp.coversThrough.chainHash === head.chainHash;
-  if (exact) return { key: "recoverable", label: "可恢复" };
-  return { key: "behind", label: "落后历史头" };
-}
 type View = {
   id: string;
   title: string;
@@ -339,11 +312,29 @@ export default function HubWorkspace({
   );
   const checkpointRequest = v?.state.checkpointRequest;
   const checkpointList = Object.entries(v?.state.checkpoints ?? {})
-    .map(([id, cp]) => ({ id, ...cp }))
+    .map(([id, cp]) => ({
+      id,
+      ...cp,
+      status: checkpointStatus(
+        cp,
+        id,
+        v?.state.recovery,
+        v?.state.historyHead ?? emptyHistoryPosition,
+      ),
+    }))
     .sort((a, b) => b.coversThrough.recordCount - a.coversThrough.recordCount);
+  // Selection and summaries use the derived status, never the immutable raw label.
   const latestCheckpoint = checkpointList.find(
-    (cp) => !cp.archived && cp.recoverability === "verified",
+    (cp) => cp.status.key === "recoverable",
   );
+  const readyCheckpoint =
+    v && v.state.recoverable && v.state.recoverableCheckpoint
+      ? checkpointList.find(
+          (cp) =>
+            cp.id === v.state.recoverableCheckpoint &&
+            cp.status.key === "recoverable",
+        )
+      : undefined;
   const live =
     run &&
     ["running", "starting", "initializing", "stopping"].includes(run.state);
@@ -355,6 +346,17 @@ export default function HubWorkspace({
       : "";
   const deviceName = (id?: string) =>
     devices.find((d) => d.id === id)?.name || id || "未选择";
+  // Target detail stays summary-only: device and runtime generation, no paths,
+  // copy native keys, evidence IDs, nonces or raw verifier output.
+  const targetDetail = (targets?: RecoveryTarget[]) =>
+    targets?.length
+      ? targets
+          .map(
+            (target) =>
+              `${deviceName(target.runtime.deviceId)} · 第 ${target.runtime.generation} 代`,
+          )
+          .join("、")
+      : "";
   const candidateText = candidateQuery.trim().toLowerCase();
   const filteredCandidates = candidates.filter((c) => {
     if (device && c.deviceId !== device) return false;
@@ -754,7 +756,7 @@ export default function HubWorkspace({
                 <p className="panel-hint">
                   原会话及其最新历史会保留。
                   <button disabled={busy} onClick={() => void act("fork")}>
-                    从最新可恢复检查点创建分支
+                    从最新已验证快照创建分支
                   </button>
                 </p>
               )}
@@ -793,8 +795,8 @@ export default function HubWorkspace({
                   {v.state.historyHead.recordCount === 0 &&
                   v.copies.length === 0
                     ? "首次执行无需恢复包"
-                    : v.state.recoverable
-                      ? "有覆盖当前历史头的可恢复检查点"
+                    : readyCheckpoint
+                      ? "有覆盖当前历史头的已验证快照；启动或交接仍由服务端按目标 Runner 授权"
                       : "恢复材料未齐备；不能用旧包强行续写"}
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
@@ -836,28 +838,33 @@ export default function HubWorkspace({
                       )}
                     </>
                   )}
-                  <p>
+                  <p className="checkpoint-summary">
                     {latestCheckpoint
-                      ? `最近检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
+                      ? `已验证快照覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
                           latestCheckpoint.captureMode === "live"
                             ? "运行中保存"
                             : "停止后保存"
                         }）。`
-                      : "还没有已上传的原生检查点。"}
+                      : checkpointList.length > 0
+                        ? "没有覆盖当前历史头的已验证快照；启动或交接仍由服务端校验。"
+                        : "还没有已上传的原生检查点。"}
                   </p>
                   {checkpointList.length > 0 && (
                     <details className="checkpoint-list">
                       <summary>查看检查点（{checkpointList.length}）</summary>
                       <ul>
                         {checkpointList.map((cp) => {
-                          const status = checkpointStatus(
-                            cp,
-                            v.state.historyHead,
-                          );
+                          const hint = v.state.recovery?.[cp.id];
+                          const evidence = recoverySummary(cp.status);
+                          const targets = targetDetail(hint?.targets);
                           return (
                             <li
                               key={cp.id}
-                              className={`checkpoint-${status.key}`}
+                              className={`checkpoint-${cp.status.key}`}
+                              data-checkpoint-id={cp.id}
+                              data-checkpoint-status={cp.status.key}
+                              data-evidence-count={cp.status.evidenceCount}
+                              data-target-count={cp.status.targetCount}
                             >
                               <span>
                                 第 {cp.coversThrough.recordCount} 条记录
@@ -868,20 +875,33 @@ export default function HubWorkspace({
                                   : "停止后保存"}
                               </span>
                               <span
-                                className={`checkpoint-badge checkpoint-${status.key}`}
+                                className={`checkpoint-badge checkpoint-${cp.status.key}`}
                               >
-                                {status.label}
+                                {cp.status.label}
                               </span>
-                              {cp.id === v.state.recoverableCheckpoint &&
-                                v.state.recoverable && (
-                                  <span className="checkpoint-current">
-                                    当前恢复点
-                                  </span>
-                                )}
+                              {evidence && (
+                                <span
+                                  className="checkpoint-evidence"
+                                  title={
+                                    targets ? `验证目标：${targets}` : undefined
+                                  }
+                                >
+                                  {evidence}
+                                </span>
+                              )}
+                              {readyCheckpoint?.id === cp.id && (
+                                <span className="checkpoint-current">
+                                  当前已验证快照
+                                </span>
+                              )}
                             </li>
                           );
                         })}
                       </ul>
+                      <p className="panel-hint">
+                        “已验证快照”表示服务端有覆盖该位置的证据，不等于最终启动或交接就绪；实际执行仍由服务端按目标
+                        Runner 校验。
+                      </p>
                     </details>
                   )}
                 </section>

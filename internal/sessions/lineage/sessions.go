@@ -543,7 +543,9 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		}
 		var cp Checkpoint
 		for _, v := range state.Checkpoints {
-			if !RecoveryAuthorized(v) {
+			// The parent needs accepted evidence for some current target. Only the artifact copy
+			// permission travels with the child; no accepted proof does.
+			if !state.CanRecover(v) {
 				continue
 			}
 			if cp.ID == "" || betterBranchCheckpoint(v, cp) {
@@ -559,7 +561,10 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		}
 		title, agent := sessionMetadata(state)
 		now := s.now().UTC()
-		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead, Recoverable: true, RecoverableCheckpoint: cp.ID}
+		// The child starts with no proof context and no derived recovery hint. Its Recoverable
+		// stays false until a fresh challenge authorizes this lineage. Copying the parent's
+		// acceptance would turn an artifact copy into execution authority.
+		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead}
 		if err = tx.PutState(child); err != nil {
 			return err
 		}

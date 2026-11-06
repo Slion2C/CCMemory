@@ -171,28 +171,36 @@ type CheckpointRequest struct {
 }
 
 type State struct {
-	ID                    string                 `json:"lineageId"`
-	RepoKey               string                 `json:"repoKey"`
-	Title                 string                 `json:"title,omitempty"`
-	Agent                 string                 `json:"agent,omitempty"`
-	UpdatedAt             time.Time              `json:"updatedAt,omitempty"`
-	Epoch                 int64                  `json:"epoch"`
-	HistoryHead           Head                   `json:"historyHead"`
-	Lease                 *Lease                 `json:"lease,omitempty"`
-	IssuedClaims          map[string]Claim       `json:"issuedClaims"`
-	Reservation           *Reservation           `json:"reservation,omitempty"`
-	Runs                  map[string]Run         `json:"runs"`
-	Checkpoints           map[string]Checkpoint  `json:"checkpoints"`
-	RecoverableCheckpoint string                 `json:"recoverableCheckpoint,omitempty"`
-	Recoverable           bool                   `json:"recoverable"`
-	Parent                *Parent                `json:"parent,omitempty"`
-	HistoryGap            bool                   `json:"historyGap"`
-	Open                  bool                   `json:"open"`
-	CurrentRun            string                 `json:"currentRun,omitempty"`
-	CheckpointRequest     *CheckpointRequest     `json:"checkpointRequest,omitempty"`
-	Inputs                []sessions.QueuedInput `json:"inputs,omitempty"`
-	InputVersion          int64                  `json:"inputLockVersion,omitempty"`
-	InputHolder           string                 `json:"inputHolder,omitempty"`
+	ID           string                `json:"lineageId"`
+	RepoKey      string                `json:"repoKey"`
+	Title        string                `json:"title,omitempty"`
+	Agent        string                `json:"agent,omitempty"`
+	UpdatedAt    time.Time             `json:"updatedAt,omitempty"`
+	Epoch        int64                 `json:"epoch"`
+	HistoryHead  Head                  `json:"historyHead"`
+	Lease        *Lease                `json:"lease,omitempty"`
+	IssuedClaims map[string]Claim      `json:"issuedClaims"`
+	Reservation  *Reservation          `json:"reservation,omitempty"`
+	Runs         map[string]Run        `json:"runs"`
+	Checkpoints  map[string]Checkpoint `json:"checkpoints"`
+	// Recoverable and RecoverableCheckpoint are derived display hints for snapshot readiness. They
+	// are recomputed from accepted evidence on every resolved read and are never stored by
+	// PutState, so a stale or client-supplied value cannot become authority.
+	RecoverableCheckpoint string `json:"recoverableCheckpoint,omitempty"`
+	Recoverable           bool   `json:"recoverable"`
+	// Recovery maps checkpoint IDs to derived display status. Like the fields above, it is a
+	// hint, not authority, and PutState never stores it. Authority lives only in the unexported
+	// recoveryProofs set, which encoding/json cannot read or write.
+	Recovery          map[string]RecoveryStatus `json:"recovery,omitempty"`
+	recoveryProofs    RecoveryProofSet
+	Parent            *Parent                `json:"parent,omitempty"`
+	HistoryGap        bool                   `json:"historyGap"`
+	Open              bool                   `json:"open"`
+	CurrentRun        string                 `json:"currentRun,omitempty"`
+	CheckpointRequest *CheckpointRequest     `json:"checkpointRequest,omitempty"`
+	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
+	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
+	InputHolder       string                 `json:"inputHolder,omitempty"`
 }
 
 // Listening is a Runner-discovered native session. Discovery never imports it:
@@ -323,6 +331,9 @@ type Snapshot struct {
 	Runtime      Runtime              `json:"runtime"`
 	States       []State              `json:"states"`
 	Copies       []Copy               `json:"copies"`
+	// Capabilities names optional protocol behavior this Hub accepts. A name that
+	// is absent means the Hub does not accept that behavior.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Transaction includes every condition and durable write, including receipt

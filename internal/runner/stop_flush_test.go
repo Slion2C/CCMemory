@@ -129,6 +129,9 @@ func readNativeTranscript(t *testing.T, file string) lineage.Transcript {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !transcript.Complete || len(transcript.Heads) == 0 {
+		t.Fatalf("native transcript is not a complete tail: %+v", transcript)
+	}
 	return transcript
 }
 
@@ -198,8 +201,6 @@ func TestManagedStopRefusesWhenUploadCannotReachLocalHead(t *testing.T) {
 // The frozen cut is the only head the evidence may name; without the flush the
 // prefix check would reject the checkpoint and the stop bundle would be archived.
 func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test the stop bundle.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, rec, id, file := deferredSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -228,6 +229,16 @@ func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
 	if !ok || cp.CoversThrough != s.HistoryHead {
 		t.Fatalf("final checkpoint does not match the final head: %+v (head %+v)", cp, s.HistoryHead)
 	}
+	native := readNativeTranscript(t, file)
+	if cp.NativeCut != native.Cut || cp.CoversThrough != native.Heads[len(native.Heads)-1] {
+		t.Fatalf("final checkpoint does not freeze the exact native tail: cp=%+v native=%+v", cp, native)
+	}
+	assertLabelOnlyCheckpoint(t, s, cp, "quiesced")
+	receipt, ok := p.Receipt("stop-checkpoint")
+	if !ok || receipt.Evidence == nil || receipt.Evidence.CheckpointID != cp.ID ||
+		receipt.Checkpoint == nil || !lineage.SameCheckpointContent(*receipt.Checkpoint, cp) {
+		t.Fatalf("checkpoint receipt does not name the exact final package: %+v", receipt)
+	}
 	if s.Lease != nil {
 		t.Fatal("a stopped run kept the lease")
 	}
@@ -238,14 +249,13 @@ func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
 // the frozen tail goes out on the capture path instead of waiting for the live
 // worker.
 func TestManualSaveFlushesTailWhileStepDefers(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test the flush.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
 	p.DeferBodies = true
 	configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
-	appendToolRecord(t, sessionFile(t, p))
+	file := sessionFile(t, p)
+	appendToolRecord(t, file)
 	if _, err := tr.service.RequestCheckpoint(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "save-deferred"); err != nil {
 		t.Fatal(err)
 	}
@@ -261,14 +271,15 @@ func TestManualSaveFlushesTailWhileStepDefers(t *testing.T) {
 	if got := s.HistoryHead.Records; got != 2 {
 		t.Fatalf("manual save did not flush the tail: head=%d", got)
 	}
-	if len(s.Checkpoints) != 1 || !s.Recoverable {
-		t.Fatalf("manual checkpoint missing: %+v", s.Checkpoints)
+	cp := onlyCheckpoint(t, s, "manual save")
+	if cp.CoversThrough != s.HistoryHead {
+		t.Fatalf("checkpoint does not cover head: %+v", cp)
 	}
-	for _, cp := range s.Checkpoints {
-		if cp.CoversThrough != s.HistoryHead {
-			t.Fatalf("checkpoint does not cover head: %+v", cp)
-		}
+	native := readNativeTranscript(t, file)
+	if cp.NativeCut != native.Cut || cp.CoversThrough != native.Heads[len(native.Heads)-1] {
+		t.Fatalf("manual checkpoint does not freeze the exact native tail: cp=%+v native=%+v", cp, native)
 	}
+	assertLabelOnlyCheckpoint(t, s, cp, "live")
 	if s.CheckpointRequest != nil {
 		t.Fatal("answered manual request was not cleared")
 	}

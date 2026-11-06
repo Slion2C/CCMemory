@@ -7,8 +7,9 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// Persisted legacy labels have not passed today's trusted resume gate. Reading
-// an old row must not advertise it as recovery authority.
+// Persisted legacy labels have not passed today's trusted resume gate. Reading an old row must not
+// advertise it as recovery authority, but it must also not rewrite the immutable checkpoint. The
+// effective partial tier is a derived hint.
 func TestIndependentLegacyVerifiedDoesNotSurviveRead(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
@@ -18,8 +19,6 @@ func TestIndependentLegacyVerifiedDoesNotSurviveRead(t *testing.T) {
 			return err
 		}
 		state.Checkpoints["legacy-verified"] = lineage.Checkpoint{ID: "legacy-verified", Recoverability: "verified", CoversThrough: state.HistoryHead}
-		state.Recoverable = true
-		state.RecoverableCheckpoint = "legacy-verified"
 		return tx.PutState(state)
 	})
 	if err != nil {
@@ -29,7 +28,14 @@ func TestIndependentLegacyVerifiedDoesNotSurviveRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Recoverable || state.RecoverableCheckpoint != "" || state.Checkpoints["legacy-verified"].Recoverability == "verified" {
-		t.Fatalf("legacy unproved label retained recovery authority: recoverable=%v checkpoint=%q tier=%q", state.Recoverable, state.RecoverableCheckpoint, state.Checkpoints["legacy-verified"].Recoverability)
+	if state.Recoverable || state.RecoverableCheckpoint != "" {
+		t.Fatalf("legacy unproved label retained recovery authority: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
+	}
+	cp := state.Checkpoints["legacy-verified"]
+	if cp.Recoverability != "verified" || cp.StoredRecoverability != "" {
+		t.Fatalf("read changed the stored checkpoint: %+v", cp)
+	}
+	if hint := state.Recovery["legacy-verified"]; hint.EffectiveRecoverability != "partial" {
+		t.Fatalf("derived effective label = %q, want partial", hint.EffectiveRecoverability)
 	}
 }
