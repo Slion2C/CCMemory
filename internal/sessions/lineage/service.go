@@ -564,10 +564,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, nil
 		}
 	}
-	switch q.Action {
-
-	}
-
 	if strings.HasPrefix(q.Action, "init.") {
 		in := InitInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now}
 		if q.Action == "init.bind_copy" {
@@ -715,11 +711,29 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		return Result{}, nil
 	}
+	if q.Action == "fork.create" || q.Action == "branch.capture" {
+		rows, err := tx.Listening(c.DeviceID)
+		if err != nil {
+			return Result{}, err
+		}
+		decision, handled, err := DecideFork(*state, q, c, caller, now,
+			func(id string) (State, error) { return tx.State(id) },
+			func(id string) (Copy, error) { return tx.Copy(id) },
+			func(records int64) (Head, error) { return tx.HeadAt(state.ID, records) },
+			rows)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return decision.Result, nil
+		}
+	}
 	switch q.Action {
 	case "live.publish":
 		return s.livePublish(tx, state, c, q)
-	case "fork.create", "branch.capture":
-		return fork(tx, state, c, caller, q, now)
 	default:
 		// Unknown operations never fall back to a compatibility reducer.
 		return Result{}, ErrUnsupported
@@ -769,6 +783,14 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 			}
 		case effect.Pin != nil:
 			if err := tx.Pin(effect.Pin.State, effect.Pin.Copy, effect.Pin.Checkpoint); err != nil {
+				return err
+			}
+		case effect.PutState != nil:
+			if err := tx.PutState(effect.PutState.State); err != nil {
+				return err
+			}
+		case effect.ForkHistory != nil:
+			if err := tx.ForkHistory(effect.ForkHistory.Source, effect.ForkHistory.Child, effect.ForkHistory.Head); err != nil {
 				return err
 			}
 		}
@@ -1001,121 +1023,4 @@ func betterBranchCheckpoint(a, b Checkpoint) bool {
 		return a.CoversThrough.Hash > b.CoversThrough.Hash
 	}
 	return a.ID < b.ID
-}
-
-func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now time.Time) (Result, error) {
-	if state.HiddenBranch() {
-		return Result{}, ErrConflict
-	}
-	if !validID(q.ForkID) || !validID(q.ForkCopyID) || q.ForkID == state.ID || q.ForkCopyID == copy.ID {
-		return Result{}, ErrConflict
-	}
-	if state.Lease != nil && state.Lease.CopyID == copy.ID {
-		return Result{}, ErrConflict
-	}
-	if state.Reservation != nil && state.Reservation.CopyID == copy.ID {
-		return Result{}, ErrConflict
-	}
-	cp, ok := state.Checkpoints[q.CheckpointID]
-	for _, run := range state.Runs {
-		if run.State == "stop_unknown" && hasWorkspaceCheckpoint(*state) {
-			return Result{}, ErrConflict
-		}
-	}
-	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !RecoveryAuthorized(cp)) || cp.CoversThrough != q.Base) {
-		return Result{}, ErrConflict
-	}
-	if q.CheckpointID == "" {
-		ok, err := prefix(tx, state.ID, q.Base)
-		if err != nil {
-			return Result{}, err
-		}
-		if !ok {
-			return Result{}, ErrConflict
-		}
-		cp.CoversThrough = q.Base
-	}
-	if q.HistoryGap && !caller.Admin {
-		return Result{}, ErrForbidden
-	}
-	if _, err := tx.State(q.ForkID); !errors.Is(err, ErrMissing) {
-		if err != nil {
-			return Result{}, err
-		}
-		return Result{}, ErrConflict
-	}
-	if _, err := tx.Copy(q.ForkCopyID); !errors.Is(err, ErrMissing) {
-		if err != nil {
-			return Result{}, err
-		}
-		return Result{}, ErrConflict
-	}
-	if err := inheritForkMetadata(tx, state); err != nil {
-		return Result{}, err
-	}
-	title, agent := sessionMetadata(*state)
-	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
-	if q.Action == "branch.capture" || !caller.Admin {
-		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}
-		child.CheckpointRequest = &CheckpointRequest{ID: newID(), DeviceID: copy.DeviceID, CreatedAt: now}
-	}
-	child.ProjectID = state.ProjectID
-	if path := state.DeviceWorkspaces[copy.DeviceID]; path != "" {
-		child.DeviceWorkspaces = map[string]string{copy.DeviceID: path}
-	}
-	if id := state.WorkspaceBindings[copy.DeviceID]; id != "" {
-		child.WorkspaceBindings = map[string]string{copy.DeviceID: id}
-	}
-	if q.CheckpointID == "" {
-		child.Checkpoints = map[string]Checkpoint{}
-	}
-	if err := tx.PutState(child); err != nil {
-		return Result{}, err
-	}
-	if err := tx.ForkHistory(state.ID, child.ID, cp.CoversThrough); err != nil {
-		return Result{}, err
-	}
-	// The physical instance keeps its registration. The new fork copy identity
-	// supersedes it atomically; the old identity cannot upload either lineage.
-	copy.LineageID = ""
-	if err := tx.PutCopy(copy); err != nil {
-		return Result{}, err
-	}
-	childCopy := copy
-	childCopy.ID, childCopy.LineageID = q.ForkCopyID, child.ID
-	if err := tx.PutCopy(childCopy); err != nil {
-		return Result{}, err
-	}
-	rows, err := tx.Listening(copy.DeviceID)
-	if err != nil {
-		return Result{}, err
-	}
-	for _, row := range rows {
-		if row.CopyID != copy.ID && row.ID != copy.ID {
-			continue
-		}
-		row.CopyID, row.LineageID, row.Selected = childCopy.ID, child.ID, true
-		if err := tx.PutListening(row); err != nil {
-			return Result{}, err
-		}
-	}
-	if state.DeviceCopies[copy.DeviceID] == copy.ID {
-		delete(state.DeviceCopies, copy.DeviceID)
-	}
-	if err := bindDeviceCopy(tx, &child, childCopy); err != nil {
-		return Result{}, err
-	}
-	// Reuse only already pinned parent objects, preserving the parent's owner.
-	if q.CheckpointID != "" {
-		if err := tx.Pin(child, Copy{DeviceID: cp.Claim.Runtime.DeviceID, NativeKey: copy.NativeKey}, cp); err != nil {
-			return Result{}, err
-		}
-	}
-	q.Copy.ID = childCopy.ID
-	grant(&child, q, "observed", now)
-	refreshRecoverable(&child)
-	if err := tx.PutState(child); err != nil {
-		return Result{}, err
-	}
-	return Result{State: &child, Copy: &childCopy, Content: "fork", Authority: "claim"}, nil
 }

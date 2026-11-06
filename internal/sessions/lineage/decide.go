@@ -83,6 +83,20 @@ type Effect struct {
 	PutReceipt   *ReceiptEffect
 	Verify       *VerifyEffect
 	Pin          *PinEffect
+	PutState     *PutStateEffect
+	ForkHistory  *ForkHistoryEffect
+}
+
+// PutStateEffect persists one full aggregate state.
+type PutStateEffect struct {
+	State State
+}
+
+// ForkHistoryEffect copies the canonical history prefix into the child.
+type ForkHistoryEffect struct {
+	Source string
+	Child  string
+	Head   Head
 }
 
 // VerifyEffect validates a checkpoint binding before it is persisted.
@@ -281,6 +295,148 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// DecideFork creates a child lineage and re-binds the physical copy. stateAt
+// and copyAt are read closures; every mutation is returned as an effect.
+func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time, stateAt func(string) (State, error), copyAt func(string) (Copy, error), headAt func(int64) (Head, error), listening []Listening) (Decision, bool, error) {
+	if q.Action != "fork.create" && q.Action != "branch.capture" {
+		return Decision{}, false, nil
+	}
+	if state.HiddenBranch() {
+		return Decision{}, true, ErrConflict
+	}
+	if !validID(q.ForkID) || !validID(q.ForkCopyID) || q.ForkID == state.ID || q.ForkCopyID == copy.ID {
+		return Decision{}, true, ErrConflict
+	}
+	if state.Lease != nil && state.Lease.CopyID == copy.ID {
+		return Decision{}, true, ErrConflict
+	}
+	if state.Reservation != nil && state.Reservation.CopyID == copy.ID {
+		return Decision{}, true, ErrConflict
+	}
+	cp, ok := state.Checkpoints[q.CheckpointID]
+	for _, run := range state.Runs {
+		if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) {
+			return Decision{}, true, ErrConflict
+		}
+	}
+	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !RecoveryAuthorized(cp)) || cp.CoversThrough != q.Base) {
+		return Decision{}, true, ErrConflict
+	}
+	if q.CheckpointID == "" {
+		ok, err := prefixWith(headAt, state.ID, q.Base)
+		if err != nil {
+			return Decision{}, true, err
+		}
+		if !ok {
+			return Decision{}, true, ErrConflict
+		}
+		cp.CoversThrough = q.Base
+	}
+	if q.HistoryGap && !caller.Admin {
+		return Decision{}, true, ErrForbidden
+	}
+	if _, err := stateAt(q.ForkID); !errors.Is(err, ErrMissing) {
+		if err != nil {
+			return Decision{}, true, err
+		}
+		return Decision{}, true, ErrConflict
+	}
+	if _, err := copyAt(q.ForkCopyID); !errors.Is(err, ErrMissing) {
+		if err != nil {
+			return Decision{}, true, err
+		}
+		return Decision{}, true, ErrConflict
+	}
+	parent := cloneRunState(state)
+	if err := inheritForkMetadataAt(&parent, stateAt); err != nil {
+		return Decision{}, true, err
+	}
+	title, agent := sessionMetadata(parent)
+	child := State{ID: q.ForkID, RepoKey: parent.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if q.Action == "branch.capture" || !caller.Admin {
+		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}
+		child.CheckpointRequest = &CheckpointRequest{ID: newID(), DeviceID: copy.DeviceID, CreatedAt: now}
+	}
+	child.ProjectID = parent.ProjectID
+	if path := parent.DeviceWorkspaces[copy.DeviceID]; path != "" {
+		child.DeviceWorkspaces = map[string]string{copy.DeviceID: path}
+	}
+	if id := parent.WorkspaceBindings[copy.DeviceID]; id != "" {
+		child.WorkspaceBindings = map[string]string{copy.DeviceID: id}
+	}
+	if q.CheckpointID == "" {
+		child.Checkpoints = map[string]Checkpoint{}
+	}
+	childCopy := copy
+	childCopy.ID, childCopy.LineageID = q.ForkCopyID, child.ID
+	if child.DeviceCopies == nil {
+		child.DeviceCopies = map[string]string{}
+	}
+	child.DeviceCopies[copy.DeviceID] = childCopy.ID
+	rows := make([]Listening, 0, len(listening))
+	for _, row := range listening {
+		if row.CopyID == copy.ID || row.ID == copy.ID {
+			row.CopyID, row.LineageID, row.Selected = childCopy.ID, child.ID, true
+		}
+		if row.LineageID != child.ID && row.CopyID != childCopy.ID {
+			continue
+		}
+		row.Selected = row.CopyID == childCopy.ID || row.ID == childCopy.ID
+		if row.Selected {
+			row.CopyID, row.LineageID = childCopy.ID, child.ID
+		}
+		rows = append(rows, row)
+	}
+	cleared := copy
+	cleared.LineageID = ""
+	effects := []Effect{
+		{PutState: &PutStateEffect{State: child}},
+		{ForkHistory: &ForkHistoryEffect{Source: parent.ID, Child: child.ID, Head: cp.CoversThrough}},
+		{PutCopy: &CopyEffect{Copy: cleared}},
+		{PutCopy: &CopyEffect{Copy: childCopy}},
+	}
+	if len(rows) > 0 {
+		effects = append(effects, Effect{PutListening: rows})
+	}
+	if parent.DeviceCopies[copy.DeviceID] == copy.ID {
+		delete(parent.DeviceCopies, copy.DeviceID)
+	}
+	q.Copy.ID = childCopy.ID
+	grant(&child, q, "observed", now)
+	refreshRecoverable(&child)
+	effects = append(effects, Effect{PutState: &PutStateEffect{State: child}})
+	if q.CheckpointID != "" {
+		effects = append(effects, Effect{Pin: &PinEffect{State: child, Copy: Copy{DeviceID: cp.Claim.Runtime.DeviceID, NativeKey: copy.NativeKey}, Checkpoint: cp}})
+	}
+	return Decision{State: parent, Effects: effects, Result: Result{State: &child, Copy: &childCopy, Content: "fork", Authority: "claim"}}, true, nil
+}
+
+func inheritForkMetadataAt(state *State, stateAt func(string) (State, error)) error {
+	parent := state.Parent
+	seen := map[string]bool{state.ID: true}
+	for parent != nil && (state.Agent == "" || state.Title == "") {
+		if seen[parent.LineageID] {
+			break
+		}
+		seen[parent.LineageID] = true
+		source, err := stateAt(parent.LineageID)
+		if errors.Is(err, ErrMissing) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if state.Agent == "" {
+			state.Agent = source.Agent
+		}
+		if state.Title == "" && source.Title != "" {
+			state.Title = source.Title + "（分支）"
+		}
+		parent = source.Parent
+	}
+	return nil
 }
 
 // DecideCheckpointPut validates one checkpoint and returns the state plus the
