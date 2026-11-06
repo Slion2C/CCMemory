@@ -21,6 +21,9 @@ test.afterAll(async () => {
 async function mount(page: Page, offlineWorkspace = false) {
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
+  let recoveryFailure = "";
+  let copies = [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }];
+  let deviceCopies: Record<string, string> | undefined;
   let state = "stopped",
     selected = false,
     deleted = false,
@@ -28,6 +31,8 @@ async function mount(page: Page, offlineWorkspace = false) {
       id: string;
       deviceId: string;
       createdAt: string;
+      stage?: string;
+      detail?: string;
     } | null = null;
   const commands: Record<string, unknown>[] = [];
   await page.addInitScript(() => {
@@ -57,6 +62,7 @@ async function mount(page: Page, offlineWorkspace = false) {
       updatedAt: "2026-11-03T10:00:00Z",
       state: {
         lineageId: "hub-one",
+        deviceCopies,
         deviceWorkspaces: { a: "E:/project/demo" },
         currentRun: "run-one",
         runs: {
@@ -65,6 +71,7 @@ async function mount(page: Page, offlineWorkspace = false) {
             state,
             runtime: { deviceId: "a", runtimeId: "rt-a", generation: 1 },
             copyId: "copy-a",
+            failure: recoveryFailure ? { reason: "preparation_failed", message: recoveryFailure } : undefined,
           },
         },
         historyHead: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
@@ -83,7 +90,7 @@ async function mount(page: Page, offlineWorkspace = false) {
               : undefined,
             claim: { runtime: { deviceId: "a" } },
             coversThrough: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
-            recoverability: "verified",
+            recoverability: recoveryFailure ? "partial" : "verified",
             captureMode: "live",
             archived: false,
           },
@@ -108,6 +115,7 @@ async function mount(page: Page, offlineWorkspace = false) {
         },
         checkpointRequest: checkpointRequest ?? undefined,
         lease: {
+          copyId: "copy-a",
           mode: state === "running" ? "managed" : "observed",
           leaseId: "lease-one",
           epoch: 3,
@@ -115,7 +123,7 @@ async function mount(page: Page, offlineWorkspace = false) {
           expiresAt: expiry,
         },
       },
-      copies: [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }],
+      copies,
     };
     const other = {
       id: "hub-two",
@@ -231,14 +239,28 @@ async function mount(page: Page, offlineWorkspace = false) {
   return {
     counts,
     commands,
+    setCopies: (next: typeof copies, bindings: Record<string, string>) => {
+      copies = next;
+      deviceCopies = bindings;
+    },
     expireLease: () => {
       expiry = "2000-01-01T00:00:00Z";
     },
     setRunning: () => {
       state = "running";
     },
+    failCheckpoint: () => {
+      if (checkpointRequest) {
+        checkpointRequest.stage = "FAILED";
+        checkpointRequest.detail = "等待 Agent 回合结束及子进程静止";
+      }
+    },
     setPending: () => {
       state = "pending";
+    },
+    failRecovery: (message: string) => {
+      state = "not_started";
+      recoveryFailure = message;
     },
   };
 }
@@ -255,6 +277,37 @@ async function signal(page: Page, resource: string, times = 1) {
     { resource, times },
   );
 }
+test("本地副本只统计每个 Runner 的当前绑定，恢复替换后旧记录进入历史", async ({ page }) => {
+  const f = await mount(page);
+  await expect(page.getByText("本地副本（1）", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^副本历史/)).toHaveCount(0);
+  f.setCopies([
+    { copyId: "copy-a", deviceId: "a", nativeKey: "A-old" },
+    { copyId: "copy-a-new", deviceId: "a", nativeKey: "A-current" },
+    { copyId: "copy-b", deviceId: "b", nativeKey: "B-current" },
+  ], { a: "copy-a-new", b: "copy-b" });
+  await signal(page, "executions");
+  const current = page.locator("details").filter({ has: page.getByText("本地副本（2）", { exact: true }) });
+  await current.locator("summary").click();
+  await expect(current.locator("p")).toHaveText(["Runner A · A-current", "Runner B · B-current"]);
+  const history = page.locator("details").filter({ has: page.getByText("副本历史（1）", { exact: true }) });
+  await expect(history).not.toHaveAttribute("open", "");
+  await history.locator("summary").click();
+  await expect(history.getByText("Runner A · A-old", { exact: true })).toBeVisible();
+  // A later restore changes identity again without increasing the current count.
+  f.setCopies([
+    { copyId: "copy-a", deviceId: "a", nativeKey: "A-old" },
+    { copyId: "copy-a-new", deviceId: "a", nativeKey: "A-previous" },
+    { copyId: "copy-a-latest", deviceId: "a", nativeKey: "A-latest" },
+    { copyId: "copy-b", deviceId: "b", nativeKey: "B-current" },
+  ], { a: "copy-a-latest", b: "copy-b" });
+  await signal(page, "executions");
+  await expect(current.locator("p")).toHaveText(["Runner A · A-latest", "Runner B · B-current"]);
+  await expect(page.getByText("副本历史（2）", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByText("本地副本（2）", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
 test("只有手动刷新请求 Runner 扫描，SSE 和页面重载只读缓存", async ({
   page,
 }) => {
@@ -517,6 +570,8 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
 
 test("手动保存代码与会话检查点发送请求并显示等待", async ({ page }) => {
   const f = await mount(page);
+  f.setRunning();
+  await signal(page, "executions");
   await page.getByRole("button", { name: "保存代码与会话检查点" }).click();
   await expect(page.getByRole("region", { name: "原生检查点" }).getByRole("status")).toContainText("已请求保存");
   expect(f.commands).toContainEqual(
@@ -526,6 +581,32 @@ test("手动保存代码与会话检查点发送请求并显示等待", async ({
     page.getByRole("button", { name: "等待 Runner 保存" }),
   ).toBeDisabled();
 });
+
+test("观察租约手动保存原生检查点，失败后显示原因并可立即重试", async ({ page }) => {
+  const f = await mount(page);
+  await page.getByRole("button", { name: "保存原生检查点" }).click();
+  f.failCheckpoint();
+  await signal(page, "executions");
+  const region = page.getByRole("region", { name: "原生检查点" });
+  await expect(region.getByRole("status")).toContainText("等待 Agent 回合结束及子进程静止");
+  await expect(region.getByRole("status")).not.toContainText("上传");
+  await region.getByRole("button", { name: "重试保存" }).click();
+  await expect(region.getByRole("button", { name: "等待 Runner 保存" })).toBeDisabled();
+  expect(f.commands.filter(c => c.action === "checkpoint")).toHaveLength(2);
+});
+
+for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {
+  test(`最新历史已有部分检查点时允许再次尝试恢复（${code}）`, async ({ page }) => {
+    const f = await mount(page);
+    f.failRecovery(code);
+    await signal(page, "executions");
+    await expect(page.getByText(code === "checkpoint_lag" ? "检查点已覆盖最新历史，可以重新尝试恢复。" : "上次启动被旧版恢复校验阻止，可以重新尝试恢复。", { exact: true })).toBeVisible();
+    await page.locator(".checkpoint-list summary").click();
+    await expect(page.locator(".checkpoint-list li").first()).toContainText("可尝试恢复");
+    await expect(page.getByText(/恢复检查点尚未覆盖云端最新历史/)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "从最新可恢复检查点创建分支" })).toHaveCount(0);
+  });
+}
 
 test("源离线时显示已确认版本及 Git 收录范围", async ({ page }) => {
   await mount(page, true);
@@ -542,12 +623,12 @@ test("查看检查点并区分可恢复、落后、历史快照与归档", async
   const rows = page.locator(".checkpoint-list li");
   await expect(rows).toHaveCount(4);
   await expect(rows.nth(0)).toContainText("第 8 条记录");
-  await expect(rows.nth(0)).toContainText("可恢复");
+  await expect(rows.nth(0)).toContainText("可尝试恢复");
   await expect(rows.nth(0)).toContainText("当前恢复点");
   await expect(rows.nth(1)).toContainText("第 7 条记录");
   await expect(rows.nth(1)).toContainText("已归档");
   await expect(rows.nth(2)).toContainText("第 6 条记录");
-  await expect(rows.nth(2)).toContainText("部分证据");
+  await expect(rows.nth(2)).toContainText("落后历史头");
   await expect(rows.nth(3)).toContainText("第 5 条记录");
   await expect(rows.nth(3)).toContainText("落后历史头");
 });

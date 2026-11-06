@@ -32,7 +32,10 @@ type ManagedProcess interface {
 
 // SafeStartError may only be returned after proving no process was started or
 // the complete supervised tree has exited. Ordinary errors remain unknown.
-type SafeStartError struct{ Err error }
+type SafeStartError struct {
+	Err        error
+	NotCreated bool
+}
 
 func (e *SafeStartError) Error() string { return e.Err.Error() }
 func (e *SafeStartError) Unwrap() error { return e.Err }

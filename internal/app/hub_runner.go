@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,7 +69,9 @@ func configureHubRunner(cfg Config, p *runner.ProtocolRunner, source *runnerSour
 					continue
 				}
 				if c.ID == id || (c.HomeID != "" && runner.PhysicalCopyID(rt.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey) == id) {
-					listening.CopyID = c.ID
+					if c.LineageID != "" {
+						listening.CopyID = c.ID
+					}
 				}
 			}
 			in = append(in, listening)
@@ -210,6 +211,9 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return err
 	}
 	for _, candidate := range candidates {
+		if bound := state.DeviceCopies[run.Runtime.DeviceID]; bound != "" && candidate.copy.ID != bound {
+			continue
+		}
 		if run.CreateWorkspace || (path != "" && filepath.Clean(path) != filepath.Clean(candidate.item.CWD)) {
 			continue
 		}
@@ -241,12 +245,38 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		}
 		return p.Reserve(ctx, state, candidate.copy, run.ID, run.RecoveryConfirmed)
 	}
+	hasCopy := false
+	for _, c := range snap.Copies {
+		if c.LineageID == state.ID {
+			hasCopy = true
+		}
+	}
+	initialize := state.HistoryHead == lineage.EmptyHead() && !hasCopy
+	if !initialize {
+		if err := lineage.CheckRecoveryCheckpoint(&state, state.RecoverableCheckpoint); err != nil {
+			return err
+		}
+	}
 	agent := hubAgent(state)
 	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", managedDirectoryKey(state.ID))
-	home := filepath.Join(cfg.DataDir, "runner", "homes", managedDirectoryKey(run.ID), agent)
+	home := filepath.Join(cfg.DataDir, "runner", "homes", managedDirectoryKey(state.ID), agent)
+	for _, c := range snap.Copies {
+		if c.ID == state.DeviceCopies[run.Runtime.DeviceID] && c.DeviceID == run.Runtime.DeviceID && c.LineageID == state.ID && c.HomeID != "" {
+			home = c.HomeID
+		}
+	}
+	for _, previous := range state.Runs {
+		if previous.ID == run.ID {
+			continue
+		}
+		switch previous.State {
+		case "pending", "starting", "initializing", "running", "stopping", "stop_unknown":
+			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
+		}
+	}
 	if w := selectedCheckpoint.Workspace; w != nil {
-		if !lineage.RecoveryAuthorized(selectedCheckpoint) || selectedCheckpoint.CoversThrough != state.HistoryHead {
-			return lineage.ErrCheckpointLag
+		if err := lineage.CheckRecoveryCheckpoint(&state, selectedCheckpoint.ID); err != nil {
+			return err
 		}
 		// An imported session can already have its own physical copy here.
 		if path == "" && !run.CreateWorkspace {
@@ -261,23 +291,37 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		if err != nil {
 			return err
 		}
-		cwd = filepath.Join(cfg.DataDir, "runner", "worktrees", managedDirectoryKey(run.ID))
-		if err := os.MkdirAll(filepath.Dir(cwd), 0700); err != nil {
-			return err
+		cwd = repo
+		for _, other := range snap.States {
+			for _, active := range other.Runs {
+				if active.Runtime.DeviceID != run.Runtime.DeviceID || (other.ID == state.ID && active.ID == run.ID) {
+					continue
+				}
+				switch active.State {
+				case "pending", "starting", "initializing", "running", "stopping", "stop_unknown":
+					if other.DeviceWorkspaces[run.Runtime.DeviceID] == repo || (active.Worktree != nil && active.Worktree.Path == repo) {
+						return fmt.Errorf("绑定的仓库仍有其他会话运行，不能更新")
+					}
+				}
+			}
 		}
 		if !filepath.IsLocal(filepath.FromSlash(w.Subdir)) {
 			return fmt.Errorf("检查点子目录无效")
 		}
 		ref := workspaceRef(w.SourceLineage, selectedCheckpoint.ID)
-		if err := gitcheckpoint.Restore(ctx, repo, w.Remote, ref, w.Commit, cwd); err != nil {
-			return err
-		}
-		if code := selectedCheckpoint.Code; code != nil {
-			if err := gitcheckpoint.VerifyTree(ctx, cwd, code.TreeSHA); err != nil {
-				return err
+		var savedCommits []string
+		for _, saved := range state.Checkpoints {
+			if saved.Workspace != nil && saved.Workspace.RepoKey == w.RepoKey && saved.Claim.Runtime.DeviceID == run.Runtime.DeviceID && lineage.RecoveryAuthorized(saved) {
+				savedCommits = append(savedCommits, saved.Workspace.Commit)
 			}
 		}
-		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("worktree-%s-%d", run.ID, run.PreparationAttempt), Worktree: &lineage.RunWorktree{RepositoryPath: repo, CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
+		if err := gitcheckpoint.Update(ctx, repo, w.Remote, ref, w.Commit, savedCommits...); err != nil {
+			return err
+		}
+		// Update verifies the remote ref, exact commit and checkout using Git
+		// rules. Legacy Code bundles used raw bytes and different exclusions, so
+		// their tree is not a valid comparator for a Git workspace checkpoint.
+		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "worktree.report", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("worktree-%s-%d", run.ID, run.PreparationAttempt), Worktree: &lineage.RunWorktree{Bound: true, RepositoryPath: repo, CheckpointID: selectedCheckpoint.ID, Path: cwd, Status: "restored"}})
 		if err != nil {
 			return err
 		}
@@ -328,53 +372,26 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 		return err
 	}
 
-	hasCopy := false
-	for _, c := range snap.Copies {
-		if c.LineageID == state.ID {
-			hasCopy = true
-		}
-	}
-	if state.HistoryHead == lineage.EmptyHead() && !hasCopy {
+	if initialize {
 		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
 	}
-	cp, ok := state.Checkpoints[state.RecoverableCheckpoint]
-	if !ok || cp.Archived || !lineage.RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
-		return lineage.ErrCheckpointLag
-	}
+	cp := state.Checkpoints[state.RecoverableCheckpoint]
 	scratch, err := os.MkdirTemp(filepath.Join(cfg.DataDir, "runner"), "hub-restore-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(scratch)
 	client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, DownloadPrefix: "/api/hub/sessions/" + state.ID + "/objects/"}
-	// Code first. Without a code binding nothing is guessed, and the native home is not
-	// touched. With one, the code goes to a fresh worktree before the native session is
-	// restored, so a code failure leaves the native home unchanged.
-	// Code first: a failure here returns before any native write.
-	var codeAt codeAttempt
+	download := cachedCheckpointDownload(cfg.DataDir, client)
 	if cp.Workspace == nil {
-		// A Git-ref restore already produced and registered this run's worktree.
-		// Bundle-only checkpoints keep their independent attempt ledger.
-		codeAt, err = prepareCodeWorkspace(ctx, cfg, client, scratch, cp)
-		if err != nil {
+		if err = restoreBoundCode(ctx, download, scratch, cp, cwd); err != nil {
 			return err
 		}
 	}
-	// Only this pre-Apply block can record a failed-prepublication candidate.
-	prepublication := true
-	failureStage := "native-manifest-download"
-	defer func() {
-		if prepublication && codeAt.dir != "" {
-			if markErr := markAttemptPrepublicationFailure(codeAt, failureStage, state.ID, run.ID, home); markErr != nil {
-				log.Print("restore attempt remains protected: prepublication failure not established")
-			}
-		}
-	}()
 	manifestPath := filepath.Join(scratch, "manifest.json")
-	if err = client.Download(ctx, cp.Manifest, manifestPath); err != nil {
+	if err = download(ctx, cp.Manifest, manifestPath); err != nil {
 		return err
 	}
-	failureStage = "native-manifest-read"
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
@@ -391,40 +408,27 @@ func prepareHubStart(ctx context.Context, cfg Config, source *runnerSource, p *r
 	if agent == "claude" {
 		bin = cfg.ClaudeBin
 	}
-	failureStage = "native-target-probe"
 	target, err := engine.ProbeTargetFor(ctx, agent, bin, home)
 	if err != nil {
 		return err
 	}
 	target.CWD = cwd
-	if codeAt.wt != "" {
-		// The native session continues in the restored code, not in the managed workspace.
-		target.CWD = codeAt.wt
-	}
-	failureStage = "native-stage"
-	staged, err := engine.Stage(ctx, manifest, scratch, client.Download)
+	target.ReplaceExisting = true
+	staged, err := engine.Stage(ctx, manifest, scratch, download)
 	if err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
-	failureStage = "native-plan"
 	plan, err := engine.PlanRestore(manifest, staged, target)
 	if err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
 	}
-	prepublication = false // Never downgrade an Apply failure or ambiguous publication.
-	if err = applyWithAttemptIntent(codeAt, agent, home, manifest.NativeSessionID, func() error { return engine.ApplyRestore(ctx, plan) }); err != nil {
+	if err = engine.ApplyRestore(ctx, plan); err != nil {
 		return fmt.Errorf("原生恢复失败：%w", err)
-	}
-	if codeAt.wt != "" {
-		// Publication intent already protects the crash window; now record completion.
-		if err := markNativeRestored(codeAt); err != nil {
-			return fmt.Errorf("代码恢复状态写入失败：%w", err)
-		}
 	}
 	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, agents.Transcripts()...).Refresh()
 	var item sessions.Session
 	for _, v := range restored {
-		if v.ID == manifest.NativeSessionID {
+		if v.ID == manifest.NativeSessionID && filepath.Clean(v.CWD) == filepath.Clean(target.CWD) {
 			item = v
 			break
 		}

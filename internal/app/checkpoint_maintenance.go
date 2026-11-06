@@ -16,12 +16,22 @@ import (
 func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport *hubclient.ControlClient, token string, rt lineage.Runtime, states []lineage.State, spaces []sessions.RepoWorkspace, auditAfter map[string]time.Time) error {
 	for _, state := range states {
 		for _, run := range state.Runs {
-			if run.Runtime.DeviceID != rt.DeviceID || run.Worktree == nil || run.Worktree.Status == "removed" || (run.State != "stopped" && run.State != "not_started" && run.State != "failed") {
+			if run.Runtime.DeviceID != rt.DeviceID || run.Worktree == nil || run.Worktree.Bound || run.Worktree.Status == "removed" || (run.State != "stopped" && run.State != "not_started" && run.State != "failed") {
 				continue
 			}
 			key := "worktree/" + run.ID
 			status := run.Worktree.Status
 			cleanup := status == "cleanup_requested" || status == "discard_requested"
+			bound := false
+			for _, other := range states {
+				if other.DeviceWorkspaces[rt.DeviceID] == run.Worktree.Path {
+					bound = true
+					break
+				}
+			}
+			if bound {
+				continue
+			}
 			if !cleanup && time.Now().Before(auditAfter[key]) {
 				continue
 			}
@@ -43,12 +53,12 @@ func maintainCheckpointWorkspaces(ctx context.Context, dataDir string, transport
 				if status == "discard_requested" && !time.Now().Before(run.Worktree.DiscardUntil) {
 					next = "blocked"
 				} else if cleanup {
-					safe := status == "discard_requested" || (cp.Recoverability == "verified" && gitcheckpoint.Verify(ctx, s.WorktreeRoot, cp.Workspace.Remote, workspaceRef(cp.Workspace.SourceLineage, cp.ID), cp.Workspace.Commit) == nil)
+					safe := status == "discard_requested" || (lineage.RecoveryAuthorized(cp) && gitcheckpoint.Verify(ctx, s.WorktreeRoot, cp.Workspace.Remote, workspaceRef(cp.Workspace.SourceLineage, cp.ID), cp.Workspace.Commit) == nil)
 					next = "blocked"
 					if safe {
 						err := gitcheckpoint.Remove(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit, status == "discard_requested")
 						latest := state.Checkpoints[state.RecoverableCheckpoint]
-						if err != nil && status == "cleanup_requested" && latest.Workspace != nil && latest.Recoverability == "verified" && latest.Workspace.RepoKey == s.RepoKey && latest.ID != cp.ID {
+						if err != nil && status == "cleanup_requested" && latest.Workspace != nil && lineage.RecoveryAuthorized(latest) && latest.Workspace.RepoKey == s.RepoKey && latest.ID != cp.ID {
 							if gitcheckpoint.Verify(ctx, s.WorktreeRoot, latest.Workspace.Remote, workspaceRef(latest.Workspace.SourceLineage, latest.ID), latest.Workspace.Commit) == nil {
 								err = gitcheckpoint.RemoveSaved(ctx, s.WorktreeRoot, dest, cp.Workspace.Commit, latest.Workspace.Commit)
 							}

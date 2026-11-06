@@ -179,7 +179,7 @@ func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[
 				}
 			}
 			for id, cp := range state.Checkpoints {
-				if !cp.Archived && (cp.Recoverability == "verified" || cp.Recoverability == "git_pending" || cp.Recoverability == "git_unavailable" || cp.Recoverability == "cas_unavailable" || cp.Recoverability == "deleting") {
+				if !cp.Archived && (cp.Recoverability == "partial" || cp.Recoverability == "verified" || cp.Recoverability == "git_pending" || cp.Recoverability == "git_unavailable" || cp.Recoverability == "cas_unavailable" || cp.Recoverability == "deleting") {
 					incomplete := missing[cp.Manifest]
 					if cp.Code != nil {
 						incomplete = incomplete || missing[cp.Code.ManifestSHA256] || missing[cp.Code.BundleSHA256]
@@ -521,7 +521,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, ErrConflict
 			}
 		} else {
-			if run.Worktree.RepositoryPath != w.RepositoryPath || run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
+			if run.Worktree.Bound != w.Bound || run.Worktree.RepositoryPath != w.RepositoryPath || run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
 				return Result{}, ErrConflict
 			}
 			switch w.Status {
@@ -559,11 +559,8 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		switch q.Stage {
 		case "verified":
-			// Git proves the ref only. Recheck native recovery authority before promotion.
-			cp.Recoverability = "verified"
-			if !RecoveryAuthorized(cp) {
-				cp.Recoverability = "partial"
-			}
+			// The Git audit enables another restore attempt, without claiming native resume.
+			cp.Recoverability = "partial"
 			c, err := tx.Copy(cp.Claim.CopyID)
 			if err != nil {
 				return Result{}, err
@@ -648,11 +645,14 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		if q.Action == "init.stop" {
 			e := q.Evidence
-			if e == nil || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
+			if e == nil || len(e.ExitError) > 1024 || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
 				return Result{}, ErrConflict
 			}
 			r.State = "stopped"
 			r.Evidence = e
+			if e.ExitError != "" {
+				r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: e.ExitError}
+			}
 			state.Runs[r.ID] = r
 			state.Reservation = nil
 			return Result{}, nil
@@ -670,6 +670,9 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			r.State = "starting"
 			state.Runs[r.ID] = r
 			p.CopyID = c.ID
+			if err := bindDeviceCopy(tx, state, c); err != nil {
+				return Result{}, err
+			}
 		}
 		return Result{}, nil
 	}
@@ -693,6 +696,9 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			state.InputVersion++
 		}
 	case "observer.register", "reconcile":
+		if bound := state.DeviceCopies[q.Runtime.DeviceID]; bound != "" && bound != c.ID {
+			return Result{}, ErrFenced
+		}
 		return reconcile(tx, state, q, now)
 	case "observer.heartbeat":
 		if err := owns(state, q); err != nil {
@@ -851,7 +857,7 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 		claim := state.Lease.Claim
 		p.Observed = &claim
 	} else if state.HistoryHead != EmptyHead() {
-		if err := covered(state, q.CheckpointID); err != nil {
+		if err := CheckRecoveryCheckpoint(state, q.CheckpointID); err != nil {
 			return Result{}, err
 		}
 	}
@@ -883,12 +889,51 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request
 	state.Runs[q.RunID] = run
 	state.CurrentRun = q.RunID
 	state.UpdatedAt = now
+	if run.Origin == "hub" {
+		copy, err := tx.Copy(q.Copy.ID)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := bindDeviceCopy(tx, state, copy); err != nil {
+			return Result{}, err
+		}
+	}
 	return Result{}, nil
 }
 
-func covered(state *State, id string) error {
+// A managed binding chooses one upload copy per logical session and device.
+// Retained files from older runs remain available without competing for leases.
+func bindDeviceCopy(tx Transaction, state *State, copy Copy) error {
+	if state.DeviceCopies == nil {
+		state.DeviceCopies = map[string]string{}
+	}
+	state.DeviceCopies[copy.DeviceID] = copy.ID
+	rows, err := tx.Listening(copy.DeviceID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.LineageID != state.ID && row.CopyID != copy.ID {
+			continue
+		}
+		row.Selected = row.CopyID == copy.ID || row.ID == copy.ID
+		if row.Selected {
+			row.LineageID, row.CopyID = state.ID, copy.ID
+		}
+		if err := tx.PutListening(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckRecoveryCheckpoint requires an available package at the exact history head.
+func CheckRecoveryCheckpoint(state *State, id string) error {
+	if id == "" {
+		id = state.RecoverableCheckpoint
+	}
 	cp, ok := state.Checkpoints[id]
-	if !ok || cp.Archived || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
+	if !ok || !RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
 		return ErrCheckpointLag
 	}
 	return nil
@@ -920,7 +965,7 @@ func activate(state *State, q Request, now time.Time) (Result, error) {
 			return Result{}, ErrCheckpointLag
 		}
 		if state.HistoryHead != EmptyHead() {
-			if err := covered(state, p.CheckpointID); err != nil {
+			if err := CheckRecoveryCheckpoint(state, p.CheckpointID); err != nil {
 				return Result{}, err
 			}
 		}
@@ -1090,6 +1135,8 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		if s.verify == nil {
 			return Result{}, ErrUnsupported
 		}
+	}
+	if s.verify != nil {
 		if err := s.verify(ctx, copy, cp); err != nil {
 			return Result{}, err
 		}
@@ -1127,7 +1174,7 @@ func hasWorkspaceCheckpoint(state State) bool {
 }
 
 // refreshRecoverable names the checkpoint that makes the current head recoverable.
-// Only a verified, unarchived checkpoint whose CoversThrough equals HistoryHead
+// Only an available, unarchived checkpoint whose CoversThrough equals HistoryHead
 // exactly qualifies, comparing offset, record count and chain hash. If several
 // qualify, the latest saved workspace wins, then the smallest ID. Without an exact match, nothing is named. A
 // checkpoint covering an older head is never named as the recoverable one.
@@ -1163,7 +1210,7 @@ func betterBranchCheckpoint(a, b Checkpoint) bool {
 
 func stop(tx Transaction, state *State, q Request) (Result, error) {
 	p := q.Evidence
-	if p == nil || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
+	if p == nil || len(p.ExitError) > 1024 || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
 		return Result{}, ErrConflict
 	}
 	r, ok := state.Runs[q.RunID]
@@ -1195,6 +1242,9 @@ func stop(tx Transaction, state *State, q Request) (Result, error) {
 	// Old evidence establishes the old process fact only. Its local tail may
 	// diverge and must not move the current lineage head or release its lease.
 	r.State, r.Evidence = "stopped", p
+	if p.ExitError != "" {
+		r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: p.ExitError}
+	}
 	state.Runs[r.ID] = r
 	if active {
 		state.Lease = nil
@@ -1268,6 +1318,25 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 	childCopy := copy
 	childCopy.ID, childCopy.LineageID = q.ForkCopyID, child.ID
 	if err := tx.PutCopy(childCopy); err != nil {
+		return Result{}, err
+	}
+	rows, err := tx.Listening(copy.DeviceID)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, row := range rows {
+		if row.CopyID != copy.ID && row.ID != copy.ID {
+			continue
+		}
+		row.CopyID, row.LineageID, row.Selected = childCopy.ID, child.ID, true
+		if err := tx.PutListening(row); err != nil {
+			return Result{}, err
+		}
+	}
+	if state.DeviceCopies[copy.DeviceID] == copy.ID {
+		delete(state.DeviceCopies, copy.DeviceID)
+	}
+	if err := bindDeviceCopy(tx, &child, childCopy); err != nil {
 		return Result{}, err
 	}
 	// Reuse only already pinned parent objects, preserving the parent's owner.

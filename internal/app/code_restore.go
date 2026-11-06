@@ -14,6 +14,7 @@ import (
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -273,4 +274,38 @@ func prepareCodeWorkspace(ctx context.Context, cfg Config, client *hubclient.Blo
 		return codeAttempt{}, nil
 	}
 	return restoreCodeWorktree(ctx, cfg.DataDir, client, scratch, cp)
+}
+
+// restoreBoundCode supports legacy bundle-only checkpoints without allocating
+// another per-run worktree. Native publication happens only after this succeeds.
+func restoreBoundCode(ctx context.Context, download func(context.Context, string, string) error, scratch string, cp lineage.Checkpoint, cwd string) error {
+	if cp.Code == nil {
+		return nil
+	}
+	c := cp.Code
+	mPath, bPath := filepath.Join(scratch, "code-manifest.json"), filepath.Join(scratch, "code.bundle")
+	for path, digest := range map[string]string{mPath: c.ManifestSHA256, bPath: c.BundleSHA256} {
+		if err := download(ctx, digest, path); err != nil {
+			return fmt.Errorf("%w: %v", errCodeRestore, err)
+		}
+		if got, err := livesync.FileDigest(path); err != nil || got != digest {
+			return fmt.Errorf("%w: 对象摘要不符", errCodeRestore)
+		}
+	}
+	m, err := codecheckpoint.LoadManifest(mPath)
+	if err != nil {
+		return err
+	}
+	if err := checkBindingAgainstManifest(c, m); err != nil {
+		return err
+	}
+	verifiedBundle := filepath.Join(scratch, m.BundleFile)
+	if err := os.Rename(bPath, verifiedBundle); err != nil {
+		return err
+	}
+	bPath = verifiedBundle
+	if err := codecheckpoint.Verify(ctx, codecheckpoint.Package{Manifest: m, ManifestPath: mPath, BundlePath: bPath}); err != nil {
+		return err
+	}
+	return gitcheckpoint.UpdateBundle(ctx, cwd, bPath, m.RefName, m.SnapshotSHA)
 }

@@ -103,6 +103,8 @@ func protocolError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "protocol_not_found"
 	case errors.Is(err, lineage.ErrCheckpointLag):
 		code = lineage.ErrCheckpointLag.Error()
+	case errors.Is(err, lineage.ErrCheckpointUnverified):
+		code = lineage.ErrCheckpointUnverified.Error()
 	case errors.Is(err, lineage.ErrRecoveryConfirmation):
 		code = lineage.ErrRecoveryConfirmation.Error()
 	case errors.Is(err, lineage.ErrUnsupported):

@@ -27,16 +27,23 @@ type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
   restoreCheckpointId?: string;
-  worktree?: { path: string; status: string; checkpointId: string };
+  worktree?: {
+    path: string;
+    status: string;
+    checkpointId: string;
+    bound?: boolean;
+  };
   id: string;
   state: string;
   runtime: Runtime;
   copyId: string;
   failure?: Failure;
+  evidence?: unknown;
   recoveryConfirmed?: boolean;
 };
 type Lease = {
   leaseId: string;
+  copyId: string;
   mode: string;
   epoch: number;
   runtime: Runtime;
@@ -65,6 +72,7 @@ type Checkpoint = {
   archived: boolean;
 };
 type State = {
+  deviceCopies?: Record<string, string>;
   deviceWorkspaces?: Record<string, string>;
   checkpointSync?: {
     stage: string;
@@ -91,14 +99,10 @@ type State = {
   };
 };
 // The four statuses mirror the server's derived states. "history-only" is a snapshot
-// without native resume evidence. "partial" is a partial package. "recoverable" needs an
+// without a native package. Both partial and verified packages may be attempted. A current checkpoint needs an
 // exact head match on offset, record count and chain hash, all three at once.
 type CheckpointStatus =
-  | "recoverable"
-  | "behind"
-  | "partial"
-  | "history-only"
-  | "archived";
+  "recoverable" | "behind" | "partial" | "history-only" | "archived";
 function checkpointStatus(
   cp: Checkpoint,
   head: HistoryPosition,
@@ -112,15 +116,13 @@ function checkpointStatus(
     return { key: "partial", label: "Git 待核验" };
   if (cp.recoverability === "git_unavailable")
     return { key: "partial", label: "Git 引用暂不可用" };
-  if (cp.recoverability === "partial")
-    return { key: "partial", label: "部分证据" };
-  if (cp.recoverability !== "verified")
+  if (cp.recoverability !== "verified" && cp.recoverability !== "partial")
     return { key: "history-only", label: "仅历史快照" };
   const exact =
     cp.coversThrough.historyOffset === head.historyOffset &&
     cp.coversThrough.recordCount === head.recordCount &&
     cp.coversThrough.chainHash === head.chainHash;
-  if (exact) return { key: "recoverable", label: "可恢复" };
+  if (exact) return { key: "recoverable", label: "可尝试恢复" };
   return { key: "behind", label: "落后历史头" };
 }
 type View = {
@@ -204,15 +206,17 @@ function repoLabel(key: string) {
 }
 const failure = (e: unknown) => {
   const text = e instanceof Error ? e.message : String(e);
-  return text.includes("checkpoint_lag")
-    ? "恢复检查点尚未覆盖云端最新历史，请等待补齐或从已有检查点创建分支。"
-    : text.includes("recovery_confirmation_required")
-      ? "旧运行尚无停止证明，需要显式确认异常恢复。"
-      : text.includes("fenced")
-        ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
-        : text.includes("protocol_conflict")
-          ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
-          : text;
+  return text.includes("checkpoint_unverified")
+    ? "上次启动被旧版恢复校验阻止，可以重新尝试恢复。"
+    : text.includes("checkpoint_lag")
+      ? "恢复检查点尚未覆盖云端最新历史，请在源 Runner 保存最新检查点。"
+      : text.includes("recovery_confirmation_required")
+        ? "旧运行尚无停止证明，需要显式确认异常恢复。"
+        : text.includes("fenced")
+          ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
+          : text.includes("protocol_conflict")
+            ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
+            : text;
 };
 export default function HubWorkspace({
   admin,
@@ -271,6 +275,22 @@ export default function HubWorkspace({
   const v = views.find((v) => v.id === selected),
     run = v?.state.runs[v.state.currentRun ?? ""],
     lease = v?.state.lease;
+  const boundCopies = new Map(Object.entries(v?.state.deviceCopies ?? {}));
+  // Imported sessions can be listening before their first managed binding.
+  if (lease?.copyId && !boundCopies.has(lease.runtime.deviceId))
+    boundCopies.set(lease.runtime.deviceId, lease.copyId);
+  for (const c of candidates) {
+    if (
+      c.lineageId === v?.id && c.selected && c.present &&
+      !boundCopies.has(c.deviceId)
+    ) boundCopies.set(c.deviceId, c.copyId || c.id);
+  }
+  const currentCopies = (v?.copies ?? []).filter(
+    (c) => boundCopies.get(c.deviceId) === c.copyId,
+  );
+  const historicalCopies = (v?.copies ?? []).filter(
+    (c) => boundCopies.get(c.deviceId) !== c.copyId,
+  );
   useEffect(() => {
     setTarget("");
     setConfirm(false);
@@ -398,6 +418,14 @@ export default function HubWorkspace({
     (r) => r.state === "stop_unknown",
   );
   const checkpointRequest = v?.state.checkpointRequest;
+  const checkpointFailed = checkpointRequest?.stage === "FAILED";
+  const stoppedOnSource =
+    run?.state === "stopped" &&
+    !!run.evidence &&
+    run.copyId === lease?.copyId &&
+    run.runtime.deviceId === lease.runtime.deviceId;
+  const observedNative = lease?.mode === "observed" && !stoppedOnSource;
+  const workspaceCheckpoint = !observedNative && v?.repoKey.startsWith("git:");
   const checkpointList = Object.entries(v?.state.checkpoints ?? {})
     .map(([id, cp]) => ({ id, ...cp }))
     .sort(
@@ -406,7 +434,9 @@ export default function HubWorkspace({
         (b.savedAt ?? "").localeCompare(a.savedAt ?? ""),
     );
   const latestCheckpoint = checkpointList.find(
-    (cp) => !cp.archived && cp.recoverability === "verified",
+    (cp) =>
+      !cp.archived &&
+      (cp.recoverability === "verified" || cp.recoverability === "partial"),
   );
   const checkpointSourceOffline =
     latestCheckpoint?.workspace &&
@@ -417,8 +447,13 @@ export default function HubWorkspace({
     run &&
     ["running", "starting", "initializing", "stopping"].includes(run.state);
   const pending = run?.state === "pending";
-  const failureText = run?.failure?.message
-    ? failure(run.failure.message)
+  // A persisted failure may refer to the former native-proof requirement or an older head.
+  const startFailure =
+    run?.failure?.message?.includes("checkpoint_lag") && v?.state.recoverable
+      ? "检查点已覆盖最新历史，可以重新尝试恢复。"
+      : run?.failure?.message;
+  const failureText = startFailure
+    ? failure(startFailure)
     : run?.failure
       ? `启动未完成：${run.failure.reason}`
       : "";
@@ -731,7 +766,7 @@ export default function HubWorkspace({
                 </strong>
                 {run?.worktree && run.worktree.status !== "removed" && (
                   <p className="panel-hint">
-                    本次运行的工作树：<code>{run.worktree.path}</code>
+                    会话工作区：<code>{run.worktree.path}</code>
                   </p>
                 )}
                 {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
@@ -871,14 +906,16 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
-              {admin && run?.failure?.message?.includes("checkpoint_lag") && (
-                <p className="panel-hint">
-                  原会话及其最新历史会保留。
-                  <button disabled={busy} onClick={() => void act("fork")}>
-                    从最新可恢复检查点创建分支
-                  </button>
-                </p>
-              )}
+              {admin &&
+                startFailure?.includes("checkpoint_lag") &&
+                latestCheckpoint && (
+                  <p className="panel-hint">
+                    原会话及其最新历史会保留。
+                    <button disabled={busy} onClick={() => void act("fork")}>
+                      从最新可恢复检查点创建分支
+                    </button>
+                  </p>
+                )}
               <section className="session-lease" aria-label="会话租约">
                 <strong>会话租约</strong>
                 <p>
@@ -924,45 +961,42 @@ export default function HubWorkspace({
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">
                   <strong>
-                    {v.repoKey.startsWith("git:")
-                      ? "代码与会话检查点"
-                      : "原生检查点"}
+                    {workspaceCheckpoint ? "代码与会话检查点" : "原生检查点"}
                   </strong>
                   {admin && (
                     <>
                       <p>
-                        {v.repoKey.startsWith("git:")
-                          ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
-                          : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
+                        {observedNative
+                          ? "Runner 正在监听这个会话。手动保存会采集原生会话文件和对应历史；保存 Git 工作区需要由 Runner 受管运行。"
+                          : workspaceCheckpoint
+                            ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
+                            : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
                       </p>
                       <button
                         disabled={
                           busy ||
-                          !!checkpointRequest ||
+                          (!!checkpointRequest && !checkpointFailed) ||
                           (!v.copies.length &&
                             v.state.historyHead.recordCount === 0)
                         }
                         onClick={() => void act("checkpoint")}
                       >
                         <Save size={14} />
-                        {checkpointRequest
-                          ? "等待 Runner 保存"
-                          : v.repoKey.startsWith("git:")
-                            ? "保存代码与会话检查点"
-                            : "保存原生检查点"}
+                        {checkpointFailed
+                          ? "重试保存"
+                          : checkpointRequest
+                            ? "等待 Runner 保存"
+                            : workspaceCheckpoint
+                              ? "保存代码与会话检查点"
+                              : "保存原生检查点"}
                       </button>
                       {checkpointRequest && (
                         <p role="status">
-                          已请求保存
-                          {checkpointRequest.stage === "FAILED"
-                            ? checkpointRequest.detail
+                          {checkpointFailed
+                            ? `本次保存未完成。${checkpointRequest.detail ?? ""}`
                             : checkpointRequest.stage === "UPLOADING"
-                              ? "，正在上传"
-                              : ""}
-                          {checkpointRequest.deviceId
-                            ? `，等待 ${deviceName(checkpointRequest.deviceId)} 上传`
-                            : "，等待在线 Runner 上传"}
-                          。
+                              ? "正在上传检查点。"
+                              : `已请求保存，等待 ${checkpointRequest.deviceId ? deviceName(checkpointRequest.deviceId) : "在线 Runner"} 上传。`}
                         </p>
                       )}
                     </>
@@ -983,7 +1017,7 @@ export default function HubWorkspace({
                       源设备已离线。可恢复范围以最后确认的检查点为准，离线后的本地修改尚无法核实。
                     </p>
                   )}
-                  {v.state.checkpointSync && (
+                  {v.state.checkpointSync && !checkpointRequest && (
                     <p>
                       {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
                       {v.state.checkpointSync.detail}（
@@ -1061,7 +1095,8 @@ export default function HubWorkspace({
                                   </p>
                                   {admin &&
                                     !cp.archived &&
-                                    cp.recoverability === "verified" && (
+                                    (cp.recoverability === "verified" ||
+                                      cp.recoverability === "partial") && (
                                       <button
                                         disabled={busy || !!unknown}
                                         onClick={() =>
@@ -1072,7 +1107,8 @@ export default function HubWorkspace({
                                       </button>
                                     )}
                                   {admin &&
-                                    cp.recoverability === "verified" &&
+                                    (cp.recoverability === "verified" ||
+                                      cp.recoverability === "partial") &&
                                     cp.id !== v.state.recoverableCheckpoint && (
                                       <button
                                         disabled={busy}
@@ -1125,7 +1161,12 @@ export default function HubWorkspace({
                 </p>
               )}
               {Object.values(v.state.runs)
-                .filter((r) => r.worktree && r.worktree.status !== "removed")
+                .filter(
+                  (r) =>
+                    r.worktree &&
+                    !r.worktree.bound &&
+                    r.worktree.status !== "removed",
+                )
                 .map((r) => {
                   const w = r.worktree!;
                   const stopped = ["stopped", "failed", "not_started"].includes(
@@ -1197,13 +1238,25 @@ export default function HubWorkspace({
                   </button>
                 )}
               <details className="hub-copies">
-                <summary>本地副本（{v.copies.length}）</summary>
-                {v.copies.map((c) => (
+                <summary>本地副本（{currentCopies.length}）</summary>
+                {currentCopies.length === 0 && <p>暂无当前绑定的本地副本。</p>}
+                {currentCopies.map((c) => (
                   <p key={c.copyId}>
                     {deviceName(c.deviceId)} · {c.nativeKey}
                   </p>
                 ))}
               </details>
+              {historicalCopies.length > 0 && (
+                <details className="hub-copies">
+                  <summary>副本历史（{historicalCopies.length}）</summary>
+                  <p>以下记录已不再是 Runner 当前绑定的副本，不计入本地副本数量。</p>
+                  {historicalCopies.map((c) => (
+                    <p key={c.copyId}>
+                      {deviceName(c.deviceId)} · {c.nativeKey}
+                    </p>
+                  ))}
+                </details>
+              )}
               {admin && (
                 <details className="hub-danger">
                   <summary>删除会话</summary>

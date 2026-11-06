@@ -69,8 +69,8 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cp.Code == nil {
-		t.Fatal("missing code evidence")
+	if cp.Code != nil {
+		t.Fatal("Git workspace must not capture a competing raw-byte code bundle")
 	}
 	if cp.Workspace == nil || cp.Workspace.Redactions == 0 {
 		t.Fatal("missing workspace or redaction")
@@ -84,7 +84,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, digest := range append([]string{cp.Manifest, cp.Code.ManifestSHA256, cp.Code.BundleSHA256}, cp.Objects...) {
+	for _, digest := range append([]string{cp.Manifest}, cp.Objects...) {
 		raw, err := os.ReadFile(filepath.Join(data, "runner", "checkpoint-objects", digest))
 		if err != nil {
 			t.Fatal(err)
@@ -153,7 +153,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	audit := lineage.Request{Version: lineage.Version, Runtime: rt, LineageID: state.ID, Action: "checkpoint.audit", CheckpointID: cp.ID, RequestID: "audit", Stage: "verified"}
-	t.Run("Git audit alone leaves native recovery partial", func(t *testing.T) {
+	t.Run("Git and native object audit allow an unproven recovery attempt", func(t *testing.T) {
 		other := t.TempDir()
 		if _, err := restoreCheckpointBundle(ctx, Config{DataDir: other, RestorePath: backup}); err != nil {
 			t.Fatal(err)
@@ -163,15 +163,13 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unproved.Close()
-		restoreProof := lineage.SetRecoveryProofForTest(nil)
-		defer restoreProof()
 		production := lineage.New(unproved, lineage.Options{VerifyCheckpoint: protocolCheckpointVerifier(other)})
 		if _, err = production.Apply(ctx, actor, audit); err != nil {
 			t.Fatal(err)
 		}
 		st, err := production.Get(ctx, actor, state.ID)
-		if err != nil || st.Recoverable || st.Checkpoints[cp.ID].Recoverability != "partial" {
-			t.Fatal("Git alone authorized recovery", err)
+		if err != nil || !st.Recoverable || st.Checkpoints[cp.ID].Recoverability != "partial" {
+			t.Fatal("verified objects did not allow a recovery attempt", err)
 		}
 	})
 	_, err = svc.Apply(ctx, actor, audit)

@@ -58,8 +58,17 @@ func (s *Service) RequestWorktreeCleanup(ctx context.Context, caller Caller, id,
 			return err
 		}
 		r := st.Runs[runID]
-		if r.Worktree == nil || r.Worktree.Status == "removed" || (r.State != "stopped" && r.State != "not_started" && r.State != "failed") {
+		if r.Worktree == nil || r.Worktree.Bound || r.Worktree.Status == "removed" || (r.State != "stopped" && r.State != "not_started" && r.State != "failed") {
 			return ErrConflict
+		}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		for _, bound := range states {
+			if bound.DeviceWorkspaces[r.Runtime.DeviceID] == r.Worktree.Path {
+				return ErrConflict
+			}
 		}
 		if discard && r.Worktree.Status != "blocked" {
 			return ErrConflict
@@ -90,7 +99,7 @@ func (s *Service) DiscardWorkspace(ctx context.Context, caller Caller, id, cpID 
 		if cp.Recoverability == "deleting" {
 			return nil
 		}
-		if cp.Recoverability != "verified" || st.RecoverableCheckpoint == cpID || live(st) || st.Reservation != nil {
+		if !RecoveryAuthorized(cp) || st.RecoverableCheckpoint == cpID || live(st) || st.Reservation != nil {
 			return ErrConflict
 		}
 		for _, r := range st.Runs {

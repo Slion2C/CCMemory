@@ -25,6 +25,7 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/gitmeta"
+	"agentrepo/internal/terminal"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -133,11 +134,22 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		process, err := x.Start(ctx, r)
 		if err != nil {
 			var safe *runner.SafeStartError
-			state := "created_alive_or_unknown"
+			f := lineage.StartFailure{Reason: "unknown", ProcessState: "created_alive_or_unknown", SessionAcquired: "unknown"}
 			if errors.As(err, &safe) {
-				state = "created_exited_tree_zero"
+				if safe.NotCreated {
+					f.ProcessState, f.SessionAcquired = "not_created", "never"
+					if message, ok := terminal.UserMessage(err); ok {
+						f.Message = message
+					} else {
+						f.Message = "无法准备本地会话，请检查原生副本及 Runner 的启动日志。"
+					}
+				} else {
+					f.ProcessState = "created_exited_tree_zero"
+					f.Reason = "process_exited"
+					f.Message = agentstate.SanitizeProbeText(err.Error())
+				}
 			}
-			return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: lineage.StartFailure{Reason: "unknown", ProcessState: state, SessionAcquired: "unknown"}, Err: err}
+			return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: f, Err: err}
 		}
 		if cfg.SessionAcquisition == nil {
 			// Temporary default authorized by the user: worker readiness is
@@ -185,7 +197,6 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		// Capture the same Git tree on both sides of native-state export.
 		w := gitmeta.ProbeDirectory(ctx, r.Claim.Runtime.DeviceID, item.CWD)
 		var workspace *sessions.WorkspaceCheckpoint
-		var workspaceTree string
 		if !w.IsGit && gitmeta.HasRepository(ctx, item.CWD) {
 			return lineage.Checkpoint{}, fmt.Errorf("Git 仓库探测未完成")
 		}
@@ -193,7 +204,10 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if mode == "quiesced" {
 			legacyTransfers.Delete(r.Run.ID)
 		}
-		if w.IsGit && !legacy && (r.WorkspaceCapture || r.ManualCheckpoint || r.Run.Origin == "hub") && gitcheckpoint.HasRemote(ctx, item.CWD) {
+		// Observers can freeze a consistent native package, but cannot certify an
+		// external Agent's process tree for a published workspace checkpoint.
+		observedManual := r.ManualCheckpoint && mode == "live" && r.Run.ID == ""
+		if w.IsGit && !legacy && !observedManual && (r.WorkspaceCapture || r.Run.Origin == "hub") && gitcheckpoint.HasRemote(ctx, item.CWD) {
 			if mode == "live" {
 				process, _ := r.CaptureProcess.(*runnerProcess)
 				if process == nil {
@@ -227,7 +241,6 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if sessions.NormalizeRemoteURL(identityURL) != w.RepoKey {
 				identityURL = w.RemoteURL
 			}
-			workspaceTree = before.Tree
 			workspace = &sessions.WorkspaceCheckpoint{RemoteURL: gitcheckpoint.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
 		}
 		engine := cfg.recoveryEngine()
@@ -352,33 +365,29 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		// Code evidence never blocks the native checkpoint. A failure keeps it partial and
-		// logs the reason. A verified claim needs a code binding, so it is downgraded when
-		// the binding is missing. The checkpoint ID is derived exactly as captureCheckpoint
-		// derives it, so the binding names this checkpoint.
+		// Workspace already binds native state to a Git snapshot in the manifest.
+		// Only native-only checkpoints need the standalone code bundle. Capturing
+		// both would introduce conflicting newline, attribute and exclusion rules.
 		cp.ID = runner.CapturedID(r, cp)
-		cp.Code = nil
-		prefix, _, prefixErr := livesync.PrefixDigest(ctx, originalMain, cp.NativeCut.Offset, maxPrefixVerifyBytes)
-		if prefixErr == nil {
-			codeRoot := item.CWD
-			if workspace != nil {
-				codeRoot = w.WorktreeRoot
+		if workspace == nil {
+			prefix, _, prefixErr := livesync.PrefixDigest(ctx, originalMain, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+			if prefixErr == nil {
+				code, codeErr := captureCodeEvidence(ctx, codeEvidenceInput{
+					sourceRoot: item.CWD, checkpointID: cp.ID, sessionKey: item.Key, nativeFile: item.File,
+					cutOffset: cp.NativeCut.Offset, cutPrefix: prefix,
+					objectDir:      filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
+					adapterVersion: cp.NativeCut.AdapterVersion,
+				})
+				if codeErr != nil {
+					log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, codeErr)
+				}
+				cp.Code = code
+			} else {
+				log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, prefixErr)
 			}
-			code, codeErr := captureCodeEvidence(ctx, codeEvidenceInput{
-				sourceRoot: codeRoot, checkpointID: cp.ID, sessionKey: item.Key, nativeFile: item.File,
-				cutOffset: cp.NativeCut.Offset, cutPrefix: prefix,
-				objectDir:      filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
-				adapterVersion: cp.NativeCut.AdapterVersion,
-			})
-			if codeErr != nil {
-				log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, codeErr)
+			if cp.Recoverability == "verified" && cp.Code == nil {
+				cp.Recoverability = "partial"
 			}
-			cp.Code = code
-		} else {
-			log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, prefixErr)
-		}
-		if cp.Recoverability == "verified" && (cp.Code == nil || (workspace != nil && cp.Code.TreeSHA != workspaceTree)) {
-			cp.Recoverability = "partial"
 		}
 		if cp.Workspace != nil {
 			if err := gitcheckpoint.Pin(ctx, item.CWD, cp.Manifest, cp.Workspace.Commit); err != nil {

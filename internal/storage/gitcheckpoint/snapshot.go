@@ -329,18 +329,6 @@ func Restore(ctx context.Context, dir, remote, ref, commit, dest string) error {
 	return verifyCheckout(ctx, r, dest, commit)
 }
 
-// VerifyTree binds the restored Git content to the separately verified code evidence.
-func VerifyTree(ctx context.Context, dir, expected string) error {
-	tree, err := (repository{dir: dir}).run(ctx, nil, "rev-parse", "--verify", "HEAD^{tree}")
-	if err != nil {
-		return err
-	}
-	if tree != expected {
-		return errors.New("工作区检查点与已核验的代码树不一致")
-	}
-	return nil
-}
-
 func CheckClean(ctx context.Context, repo, dest, commit string) error {
 	return verifyCheckout(ctx, repository{dir: repo}, dest, commit)
 }

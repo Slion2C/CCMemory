@@ -130,14 +130,13 @@ func mustJSON(t *testing.T, v any) []byte {
 	return raw
 }
 
-// A sound code binding is not a trusted native resume. The production verifier still refuses
-// the verified label, because the native resume evidence it would need does not exist.
-func TestProductionVerifierNeverPromotesVerifiedOnBindingAlone(t *testing.T) {
+// A code bundle alone is insufficient: the native package must also be present.
+func TestProductionVerifierRejectsCodeBindingWithoutNativePackage(t *testing.T) {
 	dir := t.TempDir()
 	good, _ := captureRealPackage(t, dir, "ckpt-p")
 	cp := lineage.Checkpoint{ID: "ckpt-p", Recoverability: "verified", CoversThrough: lineage.EmptyHead(), Code: good}
 	err := protocolCheckpointVerifier(dir)(context.Background(), lineage.Copy{ID: "copy-p"}, cp)
 	if !errors.Is(err, lineage.ErrUnsupported) {
-		t.Fatalf("a sound binding must not promote verified without native resume evidence: %v", err)
+		t.Fatalf("a code binding without a native package must be rejected: %v", err)
 	}
 }

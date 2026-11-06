@@ -642,7 +642,11 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			if len(detail) > 1024 {
 				detail = "文件未通过检查点预检。"
 			}
-			if s.CheckpointSync == nil || s.CheckpointSync.Stage != "FAILED" || s.CheckpointSync.Detail != detail {
+			progress := s.CheckpointSync
+			if request != nil {
+				progress = request
+			}
+			if progress == nil || progress.Stage != "FAILED" || progress.Detail != detail {
 				p.checkpointProgress(ctx, s, copy, id, "FAILED", detail)
 			}
 			if request == nil {
@@ -725,7 +729,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		}
 		cp.ID = CapturedID(r, cp)
 		r.Checkpoint = &cp
-		if existing, ok := s.Checkpoints[cp.ID]; ok && existing.Manifest == cp.Manifest && existing.Recoverability == "verified" && request == nil {
+		if existing, ok := s.Checkpoints[cp.ID]; ok && existing.Manifest == cp.Manifest && lineage.RecoveryAuthorized(existing) && request == nil {
 			return p.releasePin(ctx, r)
 		}
 		if request != nil {
@@ -745,7 +749,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 			p.checkpointProgress(ctx, s, c, r.CheckpointRequestID, "LOCAL_CAPTURED", "本机已采集，等待上传")
 		}
 	}
-	cp := *r.Checkpoint
+	cp := r.Checkpoint
 	scan, err := p.CapturedHistory(ctx, r)
 	if err != nil {
 		return err
@@ -765,7 +769,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 	if err = p.Publish(ctx, p.token, r); err != nil {
 		return err
 	}
-	q := lineage.Request{Action: "checkpoint.put", LineageID: s.ID, Copy: c, Claim: r.Claim, Checkpoint: &cp, RequestID: digestID(s.ID, "checkpoint", cp.ID, r.Claim.LeaseID)}
+	q := lineage.Request{Action: "checkpoint.put", LineageID: s.ID, Copy: c, Claim: r.Claim, Checkpoint: cp, RequestID: digestID(s.ID, "checkpoint", cp.ID, r.Claim.LeaseID)}
 	if r.CheckpointRequestID != "" {
 		q.CheckpointRequestID = r.CheckpointRequestID
 		q.RequestID = digestID(s.ID, "checkpoint", cp.ID, r.Claim.LeaseID, r.CheckpointRequestID)
@@ -842,6 +846,9 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 }
 
 func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript) error {
+	if bound := s.DeviceCopies[p.device]; bound != "" && bound != c.ID {
+		return nil
+	}
 	if p.ObservationPaused[s.ID] && (s.Lease == nil || s.Lease.Mode == "observed") {
 		return nil
 	}
@@ -1052,12 +1059,17 @@ func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
 	if process == nil {
 		return nil
 	}
+	exitError := ""
+	if exited, ok := process.(interface{ ExitError() string }); ok {
+		exitError = exited.ExitError()
+	}
 	if err := stopManaged(ctx, process); err != nil {
 		return err
 	}
 	r := p.receipts[id]
 	zero := uint32(0)
 	r.Evidence = &lineage.Evidence{ID: "stop-" + id, RunID: id, EpochAtStop: r.Run.Epoch, Supervisor: processjob.Supervisor(), InputClosed: true, ActiveProcesses: &zero, FinalHistory: lineage.EmptyHead()}
+	r.Evidence.ExitError = exitError
 	r.Phase = "stopped"
 	// Persist the process fact before attempting any export or network call.
 	if err := p.save(r); err != nil {
@@ -1127,7 +1139,7 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 				return lineage.ErrCheckpointLag
 			}
 			copy := r.Copy
-			if err = p.upload(ctx, &state, &copy, scan); err != nil {
+			if err = p.FlushCanonical(ctx, p.token, p.runtime, &state, copy, scan, nil, nil); err != nil {
 				return err
 			}
 			r.Evidence.FinalHistory = state.HistoryHead
@@ -1142,7 +1154,7 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 					return lineage.ErrCheckpointLag
 				}
 				copy := r.Copy
-				if err = p.upload(ctx, &state, &copy, scan); err != nil {
+				if err = p.FlushCanonical(ctx, p.token, p.runtime, &state, copy, scan, nil, nil); err != nil {
 					return err
 				}
 				r.Evidence.FinalHistory = state.HistoryHead

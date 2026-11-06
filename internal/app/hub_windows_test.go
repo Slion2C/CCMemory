@@ -67,9 +67,6 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if err := os.WriteFile(filepath.Join(cwd, "wip.txt"), []byte("source only"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(targetRepo, "tracked.txt"), []byte("target edits"), 0600); err != nil {
-			t.Fatal(err)
-		}
 	}
 	path := filepath.Join(homeA, "projects", claude.EncodeProjectDir(cwd), "11111111-1111-4111-8111-111111111111.jsonl")
 	os.MkdirAll(filepath.Dir(path), 0700)
@@ -206,29 +203,50 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 			t.Fatalf("target workspace = %q", st.DeviceWorkspaces[target])
 		}
 		if w == nil {
-			t.Fatal("missing isolated worktree")
+			t.Fatal("missing bound workspace")
+		}
+		if w.Path != targetRepo {
+			t.Fatal("session did not run in selected repository")
 		}
 		b, err := os.ReadFile(filepath.Join(w.Path, "wip.txt"))
 		if err != nil || string(b) != "background edit" {
 			t.Fatal("WIP missing", err)
 		}
 		b, err = os.ReadFile(filepath.Join(targetRepo, "tracked.txt"))
-		if err != nil || string(b) != "target edits" {
-			t.Fatal("target modified", err)
+		if err != nil || string(b) != "initial\n" {
+			t.Fatal("target contents incorrect", err)
 		}
 		command(c.LineageID, "stop", "", "")
 		wait(func() bool { st := get().State; return st.Runs[st.CurrentRun].State == "stopped" })
+		var boundHome string
+		for _, c := range get().Copies {
+			if c.ID == st.DeviceCopies[target] {
+				boundHome = c.HomeID
+			}
+		}
+		if boundHome == "" {
+			t.Fatal("native home not bound")
+		}
 		for _, request := range []string{"hub-auto-b", "hub-reuse-b"} {
 			previous := get().State.DeviceWorkspaces[target]
 			command(c.LineageID, "start", target, request)
 			wait(func() bool { return get().State.Runs[request].State == "running" })
 			st := get().State
+			var currentHome string
+			for _, c := range get().Copies {
+				if c.ID == st.DeviceCopies[target] {
+					currentHome = c.HomeID
+				}
+			}
+			if currentHome != boundHome {
+				t.Fatalf("native home changed: %q -> %q", boundHome, currentHome)
+			}
 			path := st.DeviceWorkspaces[target]
 			if path == "" || path == targetRepo || st.DeviceWorkspaces[c.DeviceID] != cwd || (request == "hub-reuse-b" && path != previous) {
 				t.Fatalf("unexpected workspace bindings: %v", st.DeviceWorkspaces)
 			}
 			w := st.Runs[request].Worktree
-			if w == nil || w.RepositoryPath != path {
+			if w == nil || w.RepositoryPath != path || w.Path != path {
 				t.Fatal("restored from wrong repository")
 			}
 			content, err := os.ReadFile(filepath.Join(w.Path, "wip.txt"))
@@ -307,15 +325,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		json.Unmarshal(raw, &views)
 		for _, v := range views {
 			if v.State.ID == "hub-fresh" {
-				// A fresh workspace is not a Git worktree, so it has no code binding and cannot
-				// reach verified. Its stop evidence and a partial checkpoint are the correct end state.
+				// A fresh workspace has partial evidence. It is eligible for an attempt,
+				// whose code requirements are checked by the target Runner.
 				partial := false
 				for _, cp := range v.State.Checkpoints {
 					if cp.Recoverability == "partial" {
 						partial = true
 					}
 				}
-				return v.State.Runs[v.State.CurrentRun].State == "stopped" && !v.State.Recoverable && partial
+				return v.State.Runs[v.State.CurrentRun].State == "stopped" && v.State.Recoverable && partial
 			}
 		}
 		return false

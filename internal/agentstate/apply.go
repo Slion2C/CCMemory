@@ -164,8 +164,16 @@ func applyFile(ctx context.Context, plan Plan, adapter Adapter, file PlannedFile
 		if digest == file.TargetSHA {
 			return nil
 		}
-		return fmt.Errorf("%w：%s", ErrTargetCollision, file.Dst)
+		if !plan.Target.ReplaceExisting || file.PreviousSHA == "" {
+			return fmt.Errorf("%w：%s", ErrTargetCollision, file.Dst)
+		}
+		if digest != file.PreviousSHA {
+			return fmt.Errorf("%w：%s", ErrPlanChanged, file.Dst)
+		}
 	case errors.Is(err, os.ErrNotExist):
+		if file.PreviousSHA != "" {
+			return fmt.Errorf("%w：%s", ErrPlanChanged, file.Dst)
+		}
 	default:
 		return fmt.Errorf("无法检查目标文件 %s：%w", file.Dst, err)
 	}

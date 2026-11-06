@@ -149,8 +149,9 @@ docs/
 ├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
 ├── runner/checkpoint-objects/<sha256> 原生检查点采集与补传使用的本地对象
 ├── runner/checkpoint-uploads/         等待 Hub 确认的冻结检查点收据
-├── runner/worktrees/<run-hash>/       代码检查点恢复使用的隔离 Git worktree
-├── runner/homes/<run-hash>/<agent>/   接力恢复或 Hub 启动的独立原生 home
+├── runner/repositories/<lineageId>/   自动创建并持续复用的会话 Git 工作区
+├── runner/worktrees/<run-hash>/       旧版本保留的隔离 Git worktree
+├── runner/homes/<lineageId>/<agent>/  会话固定原生 home，后续恢复覆盖对应文件
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 
@@ -158,4 +159,4 @@ docs/
 
 ## Hub 会话补充
 
-Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<runId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。

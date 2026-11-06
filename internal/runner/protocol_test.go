@@ -56,9 +56,13 @@ func protocolActor() lineage.Caller {
 }
 
 type protocolProcess struct {
-	stops  int
-	paused bool
+	stops     int
+	paused    bool
+	exitError string
 }
+
+func (p *protocolProcess) Exited() bool      { return p.exitError != "" }
+func (p *protocolProcess) ExitError() string { return p.exitError }
 
 func (p *protocolProcess) Pause(context.Context) error { p.paused = true; return nil }
 func (p *protocolProcess) Stop(context.Context) error {
@@ -69,6 +73,31 @@ func (p *protocolProcess) Stop(context.Context) error {
 	return nil
 }
 func (p *protocolProcess) Close() error { return nil }
+
+func TestProtocolRunnerReportsNativeFailureAfterActivation(t *testing.T) {
+	p, transport, id := protocolSetup(t)
+	defer p.Close()
+	process := &protocolProcess{}
+	p.Acquire = func(context.Context, sessions.RunView) (runner.AcquiredProcess, error) {
+		return runner.AcquiredProcess{Process: process, Handle: "native-process"}, nil
+	}
+	reserveProtocol(t, transport, id, "resume-fails")
+	if err := p.Step(context.Background(), "token"); err != nil {
+		t.Fatal(err)
+	}
+	process.exitError = "Agent 进程退出：exit status 1"
+	if err := p.Step(context.Background(), "token"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := transport.service.Get(context.Background(), protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := state.Runs["resume-fails"]
+	if run.State != "stopped" || run.Evidence == nil || run.Failure == nil || run.Failure.Message != process.exitError {
+		t.Fatalf("native failure was lost: %+v", run)
+	}
+}
 
 func protocolSetup(t *testing.T) (*runner.ProtocolRunner, *protocolTransport, string) {
 	t.Helper()
@@ -651,6 +680,73 @@ func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
 	}
 }
 
+func TestForkObservationKeepsLeaseForSelectedPhysicalCopy(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s := snapshotState(t, tr, id)
+	claim := s.Lease.Claim
+	_, err := tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.release", RequestID: "release-before-fork", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Claim: claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "fork.create", RequestID: "fork", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: claim.CopyID}, Base: s.HistoryHead, ForkID: "child", ForkCopyID: "child-copy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch := res.State.Epoch
+	p.Selection = map[string]string{claim.CopyID: "child"}
+	for i := 0; i < 3; i++ {
+		snap, err := tr.service.Snapshot(ctx, protocolActor())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.ReleaseUnselected(ctx, snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Step(ctx, "token"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := snapshotState(t, tr, "child")
+	if child.Lease == nil || child.Epoch != epoch {
+		t.Fatal("selected fork repeatedly released its lease")
+	}
+}
+
+func TestSupersededCopyCannotReclaimObservation(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	s := snapshotState(t, tr, id)
+	old := s.Lease.CopyID
+	if err := tr.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		copy, err := tx.Copy(old)
+		if err != nil {
+			return err
+		}
+		copy.ID, copy.FileInstanceID = "current-copy", "new-instance"
+		if err := tx.PutCopy(copy); err != nil {
+			return err
+		}
+		s.Lease = nil
+		s.DeviceCopies = map[string]string{"a": copy.ID}
+		return tx.PutState(s)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotState(t, tr, id); got.Lease != nil {
+		t.Fatal("retained old copy reclaimed lease")
+	}
+	_, err := tr.service.Apply(ctx, protocolActor(), lineage.Request{Version: 1, Action: "observer.register", RequestID: "obsolete-observer", LineageID: id, Runtime: p.Runtime(), Copy: lineage.Copy{ID: old}, Base: s.HistoryHead, LocalHead: s.HistoryHead, WantLease: true})
+	if !errors.Is(err, lineage.ErrFenced) {
+		t.Fatal("Hub accepted superseded copy", err)
+	}
+}
+
 func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protocolTransport, item sessions.Session) *[]string {
 	t.Helper()
 	tr.service = lineage.New(tr.store, lineage.Options{VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
@@ -688,8 +784,6 @@ func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protoc
 }
 
 func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -723,9 +817,41 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	}
 }
 
+func TestManualRequestReportsPreviouslySeenCaptureFailure(t *testing.T) {
+	p, tr, id := protocolSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
+	p.CheckpointInterval = time.Hour
+	p.Capture = func(context.Context, runner.ProtocolReceipt, string) (lineage.Checkpoint, error) {
+		return lineage.Checkpoint{}, errors.New("等待 Agent 回合结束及子进程静止")
+	}
+	step := func() {
+		t.Helper()
+		if err := p.Step(ctx, "token"); err != nil {
+			t.Fatal(err)
+		}
+		p.WaitCaptures()
+	}
+	step()
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-one"); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	s, err := tr.service.Get(ctx, protocolActor(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CheckpointRequest == nil || s.CheckpointRequest.Stage != "FAILED" || s.CheckpointRequest.Detail == "" {
+		t.Fatalf("manual request did not receive its own failure: %+v", s.CheckpointRequest)
+	}
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-retry"); err != nil {
+		t.Fatalf("retry after reported failure: %v", err)
+	}
+}
+
 func TestProtocolRunnerPeriodicallyCapturesChangedSession(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test capture scheduling.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()

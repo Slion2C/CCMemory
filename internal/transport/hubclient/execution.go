@@ -57,7 +57,7 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 			Error string `json:"error"`
 		}
 		_ = json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body)
-		for _, known := range []error{lineage.ErrFenced, lineage.ErrMissing, lineage.ErrForbidden, lineage.ErrConflict, lineage.ErrCheckpointLag, lineage.ErrRecoveryConfirmation, lineage.ErrUnsupported} {
+		for _, known := range []error{lineage.ErrFenced, lineage.ErrMissing, lineage.ErrForbidden, lineage.ErrConflict, lineage.ErrCheckpointLag, lineage.ErrCheckpointUnverified, lineage.ErrRecoveryConfirmation, lineage.ErrUnsupported} {
 			if body.Error == known.Error() {
 				return known
 			}

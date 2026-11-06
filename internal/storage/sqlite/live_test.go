@@ -125,8 +125,8 @@ func (f *protocolFixture) items(kind string) lineage.LivePage {
 func TestLivePublishProjectionChainsWithoutMovingCanonicalHead(t *testing.T) {
 	f := newProtocolFixture(t)
 	claim := f.observe(f.a)
-	before := f.state().HistoryHead
 	f.liveCheckpoint(claim, "ckpt-1", digestOf([]byte("checkpoint")))
+	before := f.state()
 
 	m1, end1 := f.projectionManifest(claim, "p1", 1, true, lineage.LiveCursor{}, "one", "two")
 	q1 := f.liveRequest(claim, lineage.KindProjection, "p1", m1, true, "ckpt-1")
@@ -136,7 +136,7 @@ func TestLivePublishProjectionChainsWithoutMovingCanonicalHead(t *testing.T) {
 		t.Fatalf("rebase receipt: %+v", r1)
 	}
 	st := f.state()
-	if st.HistoryHead != before || st.Recoverable || st.RecoverableCheckpoint != "" {
+	if st.HistoryHead != before.HistoryHead || st.Recoverable != before.Recoverable || st.RecoverableCheckpoint != before.RecoverableCheckpoint {
 		t.Fatalf("live publish moved canonical state: head=%+v recoverable=%v", st.HistoryHead, st.Recoverable)
 	}
 
@@ -148,7 +148,7 @@ func TestLivePublishProjectionChainsWithoutMovingCanonicalHead(t *testing.T) {
 	}
 
 	// The canonical chain is separate: history.batch still starts from its own head.
-	f.apply(f.batch(claim, before, "{\"canonical\":true}\n"))
+	f.apply(f.batch(claim, before.HistoryHead, "{\"canonical\":true}\n"))
 	if f.state().HistoryHead.Records != 1 {
 		t.Fatalf("canonical head did not advance from its own chain: %+v", f.state().HistoryHead)
 	}

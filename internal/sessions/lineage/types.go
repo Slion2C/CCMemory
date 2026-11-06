@@ -16,6 +16,7 @@ var (
 	ErrMissing              = errors.New("protocol_not_found")
 	ErrForbidden            = errors.New("protocol_forbidden")
 	ErrCheckpointLag        = errors.New("checkpoint_lag")
+	ErrCheckpointUnverified = errors.New("checkpoint_unverified")
 	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
 	ErrUnsupported          = errors.New("protocol_capability_unavailable")
 	// ErrLiveReceipt means a live.publish answer was missing or did not match the
@@ -83,6 +84,7 @@ type Reservation struct {
 }
 
 type RunWorktree struct {
+	Bound          bool      `json:"bound,omitempty"`
 	RepositoryPath string    `json:"repositoryPath,omitempty"`
 	DiscardUntil   time.Time `json:"discardUntil,omitempty"`
 	Path           string    `json:"path"`
@@ -119,6 +121,7 @@ type StartFailure struct {
 }
 
 type Evidence struct {
+	ExitError       string  `json:"exitError,omitempty"`
 	ID              string  `json:"id"`
 	RunID           string  `json:"runId"`
 	EpochAtStop     int64   `json:"epochAtStop"`
@@ -187,6 +190,7 @@ type CheckpointRequest struct {
 }
 
 type State struct {
+	DeviceCopies          map[string]string      `json:"deviceCopies,omitempty"`
 	DeviceWorkspaces      map[string]string      `json:"deviceWorkspaces,omitempty"`
 	CheckpointSync        *CheckpointRequest     `json:"checkpointSync,omitempty"`
 	ID                    string                 `json:"lineageId"`

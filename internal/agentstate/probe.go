@@ -18,13 +18,16 @@ import (
 // Target describes the machine that would receive a restore. CWD is the
 // checkout the operator prepared; it is not discovered by the probe.
 type Target struct {
-	Home         string
-	CWD          string
-	OS           string
-	AgentVersion string
-	AuthReady    bool
-	AuthMethod   string
-	AuthDetail   string
+	// ReplaceExisting is used only for a stopped, session-bound native home.
+	// Plans pin existing file digests and Apply refuses changes made afterward.
+	ReplaceExisting bool
+	Home            string
+	CWD             string
+	OS              string
+	AgentVersion    string
+	AuthReady       bool
+	AuthMethod      string
+	AuthDetail      string
 }
 
 // ProbeTargetFor runs the two bounded, read-only readiness commands of one

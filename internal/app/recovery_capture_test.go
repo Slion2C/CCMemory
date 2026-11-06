@@ -122,6 +122,35 @@ func TestRealCaptureWithoutProbeIsPartial(t *testing.T) {
 	}
 }
 
+func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
+	item, _ := newCaptureClaude(t)
+	item.CWD = repoFixture(t, "https://example.invalid/org/repo.git")
+	home, err := filepath.EvalSymlinks(item.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := runnerProtocol(Config{DataDir: t.TempDir()}, fixedSource{items: []sessions.Session{item}}, nil, nil, map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}})
+	r := runner.ProtocolReceipt{
+		LineageID: "local-lineage", Copy: lineage.Copy{ID: "copy", NativeKey: item.Key, HomeID: home},
+		Claim: lineage.Claim{Runtime: lineage.Runtime{DeviceID: "A"}}, WorkspaceCapture: true,
+	}
+	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
+		t.Fatal("automatic workspace capture requires a supervised idle boundary")
+	}
+	r.ManualCheckpoint = true
+	cp, err := p.Capture(context.Background(), r, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Manifest == "" || cp.NativeCut.Offset == 0 || cp.Workspace != nil || cp.Recoverability != "partial" || cp.CaptureMode != "live" {
+		t.Fatalf("unexpected native checkpoint: %+v", cp)
+	}
+	r.Run.ID = "managed"
+	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
+		t.Fatal("manual managed workspace capture must still require its supervisor")
+	}
+}
+
 // Protocol-flow check only: with the labelled test fixtures, the same real
 // Capture reaches verified, so the mapping is not stuck at partial.
 func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
@@ -144,8 +173,8 @@ func TestTestProbeWithoutVerifiedDependenciesStaysPartial(t *testing.T) {
 }
 
 // installSyntheticVerifier is TEST-ONLY and SYNTHETIC. It accepts a checkpoint labelled
-// verified without native resume evidence, so the real-runner protocol flows can reach
-// history. Partial checkpoints still go through the production verifier. Production
+// verified with synthetic package objects, so protocol scheduling can be exercised.
+// Partial checkpoints still go through the production verifier. Production
 // never installs this, and the previous value is restored when the test ends.
 func installSyntheticVerifier(t *testing.T) {
 	t.Helper()
@@ -159,9 +188,5 @@ func installSyntheticVerifier(t *testing.T) {
 			return production(ctx, copy, cp)
 		}
 	}
-	restoreProof := lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool {
-		return cp.Code != nil // SYNTHETIC premise: a bound code package counts as proven here only.
-	})
 	t.Cleanup(func() { testVerifierFactory = prev })
-	t.Cleanup(restoreProof)
 }

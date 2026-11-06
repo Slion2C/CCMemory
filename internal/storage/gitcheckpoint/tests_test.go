@@ -175,3 +175,60 @@ func TestRemoteURLForWorkspaceCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateBoundWorkspaceReusesDirectoryAndPreservesUnsavedChanges(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	git(t, root, "init", "--bare", remote)
+	source := filepath.Join(root, "source")
+	git(t, root, "init", source)
+	git(t, source, "config", "user.name", "test")
+	git(t, source, "config", "user.email", "test@example.invalid")
+	git(t, source, "commit", "--allow-empty", "-m", "base")
+	git(t, source, "remote", "add", "origin", remote)
+	target := filepath.Join(root, "target")
+	git(t, root, "clone", source, target)
+	git(t, target, "remote", "set-url", "origin", remote)
+	ctx := context.Background()
+	for i, content := range []string{"first", "second"} {
+		if err := os.WriteFile(filepath.Join(source, "work.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := gitcheckpoint.Capture(ctx, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := "refs/agentrepo/checkpoints/session/" + content
+		if err := gitcheckpoint.Publish(ctx, source, "origin", ref, snap.Commit); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			if err := os.WriteFile(filepath.Join(target, "work.txt"), []byte("unsaved"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitcheckpoint.Update(ctx, target, "origin", ref, snap.Commit); err == nil {
+				t.Fatal("overwrote unsaved changes")
+			}
+			raw, _ := os.ReadFile(filepath.Join(target, "work.txt"))
+			if string(raw) != "unsaved" {
+				t.Fatal("changed blocked workspace")
+			}
+			// WIP already saved in this checkpoint can be adopted in place.
+			if err := os.WriteFile(filepath.Join(target, "work.txt"), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := gitcheckpoint.Update(ctx, target, "origin", ref, snap.Commit); err != nil {
+			t.Fatal(err)
+		}
+		if got := git(t, target, "rev-parse", "HEAD"); got != snap.Commit {
+			t.Fatal("wrong version")
+		}
+		if got := git(t, target, "status", "--porcelain"); got != "" {
+			t.Fatal(got)
+		}
+	}
+	if got := strings.Count(git(t, target, "worktree", "list", "--porcelain"), "worktree "); got != 1 {
+		t.Fatalf("created %d worktrees", got)
+	}
+}

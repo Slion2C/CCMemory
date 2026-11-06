@@ -10,9 +10,8 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// A valid code snapshot proves code consistency, not a successful native resume.
-// Exercise the whole production verifier, not just verifyCodeBinding.
-func TestIndependentCodeBindingDoesNotProveNativeResume(t *testing.T) {
+// Both evidence labels must validate real native and code objects before restore.
+func TestProductionCheckpointVerifierAllowsUnprovenRestoreAndRejectsCorruption(t *testing.T) {
 	cp, dir := captureCheckpointIn(t, Config{}, makeGitRepo(t))
 	if cp.Recoverability != "partial" || cp.Code == nil {
 		t.Fatalf("fixture needs partial native evidence and a real code package: %+v", cp)
@@ -35,9 +34,15 @@ func TestIndependentCodeBindingDoesNotProveNativeResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.Recoverability = "verified"
-	err = protocolCheckpointVerifier(dir)(context.Background(), lineage.Copy{NativeKey: manifest.SessionKey}, cp)
-	if err == nil {
-		t.Fatal("production verifier accepted caller-claimed verified with valid code but no trusted native resume evidence")
+	for _, label := range []string{"partial", "verified"} {
+		cp.Recoverability = label
+		err = protocolCheckpointVerifier(dir)(context.Background(), lineage.Copy{NativeKey: manifest.SessionKey}, cp)
+		if err != nil {
+			t.Fatalf("valid %s checkpoint rejected: %v", label, err)
+		}
+	}
+	cp.NativeCut.Offset++
+	if err = protocolCheckpointVerifier(dir)(context.Background(), lineage.Copy{NativeKey: manifest.SessionKey}, cp); err == nil {
+		t.Fatal("incorrect native history boundary accepted")
 	}
 }

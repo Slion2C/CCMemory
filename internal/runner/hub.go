@@ -70,9 +70,15 @@ func (p *ProtocolRunner) ReleaseUnselected(ctx context.Context, snap lineage.Sna
 	for _, s := range snap.States {
 		l := s.Lease
 		if l != nil && l.Runtime == p.runtime && l.Mode == "observed" {
+			selected := p.Selection[l.CopyID] == s.ID
+			for _, c := range snap.Copies {
+				if c.ID == l.CopyID && p.Selection[PhysicalCopyID(c.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey)] == s.ID {
+					selected = true
+				}
+			}
 			next := s.Runs[s.CurrentRun]
 			yielding := next.Origin == "hub" && next.State == "pending" && next.Runtime != p.runtime
-			if _, ok := p.Selection[l.CopyID]; !ok || yielding || p.ObservationPaused[s.ID] {
+			if !selected || yielding || p.ObservationPaused[s.ID] {
 				if _, err := p.action(ctx, lineage.Request{Action: "observer.release", LineageID: s.ID, Copy: lineage.Copy{ID: l.CopyID}, Claim: l.Claim}); err != nil {
 					return err
 				}

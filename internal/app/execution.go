@@ -15,6 +15,7 @@ import (
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -72,7 +73,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				item, err = find(ctx, r)
 			}
 			if err != nil {
-				return nil, &runner.SafeStartError{Err: err}
+				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
 			attempted := false
@@ -94,7 +95,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 					return nil, (&runnerProcess{job: job, manager: manager, id: launch.ID}).startFailure(err)
 				}
 				if !attempted {
-					return nil, &runner.SafeStartError{Err: err}
+					return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 				}
 				return nil, err
 			}
@@ -277,4 +278,18 @@ func (p *runnerProcess) Exited() bool {
 		}
 	}
 	return false
+}
+
+// ExitError observes a native failure before a requested stop can change its status.
+func (p *runnerProcess) ExitError() string {
+	for _, state := range p.manager.States() {
+		if state.ID == p.id && (state.Status == terminal.StatusExited || state.Status == terminal.StatusFailed) && state.Error != "" {
+			message := agentstate.SanitizeProbeText(state.Error)
+			if len(message) > 1024 {
+				return "Agent 异常退出，请查看终端输出。"
+			}
+			return message
+		}
+	}
+	return ""
 }

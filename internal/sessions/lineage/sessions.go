@@ -236,6 +236,9 @@ func (s *Service) replaceListening(tx Transaction, caller Caller, device string,
 			if state.Agent == "" {
 				state.Agent = v.Agent
 			}
+			if bound := state.DeviceCopies[device]; bound != "" && bound != row.CopyID {
+				row.Selected = false
+			}
 			if v.UpdatedAt.After(state.UpdatedAt) {
 				state.UpdatedAt = v.UpdatedAt
 			}
@@ -447,7 +450,7 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 				out = *old
 				return tx.PutState(state)
 			}
-			if now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+			if old.Stage != "FAILED" && now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
 				return ErrConflict
 			}
 		}
