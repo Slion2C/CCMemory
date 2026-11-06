@@ -42,11 +42,7 @@ var (
 
 // ProjectionHead is a position in the projection of one native transcript.
 // Head chains the raw record hashes, so the same records always give the same head.
-type ProjectionHead struct {
-	Offset  int64  `json:"offset"`
-	Records int64  `json:"records"`
-	Head    string `json:"head"`
-}
+type ProjectionHead = protolive.Cursor
 
 // ProjectionState is the sender's durable position for one source. Generation
 // rises every time the source is replaced, truncated or compressed and the

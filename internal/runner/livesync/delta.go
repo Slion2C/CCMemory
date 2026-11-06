@@ -83,15 +83,7 @@ type Baseline struct {
 
 // DependencyRef names one companion file of a session by its logical path under
 // the Agent home, with the SHA-256 and size of the bytes uploaded for it.
-type DependencyRef struct {
-	Logical string `json:"logical"`
-	// RawSHA256 is the digest of the native file. Changes are detected by it.
-	RawSHA256 string `json:"rawSha256"`
-	// SHA256 is the digest of the object uploaded for it: the sanitized copy for
-	// live companions, or the raw bytes for a checkpoint baseline.
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-}
+type DependencyRef = protolive.Dependency
 
 // SanitizeScope is the only form of a raw native range that leaves the Runner.
 // The local native file keeps its bytes; the cursor and provenance hashes still
@@ -231,13 +223,7 @@ func readFullAt(ctx context.Context, file *os.File, buf []byte, offset int64) (i
 }
 
 // Fence captures the authority a unit of live work was planned under.
-type Fence struct {
-	LeaseID           string `json:"leaseId"`
-	ClaimEpoch        int64  `json:"claimEpoch"`
-	RuntimeGeneration int64  `json:"runtimeGeneration"`
-	HeadRecords       int64  `json:"headRecords"`
-	HeadHash          string `json:"headHash"`
-}
+type Fence = protolive.Fence
 
 // CheckFence rejects work whose lease, epoch or runtime generation changed. It
 // also rejects a canonical head that moved backwards or diverged at equal length.

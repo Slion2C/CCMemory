@@ -150,12 +150,7 @@ type LiveDeltaItem struct {
 }
 
 // LiveDependency is one companion file uploaded with a delta.
-type LiveDependency struct {
-	Logical   string `json:"logical"`
-	RawSHA256 string `json:"rawSha256"`
-	SHA256    string `json:"sha256"`
-	Size      int64  `json:"size"`
-}
+type LiveDependency = protolive.Dependency
 
 // LivePage is one page of items of one kind, ordered by Seq.
 type LivePage struct {
@@ -175,20 +170,10 @@ type LiveSearch struct {
 
 // LiveFence is the authority a manifest was planned under. It must match the
 // current lease, epoch, runtime generation and canonical head.
-type LiveFence struct {
-	LeaseID           string `json:"leaseId"`
-	ClaimEpoch        int64  `json:"claimEpoch"`
-	RuntimeGeneration int64  `json:"runtimeGeneration"`
-	HeadRecords       int64  `json:"headRecords"`
-	HeadHash          string `json:"headHash"`
-}
+type LiveFence = protolive.Fence
 
 // LiveCursor is one projection position, matching the Runner's ProjectionHead.
-type LiveCursor struct {
-	Offset  int64  `json:"offset"`
-	Records int64  `json:"records"`
-	Head    string `json:"head"`
-}
+type LiveCursor = protolive.Cursor
 
 // LiveProjectionManifest is the projection envelope. Canonical and Recoverable
 // must be false, and Mode must be history-only.
