@@ -70,6 +70,9 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	var q struct {
 		Action            string `json:"action"`
+		WorkspaceID       string `json:"workspaceId"`
+		WorkspaceMode     string `json:"workspaceMode"`
+		SourceRunID       string `json:"sourceRunId"`
 		DeviceID          string `json:"deviceId"`
 		RequestID         string `json:"requestId"`
 		RunID             string `json:"runId,omitempty"`
@@ -84,6 +87,15 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 	c := protocolCaller(r)
 	id := r.PathValue("id")
 	switch q.Action {
+	case "abort_merge":
+		if err := s.Protocol.RequestIntegrationAbort(r.Context(), c, id, q.RunID); err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, map[string]bool{"ok": true})
+		return
 	case "fork":
 		out, err := s.Protocol.ForkSession(r.Context(), c, id, q.RequestID, q.CheckpointID)
 		if err != nil {
@@ -175,6 +187,10 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		available := false
+		if !d.Capabilities.WorkspaceIntegration {
+			fail(w, 409, "目标 Runner 需要升级后才能执行项目工作区合并")
+			return
+		}
 		for _, agent := range d.Capabilities.Agents {
 			if agent.Name == session.Agent && agent.Available {
 				available = true
@@ -191,7 +207,7 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "目标 Runner 不在线")
 		return
 	}
-	out, err := s.Protocol.StartInWorkspace(r.Context(), c, id, q.DeviceID, q.RequestID, q.RecoveryConfirmed, expectedRuntime, q.WorkspacePath, q.CreateWorkspace)
+	out, err := s.Protocol.StartInWorkspace(r.Context(), c, id, q.DeviceID, q.RequestID, q.RecoveryConfirmed, expectedRuntime, q.WorkspacePath, q.CreateWorkspace, lineage.WorkspaceSelection{ID: q.WorkspaceID, Mode: q.WorkspaceMode, SourceRunID: q.SourceRunID})
 	if err != nil {
 		protocolError(w, err)
 		return

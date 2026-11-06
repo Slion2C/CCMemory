@@ -22,7 +22,7 @@ M1.1 只验证一个确定的 Agent 组合，而不是同时支持 Claude Code �
 - 绝不读取 `~/.claude.json`、`.credentials.json`、系统钥匙串或任何令牌文件；平台只关心“目标设备是否已就绪”，凭据始终留在目标设备。
 - 以下情况一律判为未就绪并记录原因：非零退出、非 JSON、缺少 `loggedIn`、`loggedIn` 不为 `true`。
 - `PlanRestore` 在 `AuthReady == false` 时返回 `ErrAuthNotReady`，提示用户在目标设备执行 `claude auth login`。
-- 探测有界：3 秒超时、关闭 stdin、不分配 PTY、输出上限 512 字节。版本越界时**不执行**认证探测。
+- 探测有界：3 秒超时、关闭 stdin、不分配 PTY、输出上限 64 KiB，超过上限明确报错。版本越界时**不执行**认证探测。原 512 字节限制在真实 Claude 的长工作区路径下会截断合法认证 JSON，项目工作区验收后扩大此界限；仍不保存认证输出或凭据。
 - 只有 `--version` 与 `auth status` 两个有界只读探测会被调用；它们不是 Agent 启动。
 
 ### 3. 平台矩阵

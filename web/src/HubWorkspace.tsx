@@ -23,9 +23,19 @@ import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
+import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
+  abortIntegration?: string;
+  abortMessage?: string;
+  workspaceId?: string;
+  integration?: {
+    status: string;
+    message: string;
+    conflicts?: string[];
+    at: string;
+  };
   restoreCheckpointId?: string;
   worktree?: {
     path: string;
@@ -59,6 +69,7 @@ type Checkpoint = {
   savedAt?: string;
   claim?: { runtime: Runtime };
   workspace?: {
+    repoKey?: string;
     codeBytes: number;
     redactions?: number;
     commit: string;
@@ -72,6 +83,8 @@ type Checkpoint = {
   archived: boolean;
 };
 type State = {
+  projectId?: string;
+  workspaceBindings?: Record<string, string>;
   deviceCopies?: Record<string, string>;
   deviceWorkspaces?: Record<string, string>;
   checkpointSync?: {
@@ -186,11 +199,72 @@ const states: Record<string, string> = {
 function repoGroupKey(key: string) {
   return key.startsWith("local:hub:") ? "hub:new" : key || "";
 }
-function workspaceGroupKey(v: View) {
-  const w = v.workspace;
-  return w?.cwd
-    ? `workspace:${w.deviceId}\u0000${w.cwd}`
-    : repoGroupKey(v.repoKey);
+function sessionTitle(v: View) {
+  return v.state.parent
+    ? `分支 · ${v.title.replace(/（分支）$/, "")}`
+    : v.title;
+}
+function orderSessionFamily(items: View[]) {
+  const byId = new Map(items.map((v) => [v.id, v]));
+  const ordered: View[] = [];
+  const visited = new Set<string>();
+  const visit = (v: View) => {
+    if (visited.has(v.id)) return;
+    visited.add(v.id);
+    ordered.push(v);
+    for (const child of items)
+      if (child.state.parent?.lineageId === v.id) visit(child);
+  };
+  for (const v of items)
+    if (!byId.has(v.state.parent?.lineageId ?? "")) visit(v);
+  for (const v of items) visit(v);
+  return ordered;
+}
+function repositoryGroups(views: View[]) {
+  // A legacy local identity can acquire remote evidence in a checkpoint.
+  // Share that evidence across its sessions/forks without changing protocol IDs.
+  const remoteKeys = new Map<string, string>();
+  for (const v of views) {
+    const checkpointKey = Object.values(v.state.checkpoints ?? {})
+      .filter((cp) => cp.workspace?.repoKey?.startsWith("git:"))
+      .sort((a, b) => (b.savedAt ?? "").localeCompare(a.savedAt ?? ""))[0]
+      ?.workspace?.repoKey;
+    const remote = v.repoKey.startsWith("git:")
+      ? v.repoKey
+      : v.workspace?.repoKey?.startsWith("git:")
+        ? v.workspace.repoKey
+        : checkpointKey;
+    if (v.repoKey && remote && !remoteKeys.has(v.repoKey))
+      remoteKeys.set(v.repoKey, remote);
+  }
+  const groups = new Map<string, { label: string; items: View[] }>();
+  for (const v of views) {
+    const key = repoGroupKey(remoteKeys.get(v.repoKey) ?? v.repoKey);
+    const group = groups.get(key);
+    if (group) group.items.push(v);
+    else groups.set(key, { label: repoLabel(key), items: [v] });
+  }
+  for (const [key, group] of groups) {
+    if (!key.startsWith("local:")) continue;
+    // Prefer the source session's directory name over a restored fork's path.
+    const source =
+      group.items.find((v) => !v.state.parent && v.workspace?.cwd) ??
+      group.items.find((v) => v.workspace?.cwd);
+    group.label =
+      source?.workspace?.repoName ||
+      source?.workspace?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ||
+      "本地项目";
+  }
+  const labelCounts = new Map<string, number>();
+  for (const group of groups.values())
+    labelCounts.set(group.label, (labelCounts.get(group.label) ?? 0) + 1);
+  for (const [key, group] of groups) {
+    if ((labelCounts.get(group.label) ?? 0) <= 1) continue;
+    group.label = key.startsWith("git:")
+      ? key.slice(4)
+      : `${group.label} · ${key.split(":").at(-1)?.slice(0, 8)}`;
+  }
+  return groups;
 }
 function repoLabel(key: string) {
   if (key.startsWith("git:")) {
@@ -228,6 +302,11 @@ export default function HubWorkspace({
   const [views, setViews] = useState<View[]>([]),
     [devices, setDevices] = useState<DeviceInfo[]>([]),
     [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [catalog, setCatalog] = useState<Catalog>({
+      projects: {},
+      workspaces: {},
+    }),
+    [projectId, setProjectId] = useState("");
   const [entry, setEntry] = useState<"hub" | "local">("hub"),
     [selected, setSelected] = useState(""),
     [device, setDevice] = useState(""),
@@ -254,13 +333,18 @@ export default function HubWorkspace({
         if (!current()) return;
         setViews(v);
         if (admin) {
-          const [ds, inv] = await Promise.all([
+          const [ds, inv, projects] = await Promise.all([
             api<{ devices: DeviceInfo[] }>("/hub/devices"),
             api<{ candidates: Candidate[] }>("/hub/candidates"),
+            api<Catalog>("/hub/projects"),
           ]);
           if (!current()) return;
           setDevices(ds.devices);
           setCandidates(inv.candidates);
+          setCatalog({
+            projects: projects.projects ?? {},
+            workspaces: projects.workspaces ?? {},
+          });
         }
         setError("");
       } catch (e) {
@@ -281,9 +365,12 @@ export default function HubWorkspace({
     boundCopies.set(lease.runtime.deviceId, lease.copyId);
   for (const c of candidates) {
     if (
-      c.lineageId === v?.id && c.selected && c.present &&
+      c.lineageId === v?.id &&
+      c.selected &&
+      c.present &&
       !boundCopies.has(c.deviceId)
-    ) boundCopies.set(c.deviceId, c.copyId || c.id);
+    )
+      boundCopies.set(c.deviceId, c.copyId || c.id);
   }
   const currentCopies = (v?.copies ?? []).filter(
     (c) => boundCopies.get(c.deviceId) === c.copyId,
@@ -305,7 +392,12 @@ export default function HubWorkspace({
   const nativePath = candidates.find(
     (c) => c.deviceId === target && c.lineageId === selected && c.present,
   )?.cwd;
-  const knownPath = savedPath || nativePath;
+  const project = catalog.projects[v?.state.projectId ?? ""];
+  const projectDefault = catalog.workspaces[project?.defaults[target] ?? ""];
+  const boundWorkspace =
+    catalog.workspaces[v?.state.workspaceBindings?.[target] ?? ""];
+  const knownPath =
+    boundWorkspace?.path || projectDefault?.path || savedPath || nativePath;
   const manualWorkspace = workspaceMode === "manual";
   const missingPath = manualWorkspace && !workspacePath.trim();
   const createID = useRef(`hub-${crypto.randomUUID()}`);
@@ -314,6 +406,7 @@ export default function HubWorkspace({
     recovery = false,
     checkpointId?: string,
     runId?: string,
+    extra: Record<string, unknown> = {},
   ) => {
     if (!v) return;
     setBusy(true);
@@ -340,6 +433,28 @@ export default function HubWorkspace({
             : {}),
           checkpointId,
           runId,
+          ...(action === "start" && project
+            ? {
+                workspaceMode:
+                  workspaceMode === "worktree"
+                    ? "worktree"
+                    : workspaceMode === "project-default"
+                      ? "default"
+                      : workspaceMode.startsWith("workspace:")
+                        ? "existing"
+                        : "bound",
+                ...(workspaceMode.startsWith("workspace:")
+                  ? {
+                      workspaceId: workspaceMode.slice(10),
+                      createWorkspace: false,
+                    }
+                  : {}),
+                ...(workspaceMode === "project-default"
+                  ? { createWorkspace: !projectDefault }
+                  : {}),
+              }
+            : {}),
+          ...extra,
         },
       );
       if (action === "fork" && result.id) setSelected(result.id);
@@ -467,17 +582,29 @@ export default function HubWorkspace({
       .toLowerCase()
       .includes(candidateText);
   });
-  const filteredViews = views.filter((v) =>
-    `${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
-  );
-  const viewGroups = new Map<string, View[]>();
-  for (const v of filteredViews) {
-    const key = workspaceGroupKey(v);
-    const bucket = viewGroups.get(key);
-    if (bucket) bucket.push(v);
-    else viewGroups.set(key, [v]);
+  // Resolve names before search so a fork-only result keeps its project name.
+  const viewGroups = repositoryGroups(views);
+  if (Object.keys(catalog.projects).length) {
+    viewGroups.clear();
+    for (const item of views) {
+      const p = catalog.projects[item.state.projectId ?? ""];
+      const key = p?.id ?? repoGroupKey(item.repoKey);
+      const g = viewGroups.get(key);
+      if (g) g.items.push(item);
+      else
+        viewGroups.set(key, {
+          label: p?.name ?? repoLabel(item.repoKey),
+          items: [item],
+        });
+    }
+  }
+  for (const [key, group] of viewGroups) {
+    group.items = group.items.filter((v) =>
+      `${group.label} ${key} ${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+    );
+    if (group.items.length === 0) viewGroups.delete(key);
   }
   return (
     <div className="hub-app">
@@ -517,23 +644,13 @@ export default function HubWorkspace({
               onChange={(e) => setQuery(e.target.value)}
             />
             <div className="hub-session-list">
-              {filteredViews.length === 0 && (
+              {viewGroups.size === 0 && (
                 <p className="hub-list-empty">没有匹配的会话。</p>
               )}
-              {[...viewGroups.entries()].map(([key, items]) => {
+              {[...viewGroups.entries()].map(([key, { label, items }]) => {
                 const folded = !query && collapsed.has(key);
-                const workspace = items[0].workspace;
-                const label = workspace?.cwd
-                  ? [deviceName(workspace.deviceId), workspace.cwd]
-                      .filter(Boolean)
-                      .join(" · ")
-                  : repoLabel(key);
-                const hint = workspace?.cwd
-                  ? label
-                  : key === "hub:new"
-                    ? label
-                    : key || label;
-                const git = items[0].repoKey.startsWith("git:");
+                const hint = key === "hub:new" ? label : key || label;
+                const git = key.startsWith("git:");
                 return (
                   <section
                     className="hub-project-group"
@@ -568,8 +685,19 @@ export default function HubWorkspace({
                       <span className="hub-project-name">{label}</span>
                       <span className="hub-project-count">{items.length}</span>
                     </button>
+                    {catalog.projects[key] && (
+                      <button
+                        className="hub-project-overview-link"
+                        onClick={() => {
+                          setProjectId(key);
+                          setCreating(false);
+                        }}
+                      >
+                        项目概览与工作区
+                      </button>
+                    )}
                     {!folded &&
-                      items.map((v) => (
+                      orderSessionFamily(items).map((v) => (
                         <button
                           type="button"
                           className={`hub-session-button lease-${leaseMode(v.state.lease)}${selected === v.id ? " selected" : ""}`}
@@ -577,10 +705,38 @@ export default function HubWorkspace({
                           key={v.id}
                           onClick={() => {
                             setSelected(v.id);
+                            setProjectId("");
                             setCreating(false);
                           }}
                         >
-                          <strong>{v.title}</strong>
+                          <strong>{sessionTitle(v)}</strong>
+                          {v.state.parent ? (
+                            <small
+                              className="hub-session-relation"
+                              title={
+                                views.find(
+                                  (p) => p.id === v.state.parent?.lineageId,
+                                )?.title ?? v.state.parent.lineageId
+                              }
+                            >
+                              分支自：
+                              {views.find(
+                                (p) => p.id === v.state.parent?.lineageId,
+                              )?.title ?? v.state.parent.lineageId}
+                            </small>
+                          ) : views.some(
+                              (c) => c.state.parent?.lineageId === v.id,
+                            ) ? (
+                            <small>
+                              原会话 ·{" "}
+                              {
+                                views.filter(
+                                  (c) => c.state.parent?.lineageId === v.id,
+                                ).length
+                              }{" "}
+                              个分支
+                            </small>
+                          ) : null}
                           <LeaseBadge
                             lease={v.state.lease}
                             holder={deviceName(v.state.lease?.runtime.deviceId)}
@@ -735,15 +891,47 @@ export default function HubWorkspace({
                 取消
               </button>
             </form>
+          ) : projectId && catalog.projects[projectId] ? (
+            <ProjectWorkspaces
+              key={projectId}
+              project={catalog.projects[projectId]}
+              catalog={catalog}
+              devices={devices}
+              sessions={views.filter((s) => s.state.projectId === projectId)}
+              admin={admin}
+              onSession={(id) => {
+                setSelected(id);
+                setProjectId("");
+              }}
+              onChanged={() => reload(() => true)}
+            />
           ) : v ? (
             <>
               <div className="hub-title">
                 <span className={`agent-badge ${v.agent}`}>
                   {agentName(v.agent)}
                 </span>
-                <h2>{v.title}</h2>
+                <h2>{sessionTitle(v)}</h2>
               </div>
               <p className="hub-id">{v.id}</p>
+              {v.state.parent && (
+                <p className="hub-parent">
+                  分支来源：
+                  {views.find((p) => p.id === v.state.parent?.lineageId)
+                    ?.title ?? v.state.parent.lineageId}
+                  {views.some((p) => p.id === v.state.parent?.lineageId) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelected(v.state.parent!.lineageId);
+                        setCreating(false);
+                      }}
+                    >
+                      查看来源会话
+                    </button>
+                  )}
+                </p>
+              )}
               <div className="panel-tabs">
                 <button
                   aria-pressed={tab === "terminal"}
@@ -771,6 +959,84 @@ export default function HubWorkspace({
                 )}
                 {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
                 {failureText && <p className="banner error">{failureText}</p>}
+                {run?.abortIntegration && (
+                  <p role="status">
+                    {run.abortIntegration === "pending"
+                      ? "等待 Runner 安全撤销本次准备"
+                      : run.abortMessage}
+                  </p>
+                )}
+                {admin &&
+                  run?.integration?.status === "conflict" &&
+                  ["stopped", "not_started"].includes(run.state) &&
+                  !run.abortIntegration && (
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act("abort_merge", false, undefined, run.id)
+                      }
+                    >
+                      撤销本次未完成的合并
+                    </button>
+                  )}
+                {run?.integration && (
+                  <div className="integration-result" role="status">
+                    <strong>{run.integration.message}</strong>
+                    <small>
+                      本次尝试：{new Date(run.integration.at).toLocaleString()}
+                      ；后续冲突处理由会话或用户完成。
+                    </small>
+                    {!!run.integration.conflicts?.length && (
+                      <details>
+                        <summary>
+                          本次冲突文件（{run.integration.conflicts.length}）
+                        </summary>
+                        <ul>
+                          {run.integration.conflicts.map((f) => (
+                            <li key={f}>
+                              <code>{f}</code>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                    {!live && !pending && <p>当前会话尚未运行。</p>}
+                  </div>
+                )}
+                {admin &&
+                  run?.integration &&
+                  ["conflict", "refused", "interrupted"].includes(
+                    run.integration.status,
+                  ) && (
+                    <div className="worktree-alternative">
+                      <p>
+                        可在会话中处理，也可改用独立
+                        worktree；新工作树不携带此目录的未提交修改。
+                      </p>
+                      {live || pending ? (
+                        <p>
+                          先点击“停止运行”，确认停止后即可创建独立 worktree。
+                        </p>
+                      ) : (
+                        <button
+                          disabled={
+                            busy ||
+                            !["stopped", "not_started"].includes(run.state)
+                          }
+                          onClick={() =>
+                            void act("start", false, undefined, undefined, {
+                              deviceId: run.runtime.deviceId,
+                              workspaceMode: "worktree",
+                              sourceRunId: run.id,
+                              createWorkspace: false,
+                            })
+                          }
+                        >
+                          从本次来源创建独立 worktree 并启动
+                        </button>
+                      )}
+                    </div>
+                  )}
                 {admin && (live || pending) ? (
                   <button
                     disabled={busy || run.state === "stopping"}
@@ -829,6 +1095,36 @@ export default function HubWorkspace({
                                   使用已记录的目录 · {knownPath}
                                 </option>
                               )}
+                              {project && (
+                                <option value="project-default">
+                                  沿用项目默认
+                                  {projectDefault
+                                    ? ` · ${projectDefault.path}`
+                                    : " · 首次自动创建"}
+                                </option>
+                              )}
+                              {Object.values(catalog.workspaces)
+                                .filter(
+                                  (w) =>
+                                    w.projectId === project?.id &&
+                                    w.deviceId === target,
+                                )
+                                .map((w) => (
+                                  <option
+                                    key={w.id}
+                                    value={`workspace:${w.id}`}
+                                  >
+                                    已有工作区 · {w.path}
+                                  </option>
+                                ))}
+                              {project &&
+                                v.state.checkpoints?.[
+                                  v.state.recoverableCheckpoint ?? ""
+                                ]?.workspace && (
+                                  <option value="worktree">
+                                    创建独立 worktree
+                                  </option>
+                                )}
                               <option value="auto">自动创建工作区</option>
                               <option value="manual">选择已有本地仓库</option>
                             </select>
@@ -872,6 +1168,13 @@ export default function HubWorkspace({
                         <Play size={15} />
                         在所选 Runner 启动
                       </button>
+                      {project && (
+                        <p className="panel-hint">
+                          默认值仅适用于此项目与
+                          Runner。允许共享目录，但不推荐多个会话同时使用，建议独立
+                          worktree。
+                        </p>
+                      )}
                     </div>
                   )
                 )}
@@ -1249,7 +1552,9 @@ export default function HubWorkspace({
               {historicalCopies.length > 0 && (
                 <details className="hub-copies">
                   <summary>副本历史（{historicalCopies.length}）</summary>
-                  <p>以下记录已不再是 Runner 当前绑定的副本，不计入本地副本数量。</p>
+                  <p>
+                    以下记录已不再是 Runner 当前绑定的副本，不计入本地副本数量。
+                  </p>
                   {historicalCopies.map((c) => (
                     <p key={c.copyId}>
                       {deviceName(c.deviceId)} · {c.nativeKey}

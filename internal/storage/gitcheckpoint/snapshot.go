@@ -82,7 +82,9 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	for _, entry := range strings.Split(flags, "\x00") {
-		if len(entry) > 1 && entry[0] != 'H' {
+		// Unmerged stages are flattened only in our disposable index below.
+		// Capture actual conflict-file contents without resolving the real index.
+		if len(entry) > 1 && entry[0] != 'H' && entry[0] != 'M' {
 			return Snapshot{}, fmt.Errorf("Git 特殊索引状态需要先处理：%s", entry)
 		}
 	}

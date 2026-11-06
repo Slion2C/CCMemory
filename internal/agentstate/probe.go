@@ -85,7 +85,8 @@ func (e *Engine) ProbeTargetFor(ctx context.Context, agent, bin, home string) (T
 }
 
 // runProbe executes one readiness command. Both stdout and stderr share a
-// 512-byte cap so a noisy wrapper cannot fill a pipe or the report.
+// bounded cap so a noisy wrapper cannot fill a pipe or the report. Auth JSON
+// may contain long native home paths and must not be silently truncated.
 func runProbe(ctx context.Context, executable, home string, probeEnv func([]string, string) []string, args ...string) (string, error) {
 	bin, argv, err := command.Program(executable, args...)
 	if err != nil {
@@ -101,6 +102,9 @@ func runProbe(ctx context.Context, executable, home string, probeEnv func([]stri
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	runErr := cmd.Run()
+	if out.truncated {
+		return "", fmt.Errorf("探测命令输出超过 %d 字节", maxProbeBytes)
+	}
 	text := strings.TrimSpace(out.String())
 	if runErr != nil {
 		if probeCtx.Err() != nil {
@@ -127,13 +131,17 @@ func SanitizeProbeText(raw string) string {
 
 // probeWriter keeps the first maxProbeBytes and silently discards the rest.
 type probeWriter struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	truncated bool
 }
 
 func (w *probeWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(p) > maxProbeBytes-w.buf.Len() {
+		w.truncated = true
+	}
 	if w.buf.Len() < maxProbeBytes {
 		room := min(maxProbeBytes-w.buf.Len(), len(p))
 		_, _ = w.buf.Write(p[:room])

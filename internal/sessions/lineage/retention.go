@@ -24,7 +24,7 @@ func (s *Service) RetryWorkspaceStart(ctx context.Context, caller Caller, id, ru
 			return err
 		}
 		r := st.Runs[runID]
-		if st.CurrentRun != runID || r.State != "not_started" || r.Failure == nil || r.Failure.ProcessState != "not_created" || r.Failure.Reason != "preparation_failed" || live(st) || st.Reservation != nil || r.RestoreCheckpointID == "" || r.RestoreCheckpointID != st.RecoverableCheckpoint || !st.Recoverable {
+		if st.CurrentRun != runID || r.State != "not_started" || r.Failure == nil || r.Failure.ProcessState != "not_created" || r.Failure.Reason != "preparation_failed" || live(st) || st.Reservation != nil || r.RestoreCheckpointID == "" || CheckRecoveryCheckpoint(&st, r.RestoreCheckpointID) != nil {
 			return ErrConflict
 		}
 		for _, other := range st.Runs {
@@ -67,6 +67,15 @@ func (s *Service) RequestWorktreeCleanup(ctx context.Context, caller Caller, id,
 		}
 		for _, bound := range states {
 			if bound.DeviceWorkspaces[r.Runtime.DeviceID] == r.Worktree.Path {
+				return ErrConflict
+			}
+		}
+		catalog, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return err
+		}
+		for _, w := range catalog.Workspaces {
+			if w.DeviceID == r.Runtime.DeviceID && pathKey(w.Path) == pathKey(r.Worktree.Path) {
 				return ErrConflict
 			}
 		}

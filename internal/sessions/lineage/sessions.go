@@ -17,6 +17,9 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 		if caller.Principal == "" {
 			return ErrForbidden
 		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
+		}
 		states, err := tx.States()
 		if err != nil {
 			return err
@@ -32,6 +35,9 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 		for _, state := range states {
 			if !visible(caller, state.RepoKey) {
 				continue
+			}
+			if err = inheritForkMetadata(tx, &state); err != nil {
+				return err
 			}
 			if err = Expire(tx, &state, s.now().UTC()); err != nil {
 				return err
@@ -70,6 +76,9 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
+		}
+		if err = inheritForkMetadata(tx, &state); err != nil {
+			return err
 		}
 		if err = Expire(tx, &state, s.now().UTC()); err != nil {
 			return err
@@ -330,8 +339,21 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 }
 
 // StartInWorkspace optionally selects an existing directory on the target device.
-func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime, workspacePath string, createWorkspace bool) (Run, error) {
+type WorkspaceSelection struct {
+	ID          string
+	Mode        string
+	SourceRunID string
+}
+
+func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime, workspacePath string, createWorkspace bool, selections ...WorkspaceSelection) (Run, error) {
 	var out Run
+	selection := WorkspaceSelection{}
+	if len(selections) > 0 {
+		selection = selections[0]
+	}
+	if selection.Mode != "" && selection.Mode != "bound" && selection.Mode != "default" && selection.Mode != "worktree" && selection.Mode != "existing" {
+		return out, ErrConflict
+	}
 	if (createWorkspace && workspacePath != "") || len(workspacePath) > 4096 || strings.ContainsAny(workspacePath, "\x00\r\n") {
 		return out, ErrConflict
 	}
@@ -339,6 +361,10 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 		return out, ErrForbidden
 	}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		catalog, err := migrateWorkspaceCatalog(tx, s.now().UTC())
+		if err != nil {
+			return err
+		}
 		state, err := tx.State(lineageID)
 		if err != nil {
 			return err
@@ -350,7 +376,7 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			return err
 		}
 		if old, ok := state.Runs[runID]; ok {
-			if old.Runtime.DeviceID != device || old.WorkspacePath != workspacePath || old.CreateWorkspace != createWorkspace || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
+			if old.Runtime.DeviceID != device || old.RequestedWorkspacePath != workspacePath || old.WorkspaceMode != selection.Mode || old.SourceRunID != selection.SourceRunID || (selection.ID != "" && old.WorkspaceID != selection.ID) || old.CreateWorkspace != createWorkspace || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
 				return ErrConflict
 			}
 			out = old
@@ -360,6 +386,9 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			return ErrConflict
 		}
 		for _, run := range state.Runs {
+			if run.AbortIntegration == "pending" {
+				return ErrConflict
+			}
 			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) {
 				return ErrConflict
 			}
@@ -378,9 +407,53 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			return ErrFenced
 		}
 		now := s.now().UTC()
-		out = Run{CreateWorkspace: createWorkspace, WorkspacePath: workspacePath, ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		requestedPath := workspacePath
+		workspaceID := selection.ID
+		if workspaceID == "" && workspacePath == "" && !createWorkspace {
+			if selection.Mode != "default" {
+				workspaceID = state.WorkspaceBindings[device]
+			}
+			if workspaceID == "" {
+				workspaceID = catalog.Projects[state.ProjectID].Defaults[device]
+			}
+		}
+		if workspaceID != "" {
+			w, ok := catalog.Workspaces[workspaceID]
+			if !ok || w.DeviceID != device || w.ProjectID != state.ProjectID {
+				return ErrConflict
+			}
+			workspacePath = w.Path
+		}
+		if selection.SourceRunID != "" {
+			prior, ok := state.Runs[selection.SourceRunID]
+			if !ok || prior.Runtime.DeviceID != device || (prior.State != "stopped" && prior.State != "not_started") || selection.Mode != "worktree" {
+				return ErrConflict
+			}
+			// Switch from the actual workspace used by that attempt even when
+			// the project's default has changed in the meantime.
+			if prior.Worktree != nil {
+				workspacePath = prior.Worktree.Path
+			} else {
+				workspacePath = prior.WorkspacePath
+			}
+			workspaceID = prior.WorkspaceID
+		}
+		if selection.Mode == "worktree" && state.Checkpoints[state.RecoverableCheckpoint].Workspace == nil {
+			return ErrCheckpointUnverified
+		}
+		out = Run{RequestedWorkspacePath: requestedPath, WorkspaceID: workspaceID, WorkspaceMode: selection.Mode, SourceRunID: selection.SourceRunID, CreateWorkspace: createWorkspace, WorkspacePath: workspacePath, ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
 		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
 			out.RestoreCheckpointID = state.RecoverableCheckpoint
+		}
+		if selection.SourceRunID != "" {
+			prior := state.Runs[selection.SourceRunID]
+			out.CodeCheckpointID = prior.RestoreCheckpointID
+			if prior.CodeCheckpointID != "" {
+				out.CodeCheckpointID = prior.CodeCheckpointID
+			}
+			if cp := state.Checkpoints[out.CodeCheckpointID]; cp.Workspace == nil || !RecoveryAuthorized(cp) {
+				return ErrCheckpointUnverified
+			}
 		}
 		state.Runs[runID] = out
 		state.CurrentRun = runID
@@ -413,6 +486,10 @@ func (s *Service) StopSession(ctx context.Context, caller Caller, id string) err
 			state.InputVersion++
 		case "pending":
 			run.State = "not_started"
+			if run.Origin == "hub" {
+				run.AbortIntegration = "pending"
+				run.AbortAttempt++
+			}
 			run.SessionAcquired = "never"
 			run.Failure = &StartFailure{Reason: "cancelled", ProcessState: "not_created", SessionAcquired: "never", Message: "启动请求已取消"}
 			state.Runs[run.ID] = run
@@ -669,6 +746,34 @@ func workspaceFor(state State, rows []Listening) *sessions.RepoWorkspace {
 				UpdatedAt: row.UpdatedAt,
 			}
 		}
+	}
+	return nil
+}
+
+// Older automatic forks omitted product metadata. Recover it from ancestry
+// before applying display defaults, and let the caller persist the repair.
+func inheritForkMetadata(tx Transaction, state *State) error {
+	parent := state.Parent
+	seen := map[string]bool{state.ID: true}
+	for parent != nil && (state.Agent == "" || state.Title == "") {
+		if seen[parent.LineageID] {
+			break
+		}
+		seen[parent.LineageID] = true
+		source, err := tx.State(parent.LineageID)
+		if errors.Is(err, ErrMissing) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if state.Agent == "" {
+			state.Agent = source.Agent
+		}
+		if state.Title == "" && source.Title != "" {
+			state.Title = source.Title + "（分支）"
+		}
+		parent = source.Parent
 	}
 	return nil
 }

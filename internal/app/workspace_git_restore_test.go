@@ -51,6 +51,10 @@ func TestHubWorkspaceRestoreUsesGitCheckpointWithLegacyRawCode(t *testing.T) {
 	target := repoFixture(t, url)
 	repoGit(t, target, "config", "url."+filepath.ToSlash(remote)+".insteadOf", url)
 	repoGit(t, target, "config", "core.autocrlf", "false")
+	// Both workspaces share a history, as a real clone would. Separate fixture
+	// init commits can have different timestamps and are unrelated histories.
+	repoGit(t, target, "fetch", source, "HEAD")
+	repoGit(t, target, "reset", "--hard", "FETCH_HEAD")
 	for _, wrongCommit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "restores latest Git content", true: "rejects changed remote commit"}[wrongCommit], func(t *testing.T) {
 			selected := cp
@@ -62,7 +66,11 @@ func TestHubWorkspaceRestoreUsesGitCheckpointWithLegacyRawCode(t *testing.T) {
 			var reported atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var q lineage.Request
-				if json.NewDecoder(r.Body).Decode(&q) == nil && q.Action == "worktree.report" {
+				if json.NewDecoder(r.Body).Decode(&q) == nil && q.Action == "workspace.integration" {
+					_ = json.NewEncoder(w).Encode(lineage.Result{})
+					return
+				}
+				if q.Action == "worktree.report" {
 					reported.Store(true)
 				}
 				// Stop after the production Git restore, before native restoration.

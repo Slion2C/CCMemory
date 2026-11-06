@@ -4,6 +4,7 @@ package app
 
 import (
 	"agentrepo/internal/agents/claude"
+	agentcommand "agentrepo/internal/agents/command"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions/lineage"
 	"context"
@@ -14,15 +15,36 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestHubSelectedImportAndOfflineSourceRunnerSwitch(t *testing.T) { testOfflineSwitch(t, false) }
 func TestHubWorkspaceCheckpointOfflineSwitch(t *testing.T)           { testOfflineSwitch(t, true) }
+func TestHubWorkspaceMergeConflictStartsThenSwitchesWorktree(t *testing.T) {
+	testOfflineSwitch(t, true, true)
+}
 
-func testOfflineSwitch(t *testing.T, workspace bool) {
-	installSyntheticVerifier(t)
+// Opt-in uses an installed Claude CLI and the caller's configured environment;
+// it never stores credentials or substitutes a synthetic recovery verifier.
+func TestRealClaudeWorkspaceMerge(t *testing.T) {
+	if os.Getenv("AGENTREPO_REAL_CLAUDE") == "" {
+		t.Skip("set AGENTREPO_REAL_CLAUDE to opt into real CLI acceptance")
+	}
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict=%v", conflict), func(t *testing.T) { testOfflineSwitch(t, true, conflict) })
+	}
+	t.Run("resolve-without-commit", func(t *testing.T) { testOfflineSwitch(t, true, true, true) })
+}
+
+func testOfflineSwitch(t *testing.T, workspace bool, conflicts ...bool) {
+	conflict := len(conflicts) > 0 && conflicts[0]
+	resolve := len(conflicts) > 1 && conflicts[1]
+	real := strings.Contains(t.Name(), "RealClaude")
+	if !real {
+		installSyntheticVerifier(t)
+	}
 	dir := t.TempDir()
 	worker := filepath.Join(dir, "agentrepo.exe")
 	cmd := exec.Command("go", "build", "-o", worker, "./cmd/agentrepo")
@@ -41,6 +63,9 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	if out, err := exec.Command("go", "build", "-o", fake, fakeSource).CombinedOutput(); err != nil {
 		t.Fatalf("fake %v %s", err, out)
+	}
+	if real {
+		fake = os.Getenv("AGENTREPO_REAL_CLAUDE")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -64,6 +89,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		repoGit(t, dir, "clone", cwd, targetRepo)
 		repoGit(t, targetRepo, "remote", "set-url", "origin", url)
 		repoGit(t, targetRepo, "config", "url."+filepath.ToSlash(remote)+".insteadOf", url)
+		if conflict {
+			repoGit(t, targetRepo, "config", "user.name", "test")
+			repoGit(t, targetRepo, "config", "user.email", "test@example.invalid")
+			if err := os.WriteFile(filepath.Join(targetRepo, "wip.txt"), []byte("target edits"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			repoGit(t, targetRepo, "add", ".")
+			repoGit(t, targetRepo, "commit", "-m", "target diverged")
+		}
 		if err := os.WriteFile(filepath.Join(cwd, "wip.txt"), []byte("source only"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +109,16 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if workspace {
 		record += fmt.Sprintf("{\"type\":\"assistant\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":\"done\"}}\n", encoded)
 	}
-	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+	if real {
+		seedCtx, seedCancel := context.WithTimeout(ctx, 90*time.Second)
+		defer seedCancel()
+		seed := exec.CommandContext(seedCtx, fake, "--print", "--session-id", "11111111-1111-4111-8111-111111111111", "Reply exactly workspace-test-ready. Do not use tools.")
+		seed.Dir = cwd
+		seed.Env = agentcommand.Environment("claude", homeA, os.Environ())
+		if _, err := seed.Output(); err != nil {
+			t.Fatalf("real Claude seed failed: %v", err)
+		}
+	} else if err := os.WriteFile(path, []byte(record), 0600); err != nil {
 		t.Fatal(err)
 	}
 	stops := []context.CancelFunc{}
@@ -85,10 +128,15 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())
 		var interval time.Duration
-		if workspace && spec.name == "A" {
+		if workspace && spec.name == "A" && !real {
 			interval = 3 * time.Second
 		}
-		p := start(t, rc, Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}, RefreshInterval: 100 * time.Millisecond})
+		runnerConfig := Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}, RefreshInterval: 100 * time.Millisecond}
+		if real {
+			runnerConfig.stateEngine = nil
+			runnerConfig.resumeProbe = nil
+		}
+		p := start(t, rc, runnerConfig)
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}
@@ -96,6 +144,9 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	wait := func(f func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(20 * time.Second)
+		if real {
+			deadline = time.Now().Add(60 * time.Second)
+		}
 		for time.Now().Before(deadline) {
 			if f() {
 				return
@@ -143,6 +194,13 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	command := func(id, action, device, request string) {
 		t.Helper()
 		params := map[string]any{"action": action, "deviceId": device, "requestId": request}
+		if workspace && action == "start" {
+			params["workspaceMode"] = "bound"
+		}
+		if request == "hub-worktree-b" {
+			params["workspaceMode"] = "worktree"
+			params["sourceRunId"] = "hub-run-b"
+		}
 		if request == "hub-run-b" && workspace {
 			params["workspacePath"] = targetRepo
 		}
@@ -157,7 +215,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	command(c.LineageID, "start", c.DeviceID, "hub-run-a")
 	wait(func() bool { v := get(); return v.State.Runs[v.State.CurrentRun].State == "running" })
-	if workspace {
+	if workspace && !real {
 		command(c.LineageID, "checkpoint", "", "save-wip")
 		wait(func() bool {
 			st := get().State
@@ -170,11 +228,13 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if err := os.WriteFile(filepath.Join(cwd, "wip.txt"), []byte("background edit"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		wait(func() bool {
-			st := get().State
-			cp := st.Checkpoints[st.RecoverableCheckpoint]
-			return cp.Workspace != nil && st.RecoverableCheckpoint != saved && cp.Workspace.Commit != st.Checkpoints[saved].Workspace.Commit
-		})
+		if !real {
+			wait(func() bool {
+				st := get().State
+				cp := st.Checkpoints[st.RecoverableCheckpoint]
+				return cp.Workspace != nil && st.RecoverableCheckpoint != saved && cp.Workspace.Commit != st.Checkpoints[saved].Workspace.Commit
+			})
+		}
 	}
 	command(c.LineageID, "stop", "", "")
 	wait(func() bool {
@@ -199,6 +259,84 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if workspace {
 		st := get().State
 		w := st.Runs[st.CurrentRun].Worktree
+		if conflict {
+			r := st.Runs[st.CurrentRun]
+			if r.Integration == nil || r.Integration.Status != "conflict" || r.State != "running" {
+				t.Fatalf("conflict must not block startup: %+v", r)
+			}
+			if !real {
+				// Advance native history while the real Git index is still
+				// unmerged. The stopped checkpoint must cover this newer head.
+				oldRecords := st.HistoryHead.Records
+				var copyHome string
+				for _, copy := range get().Copies {
+					if copy.ID == st.DeviceCopies[target] {
+						copyHome = copy.HomeID
+					}
+				}
+				file := filepath.Join(copyHome, "projects", claude.EncodeProjectDir(targetRepo), "11111111-1111-4111-8111-111111111111.jsonl")
+				stream, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cwdJSON, _ := json.Marshal(targetRepo)
+				_, err = fmt.Fprintf(stream, "{\"type\":\"user\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"user\",\"content\":\"continue with conflict present\"}}\n", cwdJSON)
+				stream.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				wait(func() bool { return get().State.HistoryHead.Records > oldRecords })
+			}
+			command(c.LineageID, "stop", "", "")
+			wait(func() bool {
+				state := get().State
+				return state.Runs["hub-run-b"].State == "stopped" && state.Recoverable
+			})
+			if real && resolve {
+				var nativeHome string
+				current := get()
+				for _, copy := range current.Copies {
+					if copy.ID == current.State.DeviceCopies[target] {
+						nativeHome = copy.HomeID
+					}
+				}
+				resolveCtx, finish := context.WithTimeout(ctx, 120*time.Second)
+				defer finish()
+				cli := exec.CommandContext(resolveCtx, fake, "--print", "--resume", "11111111-1111-4111-8111-111111111111", "--dangerously-skip-permissions", "This is an isolated integration test repository. Resolve the conflict in wip.txt by writing exactly resolved by Claude followed by a newline. Use a file editing tool. Do not run git add or git commit. Then reply done.")
+				cli.Dir = targetRepo
+				cli.Env = agentcommand.Environment("claude", nativeHome, os.Environ())
+				if _, err := cli.Output(); err != nil {
+					t.Fatalf("real Claude conflict resolution failed: %v", err)
+				}
+				got, err := os.ReadFile(filepath.Join(targetRepo, "wip.txt"))
+				if err != nil || strings.TrimSpace(string(got)) != "resolved by Claude" {
+					t.Fatal("real Claude did not resolve the test file", err)
+				}
+				if repoGit(t, targetRepo, "diff", "--name-only", "--diff-filter=U") == "" {
+					t.Fatal("fixture unexpectedly committed or cleared unmerged index")
+				}
+				command(c.LineageID, "start", target, "hub-resolve-b")
+				wait(func() bool { return get().State.Runs["hub-resolve-b"].State == "running" })
+				command(c.LineageID, "stop", "", "")
+				wait(func() bool { return get().State.Runs["hub-resolve-b"].State == "stopped" })
+				return
+			}
+			command(c.LineageID, "start", target, "hub-worktree-b")
+			wait(func() bool { return get().State.Runs["hub-worktree-b"].State == "running" })
+			fresh := get().State.Runs["hub-worktree-b"]
+			if fresh.Worktree == nil || fresh.Worktree.Path == targetRepo {
+				t.Fatalf("not switched: %+v", fresh)
+			}
+			if b, err := os.ReadFile(filepath.Join(targetRepo, "wip.txt")); err != nil || string(b) != "target edits" {
+				t.Fatalf("original work lost: %q %v", b, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(fresh.Worktree.Path, "wip.txt")); err != nil || string(b) != "background edit" {
+				t.Fatalf("wrong source: %q %v", b, err)
+			}
+			command(c.LineageID, "stop", "", "")
+			wait(func() bool { return get().State.Runs["hub-worktree-b"].State == "stopped" })
+			return
+		}
 		if st.DeviceWorkspaces[target] != targetRepo {
 			t.Fatalf("target workspace = %q", st.DeviceWorkspaces[target])
 		}
@@ -246,10 +384,10 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 				t.Fatalf("unexpected workspace bindings: %v", st.DeviceWorkspaces)
 			}
 			w := st.Runs[request].Worktree
-			if w == nil || w.RepositoryPath != path || w.Path != path {
+			if request != "hub-reuse-b" && (w == nil || w.RepositoryPath != path || w.Path != path) {
 				t.Fatal("restored from wrong repository")
 			}
-			content, err := os.ReadFile(filepath.Join(w.Path, "wip.txt"))
+			content, err := os.ReadFile(filepath.Join(path, "wip.txt"))
 			if err != nil || string(content) != "background edit" {
 				t.Fatal("auto restore lost WIP", err)
 			}

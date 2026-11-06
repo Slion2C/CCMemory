@@ -2,6 +2,17 @@ package sessions
 
 import "time"
 
+// CodeIntegration describes a completed automatic attempt, not current Git health.
+type CodeIntegration struct {
+	Status    string    `json:"status"`
+	Message   string    `json:"message"`
+	Before    string    `json:"before,omitempty"`
+	Target    string    `json:"target"`
+	Result    string    `json:"result,omitempty"`
+	Conflicts []string  `json:"conflicts,omitempty"`
+	At        time.Time `json:"at"`
+}
+
 // RepoWorkspace is one device's observation of a session working directory.
 // StatusKnown distinguishes a failed Git probe from a dirty working tree.
 // WorkspaceCheckpoint describes the immutable code tree bound to a native manifest.

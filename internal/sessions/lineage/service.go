@@ -49,6 +49,9 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		if caller.Principal == "" {
 			return ErrForbidden
 		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
+		}
 		if caller.DeviceID != "" {
 			r, err := tx.Runtime(caller.DeviceID)
 			if err != nil && !errors.Is(err, ErrMissing) {
@@ -500,6 +503,15 @@ func grant(state *State, q Request, mode string, now time.Time) {
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
 	switch q.Action {
+	case "workspace.aborted":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || run.AbortIntegration != "pending" || (q.Stage != "done" && q.Stage != "failed") {
+			return Result{}, ErrConflict
+		}
+		run.AbortIntegration = q.Stage
+		run.AbortMessage = q.Detail
+		state.Runs[q.RunID] = run
+		return Result{}, nil
 	case "workspace.bind":
 		run, ok := state.Runs[q.RunID]
 		if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
@@ -509,6 +521,40 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			state.DeviceWorkspaces = map[string]string{}
 		}
 		state.DeviceWorkspaces[q.Runtime.DeviceID] = q.WorkspacePath
+		c, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return Result{}, err
+		}
+		if p, ok := c.Projects[state.ProjectID]; ok {
+			w := registerWorkspace(&c, p, q.Runtime.DeviceID, q.WorkspacePath, now)
+			if w.ProjectID != p.ID {
+				return Result{}, ErrConflict
+			}
+			run.WorkspaceID = w.ID
+			state.Runs[q.RunID] = run
+			if state.WorkspaceBindings == nil {
+				state.WorkspaceBindings = map[string]string{}
+			}
+			if run.WorkspaceMode == "default" || (run.WorkspaceMode == "bound" && !run.CreateWorkspace && run.RequestedWorkspacePath == "" && state.WorkspaceBindings[q.Runtime.DeviceID] == "") {
+				state.WorkspaceBindings[q.Runtime.DeviceID] = ""
+			} else {
+				state.WorkspaceBindings[q.Runtime.DeviceID] = w.ID
+			}
+			if err = tx.PutWorkspaceCatalog(c); err != nil {
+				return Result{}, err
+			}
+		}
+		return Result{}, nil
+	case "workspace.integration":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.Runtime != q.Runtime || run.State != "pending" || q.Integration == nil {
+			return Result{}, ErrConflict
+		}
+		if len(q.Integration.Message) > 8192 || len(q.Integration.Conflicts) > 10000 {
+			return Result{}, ErrConflict
+		}
+		run.Integration = q.Integration
+		state.Runs[q.RunID] = run
 		return Result{}, nil
 	case "worktree.report":
 		run, ok := state.Runs[q.RunID]
@@ -1299,7 +1345,18 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		}
 		return Result{}, ErrConflict
 	}
-	child := State{ID: q.ForkID, RepoKey: state.RepoKey, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if err := inheritForkMetadata(tx, state); err != nil {
+		return Result{}, err
+	}
+	title, agent := sessionMetadata(*state)
+	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	child.ProjectID = state.ProjectID
+	if path := state.DeviceWorkspaces[copy.DeviceID]; path != "" {
+		child.DeviceWorkspaces = map[string]string{copy.DeviceID: path}
+	}
+	if id := state.WorkspaceBindings[copy.DeviceID]; id != "" {
+		child.WorkspaceBindings = map[string]string{copy.DeviceID: id}
+	}
 	if q.CheckpointID == "" {
 		child.Checkpoints = map[string]Checkpoint{}
 	}

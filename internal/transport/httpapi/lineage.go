@@ -72,7 +72,7 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch q.Action {
-	case "workspace.bind", "worktree.report", "checkpoint.discarded", "checkpoint.audit", "checkpoint.progress", "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
+	case "workspace.aborted", "workspace.integration", "workspace.bind", "worktree.report", "checkpoint.discarded", "checkpoint.audit", "checkpoint.progress", "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
 		s.notifyChange("executions")
 	}
 	response(w, result)

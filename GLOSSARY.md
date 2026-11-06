@@ -4,6 +4,18 @@ AgentRepo 管理跨设备的原生 Agent 会话、副本、历史同步与受管
 
 ## Language
 
+**Project（项目）**：由同一个仓库身份及其别名归组的一组逻辑会话；同项目在不同 Runner 上的会话和分支仍属于同一项目。
+_Avoid_: 用 Runner、目录名称或本地路径代替项目身份
+
+**Workspace（工作区）**：某 Runner 上供项目会话使用的本地代码目录，可以是普通仓库、Git worktree 或本地目录；不等于原生会话文件目录。
+
+**Project default workspace（项目默认工作区）**：一个项目在一个 Runner 上默认选用的工作区。不同项目、不同 Runner 分别拥有自己的默认值。
+_Avoid_: Runner 全局默认目录
+
+**Session workspace binding（会话工作区绑定）**：一个会话在某 Runner 上对工作区的选择，可以沿用该项目默认值，也可以显式指定工作区；绑定本身不表示会话正在运行。
+
+**Code integration attempt（代码合并尝试）**：一次启动对会话携带代码进行合并的尝试及其当时结果；冲突或 Git 拒绝不等于会话不能启动，也不代表后续冲突处理状态。
+
 **Hub session（Hub 会话）**：Hub 管理的逻辑会话，就是一条 lineage；标题、Agent、更新时间与历史都在其上，不另设会话记录。历史和执行位置不依附于最初上传的设备。
 
 **Local candidate（本地候选会话）**：Runner 已发现、可供用户选择导入的原生会话；被发现不表示已经导入 Hub。

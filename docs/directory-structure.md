@@ -50,7 +50,7 @@ internal/
 │   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
 │   ├── contentfs/        数据目录下的对象、上传分片与临时文件
 │   ├── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
-│   └── gitcheckpoint/    采集代码、推送和校验隐藏引用、恢复及清理隔离 worktree
+│   └── gitcheckpoint/    采集代码、推送和校验隐藏引用、按收据合并代码、安全撤销与创建 worktree
 │
 ├── transport/
 │   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口；/api/events 提供授权后的历史 SSE
@@ -151,6 +151,9 @@ docs/
 ├── runner/checkpoint-uploads/         等待 Hub 确认的冻结检查点收据
 ├── runner/repositories/<lineageId>/   自动创建并持续复用的会话 Git 工作区
 ├── runner/worktrees/<run-hash>/       旧版本保留的隔离 Git worktree
+├── runner/project-worktrees/<lineage>/<run>/ 用户显式创建并绑定的 Git worktree（不自动删除）
+├── runner/project-worktrees/<lineage>/<run>.agentrepo-create.json worktree 创建意图收据
+├── runner/integrations/<run>.json     合并前信息、尝试结果、撤销归属指纹；重试不重复合并
 ├── runner/homes/<lineageId>/<agent>/  会话固定原生 home，后续恢复覆盖对应文件
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
