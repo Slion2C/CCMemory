@@ -102,11 +102,9 @@ func (s *runnerSource) Snapshot(ctx context.Context, device string) ([]sessions.
 	}
 	workspaces := append([]sessions.RepoWorkspace{}, d.workspaces...)
 	if s.fast {
-		workspaces = []sessions.RepoWorkspace{}
 		for i := range out {
 			w := sessions.ScopeWorkspace(device, sessions.RepoWorkspace{CWD: out[i].CWD})
 			out[i].RepoKey, out[i].RepoName, out[i].DeviceID = w.RepoKey, w.RepoName, device
-			workspaces = append(workspaces, w)
 		}
 	}
 	return out, workspaces, nil

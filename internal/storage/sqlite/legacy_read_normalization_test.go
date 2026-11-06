@@ -8,8 +8,7 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// A legacy verified label that no trusted proof backs is shown as partial on every read path.
-// The stored label is kept as provenance, and the derived recovery fields are recomputed.
+// All read paths recompute eligibility for attempts while preserving stored evidence.
 func TestLegacyVerifiedNormalizedOnSnapshot(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
@@ -38,12 +37,12 @@ func TestLegacyVerifiedNormalizedOnSnapshot(t *testing.T) {
 	if state == nil {
 		t.Fatal("snapshot lost the lineage")
 	}
-	if state.Recoverable || state.RecoverableCheckpoint != "" {
-		t.Fatalf("snapshot advertises recovery from a legacy label: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
+	if !state.Recoverable || state.RecoverableCheckpoint != "legacy-snap" {
+		t.Fatalf("snapshot lost the legacy checkpoint for recovery attempts: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
 	}
 	cp := state.Checkpoints["legacy-snap"]
-	if cp.Recoverability != "partial" || cp.StoredRecoverability != "verified" {
-		t.Fatalf("snapshot checkpoint = %q stored %q; want partial with verified provenance", cp.Recoverability, cp.StoredRecoverability)
+	if cp.Recoverability != "verified" || cp.StoredRecoverability != "" {
+		t.Fatalf("snapshot checkpoint = %q stored %q; want stored verified label", cp.Recoverability, cp.StoredRecoverability)
 	}
 }
 
@@ -69,18 +68,16 @@ func TestLegacyNormalizationDoesNotRewriteStoredRow(t *testing.T) {
 	if err := f.store.write.QueryRowContext(ctx, `SELECT state_json FROM protocol_lineages WHERE lineage_id='x0'`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	// A write made in the same transaction may store the demoted label. The original label must
-	// still be in the row as provenance, and the demoted label must not be recorded as verified.
-	if !strings.Contains(raw, `"storedRecoverability":"verified"`) {
-		t.Fatal("the original verified label was lost from the stored row")
+	if !strings.Contains(raw, `"recoverability":"verified"`) {
+		t.Fatal("stored checkpoint label changed")
 	}
-	if strings.Contains(raw, `"recoverability":"verified"`) {
-		t.Fatal("the stored row still names the unproved label as its effective tier")
+	if strings.Contains(raw, `"storedRecoverability"`) {
+		t.Fatal("reading the checkpoint introduced a new provenance label")
 	}
 }
 
 // The session directory and the single-session view render the same normalized state as a
-// snapshot. A legacy label does not appear as recovery authority in either.
+// snapshot. Legacy packages remain available for a recovery attempt.
 func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
@@ -106,8 +103,8 @@ func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 			continue
 		}
 		found = true
-		if v.State.Recoverable || v.State.RecoverableCheckpoint != "" {
-			t.Fatalf("directory advertises recovery from a legacy label: %+v", v.State)
+		if !v.State.Recoverable || v.State.RecoverableCheckpoint != "legacy-dir" {
+			t.Fatalf("directory lost the legacy checkpoint for recovery attempts: %+v", v.State)
 		}
 	}
 	if !found {
@@ -117,10 +114,10 @@ func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if single.State.Recoverable || single.State.RecoverableCheckpoint != "" {
-		t.Fatalf("session view advertises recovery from a legacy label: %+v", single.State)
+	if !single.State.Recoverable || single.State.RecoverableCheckpoint != "legacy-dir" {
+		t.Fatalf("session view lost the legacy checkpoint for recovery attempts: %+v", single.State)
 	}
-	if got := single.State.Checkpoints["legacy-dir"].Recoverability; got == "verified" {
-		t.Fatalf("session view still names the unproved label as its tier: %q", got)
+	if got := single.State.Checkpoints["legacy-dir"].Recoverability; got != "verified" {
+		t.Fatalf("session view altered the stored evidence label: %q", got)
 	}
 }

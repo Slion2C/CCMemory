@@ -18,9 +18,14 @@ test.afterAll(async () => {
   if (server) await stopServer(server);
   if (workspace) removeWorkspace(workspace);
 });
-async function mount(page: Page) {
+async function mount(page: Page, offlineWorkspace = false) {
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
+  let recoveryFailure = "";
+  let copies = [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }];
+  let deviceCopies: Record<string, string> | undefined;
+  let projectViews: unknown[] | undefined;
+  let catalog: unknown = {};
   let state = "stopped",
     selected = false,
     deleted = false,
@@ -28,6 +33,8 @@ async function mount(page: Page) {
       id: string;
       deviceId: string;
       createdAt: string;
+      stage?: string;
+      detail?: string;
     } | null = null;
   const commands: Record<string, unknown>[] = [];
   await page.addInitScript(() => {
@@ -57,6 +64,8 @@ async function mount(page: Page) {
       updatedAt: "2026-11-03T10:00:00Z",
       state: {
         lineageId: "hub-one",
+        deviceCopies,
+        deviceWorkspaces: { a: "E:/project/demo" },
         currentRun: "run-one",
         runs: {
           "run-one": {
@@ -64,32 +73,65 @@ async function mount(page: Page) {
             state,
             runtime: { deviceId: "a", runtimeId: "rt-a", generation: 1 },
             copyId: "copy-a",
+            failure: recoveryFailure
+              ? { reason: "preparation_failed", message: recoveryFailure }
+              : undefined,
           },
         },
-        historyHead: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
+        historyHead: {
+          historyOffset: 800,
+          recordCount: 8,
+          chainHash: "head-8",
+        },
         recoverable: true,
         recoverableCheckpoint: "checkpoint-head",
         checkpoints: {
           "checkpoint-head": {
-            coversThrough: { historyOffset: 800, recordCount: 8, chainHash: "head-8" },
-            recoverability: "verified",
+            workspace: offlineWorkspace
+              ? {
+                  remote: "origin",
+                  commit: "ab".repeat(20),
+                  codeBytes: 1024,
+                  included: ["draft.ts"],
+                  excluded: ["build/"],
+                }
+              : undefined,
+            claim: { runtime: { deviceId: "a" } },
+            coversThrough: {
+              historyOffset: 800,
+              recordCount: 8,
+              chainHash: "head-8",
+            },
+            recoverability: recoveryFailure ? "partial" : "verified",
             captureMode: "live",
             archived: false,
           },
           "checkpoint-old": {
-            coversThrough: { historyOffset: 500, recordCount: 5, chainHash: "old-5" },
+            coversThrough: {
+              historyOffset: 500,
+              recordCount: 5,
+              chainHash: "old-5",
+            },
             recoverability: "verified",
             captureMode: "quiesced",
             archived: false,
           },
           "checkpoint-history": {
-            coversThrough: { historyOffset: 600, recordCount: 6, chainHash: "hist-6" },
+            coversThrough: {
+              historyOffset: 600,
+              recordCount: 6,
+              chainHash: "hist-6",
+            },
             recoverability: "partial",
             captureMode: "live",
             archived: false,
           },
           "checkpoint-archived": {
-            coversThrough: { historyOffset: 700, recordCount: 7, chainHash: "arch-7" },
+            coversThrough: {
+              historyOffset: 700,
+              recordCount: 7,
+              chainHash: "arch-7",
+            },
             recoverability: "verified",
             captureMode: "quiesced",
             archived: true,
@@ -97,6 +139,7 @@ async function mount(page: Page) {
         },
         checkpointRequest: checkpointRequest ?? undefined,
         lease: {
+          copyId: "copy-a",
           mode: state === "running" ? "managed" : "observed",
           leaseId: "lease-one",
           epoch: 3,
@@ -104,7 +147,7 @@ async function mount(page: Page) {
           expiresAt: expiry,
         },
       },
-      copies: [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }],
+      copies,
     };
     const other = {
       id: "hub-two",
@@ -136,19 +179,22 @@ async function mount(page: Page) {
       copies: [],
     };
     const bodies: Record<string, unknown> = {
+      "/api/hub/projects": catalog,
       "/api/auth/status": {
         mode: "hub",
         authenticated: true,
         admin: true,
         allowedRepos: ["*"],
       },
-      "/api/hub/sessions": deleted ? [] : [view, other, created],
+      "/api/hub/sessions": deleted
+        ? []
+        : (projectViews ?? [view, other, created]),
       "/api/hub/devices": {
         devices: [
           {
             id: "a",
             name: "Runner A",
-            online: true,
+            online: !offlineWorkspace,
             runtimeId: "rt-a",
             os: "windows",
           },
@@ -220,14 +266,34 @@ async function mount(page: Page) {
   return {
     counts,
     commands,
+    setCatalog: (next: unknown) => {
+      catalog = next;
+    },
+    setProjectViews: (next: unknown[]) => {
+      projectViews = next;
+    },
+    setCopies: (next: typeof copies, bindings: Record<string, string>) => {
+      copies = next;
+      deviceCopies = bindings;
+    },
     expireLease: () => {
       expiry = "2000-01-01T00:00:00Z";
     },
     setRunning: () => {
       state = "running";
     },
+    failCheckpoint: () => {
+      if (checkpointRequest) {
+        checkpointRequest.stage = "FAILED";
+        checkpointRequest.detail = "等待 Agent 回合结束及子进程静止";
+      }
+    },
     setPending: () => {
       state = "pending";
+    },
+    failRecovery: (message: string) => {
+      state = "not_started";
+      recoveryFailure = message;
     },
   };
 }
@@ -244,6 +310,265 @@ async function signal(page: Page, resource: string, times = 1) {
     { resource, times },
   );
 }
+
+test("分歧显示为原会话的检查点分支，显式创建或丢弃", async ({ page }) => {
+  const f = await mount(page);
+  const views = await page.evaluate(async () =>
+    (await fetch("/api/hub/sessions")).json(),
+  );
+  const root = views[0];
+  root.branches = [
+    {
+      id: "branch-b",
+      deviceId: "b",
+      createdAt: "2026-11-06T05:00:00Z",
+      head: { historyOffset: 140, recordCount: 14, chainHash: "branch" },
+      base: { historyOffset: 100, recordCount: 10, chainHash: "base" },
+      checkpoint: {
+        coversThrough: {
+          historyOffset: 140,
+          recordCount: 14,
+          chainHash: "branch",
+        },
+        recoverability: "partial",
+        captureMode: "live",
+        archived: false,
+      },
+    },
+  ];
+  f.setProjectViews([root]);
+  await signal(page, "directory");
+  const section = page.getByRole("region", { name: "检查点分支", exact: true });
+  await expect(section.getByText("Runner B 的分歧")).toBeVisible();
+  await expect(page.locator(".hub-session-button")).toHaveCount(1);
+  await expect(section.getByText(/仅原生会话，不含工作区代码/)).toBeVisible();
+  for (const [name, width] of [
+    ["desktop", 1440],
+    ["mobile", 390],
+  ] as const) {
+    await page.setViewportSize({ width, height: 960 });
+    await section.scrollIntoViewIfNeeded();
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({ path: `../work/checkpoint-branches-${name}.png` });
+  }
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await section.getByRole("button", { name: "保存最新检查点" }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_checkpoint",
+    branchId: "branch-b",
+  });
+  await section.getByRole("button", { name: "丢弃", exact: true }).click();
+  await expect(section.getByText(/本地代码和原生会话文件保留/)).toBeVisible();
+  await section.getByRole("button", { name: "取消", exact: true }).click();
+  expect(f.commands.filter((c) => c.action === "branch_discard")).toHaveLength(
+    0,
+  );
+  await section.getByRole("button", { name: "丢弃", exact: true }).click();
+  await section.getByRole("button", { name: "确认丢弃", exact: true }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_discard",
+    branchId: "branch-b",
+  });
+  await section.getByRole("button", { name: "创建分支会话" }).click();
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "branch_promote",
+    branchId: "branch-b",
+  });
+});
+
+test("项目默认按 Runner 共享，分支无需重选目录；工作区显示所有使用者", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  const list = await page.evaluate(async () =>
+    (await fetch("/api/hub/sessions")).json(),
+  );
+  const root = list[0];
+  root.state.projectId = "project-demo";
+  root.state.workspaceBindings = {};
+  const child = {
+    ...root,
+    id: "child",
+    title: "分支会话",
+    state: {
+      ...root.state,
+      lineageId: "child",
+      parent: { lineageId: root.id },
+      currentRun: undefined,
+      runs: {},
+    },
+  };
+  const ws = {
+    id: "ws-a",
+    projectId: "project-demo",
+    deviceId: "a",
+    path: "E:/project/demo",
+    kind: "repository",
+    status: "available",
+    dirty: true,
+    observedAt: "2026-11-06T01:00:00Z",
+  };
+  f.setCatalog({
+    projects: {
+      "project-demo": {
+        id: "project-demo",
+        name: "demo",
+        repoKeys: [root.repoKey],
+        defaults: { a: "ws-a", b: "ws-b" },
+      },
+    },
+    workspaces: {
+      "ws-a": ws,
+      "ws-b": {
+        ...ws,
+        id: "ws-b",
+        deviceId: "b",
+        path: "D:/demo",
+        kind: "worktree",
+      },
+    },
+  });
+  f.setProjectViews([root, child]);
+  await signal(page, "directory");
+  await page
+    .getByRole("button", { name: "分支 · 分支会话", exact: false })
+    .click();
+  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
+  await expect(
+    page.getByRole("combobox", { name: "会话工作区" }),
+  ).toContainText("E:/project/demo");
+  await page.getByRole("button", { name: "在所选 Runner 启动" }).click();
+  await expect.poll(() => f.commands.at(-1)?.workspaceMode).toBe("bound");
+  expect(f.commands.at(-1)?.createWorkspace).not.toBe(true);
+  root.state.runs["run-one"].state = "running";
+  root.state.runs["run-one"].workspaceId = "ws-a";
+  child.state.currentRun = "run-child";
+  child.state.runs = {
+    "run-child": {
+      id: "run-child",
+      state: "pending",
+      workspaceId: "ws-a",
+      runtime: { deviceId: "a" },
+    },
+  };
+  f.setProjectViews([root, child]);
+  await signal(page, "executions");
+  await page.getByRole("button", { name: "项目概览与工作区" }).click();
+  await expect(
+    page.getByRole("heading", { name: "demo", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      "当前使用：Hub 验收会话（running）、分支 · 分支会话（pending）",
+    ),
+  ).toBeVisible();
+  await expect(page.getByText("本项目默认", { exact: true })).toHaveCount(2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+});
+
+test("合并冲突不阻止运行，停机后提供冻结来源的 worktree 切换", async ({
+  page,
+}) => {
+  const f = await mount(page, true);
+  const list = await page.evaluate(async () =>
+    (await fetch("/api/hub/sessions")).json(),
+  );
+  const v = list[0];
+  v.state.runs["run-one"].state = "running";
+  v.state.runs["run-one"].integration = {
+    status: "conflict",
+    message: "自动合并存在冲突，可在启动的会话中处理",
+    conflicts: ["app.ts"],
+    at: "2026-11-06T01:00:00Z",
+  };
+  f.setProjectViews([v]);
+  await signal(page, "executions");
+  await expect(
+    page.getByText("自动合并存在冲突，可在启动的会话中处理", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "停止运行", exact: true }),
+  ).toBeEnabled();
+  await expect(page.getByRole("button", { name: "解决后继续" })).toHaveCount(0);
+  await page.getByRole("button", { name: "停止运行", exact: true }).click();
+  v.state.runs["run-one"].state = "stopped";
+  f.setProjectViews([v]);
+  await signal(page, "executions");
+  await page
+    .getByRole("button", { name: "从本次来源创建独立 worktree 并启动" })
+    .click();
+  await expect.poll(() => f.commands.at(-1)?.sourceRunId).toBe("run-one");
+  expect(f.commands.at(-1)).toMatchObject({
+    action: "start",
+    deviceId: "a",
+    workspaceMode: "worktree",
+    createWorkspace: false,
+  });
+});
+test("本地副本只统计每个 Runner 的当前绑定，恢复替换后旧记录进入历史", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  await expect(page.getByText("本地副本（1）", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^副本历史/)).toHaveCount(0);
+  f.setCopies(
+    [
+      { copyId: "copy-a", deviceId: "a", nativeKey: "A-old" },
+      { copyId: "copy-a-new", deviceId: "a", nativeKey: "A-current" },
+      { copyId: "copy-b", deviceId: "b", nativeKey: "B-current" },
+    ],
+    { a: "copy-a-new", b: "copy-b" },
+  );
+  await signal(page, "executions");
+  const current = page
+    .locator("details")
+    .filter({ has: page.getByText("本地副本（2）", { exact: true }) });
+  await current.locator("summary").click();
+  await expect(current.locator("p")).toHaveText([
+    "Runner A · A-current",
+    "Runner B · B-current",
+  ]);
+  const history = page
+    .locator("details")
+    .filter({ has: page.getByText("副本历史（1）", { exact: true }) });
+  await expect(history).not.toHaveAttribute("open", "");
+  await history.locator("summary").click();
+  await expect(
+    history.getByText("Runner A · A-old", { exact: true }),
+  ).toBeVisible();
+  // A later restore changes identity again without increasing the current count.
+  f.setCopies(
+    [
+      { copyId: "copy-a", deviceId: "a", nativeKey: "A-old" },
+      { copyId: "copy-a-new", deviceId: "a", nativeKey: "A-previous" },
+      { copyId: "copy-a-latest", deviceId: "a", nativeKey: "A-latest" },
+      { copyId: "copy-b", deviceId: "b", nativeKey: "B-current" },
+    ],
+    { a: "copy-a-latest", b: "copy-b" },
+  );
+  await signal(page, "executions");
+  await expect(current.locator("p")).toHaveText([
+    "Runner A · A-latest",
+    "Runner B · B-current",
+  ]);
+  await expect(page.getByText("副本历史（2）", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByText("本地副本（2）", { exact: true })).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+});
 test("只有手动刷新请求 Runner 扫描，SSE 和页面重载只读缓存", async ({
   page,
 }) => {
@@ -328,33 +653,29 @@ test("本地候选显式导入和停止监听", async ({ page }) => {
   await page.getByRole("button", { name: "停止监听", exact: true }).click();
   await expect(page.getByText("未导入", { exact: true })).toBeVisible();
 });
-test("Hub 会话按设备和路径分组", async ({ page }) => {
+test("Hub 会话按仓库分组并保留折叠和路径搜索", async ({ page }) => {
   await mount(page);
   await expect(
     page.getByRole("button", {
-      name: "折叠仓库 Runner A · E:/project/demo",
+      name: "折叠仓库 demo",
     }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", {
-      name: "折叠仓库 Runner B · E:/project/other",
+      name: "折叠仓库 other",
     }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "折叠仓库 Hub 新建会话" }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "折叠仓库 Runner A · E:/project/demo" })
-    .click();
+  await page.getByRole("button", { name: "折叠仓库 demo" }).click();
   await expect(
     page.getByRole("button", { name: "Hub 验收会话", exact: false }),
   ).not.toBeVisible();
   await expect(
     page.getByRole("button", { name: "另一个仓库会话", exact: false }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "展开仓库 Runner A · E:/project/demo" })
-    .click();
+  await page.getByRole("button", { name: "展开仓库 demo" }).click();
   await expect(
     page.getByRole("button", { name: "Hub 验收会话", exact: false }),
   ).toBeVisible();
@@ -365,6 +686,168 @@ test("Hub 会话按设备和路径分组", async ({ page }) => {
   await expect(
     page.getByRole("button", { name: "另一个仓库会话", exact: false }),
   ).toBeVisible();
+});
+
+test("同仓库跨 Runner 会话和 fork 合并，远程名称不受本地目录影响", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  const session = (
+    id: string,
+    repoKey: string,
+    deviceId: string,
+    cwd: string,
+    parent?: string,
+  ) => ({
+    id,
+    title: id,
+    agent: "claude",
+    repoKey,
+    workspace: { deviceId, cwd },
+    state: {
+      runs: {},
+      historyHead: { recordCount: 0 },
+      parent: parent ? { lineageId: parent } : undefined,
+    },
+    copies: [],
+  });
+  f.setProjectViews([
+    session("A 会话", "git:github.com/acme/shared", "a", "E:/renamed-a"),
+    session("B 会话", "git:github.com/acme/shared", "b", "D:/another-name"),
+    session(
+      "B fork",
+      "git:github.com/acme/shared",
+      "b",
+      "D:/restored/fork-id",
+      "A 会话",
+    ),
+    // Old local identity is linked to a canonical repository by its checkpoint.
+    {
+      ...session("旧导入", "local:a:legacy", "a", "E:/old-local"),
+      state: {
+        runs: {},
+        checkpoints: {
+          cp: {
+            savedAt: "2026-11-06",
+            workspace: { repoKey: "git:github.com/acme/shared" },
+          },
+        },
+      },
+    },
+    session("旧导入 fork", "local:a:legacy", "b", "D:/fork", "旧导入"),
+  ]);
+  await signal(page, "directory");
+  const group = page.getByRole("region", { name: "仓库 shared", exact: true });
+  await expect(page.locator(".hub-project-group")).toHaveCount(1);
+  await expect(group.locator(".hub-project-count")).toHaveText("5");
+  await expect(
+    group.getByRole("button", { name: "B fork", exact: false }),
+  ).toBeVisible();
+  await page.getByLabel("搜索会话").fill("Runner B");
+  await expect(group.locator(".hub-project-count")).toHaveText("3");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByRole("button", { name: "折叠仓库 shared", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+});
+
+test("本地仓库使用原始目录名，fork 沿用名称，同名独立仓库不合并", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  const session = (
+    id: string,
+    repoKey: string,
+    deviceId: string,
+    cwd: string,
+    parent?: string,
+  ) => ({
+    id,
+    title: id,
+    agent: "claude",
+    repoKey,
+    workspace: { deviceId, cwd },
+    state: { runs: {}, parent: parent ? { lineageId: parent } : undefined },
+    copies: [],
+  });
+  f.setProjectViews([
+    session(
+      "fork-local",
+      "local:a:aaaaaaaa1111",
+      "b",
+      "D:/restore/generated-id",
+      "original-local",
+    ),
+    session("original-local", "local:a:aaaaaaaa1111", "a", "E:/project/demo"),
+    session("unrelated-local", "local:b:bbbbbbbb2222", "b", "D:/project/demo"),
+    session("remote-one", "git:github.com/one/same", "a", "E:/one"),
+    session("remote-two", "git:github.com/two/same", "b", "D:/two"),
+  ]);
+  await signal(page, "directory");
+  await expect(page.locator(".hub-project-group")).toHaveCount(4);
+  const local = page.getByRole("region", {
+    name: "仓库 demo · aaaaaaaa",
+    exact: true,
+  });
+  await expect(local.locator(".hub-project-count")).toHaveText("2");
+  await expect(
+    page.getByRole("region", { name: "仓库 demo · bbbbbbbb", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "仓库 github.com/one/same", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "仓库 github.com/two/same", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("搜索会话").fill("fork-local");
+  await expect(local.locator(".hub-project-count")).toHaveText("1");
+  await expect(
+    page.getByRole("button", { name: "折叠仓库 demo · aaaaaaaa", exact: true }),
+  ).toBeVisible();
+});
+
+test("同名分支标明来源并排在原会话之后，可跳回来源会话", async ({ page }) => {
+  const f = await mount(page);
+  const root = {
+    id: "family-root",
+    title: "共同标题",
+    agent: "claude",
+    repoKey: "git:github.com/acme/demo",
+    state: { runs: {}, historyHead: { recordCount: 0 } },
+    copies: [],
+  };
+  f.setProjectViews([
+    {
+      ...root,
+      id: "family-fork",
+      state: { ...root.state, parent: { lineageId: root.id } },
+    },
+    root,
+  ]);
+  await signal(page, "directory");
+  const rows = page.locator(".hub-session-button");
+  await expect(rows.locator("strong")).toHaveText([
+    "共同标题",
+    "分支 · 共同标题",
+  ]);
+  await expect(rows.first()).toContainText("原会话 · 1 个分支");
+  await expect(rows.nth(1)).toContainText("分支自：共同标题");
+  await rows.nth(1).click();
+  await expect(
+    page.getByRole("heading", { name: "分支 · 共同标题", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "查看来源会话", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "共同标题", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("搜索会话").fill("family-fork");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("分支自：共同标题");
 });
 
 test("本地候选支持过滤搜索", async ({ page }) => {
@@ -418,10 +901,36 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   expect((await request).postDataJSON()).toMatchObject({
     action: "start",
     deviceId: "b",
+    createWorkspace: true,
   });
   await expect(
     page.getByRole("button", { name: "停止运行", exact: true }),
   ).not.toBeVisible();
+});
+test("会话按目标设备复用目录，首次可指定已有仓库", async ({ page }) => {
+  await mount(page);
+  const runner = page.getByRole("combobox", { name: "执行 Runner" });
+  await runner.selectOption("a");
+  const workspace = page.getByRole("combobox", {
+    name: "会话工作区",
+    exact: true,
+  });
+  await expect(workspace.locator("option:checked")).toContainText(
+    "E:/project/demo",
+  );
+  await runner.selectOption("b");
+  await expect(workspace).toHaveValue("auto");
+  await workspace.selectOption("manual");
+  const start = page.getByRole("button", { name: "在所选 Runner 启动" });
+  await expect(start).toBeDisabled();
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
+  const req = page.waitForRequest(
+    (r) => r.method() === "POST" && r.url().endsWith("/commands"),
+  );
+  await start.click();
+  const body = (await req).postDataJSON();
+  expect(body).toMatchObject({ deviceId: "b", workspacePath: "D:/repos/demo" });
+  expect(body.createWorkspace).toBeUndefined();
 });
 test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ page }) => {
   await mount(page);
@@ -478,10 +987,14 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
   await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
 });
 
-test("手动保存原生检查点发送请求并显示等待", async ({ page }) => {
+test("手动保存代码与会话检查点发送请求并显示等待", async ({ page }) => {
   const f = await mount(page);
-  await page.getByRole("button", { name: "保存原生检查点" }).click();
-  await expect(page.getByRole("region", { name: "原生检查点" }).getByRole("status")).toContainText("已请求保存");
+  f.setRunning();
+  await signal(page, "executions");
+  await page.getByRole("button", { name: "保存代码与会话检查点" }).click();
+  await expect(
+    page.getByRole("region", { name: "原生检查点" }).getByRole("status"),
+  ).toContainText("已请求保存");
   expect(f.commands).toContainEqual(
     expect.objectContaining({ action: "checkpoint" }),
   );
@@ -490,18 +1003,74 @@ test("手动保存原生检查点发送请求并显示等待", async ({ page }) 
   ).toBeDisabled();
 });
 
+test("观察租约手动保存原生检查点，失败后显示原因并可立即重试", async ({
+  page,
+}) => {
+  const f = await mount(page);
+  await page.getByRole("button", { name: "保存原生检查点" }).click();
+  f.failCheckpoint();
+  await signal(page, "executions");
+  const region = page.getByRole("region", { name: "原生检查点" });
+  await expect(region.getByRole("status")).toContainText(
+    "等待 Agent 回合结束及子进程静止",
+  );
+  await expect(region.getByRole("status")).not.toContainText("上传");
+  await region.getByRole("button", { name: "重试保存" }).click();
+  await expect(
+    region.getByRole("button", { name: "等待 Runner 保存" }),
+  ).toBeDisabled();
+  expect(f.commands.filter((c) => c.action === "checkpoint")).toHaveLength(2);
+});
+
+for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {
+  test(`最新历史已有部分检查点时允许再次尝试恢复（${code}）`, async ({
+    page,
+  }) => {
+    const f = await mount(page);
+    f.failRecovery(code);
+    await signal(page, "executions");
+    await expect(
+      page.getByText(
+        code === "checkpoint_lag"
+          ? "检查点已覆盖最新历史，可以重新尝试恢复。"
+          : "上次启动被旧版恢复校验阻止，可以重新尝试恢复。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await page.locator(".checkpoint-list summary").click();
+    await expect(page.locator(".checkpoint-list li").first()).toContainText(
+      "可尝试恢复",
+    );
+    await expect(page.getByText(/恢复检查点尚未覆盖云端最新历史/)).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("button", { name: "从最新可恢复检查点创建分支" }),
+    ).toHaveCount(0);
+  });
+}
+
+test("源离线时显示已确认版本及 Git 收录范围", async ({ page }) => {
+  await mount(page, true);
+  await expect(page.getByText(/离线后的本地修改尚无法核实/)).toBeVisible();
+  await page.getByText("查看检查点（4）").click();
+  await page.getByText("代码快照 abababababab").click();
+  await expect(page.getByText(/纳入的新文件：draft.ts/)).toBeVisible();
+  await expect(page.getByText(/Git 忽略：build\//)).toBeVisible();
+});
+
 test("查看检查点并区分可恢复、落后、历史快照与归档", async ({ page }) => {
   await mount(page);
   await page.locator(".checkpoint-list summary").click();
   const rows = page.locator(".checkpoint-list li");
   await expect(rows).toHaveCount(4);
   await expect(rows.nth(0)).toContainText("第 8 条记录");
-  await expect(rows.nth(0)).toContainText("可恢复");
+  await expect(rows.nth(0)).toContainText("可尝试恢复");
   await expect(rows.nth(0)).toContainText("当前恢复点");
   await expect(rows.nth(1)).toContainText("第 7 条记录");
   await expect(rows.nth(1)).toContainText("已归档");
   await expect(rows.nth(2)).toContainText("第 6 条记录");
-  await expect(rows.nth(2)).toContainText("部分证据");
+  await expect(rows.nth(2)).toContainText("落后历史头");
   await expect(rows.nth(3)).toContainText("第 5 条记录");
   await expect(rows.nth(3)).toContainText("落后历史头");
 });

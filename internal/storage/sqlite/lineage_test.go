@@ -398,8 +398,8 @@ func TestProtocolCheckpointsFailClosedAndPinObjects(t *testing.T) {
 	}
 	q.Checkpoint.Objects = nil
 	f.apply(q)
-	if f.state().Recoverable {
-		t.Fatal("partial checkpoint permits recovery")
+	if !f.state().Recoverable {
+		t.Fatal("partial checkpoint should permit a recovery attempt")
 	}
 	if _, err := f.store.write.Exec(`DELETE FROM blob_objects WHERE sha256=?`, q.Checkpoint.Manifest); err == nil {
 		t.Fatal("GC removed pinned object")
@@ -418,7 +418,7 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 	fork := f.q("fork.create", f.a)
 	fork.Base, fork.CheckpointID, fork.ForkID, fork.ForkCopyID = batch.ResultingHead, "checkpoint", "x1", "fork-copy"
 	result := f.apply(fork)
-	if result.State.ID != "x1" || result.State.HistoryHead != batch.ResultingHead || result.State.Recoverable {
+	if result.State.ID != "x1" || result.State.HistoryHead != batch.ResultingHead || !result.State.Recoverable {
 		t.Fatalf("fork: %+v", result)
 	}
 	f.apply(fork) // a retired copy does not break receipt replay
@@ -432,19 +432,19 @@ func TestProtocolCheckpointLagAndHistoryOnlyFork(t *testing.T) {
 	bad := f.q("observer.register", f.a)
 	bad.WantLease = true
 	f.reject(bad, lineage.ErrFenced)
-	// A history-only fork can continue observation but cannot recover via a
-	// start reservation without a covering verified native package.
+	// Only an explicitly promoted branch can attempt recovery at its exact head.
+	if err := f.svc.ResolveBranch(context.Background(), lineage.Caller{Principal: "admin", Admin: true}, "x0", "x1", "promote"); err != nil {
+		t.Fatal(err)
+	}
 	release := f.q("observer.release", f.a)
 	release.LineageID, release.Copy, release.Claim = "x1", *result.Copy, result.State.Lease.Claim
 	f.apply(release)
 	start := f.q("start.reserve", f.a)
 	start.LineageID, start.Copy, start.RunID, start.ReservationID, start.ExpectedHead, start.CheckpointID = "x1", *result.Copy, "fork-run", "fork-res", batch.ResultingHead, "checkpoint"
-	f.reject(start, lineage.ErrCheckpointLag)
+	f.apply(start)
 }
 
 func TestProtocolVerifiedCheckpointCoverageCannotBeBypassed(t *testing.T) {
-	// SYNTHETIC premise: a bound code package counts as proven, only to test the coverage rule.
-	defer lineage.SetRecoveryProofForTest(func(cp lineage.Checkpoint) bool { return true })() // SYNTHETIC: coverage rule only
 	f := newProtocolFixture(t)
 	// Test adapter certifies exactly one synthetic JSON stream. Production
 	// defaults to no verifier until native format contracts are implemented.

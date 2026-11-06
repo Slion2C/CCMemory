@@ -3,6 +3,9 @@ package lineage
 import (
 	"reflect"
 	"testing"
+	"time"
+
+	"agentrepo/internal/sessions"
 )
 
 func checkpointContentFixture() Checkpoint {
@@ -12,7 +15,8 @@ func checkpointContentFixture() Checkpoint {
 		CoversThrough:  Head{Offset: 20, Records: 1, Hash: "history"},
 		Claim:          Claim{LeaseID: "lease", Epoch: 1, CopyID: "copy", Runtime: Runtime{DeviceID: "device", ID: "runtime", Generation: 2, MachineID: "machine"}},
 		Recoverability: "partial", CaptureMode: "live",
-		Code: &CodeBinding{CheckpointID: "snapshot", SnapshotSHA: "snapshot-sha", TreeSHA: "tree", ManifestSHA256: "code-manifest", BundleSHA256: "bundle", SourceHEAD: "head", AdapterVersion: "code-adapter", ExcludeRules: "exclude"},
+		Workspace: &sessions.WorkspaceCheckpoint{RepoKey: "git:repo", Commit: "workspace-commit"},
+		Code:      &CodeBinding{CheckpointID: "snapshot", SnapshotSHA: "snapshot-sha", TreeSHA: "tree", ManifestSHA256: "code-manifest", BundleSHA256: "bundle", SourceHEAD: "head", AdapterVersion: "code-adapter", ExcludeRules: "exclude"},
 	}
 }
 
@@ -22,15 +26,20 @@ func cloneCheckpointContent(c Checkpoint) Checkpoint {
 		code := *c.Code
 		c.Code = &code
 	}
+	if c.Workspace != nil {
+		workspace := *c.Workspace
+		c.Workspace = &workspace
+	}
 	return c
 }
 
-func TestSameCheckpointContentUsesObjectSetAndIgnoresOnlyArchived(t *testing.T) {
+func TestSameCheckpointContentUsesObjectSetAndIgnoresServerMetadata(t *testing.T) {
 	a := checkpointContentFixture()
 	original := cloneCheckpointContent(a)
 	b := cloneCheckpointContent(a)
 	b.Objects = []string{"a", "b"}
 	b.Archived = true
+	b.SavedAt = time.Now().UTC()
 	if !SameCheckpointContent(a, b) || !SameCheckpointContent(b, a) {
 		t.Fatal("object set order/duplicates and server archive status must not change identity content")
 	}
@@ -66,6 +75,8 @@ func TestSameCheckpointContentChecksEveryProofField(t *testing.T) {
 		"stored-recoverability": func(c *Checkpoint) { c.StoredRecoverability = "verified" },
 		"capture-mode":          func(c *Checkpoint) { c.CaptureMode = "quiesced" },
 		"code-missing":          func(c *Checkpoint) { c.Code = nil },
+		"workspace-missing":     func(c *Checkpoint) { c.Workspace = nil },
+		"workspace-commit":      func(c *Checkpoint) { c.Workspace.Commit += "x" },
 	}
 	base := checkpointContentFixture()
 	for name, change := range changes {

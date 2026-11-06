@@ -198,8 +198,6 @@ func TestManagedStopRefusesWhenUploadCannotReachLocalHead(t *testing.T) {
 // The frozen cut is the only head the evidence may name; without the flush the
 // prefix check would reject the checkpoint and the stop bundle would be archived.
 func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test the stop bundle.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, rec, id, file := deferredSetup(t)
 	defer p.Close()
 	ctx := context.Background()
@@ -238,8 +236,6 @@ func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
 // the frozen tail goes out on the capture path instead of waiting for the live
 // worker.
 func TestManualSaveFlushesTailWhileStepDefers(t *testing.T) {
-	// SYNTHETIC premise: the captured checkpoint counts as proven, only to test the flush.
-	defer lineage.SetRecoveryProofForTest(func(lineage.Checkpoint) bool { return true })()
 	p, tr, id := protocolSetup(t)
 	defer p.Close()
 	ctx := context.Background()

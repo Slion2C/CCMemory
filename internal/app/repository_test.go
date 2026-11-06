@@ -13,6 +13,7 @@ import (
 
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/storage/gitcheckpoint"
 )
 
 // All writing Git commands in these tests only prepare isolated fixtures.
@@ -230,5 +231,33 @@ func TestRunnerReportsHeadAndCleanState(t *testing.T) {
 				return len(rs) == 1 && len(rs[0].Workspaces) == 1 && rs[0].Workspaces[0].HeadSHA == head && rs[0].Workspaces[0].StatusKnown && rs[0].Workspaces[0].Clean == clean
 			})
 		})
+	}
+}
+
+func TestSessionWorkspaceBindingsAreIndependent(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	first := sessions.WorkspaceCheckpoint{Remote: "origin", RemoteURL: "https://example.invalid/Org/First.git", RepoKey: "git:example.invalid/org/first"}
+	second := sessions.WorkspaceCheckpoint{Remote: "fork", RemoteURL: "git@example.invalid:me/Second.git", IdentityURL: "https://example.invalid/Org/Second.git", RepoKey: "git:example.invalid/org/second"}
+	a, err := checkpointRepository(ctx, dataDir, "first-session", "B", "", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := checkpointRepository(ctx, dataDir, "second-session", "B", "", second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b || gitcheckpoint.RemoteURL(ctx, b, "fork") != second.RemoteURL {
+		t.Fatal("sessions shared or lost their repository")
+	}
+	if _, err := checkpointRepository(ctx, dataDir, "first-session", "B", b, first); err == nil {
+		t.Fatal("accepted a different repository")
+	}
+	if _, err := checkpointRepository(ctx, dataDir, "first-session", "B", "relative", first); err == nil {
+		t.Fatal("accepted relative path")
+	}
+	bound, err := checkpointRepository(ctx, dataDir, "first-session", "B", a, first)
+	if err != nil || bound != a {
+		t.Fatalf("saved path did not resolve: %q %v", bound, err)
 	}
 }

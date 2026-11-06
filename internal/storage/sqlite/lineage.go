@@ -266,6 +266,13 @@ func (t *protocolTx) ForkHistory(parent, child string, head lineage.Head) error 
 	_, err = t.tx.ExecContext(t.ctx, `INSERT INTO protocol_history(lineage_id,record_count,history_offset,chain_hash,line) SELECT ?,record_count,history_offset,chain_hash,line FROM protocol_history WHERE lineage_id=? AND record_count<=?`, child, parent, head.Records)
 	return err
 }
+func (t *protocolTx) UnpinWorkspace(st lineage.State, cp lineage.Checkpoint) error {
+	if _, err := t.tx.ExecContext(t.ctx, "DELETE FROM blob_refs WHERE kind=? AND repo_key=? AND owner_device_id=?", lineage.WorkspaceBlobKind(cp.ID), st.RepoKey, cp.Claim.Runtime.DeviceID); err != nil {
+		return err
+	}
+	_, err := t.tx.ExecContext(t.ctx, "DELETE FROM protocol_object_pins WHERE lineage_id=? AND checkpoint_id=?", st.ID, cp.ID)
+	return err
+}
 func (t *protocolTx) Pin(state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) error {
 	objects := append([]string{cp.Manifest}, cp.Objects...)
 	// A code binding names two more CAS objects. They are pinned in this transaction,

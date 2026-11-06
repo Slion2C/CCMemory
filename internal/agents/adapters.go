@@ -7,6 +7,15 @@ import (
 	"agentrepo/internal/sessions"
 )
 
+func TurnEnded(agent string, record []byte) bool {
+	switch agent {
+	case "codex":
+		return codex.TurnEnded(record)
+	case "claude":
+		return claude.TurnEnded(record)
+	}
+	return false
+}
 func Transcripts() []sessions.TranscriptAdapter {
 	return []sessions.TranscriptAdapter{claude.Transcript{}, codex.Transcript{}}
 }

@@ -108,6 +108,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			maxApplied = version
 		}
 	}
+	// PR #59 shipped the GC table as v12 before main assigned v12 to live sync.
+	// Its DDL is idempotent. Replay main's v12 in place, then record GC as v16.
+	legacyGC := maxApplied == 12 && applied[12] == byVersion[16].Checksum
 	for version := 1; version <= maxApplied; version++ {
 		checksum, ok := applied[version]
 		if !ok {
@@ -117,16 +120,19 @@ func (s *Store) migrate(ctx context.Context) error {
 		if !ok {
 			return fmt.Errorf("数据库版本 %d 高于本程序支持的 %d，拒绝降级", version, maxEmbedded)
 		}
+		if legacyGC && version == 12 {
+			continue
+		}
 		if checksum != m.Checksum {
 			return fmt.Errorf("迁移 %d（%s）校验和不匹配：数据库记录 %s，程序内嵌 %s", version, m.Name, checksum, m.Checksum)
 		}
 	}
 
 	for _, m := range migrations {
-		if _, done := applied[m.Version]; done {
+		if _, done := applied[m.Version]; done && !(legacyGC && m.Version == 12) {
 			continue
 		}
-		if err := s.applyOne(ctx, m); err != nil {
+		if err := s.applyOne(ctx, m, legacyGC && m.Version == 12); err != nil {
 			return err
 		}
 	}
@@ -151,13 +157,18 @@ func (s *Store) appliedMigrations(ctx context.Context) (map[int]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) applyOne(ctx context.Context, m Migration) error {
+func (s *Store) applyOne(ctx context.Context, m Migration, replaceGC bool) error {
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if replaceGC {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version=12 AND name='0012_checkpoint_gc.sql'"); err != nil {
+			return err
+		}
+	}
 	for _, stmt := range splitSQL(m.SQL) {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("执行迁移 %s 失败：%w", m.Name, err)

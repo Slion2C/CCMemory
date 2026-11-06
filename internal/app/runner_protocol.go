@@ -1,7 +1,6 @@
 package app
 
 import (
-	"agentrepo/internal/agentstate"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,16 +10,22 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/gitmeta"
+	"agentrepo/internal/terminal"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -78,6 +83,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return lineage.Transcript{}, fmt.Errorf("停止后的原生会话文件不可用")
 	}
 
+	var legacyTransfers sync.Map
 	p.BeforeStop = func(ctx context.Context, token string, r runner.ProtocolReceipt) error {
 		all, err := x.Transport.Executions(ctx, token)
 		if err != nil {
@@ -85,6 +91,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		for _, e := range all {
 			if e.Key == r.LineageID && e.Transfer != nil && e.Transfer.Phase == "stopping" && x.BeforeStop != nil {
+				legacyTransfers.Store(r.Run.ID, true)
 				if err = x.BeforeStop(ctx, e); err != nil {
 					_, updateErr := x.Transport.UpdateExecution(ctx, token, e.Key, sessions.ExecutionRequest{Action: "stop_blocked", Claim: e.Runs[e.CurrentRun].Claim(e.Key), Report: &sessions.TransferReport{Error: err.Error()}})
 					return errors.Join(err, updateErr)
@@ -127,11 +134,22 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		process, err := x.Start(ctx, r)
 		if err != nil {
 			var safe *runner.SafeStartError
-			state := "created_alive_or_unknown"
+			f := lineage.StartFailure{Reason: "unknown", ProcessState: "created_alive_or_unknown", SessionAcquired: "unknown"}
 			if errors.As(err, &safe) {
-				state = "created_exited_tree_zero"
+				if safe.NotCreated {
+					f.ProcessState, f.SessionAcquired = "not_created", "never"
+					if message, ok := terminal.UserMessage(err); ok {
+						f.Message = message
+					} else {
+						f.Message = "无法准备本地会话，请检查原生副本及 Runner 的启动日志。"
+					}
+				} else {
+					f.ProcessState = "created_exited_tree_zero"
+					f.Reason = "process_exited"
+					f.Message = agentstate.SanitizeProbeText(err.Error())
+				}
 			}
-			return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: lineage.StartFailure{Reason: "unknown", ProcessState: state, SessionAcquired: "unknown"}, Err: err}
+			return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: f, Err: err}
 		}
 		if cfg.SessionAcquisition == nil {
 			// Temporary default authorized by the user: worker readiness is
@@ -176,6 +194,55 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if item.File == "" {
 			return lineage.Checkpoint{}, fmt.Errorf("停止后的原生 copy 不存在")
 		}
+		// Capture the same Git tree on both sides of native-state export.
+		w := gitmeta.ProbeDirectory(ctx, r.Claim.Runtime.DeviceID, item.CWD)
+		var workspace *sessions.WorkspaceCheckpoint
+		if !w.IsGit && gitmeta.HasRepository(ctx, item.CWD) {
+			return lineage.Checkpoint{}, fmt.Errorf("Git 仓库探测未完成")
+		}
+		_, legacy := legacyTransfers.Load(r.Run.ID)
+		if mode == "quiesced" {
+			legacyTransfers.Delete(r.Run.ID)
+		}
+		// Observers can freeze a consistent native package, but cannot certify an
+		// external Agent's process tree for a published workspace checkpoint.
+		observedManual := r.ManualCheckpoint && mode == "live" && r.Run.ID == ""
+		if w.IsGit && !legacy && !observedManual && (r.WorkspaceCapture || r.Run.Origin == "hub") && gitcheckpoint.HasRemote(ctx, item.CWD) {
+			if mode == "live" {
+				process, _ := r.CaptureProcess.(*runnerProcess)
+				if process == nil {
+					return lineage.Checkpoint{}, fmt.Errorf("等待受管空闲边界")
+				}
+				if !process.idleTree() || !turnEnded(item) {
+					return lineage.Checkpoint{}, fmt.Errorf("等待 Agent 回合结束及子进程静止")
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				release, err := process.checkpointGate(ctx)
+				if err != nil {
+					return lineage.Checkpoint{}, err
+				}
+				defer release()
+			}
+			before, err := gitcheckpoint.Capture(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			remote, err := gitcheckpoint.PushRemote(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			sub, err := filepath.Rel(w.WorktreeRoot, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			identityURL := gitcheckpoint.RemoteURL(ctx, item.CWD, "origin")
+			if sessions.NormalizeRemoteURL(identityURL) != w.RepoKey {
+				identityURL = w.RemoteURL
+			}
+			workspace = &sessions.WorkspaceCheckpoint{RemoteURL: gitcheckpoint.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
+		}
 		engine := cfg.recoveryEngine()
 		result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 			raw, err := os.ReadFile(path)
@@ -194,6 +261,52 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			return lineage.Checkpoint{}, err
 		}
 		adapter, _ := engine.For(item.Agent)
+		// Guard the original freeze against source writes; redaction changes the
+		// uploaded bytes without changing the underlying native cut.
+		var originalMain string
+		for _, file := range result.Manifest.Files {
+			if file.Kind == adapter.MainKind() {
+				originalMain = objectPath(file.SHA256)
+				break
+			}
+		}
+		if workspace != nil {
+			after, err := gitcheckpoint.Capture(ctx, item.CWD)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			if after.Commit != workspace.Commit || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+				return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+			}
+			if mode == "live" {
+				process, _ := r.CaptureProcess.(*runnerProcess)
+				if process == nil || !process.idleTree() || !turnEnded(item) {
+					return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+				}
+			}
+			workspace.Redactions, err = redactCheckpointFiles(&result.Manifest, objectPath)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			result.Manifest.Workspace = workspace
+		}
+		// A repeated capture of unchanged files must not differ only because
+		// Export used a new wall-clock timestamp. Apply this to native-only
+		// observer captures as well as supervised workspace captures.
+		info, err := os.Stat(item.File)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		result.Manifest.CreatedAt = info.ModTime().UTC()
+		data, err := engine.MarshalManifest(result.Manifest)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		sum := sha256.Sum256(data)
+		result.ManifestSHA256 = hex.EncodeToString(sum[:])
+		if err = atomicfile.Write(objectPath(result.ManifestSHA256), data); err != nil {
+			return lineage.Checkpoint{}, err
+		}
 		var scan lineage.Transcript
 		objects := map[string]bool{}
 		for _, file := range result.Manifest.Files {
@@ -212,7 +325,22 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if len(scan.Heads) == 0 || !scan.Complete {
 			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 		}
-		cp := lineage.Checkpoint{Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], CaptureMode: mode, Claim: r.Claim}
+		if workspace != nil {
+			// Check the captured native boundary again after both code reads.
+			file, err := os.Open(item.File)
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			sourceScan, err := lineage.ReadTranscript(ctx, file, adapters[item.Agent])
+			file.Close()
+			if err != nil {
+				return lineage.Checkpoint{}, err
+			}
+			if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Heads[len(sourceScan.Heads)-1] != scan.Heads[len(scan.Heads)-1] {
+				return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+			}
+		}
+		cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], CaptureMode: mode, Claim: r.Claim}
 		for hash := range objects {
 			cp.Objects = append(cp.Objects, hash)
 		}
@@ -240,32 +368,37 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		// Code evidence never blocks the native checkpoint. A failure keeps it partial and
-		// logs the reason. A verified claim needs a code binding, so it is downgraded when
-		// the binding is missing. Create this snapshot's identity once before code
-		// binding; consumers and retries must preserve it even at the same history head.
+		// Workspace already binds native state to a Git snapshot in the manifest.
+		// Only native-only checkpoints need the standalone code bundle. Capturing
+		// both would introduce conflicting newline, attribute and exclusion rules.
 		cp.ID, err = runner.NewCheckpointID()
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		cp.Code = nil
-		prefix, _, prefixErr := livesync.PrefixDigest(ctx, mainFrozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
-		if prefixErr == nil {
-			code, codeErr := captureCodeEvidence(ctx, codeEvidenceInput{
-				sourceRoot: item.CWD, checkpointID: cp.ID, sessionKey: item.Key, nativeFile: item.File,
-				cutOffset: cp.NativeCut.Offset, cutPrefix: prefix,
-				objectDir:      filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
-				adapterVersion: cp.NativeCut.AdapterVersion,
-			})
-			if codeErr != nil {
-				log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, codeErr)
+		if workspace == nil {
+			prefix, _, prefixErr := livesync.PrefixDigest(ctx, originalMain, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+			if prefixErr == nil {
+				code, codeErr := captureCodeEvidence(ctx, codeEvidenceInput{
+					sourceRoot: item.CWD, checkpointID: cp.ID, sessionKey: item.Key, nativeFile: item.File,
+					cutOffset: cp.NativeCut.Offset, cutPrefix: prefix,
+					objectDir:      filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
+					adapterVersion: cp.NativeCut.AdapterVersion,
+				})
+				if codeErr != nil {
+					log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, codeErr)
+				}
+				cp.Code = code
+			} else {
+				log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, prefixErr)
 			}
-			cp.Code = code
-		} else {
-			log.Printf("代码证据未附加，检查点保持部分证据（%s）：%v", cp.ID, prefixErr)
+			if cp.Recoverability == "verified" && cp.Code == nil {
+				cp.Recoverability = "partial"
+			}
 		}
-		if cp.Code == nil && cp.Recoverability == "verified" {
-			cp.Recoverability = "partial"
+		if cp.Workspace != nil {
+			if err := gitcheckpoint.Pin(ctx, item.CWD, cp.Manifest, cp.Workspace.Commit); err != nil {
+				return lineage.Checkpoint{}, err
+			}
 		}
 		return cp, nil
 	}
@@ -291,6 +424,17 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		return lineage.Transcript{}, lineage.ErrCheckpointLag
 	}
+	p.ReleaseCheckpointPin = func(ctx context.Context, r runner.ProtocolReceipt) error {
+		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+		if err != nil {
+			return err
+		}
+		m, err := agents.StateEngine().ReadManifest(raw)
+		if err != nil {
+			return err
+		}
+		return gitcheckpoint.ReleasePin(ctx, m.SourceCWD, r.Checkpoint.Manifest, r.Checkpoint.Workspace.Commit)
+	}
 	p.Publish = func(ctx context.Context, token string, r runner.ProtocolReceipt) error {
 		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
 		if err != nil {
@@ -300,8 +444,18 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err != nil {
 			return err
 		}
+		if w := manifest.Workspace; w != nil {
+			ref := workspaceRef(r.LineageID, r.Checkpoint.ID)
+			if err := gitcheckpoint.Publish(ctx, manifest.SourceCWD, w.Remote, ref, w.Commit); err != nil {
+				return err
+			}
+		}
+
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
+			if manifest.Workspace != nil {
+				kind = lineage.WorkspaceBlobKind(r.Checkpoint.ID)
+			}
 			if testCheckpointUpload != nil {
 				return testCheckpointUpload(hash, kind)
 			}
@@ -311,7 +465,12 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			}
 			return err
 		}
-		for _, file := range manifest.Files {
+		lastReport := time.Now()
+		for i, file := range manifest.Files {
+			if manifest.Workspace != nil && (i == 0 || time.Since(lastReport) >= time.Second) {
+				lastReport = time.Now()
+				_, _ = transport.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "checkpoint.progress", LineageID: r.LineageID, Runtime: r.Claim.Runtime, Copy: r.Copy, Claim: r.Claim, CheckpointID: r.Checkpoint.ID, CheckpointRequestID: r.CheckpointRequestID, Stage: "UPLOADING", Detail: fmt.Sprintf("已确认 %d/%d 个会话文件，Git 引用已校验", i, len(manifest.Files)), RequestID: fmt.Sprintf("progress-%d", lastReport.UnixNano())})
+			}
 			if err = upload(file.SHA256, file.Kind); err != nil {
 				return err
 			}

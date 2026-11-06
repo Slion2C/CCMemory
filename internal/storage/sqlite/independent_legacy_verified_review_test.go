@@ -7,9 +7,8 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// Persisted legacy labels have not passed today's trusted resume gate. Reading
-// an old row must not advertise it as recovery authority.
-func TestIndependentLegacyVerifiedDoesNotSurviveRead(t *testing.T) {
+// Existing persisted checkpoints become available without requiring a new save.
+func TestIndependentLegacyCheckpointAllowsRecoveryAttemptOnRead(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
 	err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
@@ -29,7 +28,7 @@ func TestIndependentLegacyVerifiedDoesNotSurviveRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Recoverable || state.RecoverableCheckpoint != "" || state.Checkpoints["legacy-verified"].Recoverability == "verified" {
-		t.Fatalf("legacy unproved label retained recovery authority: recoverable=%v checkpoint=%q tier=%q", state.Recoverable, state.RecoverableCheckpoint, state.Checkpoints["legacy-verified"].Recoverability)
+	if !state.Recoverable || state.RecoverableCheckpoint != "legacy-verified" || state.Checkpoints["legacy-verified"].Recoverability != "verified" {
+		t.Fatalf("legacy checkpoint lost restore eligibility: recoverable=%v checkpoint=%q tier=%q", state.Recoverable, state.RecoverableCheckpoint, state.Checkpoints["legacy-verified"].Recoverability)
 	}
 }

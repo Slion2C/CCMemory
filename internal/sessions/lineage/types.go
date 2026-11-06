@@ -16,6 +16,7 @@ var (
 	ErrMissing              = errors.New("protocol_not_found")
 	ErrForbidden            = errors.New("protocol_forbidden")
 	ErrCheckpointLag        = errors.New("checkpoint_lag")
+	ErrCheckpointUnverified = errors.New("checkpoint_unverified")
 	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
 	ErrUnsupported          = errors.New("protocol_capability_unavailable")
 	// ErrLiveReceipt means a live.publish answer was missing or did not match the
@@ -82,17 +83,39 @@ type Reservation struct {
 	ExpiresAt    time.Time `json:"expiresAt"`
 }
 
+type RunWorktree struct {
+	Bound          bool      `json:"bound,omitempty"`
+	RepositoryPath string    `json:"repositoryPath,omitempty"`
+	DiscardUntil   time.Time `json:"discardUntil,omitempty"`
+	Path           string    `json:"path"`
+	CheckpointID   string    `json:"checkpointId"`
+	Status         string    `json:"status"`
+}
 type Run struct {
-	ID                string        `json:"id"`
-	Runtime           Runtime       `json:"runtime"`
-	CopyID            string        `json:"copyId"`
-	Epoch             int64         `json:"epoch"`
-	State             string        `json:"state"`
-	SessionAcquired   string        `json:"sessionAcquired"`
-	ProcessHandle     string        `json:"processHandle,omitempty"`
-	RecoveryConfirmed bool          `json:"recoveryConfirmed,omitempty"`
-	Failure           *StartFailure `json:"failure,omitempty"`
-	Evidence          *Evidence     `json:"evidence,omitempty"`
+	AbortAttempt           int                       `json:"abortAttempt,omitempty"`
+	AbortIntegration       string                    `json:"abortIntegration,omitempty"`
+	AbortMessage           string                    `json:"abortMessage,omitempty"`
+	CodeCheckpointID       string                    `json:"codeCheckpointId,omitempty"`
+	RequestedWorkspacePath string                    `json:"requestedWorkspacePath,omitempty"`
+	WorkspaceID            string                    `json:"workspaceId,omitempty"`
+	WorkspaceMode          string                    `json:"workspaceMode,omitempty"`
+	SourceRunID            string                    `json:"sourceRunId,omitempty"`
+	Integration            *sessions.CodeIntegration `json:"integration,omitempty"`
+	CreateWorkspace        bool                      `json:"createWorkspace,omitempty"`
+	WorkspacePath          string                    `json:"workspacePath,omitempty"`
+	RestoreCheckpointID    string                    `json:"restoreCheckpointId,omitempty"`
+	PreparationAttempt     int                       `json:"preparationAttempt,omitempty"`
+	Worktree               *RunWorktree              `json:"worktree,omitempty"`
+	ID                     string                    `json:"id"`
+	Runtime                Runtime                   `json:"runtime"`
+	CopyID                 string                    `json:"copyId"`
+	Epoch                  int64                     `json:"epoch"`
+	State                  string                    `json:"state"`
+	SessionAcquired        string                    `json:"sessionAcquired"`
+	ProcessHandle          string                    `json:"processHandle,omitempty"`
+	RecoveryConfirmed      bool                      `json:"recoveryConfirmed,omitempty"`
+	Failure                *StartFailure             `json:"failure,omitempty"`
+	Evidence               *Evidence                 `json:"evidence,omitempty"`
 	// Origin marks who owns preparation of a pending start. Hub-requested
 	// starts are prepared by the Runner's managed-start path; a legacy transfer
 	// target stays with the transfer workflow.
@@ -107,6 +130,7 @@ type StartFailure struct {
 }
 
 type Evidence struct {
+	ExitError       string  `json:"exitError,omitempty"`
 	ID              string  `json:"id"`
 	RunID           string  `json:"runId"`
 	EpochAtStop     int64   `json:"epochAtStop"`
@@ -120,15 +144,17 @@ type Evidence struct {
 }
 
 type Checkpoint struct {
-	ID             string    `json:"id"`
-	NativeCut      NativeCut `json:"nativeCut"`
-	CoversThrough  Head      `json:"coversThrough"`
-	Manifest       string    `json:"manifest"`
-	Objects        []string  `json:"objects"`
-	Recoverability string    `json:"recoverability"`
-	CaptureMode    string    `json:"captureMode"`
-	Claim          Claim     `json:"claim"`
-	Archived       bool      `json:"archived"`
+	Workspace      *sessions.WorkspaceCheckpoint `json:"workspace,omitempty"`
+	SavedAt        time.Time                     `json:"savedAt,omitempty"`
+	ID             string                        `json:"id"`
+	NativeCut      NativeCut                     `json:"nativeCut"`
+	CoversThrough  Head                          `json:"coversThrough"`
+	Manifest       string                        `json:"manifest"`
+	Objects        []string                      `json:"objects"`
+	Recoverability string                        `json:"recoverability"`
+	CaptureMode    string                        `json:"captureMode"`
+	Claim          Claim                         `json:"claim"`
+	Archived       bool                          `json:"archived"`
 	// Code is the optional code-checkpoint binding. Nil means the checkpoint has no code
 	// evidence and is handled exactly as before.
 	Code *CodeBinding `json:"code,omitempty"`
@@ -165,12 +191,20 @@ type Parent struct {
 // that should capture; an empty DeviceID lets any observing Runner answer.
 // The request expires so a dead Runner cannot pin the UI in "saving" forever.
 type CheckpointRequest struct {
+	Stage     string    `json:"stage,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
 	ID        string    `json:"id"`
 	DeviceID  string    `json:"deviceId,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
 type State struct {
+	Branch                *CheckpointBranch      `json:"branch,omitempty"`
+	ProjectID             string                 `json:"projectId,omitempty"`
+	WorkspaceBindings     map[string]string      `json:"workspaceBindings,omitempty"`
+	DeviceCopies          map[string]string      `json:"deviceCopies,omitempty"`
+	DeviceWorkspaces      map[string]string      `json:"deviceWorkspaces,omitempty"`
+	CheckpointSync        *CheckpointRequest     `json:"checkpointSync,omitempty"`
 	ID                    string                 `json:"lineageId"`
 	RepoKey               string                 `json:"repoKey"`
 	Title                 string                 `json:"title,omitempty"`
@@ -218,6 +252,7 @@ type Listening struct {
 // physical copies. A pending Run is the start intent; there is no separate
 // order record.
 type SessionView struct {
+	Branches  []CheckpointBranchView  `json:"branches,omitempty"`
 	ID        string                  `json:"id"`
 	Title     string                  `json:"title"`
 	Agent     string                  `json:"agent"`
@@ -242,39 +277,44 @@ type Caller struct {
 }
 
 type Request struct {
-	Version             int                 `json:"version"`
-	Action              string              `json:"action"`
-	RequestID           string              `json:"requestId"`
-	RequestHash         string              `json:"requestHash,omitempty"`
-	LineageID           string              `json:"lineageId,omitempty"`
-	RepoKey             string              `json:"repoKey,omitempty"`
-	Runtime             Runtime             `json:"runtime"`
-	Replace             bool                `json:"replace,omitempty"`
-	Replacement         *RuntimeReplacement `json:"replacement,omitempty"`
-	Copy                Copy                `json:"copy"`
-	Claim               Claim               `json:"claim"`
-	Base                Head                `json:"base"`
-	LocalHead           Head                `json:"localHead"`
-	ExpectedHead        Head                `json:"expectedHead"`
-	ResultingHead       Head                `json:"resultingHead"`
-	Lines               []string            `json:"lines,omitempty"`
-	BatchID             string              `json:"batchId,omitempty"`
-	WantLease           bool                `json:"wantLease,omitempty"`
-	RunID               string              `json:"runId,omitempty"`
-	ReservationID       string              `json:"reservationId,omitempty"`
-	CheckpointID        string              `json:"checkpointId,omitempty"`
-	SessionAcquired     string              `json:"sessionAcquired,omitempty"`
-	ProcessHandle       string              `json:"processHandle,omitempty"`
-	RecoveryConfirmed   bool                `json:"recoveryConfirmed,omitempty"`
-	Failure             *StartFailure       `json:"failure,omitempty"`
-	Evidence            *Evidence           `json:"evidence,omitempty"`
-	Checkpoint          *Checkpoint         `json:"checkpoint,omitempty"`
-	CheckpointRequestID string              `json:"checkpointRequestId,omitempty"`
-	ForkID              string              `json:"forkId,omitempty"`
-	ForkCopyID          string              `json:"forkCopyId,omitempty"`
-	HistoryGap          bool                `json:"historyGap,omitempty"`
-	Live                *LivePublish        `json:"live,omitempty"`
-	Diagnostic          *LiveStatusReport   `json:"diagnostic,omitempty"`
+	Integration         *sessions.CodeIntegration `json:"integration,omitempty"`
+	WorkspacePath       string                    `json:"workspacePath,omitempty"`
+	Worktree            *RunWorktree              `json:"worktree,omitempty"`
+	Stage               string                    `json:"stage,omitempty"`
+	Detail              string                    `json:"detail,omitempty"`
+	Version             int                       `json:"version"`
+	Action              string                    `json:"action"`
+	RequestID           string                    `json:"requestId"`
+	RequestHash         string                    `json:"requestHash,omitempty"`
+	LineageID           string                    `json:"lineageId,omitempty"`
+	RepoKey             string                    `json:"repoKey,omitempty"`
+	Runtime             Runtime                   `json:"runtime"`
+	Replace             bool                      `json:"replace,omitempty"`
+	Replacement         *RuntimeReplacement       `json:"replacement,omitempty"`
+	Copy                Copy                      `json:"copy"`
+	Claim               Claim                     `json:"claim"`
+	Base                Head                      `json:"base"`
+	LocalHead           Head                      `json:"localHead"`
+	ExpectedHead        Head                      `json:"expectedHead"`
+	ResultingHead       Head                      `json:"resultingHead"`
+	Lines               []string                  `json:"lines,omitempty"`
+	BatchID             string                    `json:"batchId,omitempty"`
+	WantLease           bool                      `json:"wantLease,omitempty"`
+	RunID               string                    `json:"runId,omitempty"`
+	ReservationID       string                    `json:"reservationId,omitempty"`
+	CheckpointID        string                    `json:"checkpointId,omitempty"`
+	SessionAcquired     string                    `json:"sessionAcquired,omitempty"`
+	ProcessHandle       string                    `json:"processHandle,omitempty"`
+	RecoveryConfirmed   bool                      `json:"recoveryConfirmed,omitempty"`
+	Failure             *StartFailure             `json:"failure,omitempty"`
+	Evidence            *Evidence                 `json:"evidence,omitempty"`
+	Checkpoint          *Checkpoint               `json:"checkpoint,omitempty"`
+	CheckpointRequestID string                    `json:"checkpointRequestId,omitempty"`
+	ForkID              string                    `json:"forkId,omitempty"`
+	ForkCopyID          string                    `json:"forkCopyId,omitempty"`
+	HistoryGap          bool                      `json:"historyGap,omitempty"`
+	Live                *LivePublish              `json:"live,omitempty"`
+	Diagnostic          *LiveStatusReport         `json:"diagnostic,omitempty"`
 }
 
 type RuntimeReplacementImpact struct {
@@ -328,6 +368,8 @@ type Snapshot struct {
 // Transaction includes every condition and durable write, including receipt
 // publication. Implementations must roll back ALL writes on callback error.
 type Transaction interface {
+	WorkspaceCatalog() (WorkspaceCatalog, error)
+	PutWorkspaceCatalog(WorkspaceCatalog) error
 	Runtime(string) (Runtime, error)
 	PutRuntime(Runtime) error
 	Replacement(string) (RuntimeReplacement, error)
@@ -355,6 +397,7 @@ type Transaction interface {
 	// Pin checks object ownership in the same transaction and retains the CAS
 	// references. A missing closure fails the entire checkpoint/fork operation.
 	Pin(State, Copy, Checkpoint) error
+	UnpinWorkspace(State, Checkpoint) error
 	// LiveHead returns the independent projection or delta head of one copy.
 	// It never reads or writes the canonical HistoryHead.
 	LiveStatus(lineage string) (LiveStatusRecord, error)

@@ -7,6 +7,7 @@ package processjob
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +69,40 @@ func Start(executable string, args, env []string) (*Job, error) {
 }
 
 // Active counts the whole job, including descendants left by an exited root.
+func (j *Job) IdlePair() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var ids struct {
+		Assigned, Listed uint32
+		PIDs             [16]uintptr
+	}
+	if j.handle == 0 || windows.QueryInformationJobObject(j.handle, windows.JobObjectBasicProcessIdList, uintptr(unsafe.Pointer(&ids)), uint32(unsafe.Sizeof(ids)), nil) != nil || ids.Listed != ids.Assigned || ids.Listed > uint32(len(ids.PIDs)) {
+		return false
+	}
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return false
+	}
+	processes := 0
+	for _, pid := range ids.PIDs[:ids.Listed] {
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+		if err != nil {
+			return false
+		}
+		var path [512]uint16
+		size := uint32(len(path))
+		err = windows.QueryFullProcessImageName(h, 0, &path[0], &size)
+		windows.CloseHandle(h)
+		if err != nil {
+			return false
+		}
+		if !strings.EqualFold(windows.UTF16ToString(path[:size]), filepath.Join(system, "conhost.exe")) {
+			processes++
+		}
+	}
+	return processes == 2
+}
+
 func (j *Job) Active() (uint32, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

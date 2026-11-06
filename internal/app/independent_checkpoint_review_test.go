@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"agentrepo/internal/agents/claude"
@@ -13,9 +14,8 @@ import (
 	"agentrepo/internal/storage/contentfs"
 )
 
-// The production Hub verifier must not promote readable native bytes to a
-// verified resume merely because a Runner changes its recoverability string.
-func TestIndependentVerifierRejectsClaimOnlyVerified(t *testing.T) {
+// Evidence labels never replace object validation, even when native proof is optional.
+func TestIndependentVerifierChecksNativePackageWithoutResumeEvidence(t *testing.T) {
 	item, _ := newCaptureClaude(t)
 	dir := t.TempDir()
 	copy := lineage.Copy{ID: "copy-review", NativeKey: item.Key, HomeID: item.Home}
@@ -42,7 +42,11 @@ func TestIndependentVerifierRejectsClaimOnlyVerified(t *testing.T) {
 		}
 	}
 	cp.Recoverability = "verified"
+	if err := protocolCheckpointVerifier(dir)(context.Background(), copy, cp); err != nil {
+		t.Fatalf("valid native package was rejected: %v", err)
+	}
+	cp.Manifest = strings.Repeat("f", 64)
 	if err := protocolCheckpointVerifier(dir)(context.Background(), copy, cp); err == nil {
-		t.Fatal("production verifier accepted verified without native resume or code binding evidence")
+		t.Fatal("a label with a missing native manifest was accepted")
 	}
 }

@@ -17,6 +17,16 @@ import (
 // directory and are never matched.
 type Transcript struct{}
 
+func TurnEnded(raw []byte) bool {
+	var r struct {
+		Type    string
+		Message struct {
+			Reason string `json:"stop_reason"`
+		}
+	}
+	return json.Unmarshal(raw, &r) == nil && r.Type == "assistant" && r.Message.Reason == "end_turn"
+}
+
 func (Transcript) Name() string { return "claude" }
 
 func (Transcript) RootDir(home string) string { return filepath.Join(home, "projects") }

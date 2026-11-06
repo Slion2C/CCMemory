@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+
 	"strings"
 	"time"
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -71,7 +73,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				item, err = find(ctx, r)
 			}
 			if err != nil {
-				return nil, &runner.SafeStartError{Err: err}
+				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
 			attempted := false
@@ -93,7 +95,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 					return nil, (&runnerProcess{job: job, manager: manager, id: launch.ID}).startFailure(err)
 				}
 				if !attempted {
-					return nil, &runner.SafeStartError{Err: err}
+					return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 				}
 				return nil, err
 			}
@@ -220,6 +222,30 @@ func (p *runnerProcess) Pause(ctx context.Context) error {
 	p.paused = true
 	return nil
 }
+func (p *runnerProcess) idleTree() bool {
+	return p.job.IdlePair()
+}
+func (p *runnerProcess) checkpointGate(ctx context.Context) (func(), error) {
+	ep, err := p.manager.Endpoint(p.id)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+ep.Address+"/checkpoint-gate", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+ep.Token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != 200 {
+		res.Body.Close()
+		return nil, fmt.Errorf("等待受管终端输入静止")
+	}
+	return func() { res.Body.Close() }, nil
+}
+
 func (p *runnerProcess) Stop(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -252,4 +278,18 @@ func (p *runnerProcess) Exited() bool {
 		}
 	}
 	return false
+}
+
+// ExitError observes a native failure before a requested stop can change its status.
+func (p *runnerProcess) ExitError() string {
+	for _, state := range p.manager.States() {
+		if state.ID == p.id && (state.Status == terminal.StatusExited || state.Status == terminal.StatusFailed) && state.Error != "" {
+			message := agentstate.SanitizeProbeText(state.Error)
+			if len(message) > 1024 {
+				return "Agent 异常退出，请查看终端输出。"
+			}
+			return message
+		}
+	}
+	return ""
 }
