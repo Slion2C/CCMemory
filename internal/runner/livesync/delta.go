@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
+	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 )
@@ -24,19 +25,19 @@ type PublishFunc func(context.Context, lineage.Request) error
 
 const (
 	// DeltaSchema versions the delta manifest.
-	DeltaSchema = "event-delta/v1"
+	DeltaSchema = protolive.DeltaSchema
 	// DeltaKind is the CAS kind of the delta manifest.
-	DeltaKind = "event-delta"
+	DeltaKind = protolive.DeltaCASKind
 	// DependencyKind is the CAS kind of a sanitized companion file.
-	DependencyKind = "event-delta-dep"
+	DependencyKind = protolive.DependencyKind
 	// DeltaScopeKind is the CAS kind of the sanitized byte range a delta covers.
-	DeltaScopeKind = "event-delta-scope"
+	DeltaScopeKind = protolive.DeltaScopeKind
 	// DeltaMode is fixed. Deltas are live, partial evidence.
-	DeltaMode = "partial-live"
+	DeltaMode = protolive.DeltaMode
 	// DeltaRecoverable is fixed. A delta alone never proves recoverability.
-	DeltaRecoverable = "partial"
+	DeltaRecoverable = protolive.DeltaRecoverable
 	// MaxScopeBytes bounds one scope object so one upload stays small.
-	MaxScopeBytes = 4 * 1024 * 1024
+	MaxScopeBytes = protolive.MaxScopeBytes
 
 	// Decision kinds returned by PlanDelta.
 	DecisionNone     = "none"

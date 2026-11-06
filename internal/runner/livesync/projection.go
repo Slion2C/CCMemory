@@ -12,21 +12,22 @@ import (
 	"errors"
 	"fmt"
 
+	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions"
 )
 
 const (
 	// ProjectionSchema versions the projection envelope.
-	ProjectionSchema = "history-projection/v1"
+	ProjectionSchema = protolive.ProjectionSchema
 	// ProjectionKind is the CAS kind for projection envelopes.
-	ProjectionKind = "history-projection"
+	ProjectionKind = protolive.ProjectionCASKind
 	// ProjectionMode is fixed. A projection is for remote viewing, search and
 	// resend after a disconnect; it is never restorable.
-	ProjectionMode = "history-only"
+	ProjectionMode = protolive.ProjectionMode
 	// MaxProjectionRecords bounds one envelope so one ACK covers a bounded span.
-	MaxProjectionRecords = 256
+	MaxProjectionRecords = protolive.MaxProjectionRecords
 	// MaxProjectionBytes bounds the raw bytes covered by one envelope.
-	MaxProjectionBytes = 512 * 1024
+	MaxProjectionBytes = protolive.MaxProjectionBytes
 )
 
 var (

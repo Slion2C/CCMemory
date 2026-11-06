@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions"
 )
 
@@ -17,30 +18,29 @@ import (
 // and raw event deltas. Both kinds are stored as items with their own heads.
 // Neither kind advances HistoryHead, proves recoverability, or yields READY.
 const (
-	KindProjection = "projection"
-	KindDelta      = "delta"
+	KindProjection = protolive.KindProjection
+	KindDelta      = protolive.KindDelta
 
-	AuthorityHistoryOnly = "history-only"
-	AuthorityPartial     = "partial"
+	AuthorityHistoryOnly = protolive.AuthorityHistoryOnly
+	AuthorityPartial     = protolive.AuthorityPartial
 
-	// These mirror the Runner's envelope contract. The Hub validates bytes it
-	// receives; it never imports the Runner's live sync package.
-	LiveProjectionSchema = "history-projection/v1"
-	LiveProjectionMode   = "history-only"
-	LiveDeltaSchema      = "event-delta/v1"
-	LiveDeltaMode        = "partial-live"
-	LiveDeltaRecoverable = "partial"
+	// The wire contract lives in protocol/live, shared with the Runner planner.
+	LiveProjectionSchema = protolive.ProjectionSchema
+	LiveProjectionMode   = protolive.ProjectionMode
+	LiveDeltaSchema      = protolive.DeltaSchema
+	LiveDeltaMode        = protolive.DeltaMode
+	LiveDeltaRecoverable = protolive.DeltaRecoverable
 
-	liveProjectionKind = "history-projection"
-	liveDeltaKind      = "event-delta"
-	liveDeltaScopeKind = "event-delta-scope"
-	liveDeltaDepKind   = "event-delta-dep"
+	liveProjectionKind = protolive.ProjectionCASKind
+	liveDeltaKind      = protolive.DeltaCASKind
+	liveDeltaScopeKind = protolive.DeltaScopeKind
+	liveDeltaDepKind   = protolive.DependencyKind
 
 	// MaxLiveRecords and MaxLiveRawBytes bound one projection envelope, as the
 	// Runner planner does. A single oversized record may still be sent alone.
-	MaxLiveRecords   = 256
-	MaxLiveRawBytes  = 512 * 1024
-	maxLiveScope     = 4 * 1024 * 1024
+	MaxLiveRecords   = protolive.MaxProjectionRecords
+	MaxLiveRawBytes  = protolive.MaxProjectionBytes
+	maxLiveScope     = protolive.MaxScopeBytes
 	maxLiveManifest  = 1 << 20
 	maxLivePageLimit = 256
 	maxLiveSearchLim = 128
@@ -53,7 +53,7 @@ type LiveObject struct {
 	Size   int64  `json:"size"`
 }
 
-// LivePublish is the body of a live.publish action. Manifest holds the exact
+// LivePublish is the body of a protolive.publish action. Manifest holds the exact
 // bytes of the manifest CAS object. The Hub hashes those bytes against Object
 // and checks the object row, so it needs no read access to the object store.
 type LivePublish struct {
