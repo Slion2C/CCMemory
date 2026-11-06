@@ -14,8 +14,8 @@ import (
 )
 
 // manualCheckpoint makes a full checkpoint of the fixture's copy the way a manual
-// save does: capture, then name it with the shared checkpoint ID. The Hub then
-// stores it, which the fake Hub models with its checkpoint set.
+// save does: capture once and keep that snapshot's identity. The Hub then
+// stores it, which the fake Hub models with its authoritative checkpoint map.
 func manualCheckpoint(t *testing.T, ctx context.Context, live *liveSync, f persistFixture) lineage.Checkpoint {
 	t.Helper()
 	s := f.hub.state
@@ -24,7 +24,12 @@ func manualCheckpoint(t *testing.T, ctx context.Context, live *liveSync, f persi
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.ID = runner.CapturedID(r, cp)
+	if cp.ID == "" {
+		cp.ID, err = runner.NewCheckpointID()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	cp.Claim = r.Claim
 	if s.Checkpoints == nil {
 		s.Checkpoints = map[string]lineage.Checkpoint{}

@@ -1138,18 +1138,20 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		return Result{}, ErrFenced
 	}
 	if existing, exists := state.Checkpoints[cp.ID]; exists {
-		if existing.Manifest != cp.Manifest || existing.Recoverability == "deleting" {
+		// Old deterministic IDs remain readable and exact retries remain valid,
+		// but an ID never substitutes for proof of identical snapshot contents.
+		// In particular do not clear a manual save intent for a conflicting body.
+		if existing.Recoverability == "deleting" || !SameCheckpointContent(existing, cp) {
 			return Result{}, ErrConflict
 		}
-		// The checkpoint identity is derived from the lineage, copy, claim and
-		// frozen cut. Re-uploading that exact cut is idempotent: a retry after a
-		// lost ACK, or a manual save of an already-captured cut, must succeed.
-		if q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
+		if !existing.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 			state.CheckpointRequest = nil
 		}
 		if owns(state, q) == nil {
 			state.CheckpointSync = nil
 		}
+		linkStoppedCheckpoint(state, copy, existing)
+		refreshRecoverable(state)
 		return Result{Archived: existing.Archived}, nil
 	}
 	cp.Archived = owns(state, q) != nil
@@ -1204,13 +1206,7 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 		state.CheckpointRequest = nil
 	}
-	if !cp.Archived {
-		r := state.Runs[state.CurrentRun]
-		if r.State == "stopped" && r.Evidence != nil && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough {
-			r.Evidence.CheckpointID = cp.ID
-			state.Runs[r.ID] = r
-		}
-	}
+	linkStoppedCheckpoint(state, copy, cp)
 
 	refreshRecoverable(state)
 	return Result{Archived: cp.Archived}, nil
@@ -1223,6 +1219,29 @@ func hasWorkspaceCheckpoint(state State) bool {
 		}
 	}
 	return false
+}
+
+// linkStoppedCheckpoint fills only an exact source-run link, never a later
+// observation epoch's package or an archived snapshot. Existing final bindings
+// are not replaced by another snapshot just because the canonical head matches.
+func linkStoppedCheckpoint(state *State, copy Copy, cp Checkpoint) {
+	if cp.Archived || cp.Claim.CopyID != copy.ID {
+		return
+	}
+	r, ok := state.Runs[state.CurrentRun]
+	if !ok || r.State != "stopped" || r.Evidence == nil || r.CopyID != copy.ID ||
+		r.Runtime != cp.Claim.Runtime || r.Epoch != cp.Claim.Epoch ||
+		r.Evidence.RunID != r.ID || r.Evidence.EpochAtStop != r.Epoch ||
+		r.Evidence.FinalHistory != cp.CoversThrough {
+		return
+	}
+	if r.Evidence.CheckpointID != "" && r.Evidence.CheckpointID != cp.ID {
+		return
+	}
+	proof := *r.Evidence
+	proof.CheckpointID = cp.ID
+	r.Evidence = &proof
+	state.Runs[r.ID] = r
 }
 
 // refreshRecoverable names the checkpoint that makes the current head recoverable.

@@ -1761,3 +1761,36 @@ code {
 .branch-summary time { font-size: .85rem; color: var(--muted); }
 .branch-discard { margin-top: 1rem; }
 .branch-discard button + button { margin-left: .5rem; }
+
+/* History-only projection view: readable text, never canonical or recoverable. */
+.hub-live { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
+.hub-live-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.hub-live-head strong { font-size: 13px; }
+.live-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 1.6; }
+.live-badge.live-history-only { color: #185a9d; background: #eaf3fd; }
+.live-refresh { margin-left: auto; }
+.live-notice { margin: 0; max-width: 760px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.live-source { margin: 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.live-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.live-message { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.live-message-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 11px; }
+.live-text { margin-top: 8px; }
+.live-text-meta { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; }
+.live-role { font-weight: 600; color: var(--ink); }
+.live-text p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.live-omitted { margin: 8px 0 0; color: var(--warning-ink); font-size: 12px; line-height: 1.7; }
+.live-provenance { margin-top: 8px; color: var(--muted); font-size: 11px; }
+.live-provenance summary { cursor: pointer; }
+.live-provenance dl { display: grid; gap: 4px; margin: 8px 0 0; }
+.live-provenance dl > div { display: flex; gap: 8px; }
+.live-provenance dt { flex: none; min-width: 84px; }
+.live-provenance dd { margin: 0; overflow-wrap: anywhere; }
+.live-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 8px; }
+.live-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.live-more { margin-left: auto; }
+.live-search-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.live-search-form label { font-size: 12px; font-weight: 600; }
+.live-search-form input { flex: 1 1 220px; min-width: 0; max-width: 560px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--background); color: var(--ink); }
+.live-search-results { padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); }
+.live-search-results h3 { margin: 0 0 8px; font-size: 13px; }
+.live-search-results .live-hint { margin-bottom: 8px; overflow-wrap: anywhere; }

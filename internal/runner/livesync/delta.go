@@ -331,13 +331,17 @@ func dependencyDigest(refs []DependencyRef) string {
 // DeltaTask is one persisted delta. Replays use the same files, so a lost ACK
 // retries the same batch ID and the same bytes.
 type DeltaTask struct {
-	ID             string        `json:"id"`
-	SourceKey      string        `json:"sourceKey"`
-	State          string        `json:"state"`
-	Manifest       DeltaManifest `json:"manifest"`
-	ManifestSHA256 string        `json:"manifestSha256"`
-	ScopePath      string        `json:"scopePath"`
-	ManifestPath   string        `json:"manifestPath"`
+	// LocalVersion zero keeps the legacy contract: dependencies were uploaded
+	// before this task was saved. Version one freezes and acknowledges them here.
+	LocalVersion      int                `json:"localVersion,omitempty"`
+	DependencyObjects []DependencyObject `json:"dependencyObjects,omitempty"`
+	ID                string             `json:"id"`
+	SourceKey         string             `json:"sourceKey"`
+	State             string             `json:"state"`
+	Manifest          DeltaManifest      `json:"manifest"`
+	ManifestSHA256    string             `json:"manifestSha256"`
+	ScopePath         string             `json:"scopePath"`
+	ManifestPath      string             `json:"manifestPath"`
 	// Publish is the live.publish request for the manifest. It is saved with the
 	// task before any upload, so a replay sends the same request bytes.
 	Publish *lineage.Request `json:"publish,omitempty"`
@@ -347,6 +351,9 @@ type DeltaTask struct {
 // uploaded, then records StatePublished. A failed publish keeps the task at
 // manifest-uploaded, so the next call resends the same request.
 func PublishDelta(ctx context.Context, publish PublishFunc, ts TaskStore, t DeltaTask) (DeltaTask, error) {
+	if err := validateDeltaTask(t, ts.Dir); err != nil {
+		return t, err
+	}
 	if t.State == StatePublished {
 		return t, nil
 	}

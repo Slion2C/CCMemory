@@ -121,6 +121,11 @@ type sourceTrack struct {
 	// deltaMore and projMore report that the last pass left work for the next tick:
 	// a truncated scope, chunked dependencies, or a partial projection batch.
 	deltaMore, projMore bool
+	// Dependency discovery is independent of the main transcript signature.
+	// Its low-frequency metadata-only sample never wakes projection/canonical.
+	dependencyNext        time.Time
+	dependencyFingerprint string
+	dependencySampled     bool
 }
 
 // newLiveSync wires the worker to the protocol runner's capture and publish hooks.
@@ -270,6 +275,10 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 			tr.deltaDirty = now
 		}
 	}
+	dependencyErr := l.pollDependencies(ctx, now, item, s.ID, tr)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	store := l.objectStore(token, c, s.Lease.Runtime.DeviceID, item.RepoKey, s.ID)
 	// Delta and projection are independent streams. Each failure is collected and
 	// the other stream still runs. A pending delta that did not finish blocks a new
@@ -277,6 +286,10 @@ func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, s
 	// blocked by it. Delta runs before projection, so a baseline it captures is
 	// available to a projection rebase in the same call.
 	var errs []error
+	if dependencyErr != nil {
+		deltaErr = dependencyErr
+		errs = append(errs, dependencyErr)
+	}
 	replayErr := l.replayDeltas(ctx, store, token, s, item.File)
 	if replayErr != nil {
 		deltaErr = replayErr
@@ -441,10 +454,16 @@ func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lin
 		return err
 	}
 	hooks := &runner.CanonicalHooks{
-		Plan:  func(q lineage.Request) error { return l.saveCanonicalTask(s.ID, q) },
-		Acked: func(lineage.Request) error { return os.Remove(l.canonicalTaskPath(s.ID)) },
+		MaxRequestBytes: min(l.budgetMax, maxLiveRequestBytes),
+		Plan:            func(q lineage.Request) error { return l.saveCanonicalTask(s.ID, q) },
+		Acked:           func(lineage.Request) error { return os.Remove(l.canonicalTaskPath(s.ID)) },
 	}
-	return l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, hooks)
+	err = l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, hooks)
+	var limit *runner.CanonicalRequestLimitError
+	if errors.As(err, &limit) && limit.Limit == l.budgetMax {
+		return &livesync.BudgetCapacityError{Requested: limit.Size, Limit: limit.Limit}
+	}
+	return err
 }
 
 // replayCanonical resends the persisted request byte for byte, with its batch
@@ -583,7 +602,7 @@ func (l *liveSync) objectStore(token string, c lineage.Copy, device, project, li
 	}
 	// Real uploads charge the bytes the BlobClient actually sends, including each
 	// retry. A dedupe hit sends no parts and costs nothing.
-	return &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project, OnSend: charge}, sessionKey: "device:" + device + ":" + c.NativeKey}
+	return &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project, OnSend: charge}, sessionKey: "device:" + device + ":" + c.NativeKey, capacity: l.budgetMax}
 }
 
 func (l *liveSync) budget() livesync.BudgetStore {
@@ -609,10 +628,41 @@ func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string,
 type liveBlobStore struct {
 	client     *hubclient.BlobClient
 	sessionKey string
+	capacity   int64
 }
 
 func (b *liveBlobStore) PutFile(ctx context.Context, kind, path string) (string, error) {
-	return b.client.Upload(ctx, path, hubclient.BlobMeta{Project: b.client.Project, SessionKey: b.sessionKey, Kind: kind})
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("实时上传对象不是普通文件")
+	}
+	meta, err := b.planMeta(kind, info.Size())
+	var capacityError *livesync.BudgetCapacityError
+	if errors.As(err, &capacityError) {
+		// A completed CAS object needs only init. Probe with a legal minimum
+		// part hint when even one new part would not fit; a non-dedupe response
+		// still has to pass the actual-state capacity hook below.
+		meta, err = b.dedupeProbeMeta(kind, info.Size())
+	}
+	if err != nil {
+		return "", err
+	}
+	client := *b.client
+	previousPlan := client.OnUploadPlan
+	client.OnUploadPlan = func(initBytes, maxUnsent int64) error {
+		required := initBytes + maxUnsent + 2
+		if required > b.capacity {
+			return &livesync.BudgetCapacityError{Requested: required, Limit: b.capacity}
+		}
+		if previousPlan != nil {
+			return previousPlan(initBytes, maxUnsent)
+		}
+		return nil
+	}
+	return client.Upload(ctx, path, meta)
 }
 
 // sendProjection plans, persists and sends one envelope. A pending envelope is
@@ -673,16 +723,12 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 	if err != nil {
 		return err
 	}
-	batch.Fence = fenceOf(cur)
-	// A projection rebase names no baseline. The projection is history-only text. It
-	// starts its own generation and never uploads native JSONL, so it does not wait
-	// for a native checkpoint.
-	baseline := ""
-	manifest, err := batch.Marshal()
+	// Fit only NEW work, after the complete identity/prefix/fence stamp. The
+	// immutable pending branch above never reshapes a previously sent request.
+	batch, q, err := l.fitProjectionRequest(ctx, store, cur, c, item, state, batch, size)
 	if err != nil {
 		return err
 	}
-	q := liveRequest(cur, c, lineage.KindProjection, batch.BatchID, manifest, batch.Rebase, baseline)
 	// The request is saved first, so a pending envelope always has its request.
 	if err := ps.SavePublish(sourceKey, q); err != nil {
 		return err
@@ -720,6 +766,14 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
 	}
+	fileHead := head.FileHeadHash
+	if identityOK && state.Generation > 0 && state.Offset > 0 {
+		// The whole acknowledged prefix and file identity were verified above.
+		// Keep this generation's original sample: a short file's sampled first
+		// 512 bytes grow on append, which is not a rewrite. New generations still
+		// use the current sample when identity/prefix verification fails.
+		fileHead = state.FileHeadHash
+	}
 	from := state.Offset
 	if !identityOK {
 		from = 0
@@ -729,13 +783,13 @@ func (l *liveSync) planProjection(ctx context.Context, adapter sessions.Transcri
 	if err != nil {
 		return livesync.ProjectionBatch{}, err
 	}
-	batch, err := planBoundedProjection(state, head.FileHeadHash, identityOK, size, recs)
+	batch, err := planBoundedProjection(state, fileHead, identityOK, size, recs)
 	if errors.Is(err, livesync.ErrNeedFullRead) {
 		recs, err = livesync.ReadRawRecords(ctx, item.File, 0, lim, decode)
 		if err != nil {
 			return livesync.ProjectionBatch{}, err
 		}
-		batch, err = planBoundedProjection(state, head.FileHeadHash, identityOK, size, recs)
+		batch, err = planBoundedProjection(state, fileHead, identityOK, size, recs)
 	}
 	if err != nil || batch.Empty() {
 		return batch, err
@@ -937,43 +991,28 @@ func (l *liveSync) closureChanges(item sessions.Session, ledger livesync.Ledger)
 // it. The raw bytes never leave the Runner. The digest returned by the store is
 // recorded as the object of the logical path.
 func (l *liveSync) uploadDependencies(ctx context.Context, store livesync.ObjectStore, check func(context.Context) error, updates []depCandidate) ([]livesync.DependencyRef, error) {
-	out := make([]livesync.DependencyRef, 0, len(updates))
-	for _, u := range updates {
+	// Compatibility helper for existing callers/tests. Production sendDelta
+	// freezes these objects into its versioned task before any network upload.
+	prepared, more, err := l.prepareDeltaDependencies(ctx, updates, livesync.MaxPreparedRawBytes, livesync.MaxPreparedSanitizedBytes)
+	if err != nil {
+		return nil, err
+	}
+	if more {
+		return nil, errDeltaPreparationLimit
+	}
+	out := make([]livesync.DependencyRef, 0, len(prepared))
+	for _, dependency := range prepared {
 		if err := check(ctx); err != nil {
 			return nil, err
 		}
-		raw, err := os.ReadFile(u.path)
+		digest, err := store.PutFile(ctx, livesync.DependencyKind, dependency.object.Path)
 		if err != nil {
 			return nil, err
 		}
-		// The file was planned with this digest and size. If it changed between the
-		// closure scan and this read, the bytes no longer match the plan, so fail closed.
-		rawSum := sha256.Sum256(raw)
-		if hex.EncodeToString(rawSum[:]) != u.ref.RawSHA256 || int64(len(raw)) != u.ref.Size {
-			return nil, fmt.Errorf("依赖文件在读取时已改变：%s", u.ref.Logical)
+		if digest != dependency.ref.SHA256 {
+			return nil, livesync.ErrObjectDigest
 		}
-		sanitized := livesync.SanitizeScope(raw)
-		staged := filepath.Join(l.dir, "deps", u.ref.RawSHA256+".staged")
-		if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
-			return nil, err
-		}
-		if err := atomicfile.Write(staged, sanitized); err != nil {
-			return nil, err
-		}
-		digest, err := store.PutFile(ctx, livesync.DependencyKind, staged)
-		if err != nil {
-			return nil, err
-		}
-		if want, err := livesync.FileDigest(staged); err != nil || want != digest {
-			return nil, errors.Join(livesync.ErrObjectDigest, err)
-		}
-		// The Hub checks the dependency size against the stored object, which holds
-		// the sanitized bytes. Its length can differ from the raw file, so the size
-		// in the manifest is the uploaded length. RawSHA256 stays the raw digest.
-		ref := u.ref
-		ref.SHA256 = digest
-		ref.Size = int64(len(sanitized))
-		out = append(out, ref)
+		out = append(out, dependency.ref)
 	}
 	return out, nil
 }
@@ -994,6 +1033,17 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	tr := l.trackOf(s.ID)
 	tr.deltaMore = false
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
+	// Never replan over an old pending request, including one that was accepted
+	// by the Hub but lost its ACK. syncLease replays these before new planning.
+	pending, err := ts.Load()
+	if err != nil {
+		return err
+	}
+	for _, task := range pending {
+		if task.SourceKey == s.ID {
+			return errDeltaPending
+		}
+	}
 	ls := livesync.LedgerStore{Dir: l.dir}
 	ledger, ok, err := ls.Load(s.ID)
 	if err != nil {
@@ -1027,6 +1077,32 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	}
 	in.MissingDependencies = missing
 	dec := livesync.PlanDelta(ledger, in)
+	if dec.Kind == livesync.DecisionBaseline {
+		// A user-saved checkpoint can repair an existing ledger after rotation,
+		// truncation or a closure change. Bootstrap authorizes new captures, not
+		// adoption of an already committed checkpoint. Never reuse the broken base.
+		adopted, err := l.adoptCheckpoint(ctx, s, c, item, ledger.Baseline.CheckpointID)
+		if err != nil {
+			return err
+		}
+		if adopted {
+			if ledger, ok, err = ls.Load(s.ID); err != nil || !ok {
+				return errors.Join(err, errors.New("已采纳检查点但基线记录缺失"))
+			}
+			// Re-evaluate once against the new cut. A concurrent rewrite must fail
+			// closed rather than recursively cycling through old checkpoints.
+			in, err = l.deltaInput(ctx, item, ledger)
+			if err != nil {
+				return err
+			}
+			updates, missing, err = l.closureChanges(item, ledger)
+			if err != nil {
+				return err
+			}
+			in.MissingDependencies = missing
+			dec = livesync.PlanDelta(ledger, in)
+		}
+	}
 	switch dec.Kind {
 	case livesync.DecisionBlocked:
 		return fmt.Errorf("原生源不支持增量（%s），游标保持不变", dec.Reason)
@@ -1037,15 +1113,8 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 		log.Printf("实时增量转为新基线（%s）：%s", dec.Reason, s.ID)
 		return l.captureBaseline(ctx, token, s, c, item)
 	}
-	// Many changed companions go out in pieces. Each piece is a dependency-only delta,
-	// so the manifest stays bounded. The rest of the changes, and any native bytes,
-	// still differ from the committed closure. The next tick sends them, because the
-	// change time is kept until a commit.
-	if len(updates) > maxDependencyUpdatesPerDelta {
-		updates = updates[:maxDependencyUpdatesPerDelta]
-		dec = livesync.DeltaDecision{Kind: livesync.DecisionNone, From: ledger.Offset, To: ledger.Offset}
-		tr.deltaMore = true
-	}
+	// Preparation below selects a stable bounded dependency prefix. Any tail
+	// keeps deltaMore set so a quiet main transcript cannot strand companions.
 	var raw []byte
 	if dec.Kind == livesync.DecisionDelta {
 		raw, dec.To, err = livesync.ReadScope(ctx, item.File, dec.From, livesync.MaxScopeBytes)
@@ -1065,24 +1134,24 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	if len(raw) == 0 {
 		dec.Kind = livesync.DecisionNone
 	}
-	refs, err := l.uploadDependencies(ctx, store, l.fenceCheck(token, s.ID, planned), updates)
+	// Freeze a bounded local snapshot before fitting or uploading dependencies.
+	// If one companion needs the full raw allowance, give it a dependency-only
+	// task rather than exceeding the combined per-task preparation limit.
+	prepared, more, err := l.prepareDeltaDependencies(ctx, updates,
+		livesync.MaxPreparedRawBytes-int64(len(raw)),
+		livesync.MaxPreparedSanitizedBytes-int64(len(livesync.SanitizeScope(raw))))
+	if errors.Is(err, errDeltaNeedsDependencyOnly) && len(raw) > 0 {
+		raw = nil
+		dec = livesync.DeltaDecision{Kind: livesync.DecisionNone, From: ledger.Offset, To: ledger.Offset}
+		tr.deltaMore = true
+		prepared, more, err = l.prepareDeltaDependencies(ctx, updates, livesync.MaxPreparedRawBytes, livesync.MaxPreparedSanitizedBytes)
+	}
 	if err != nil {
 		return err
 	}
-	m, err := livesync.NewDeltaManifestWithUpdates(ledger, dec, raw, refs, fenceOf(s), s.ID, c.ID)
-	if err != nil {
-		return err
+	if more {
+		tr.deltaMore = true
 	}
-	task, err := livesync.NewDeltaTask(ts.Dir, s.ID, m, raw)
-	if err != nil {
-		return err
-	}
-	manifest, err := os.ReadFile(task.ManifestPath)
-	if err != nil {
-		return err
-	}
-	// A delta after a new baseline is a rebase. The Hub accepts it only with the
-	// checkpoint of that baseline, so the request names it.
 	checkpoint, err := l.baselineCheckpoint(s.ID)
 	if err != nil {
 		return err
@@ -1092,10 +1161,25 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	if rebase {
 		named = checkpoint
 	}
-	// The request is persisted with the task before any upload, so a replay
-	// after a crash sends the same bytes and the same batch ID.
-	req := liveRequest(s, c, lineage.KindDelta, m.BatchID, manifest, rebase, named)
-	task.Publish = &req
+	fitted, err := l.fitDeltaTask(ledger, dec, raw, prepared, s, c, rebase, named)
+	if err != nil {
+		return err
+	}
+	if fitted.more {
+		tr.deltaMore = true
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	task, err := livesync.NewDeltaTask(ts.Dir, s.ID, fitted.manifest, raw)
+	if err != nil {
+		return err
+	}
+	task.LocalVersion = livesync.DeltaTaskVersion
+	task.DependencyObjects = fitted.objects
+	task.Publish = &fitted.publish
+	// Version one persists the exact request and dependency objects BEFORE the
+	// first dependency upload. Each dependency ACK is saved by ExecuteDelta.
 	if err := ts.Save(task); err != nil {
 		return err
 	}
@@ -1118,7 +1202,14 @@ func (l *liveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 	if err != nil {
 		return livesync.DeltaInput{}, err
 	}
-	head, err := sessionfs.ReadIncrementalLines(item.File, info.Size())
+	if !info.Mode().IsRegular() {
+		return livesync.DeltaInput{}, fmt.Errorf("原生会话文件类型已变化")
+	}
+	// Match the sample frozen at the baseline cut. Hashing the current first
+	// 512 bytes would falsely call ordinary appends a rewrite while a small
+	// baseline is still growing toward 512 bytes.
+	headBytes := min(int64(512), ledger.Baseline.Offset, info.Size())
+	head, _, err := livesync.PrefixDigest(ctx, item.File, headBytes, 512)
 	if err != nil {
 		return livesync.DeltaInput{}, err
 	}
@@ -1142,7 +1233,7 @@ func (l *liveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 		}
 	}
 	return livesync.DeltaInput{
-		FileHeadHash: head.FileHeadHash, Identity: identity, Size: info.Size(),
+		FileHeadHash: head, Identity: identity, Size: info.Size(),
 		HistoryBase: historyBase, PrefixSHA256: prefix, Compressed: compressed,
 	}, nil
 }
@@ -1170,8 +1261,14 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if err != nil {
 		return err
 	}
-	// A live baseline and a manual save of the same package share an ID.
-	cp.ID = runner.CapturedID(r, cp)
+	// A capture owns its snapshot identity. Never collapse different frozen
+	// native/code packages merely because their canonical history heads match.
+	if cp.ID == "" {
+		cp.ID, err = runner.NewCheckpointID()
+		if err != nil {
+			return err
+		}
+	}
 	r.Checkpoint = &cp
 	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
 	if err != nil {
@@ -1219,9 +1316,16 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 		Version: lineage.Version, Action: "checkpoint.put", RequestID: newRequestID(), LineageID: s.ID,
 		Runtime: s.Lease.Runtime, Copy: c, Claim: r.Claim, Checkpoint: &cp,
 	}
-	if _, err := l.protocol.Transport.ProtocolAction(ctx, token, put); err != nil {
+	result, err := l.protocol.Transport.ProtocolAction(ctx, token, put)
+	if err != nil {
 		return err
 	}
+	cp, err = l.confirmedBaselineCheckpoint(ctx, token, s.ID, cp, result)
+	if err != nil {
+		return err
+	}
+	// Build the ledger only from the authoritative stored package. The content
+	// comparison above includes its manifest, native cut, history and code binding.
 	ledger, err := l.baselineLedger(ctx, s.ID, cp, manifest, item)
 	if err != nil {
 		return err
@@ -1258,7 +1362,14 @@ func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 	if err != nil {
 		return livesync.Ledger{}, err
 	}
-	head, err := sessionfs.ReadIncrementalLines(frozen, cp.NativeCut.Offset)
+	info, err := os.Stat(frozen)
+	if err != nil {
+		return livesync.Ledger{}, err
+	}
+	if !info.Mode().IsRegular() || cp.NativeCut.Offset < 0 || info.Size() != cp.NativeCut.Offset {
+		return livesync.Ledger{}, lineage.ErrCheckpointLag
+	}
+	head, _, err := livesync.PrefixDigest(ctx, frozen, min(int64(512), cp.NativeCut.Offset), 512)
 	if err != nil {
 		return livesync.Ledger{}, err
 	}
@@ -1273,7 +1384,7 @@ func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 	return livesync.Ledger{
 		SourceKey: lineageID,
 		Baseline: livesync.Baseline{
-			ManifestSHA256: cp.Manifest, FileHeadHash: head.FileHeadHash, Identity: identity,
+			ManifestSHA256: cp.Manifest, FileHeadHash: head, Identity: identity,
 			Offset: cp.NativeCut.Offset, HistoryBase: historyBase, Dependencies: deps,
 			CheckpointID: cp.ID,
 		},
@@ -1287,10 +1398,14 @@ func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 // must match its digest. The frozen main session must match the manifest. The
 // current native file must start with the same bytes up to the cut. The cut must
 // re-derive to the same native cut. It returns false when no checkpoint verifies.
-func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, item sessions.Session) (bool, error) {
+func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, item sessions.Session, excluded ...string) (bool, error) {
 	var candidates []lineage.Checkpoint
 	for _, cp := range s.Checkpoints {
-		if !cp.Archived && cp.Claim.CopyID == c.ID && cp.Claim.Runtime.DeviceID == c.DeviceID && cp.NativeCut.Offset > 0 {
+		skip := false
+		for _, id := range excluded {
+			skip = skip || cp.ID == id
+		}
+		if !skip && !cp.Archived && cp.Claim.CopyID == c.ID && cp.Claim.Runtime.DeviceID == c.DeviceID && cp.NativeCut.Offset > 0 {
 			candidates = append(candidates, cp)
 		}
 	}
@@ -1313,6 +1428,21 @@ func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c linea
 		if err != nil {
 			return false, err
 		}
+		// Matching the main prefix is necessary but not sufficient. A checkpoint
+		// whose history_base or companion closure is no longer usable would leave
+		// the sender stuck again; try the next candidate without changing disk.
+		in, err := l.deltaInput(ctx, item, ledger)
+		if err != nil {
+			return false, err
+		}
+		_, missing, err := l.closureChanges(item, ledger)
+		if err != nil {
+			return false, err
+		}
+		in.MissingDependencies = missing
+		if dec := livesync.PlanDelta(ledger, in); dec.Kind == livesync.DecisionBaseline || dec.Kind == livesync.DecisionBlocked {
+			continue
+		}
 		if err := (livesync.LedgerStore{Dir: l.dir}).Save(s.ID, ledger); err != nil {
 			return false, err
 		}
@@ -1326,6 +1456,9 @@ func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c linea
 // the parsed manifest and true only when every check passes. A missing local copy is
 // not an error, because another machine may have made the checkpoint.
 func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, item sessions.Session) (agentstate.Manifest, bool, error) {
+	if !lineage.ValidHash(cp.Manifest) || cp.NativeCut.Offset < 0 {
+		return agentstate.Manifest{}, false, nil
+	}
 	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
 	if errors.Is(err, os.ErrNotExist) {
 		return agentstate.Manifest{}, false, nil
@@ -1338,7 +1471,7 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 		return agentstate.Manifest{}, false, nil
 	}
 	manifest, err := l.engine.ReadManifest(raw)
-	if err != nil || manifest.Agent != item.Agent {
+	if err != nil || manifest.Agent != item.Agent || manifest.SessionKey != item.Key {
 		return agentstate.Manifest{}, false, nil
 	}
 	adapter, ok := l.engine.For(manifest.Agent)
@@ -1352,6 +1485,18 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 		}
 	}
 	if frozen == "" {
+		return agentstate.Manifest{}, false, nil
+	}
+	// A baseline describes the entire frozen main object, not a hidden suffix.
+	// Reject mismatched sizes/types before hashing or decoding the object.
+	info, err := os.Stat(frozen)
+	if errors.Is(err, os.ErrNotExist) {
+		return agentstate.Manifest{}, false, nil
+	}
+	if err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != cp.NativeCut.Offset {
 		return agentstate.Manifest{}, false, nil
 	}
 	// The frozen file must still be the object the manifest names.
@@ -1386,11 +1531,11 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 		return agentstate.Manifest{}, false, err
 	}
 	defer f.Close()
-	tr, err := lineage.ReadTranscript(ctx, io.LimitReader(f, cp.NativeCut.Offset), l.adapters[item.Agent])
+	tr, err := lineage.ReadTranscript(ctx, f, l.adapters[item.Agent])
 	if err != nil {
 		return agentstate.Manifest{}, false, nil
 	}
-	if tr.Cut != cp.NativeCut {
+	if !tr.Complete || tr.Cut != cp.NativeCut || tr.Heads[len(tr.Heads)-1] != cp.CoversThrough {
 		return agentstate.Manifest{}, false, nil
 	}
 	return manifest, true, nil

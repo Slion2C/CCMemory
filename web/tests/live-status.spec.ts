@@ -34,3 +34,27 @@ for (const status of ["current", "stale", "missing", "invalid", "incomplete"] as
     }
   });
 }
+
+for (const [errorCode, description] of [
+  ["budget", "本窗口预算已用尽，等待下个窗口重试"],
+  ["budget_capacity", "预算容量不足：单次上传预留超过上限，需要调整配置"],
+] as const) {
+  test(`live diagnostics distinguishes ${errorCode}`, async ({ page }) => {
+    await page.route("**/api/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      let body: unknown = {};
+      if (path === "/api/auth/status") body = { mode: "hub", admin: true, authenticated: true, allowedRepos: ["*"] };
+      else if (path === "/api/hub/sessions") body = [{ id: "budget-diag", title: "Budget diagnostic", agent: "codex", repoKey: "local:budget", copies: [], state: { lineageId: "budget-diag", historyHead: { recordCount: 0, historyOffset: 0, chainHash: "" }, runs: {}, checkpoints: {} } }];
+      else if (path.endsWith("/live-status")) body = { status: "current", report: { projection: { pending: "unacknowledged", sourceOffset: 100, ackOffset: 0, errorCode }, delta: { pending: "baseline-required", sourceOffset: 100, ackOffset: 0, errorCode: "baseline_required" } } };
+      else if (path === "/api/hub/devices") body = { devices: [] };
+      else if (path === "/api/hub/candidates") body = { candidates: [] };
+      else if (path === "/api/status") body = { mode: "hub", launches: [] };
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.goto(server.url);
+    await page.getByRole("button", { name: /Budget diagnostic/ }).click();
+    const panel = page.getByRole("region", { name: "实时同步诊断" });
+    await expect(panel).toContainText(description);
+    await expect(panel).toContainText("不构成原生恢复证明");
+  });
+}

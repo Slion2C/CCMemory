@@ -40,13 +40,30 @@ export type Workspace = {
   data: string;
 };
 
-/** Build the service binary once per spec file (Playwright beforeAll). */
-export function buildServerBinary(): void {
-  mkdirSync(path.join(base, "work"), { recursive: true });
-  execFileSync("go", ["build", "-o", binary, "./cmd/agentrepo"], {
-    cwd: base,
-    stdio: "inherit",
-  });
+export type ServerBuildExecutor = (
+  command: string,
+  args: string[],
+  options: { cwd: string; stdio: "inherit"; timeout: number; killSignal: "SIGKILL" },
+) => unknown;
+
+/** Build afresh per spec; bound the native call as JS hook timers cannot preempt it. */
+export function buildServerBinary(execute: ServerBuildExecutor = execFileSync): void {
+  const started = performance.now();
+  let succeeded = false;
+  console.info("[e2e build] start go build");
+  try {
+    mkdirSync(path.join(base, "work"), { recursive: true });
+    execute("go", ["build", "-o", binary, "./cmd/agentrepo"], {
+      cwd: base,
+      stdio: "inherit",
+      timeout: 120000,
+      killSignal: "SIGKILL",
+    });
+    succeeded = true;
+  } finally {
+    const elapsed = Math.round(performance.now() - started);
+    console.info(`[e2e build] ${succeeded ? "finished" : "failed"} elapsed=${elapsed}ms`);
+  }
 }
 
 /**
@@ -131,11 +148,46 @@ export async function startServer(
   throw new Error("AgentRepo did not start:\n" + logs);
 }
 
-/** Stop the service (the worker, if any, is owned by its own process). */
-export async function stopServer(server: ServerHandle | undefined): Promise<void> {
-  if (!server || server.process.exitCode !== null) return;
-  server.process.kill();
-  await new Promise<void>((resolve) => server.process.once("exit", () => resolve()));
+/** Stop only our service child (workers have their own ownership/lifecycle). */
+export async function stopServer(
+  server: ServerHandle | undefined,
+  timeoutMs = 5000,
+): Promise<void> {
+  if (!server) return;
+  const child = server.process;
+  // A signal-terminated child has exitCode=null even AFTER emitting "exit".
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  if (exited()) return;
+  await new Promise<void>((resolve, reject) => {
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (error?: Error) => {
+      if (finished) return;
+      finished = true;
+      if (timer !== undefined) clearTimeout(timer);
+      child.removeListener("exit", onExit);
+      child.removeListener("error", onError);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onExit = () => finish();
+    const onError = (error: Error) => finish(error);
+    // Register before kill: even an immediate exit must not be lost.
+    child.once("exit", onExit);
+    child.once("error", onError);
+    timer = setTimeout(() => finish(new Error(
+      `service child ${child.pid ?? "unknown"} did not exit within ${timeoutMs}ms`,
+    )), Math.max(0, timeoutMs));
+    if (exited()) {
+      finish();
+      return;
+    }
+    try {
+      child.kill();
+    } catch (cause) {
+      finish(cause instanceof Error ? cause : new Error(String(cause)));
+    }
+  });
 }
 
 /** Remove a temporary workspace, retrying while a worker still releases files. */
@@ -268,14 +320,22 @@ function execFileSyncTaskkill(pid: number): void {
   }
 }
 
-/** Wait until no managed launch is opening/running (new-session/locks specs). */
+/**
+ * Wait until no launch is opening/running, at most attempts*100ms in total.
+ * The default remains a 30s grace period for synthetic agents to finish. Each
+ * request AND its body share an abort signal; one hung fetch cannot defeat it.
+ */
 export async function waitForLaunchesToFinish(
   url: string,
   attempts = 300,
 ): Promise<void> {
-  for (let i = 0; i < attempts; i++) {
+  const deadline = performance.now() + Math.max(0, attempts) * 100;
+  while (performance.now() < deadline) {
+    const remaining = deadline - performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(1000, remaining));
     try {
-      const response = await fetch(url + "/api/status");
+      const response = await fetch(url + "/api/status", { signal: controller.signal });
       const body = (await response.json()) as {
         launches?: Array<{ status?: string }>;
       };
@@ -284,8 +344,13 @@ export async function waitForLaunchesToFinish(
       );
       if (!active) return;
     } catch {
-      return;
+      // Preserve the original unavailable-server behavior, but allow bounded
+      // request timeouts to retry within the same total grace period.
+      if (!controller.signal.aborted) return;
+    } finally {
+      clearTimeout(timer);
     }
-    await delay(100);
+    const pause = Math.min(100, deadline - performance.now());
+    if (pause > 0) await delay(pause);
   }
 }

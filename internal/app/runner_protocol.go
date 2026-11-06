@@ -371,7 +371,10 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		// Workspace already binds native state to a Git snapshot in the manifest.
 		// Only native-only checkpoints need the standalone code bundle. Capturing
 		// both would introduce conflicting newline, attribute and exclusion rules.
-		cp.ID = runner.CapturedID(r, cp)
+		cp.ID, err = runner.NewCheckpointID()
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
 		if workspace == nil {
 			prefix, _, prefixErr := livesync.PrefixDigest(ctx, originalMain, cp.NativeCut.Offset, maxPrefixVerifyBytes)
 			if prefixErr == nil {

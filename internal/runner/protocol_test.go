@@ -785,8 +785,8 @@ func TestRunnerDivergenceWaitsForBranchDecision(t *testing.T) {
 		}
 		stepCapture()
 		got := snapshotState(t, tr, branch.ID)
-		if got.CheckpointRequest != nil || len(got.Checkpoints) != 2 {
-			t.Fatalf("branch save must preserve both packages and complete repeated requests: checkpoints=%d request=%+v", len(got.Checkpoints), got.CheckpointRequest)
+		if got.CheckpointRequest != nil || len(got.Checkpoints) != i+2 {
+			t.Fatalf("branch save must preserve prior snapshots and complete repeated requests: checkpoints=%d request=%+v", len(got.Checkpoints), got.CheckpointRequest)
 		}
 		if parent := snapshotState(t, tr, id); parent.HistoryHead != head || len(parent.Checkpoints) != 0 {
 			t.Fatal("branch checkpoint changed original session")

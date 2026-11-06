@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
+import HubLiveView from "./HubLiveView";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
 import CheckpointBranches from "./CheckpointBranches";
@@ -332,7 +333,7 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
-    [tab, setTab] = useState<"terminal" | "history">("terminal"),
+    [tab, setTab] = useState<"terminal" | "history" | "live">("terminal"),
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -961,6 +962,12 @@ export default function HubWorkspace({
                 >
                   历史
                 </button>
+                <button
+                  aria-pressed={tab === "live"}
+                  onClick={() => setTab("live")}
+                >
+                  投影
+                </button>
               </div>
               <section className="hub-run">
                 <strong>
@@ -1490,6 +1497,8 @@ export default function HubWorkspace({
                   id={v.id}
                   count={v.state.historyHead.recordCount}
                 />
+              ) : tab === "live" ? (
+                <HubLiveView lineageId={v.state.lineageId} />
               ) : run && ["running", "initializing"].includes(run.state) ? (
                 <LiveTerminal
                   key={`${run.id}:${run.state}`}

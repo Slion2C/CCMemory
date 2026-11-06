@@ -151,8 +151,8 @@ func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Manifest != cp.Manifest || again.ID != cp.ID {
-		t.Fatalf("unchanged native files changed checkpoint: %s/%s -> %s/%s", cp.ID, cp.Manifest, again.ID, again.Manifest)
+	if again.Manifest != cp.Manifest || again.ID == cp.ID {
+		t.Fatalf("new captures need distinct snapshot IDs but stable native content: %s/%s -> %s/%s", cp.ID, cp.Manifest, again.ID, again.Manifest)
 	}
 	r.Run.ID = "managed"
 	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
