@@ -2,6 +2,8 @@
 
 状态：接受，分阶段实施。日期：2026-11-06。
 
+实施进度：Phase A 已完成，`runnerengine` 与 `checkpointengine` 已落地并由 `app` 组合；Phase B–E（`access`、`catalog`/`execution`、`workspace`、`protocol/live`）尚未开始。
+
 ## 背景
 
 当前后端按层组织，但层内的包已经承担了多个变化原因：

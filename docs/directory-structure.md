@@ -41,8 +41,8 @@ internal/
 │   └── internal/records/ Manager / Worker 共用的落盘记录、原子占位与会话锁
 ├── runner/               设备端客户端：配对、控制连接、能力上报、工作区同步
 │
-├── runnerengine/         设备侧编排（Phase A 迁移中，当前只有包骨架）
-├── checkpointengine/     设备端 Checkpoint 生命周期（Phase A 迁移中，当前只有包骨架）
+├── runnerengine/         设备侧编排：Source、Process、ProtocolRunner、Hub start、live sync、恢复与 runner-stop
+├── checkpointengine/     设备端 Checkpoint 生命周期：采集、发布、恢复、退役、回收
 │
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
@@ -80,7 +80,7 @@ internal/
 依赖规则要点：
 
 - 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
-- Orchestration（迁移中：`runnerengine`、`checkpointengine`）是设备侧工作流，可以引用 core、agents、storage 与 transport；只有 `app` 可以引用它们，且它们不得互相 import。规则已加入 `architecture/tests_test.go`，目标职责见 [module-architecture.md](module-architecture.md)。
+- Orchestration（`runnerengine`、`checkpointengine`）是设备侧工作流，可以引用 core、agents、storage 与 transport；只有 `app` 可以引用它们，且它们不得互相 import。规则由 `architecture/tests_test.go` 强制，目标职责见 [module-architecture.md](module-architecture.md)。
 - `storage` 不引用 `transport` 和 `agents`；`transport` 不引用 `storage`，所需能力由 `app` 注入。
 - `protocol`、`platform` 只放通信格式和底层工具，不引用 `app`、`transport`、`storage`。
 - 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。

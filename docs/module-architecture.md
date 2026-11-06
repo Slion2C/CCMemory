@@ -2,6 +2,8 @@
 
 状态：目标设计（2026-11-06）。对应 [ADR-0005](adr/0005-capability-modules.md)。当前目录见 [directory-structure.md](directory-structure.md)；Phase A 的拆分细节见 [app-orchestration.md](app-orchestration.md)。
 
+实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；Phase B–E 尚未开始。当前 `app` 只保留组合、local 胶水、Hub maintenance/backup/verify、legacy executor adapter 与 CLI。
+
 ## 1. 判定标准
 
 一个模块职责清晰，意味着：
