@@ -319,3 +319,33 @@ func TestDecideRunFailAndProgress(t *testing.T) {
 		t.Fatalf("progress = %+v, %v", d.State, err)
 	}
 }
+
+func TestDecideReserve(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	state := State{ID: "lin", RepoKey: "git:repo", Runs: map[string]Run{}, HistoryHead: EmptyHead()}
+	q := Request{Action: "start.reserve", RunID: "run", ReservationID: "res", Runtime: rt, Copy: c, ExpectedHead: EmptyHead()}
+	in := ReserveInputs{Caller: Caller{Principal: "a"}, AllowRecovery: func(string) bool { return true }, Now: time.Now()}
+	d, handled, err := DecideReserve(state, q, in)
+	if err != nil || !handled || d.State.Reservation == nil || d.State.Runs["run"].State != "starting" || d.State.CurrentRun != "run" {
+		t.Fatalf("reserve = %+v, %v", d.State, err)
+	}
+	if len(state.Runs) != 0 || state.Reservation != nil {
+		t.Fatal("reserve mutated the original state")
+	}
+
+	hubState := State{
+		ID: "lin", RepoKey: "git:repo", HistoryHead: EmptyHead(),
+		Runs: map[string]Run{"run": {ID: "run", Runtime: rt, State: "pending", Origin: "hub"}}, CurrentRun: "run",
+	}
+	in.Bound, in.BoundOK = c, true
+	in.Listening = []Listening{{ID: "l", DeviceID: "A", CopyID: "copy"}}
+	d, handled, err = DecideReserve(hubState, q, in)
+	if err != nil || !handled || d.State.DeviceCopies["A"] != "copy" || len(d.Effects) != 1 {
+		t.Fatalf("hub reserve = %+v, %v", d.State, err)
+	}
+	q.ExpectedHead = Head{Offset: 1, Records: 1, Hash: "head"}
+	if _, _, err := DecideReserve(state, q, in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched head = %v", err)
+	}
+}

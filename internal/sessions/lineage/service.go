@@ -593,6 +593,30 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, nil
 		}
 	}
+	if q.Action == "start.reserve" {
+		in := ReserveInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now}
+		if state.Runs[q.RunID].Origin == "hub" {
+			c, err := tx.Copy(q.Copy.ID)
+			if err != nil {
+				return Result{}, err
+			}
+			rows, err := tx.Listening(c.DeviceID)
+			if err != nil {
+				return Result{}, err
+			}
+			in.Bound, in.BoundOK, in.Listening = c, true, rows
+		}
+		decision, handled, err := DecideReserve(*state, q, in)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return Result{}, nil
+		}
+	}
 	if q.Action == "run.fail" {
 		decision, handled, err := DecideRun(*state, q, Copy{}, now)
 		if !handled {
@@ -665,8 +689,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return result, nil
 	case "live.publish":
 		return s.livePublish(tx, state, c, q)
-	case "start.reserve":
-		return s.reserve(tx, caller, state, q, now)
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
 	case "stop.evidence", "archive.stale":
@@ -768,71 +790,6 @@ func reconcile(tx Transaction, state *State, q Request, now time.Time) (Result, 
 		result.Authority = "claim"
 	}
 	return result, nil
-}
-
-func (s *Service) reserve(tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
-	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
-		return Result{}, ErrConflict
-	}
-	run, exists := state.Runs[q.RunID]
-	if exists {
-		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || (run.CopyID != "" && run.CopyID != q.Copy.ID) || run.Epoch != 0 || run.Evidence != nil {
-			return Result{}, ErrConflict
-		}
-	}
-	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: now.Add(reservationDuration)}
-	if state.Lease != nil {
-		if err := owns(state, q); err != nil {
-			return Result{}, err
-		}
-		if state.Lease.Mode != "observed" {
-			return Result{}, ErrConflict
-		}
-		claim := state.Lease.Claim
-		p.Observed = &claim
-	} else if state.HistoryHead != EmptyHead() {
-		if err := CheckRecoveryCheckpoint(state, q.CheckpointID); err != nil {
-			return Result{}, err
-		}
-	}
-	for _, r := range state.Runs {
-		if r.State != "stop_unknown" {
-			continue
-		}
-		if hasWorkspaceCheckpoint(*state) {
-			return Result{}, ErrConflict
-		}
-		// Same-copy observed upgrade is not recovery, but an earlier unknown
-		// managed Run on another runtime still needs explicit acknowledgement.
-		if r.Runtime == q.Runtime && r.CopyID == q.Copy.ID && p.Observed != nil {
-			continue
-		}
-		if !s.allowRecovery(state.RepoKey) {
-			return Result{}, ErrForbidden
-		}
-		if !caller.Admin || !q.RecoveryConfirmed {
-			return Result{}, ErrRecoveryConfirmation
-		}
-	}
-	state.Reservation = p
-	if exists {
-		run.State, run.CopyID, run.SessionAcquired = "starting", q.Copy.ID, "unknown"
-	} else {
-		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
-	}
-	state.Runs[q.RunID] = run
-	state.CurrentRun = q.RunID
-	state.UpdatedAt = now
-	if run.Origin == "hub" {
-		copy, err := tx.Copy(q.Copy.ID)
-		if err != nil {
-			return Result{}, err
-		}
-		if err := bindDeviceCopy(tx, state, copy); err != nil {
-			return Result{}, err
-		}
-	}
-	return Result{}, nil
 }
 
 // A managed binding chooses one upload copy per logical session and device.

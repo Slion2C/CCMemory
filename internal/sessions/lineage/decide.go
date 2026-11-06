@@ -152,6 +152,102 @@ func DecideWorkspaceBind(state State, q Request, catalog WorkspaceCatalog, now t
 	return Decision{State: next, Effects: effects}, true, nil
 }
 
+// ReserveInputs carries the reads start.reserve needs for a Hub-origin run.
+type ReserveInputs struct {
+	Caller        Caller
+	AllowRecovery func(string) bool
+	Now           time.Time
+	Bound         Copy
+	BoundOK       bool
+	Listening     []Listening
+}
+
+// DecideReserve reserves a starting Run. For Hub-origin runs the caller also
+// supplies the physical copy and discovery rows that become effects.
+func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, error) {
+	if q.Action != "start.reserve" {
+		return Decision{}, false, nil
+	}
+	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
+		return Decision{}, true, ErrConflict
+	}
+	run, exists := state.Runs[q.RunID]
+	if exists {
+		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || (run.CopyID != "" && run.CopyID != q.Copy.ID) || run.Epoch != 0 || run.Evidence != nil {
+			return Decision{}, true, ErrConflict
+		}
+	}
+	next := cloneRunState(state)
+	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: in.Now.Add(reservationDuration)}
+	if state.Lease != nil {
+		if err := owns(&next, q); err != nil {
+			return Decision{}, true, err
+		}
+		if next.Lease.Mode != "observed" {
+			return Decision{}, true, ErrConflict
+		}
+		claim := next.Lease.Claim
+		p.Observed = &claim
+	} else if state.HistoryHead != EmptyHead() {
+		if err := CheckRecoveryCheckpoint(&next, q.CheckpointID); err != nil {
+			return Decision{}, true, err
+		}
+	}
+	for _, r := range state.Runs {
+		if r.State != "stop_unknown" {
+			continue
+		}
+		if hasWorkspaceCheckpoint(state) {
+			return Decision{}, true, ErrConflict
+		}
+		if r.Runtime == q.Runtime && r.CopyID == q.Copy.ID && p.Observed != nil {
+			continue
+		}
+		if !in.AllowRecovery(state.RepoKey) {
+			return Decision{}, true, ErrForbidden
+		}
+		if !in.Caller.Admin || !q.RecoveryConfirmed {
+			return Decision{}, true, ErrRecoveryConfirmation
+		}
+	}
+	next.Reservation = p
+	if exists {
+		run.State, run.CopyID, run.SessionAcquired = "starting", q.Copy.ID, "unknown"
+	} else {
+		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+	}
+	next.Runs[q.RunID] = run
+	next.CurrentRun = q.RunID
+	next.UpdatedAt = in.Now
+	var effects []Effect
+	if run.Origin == "hub" {
+		if !in.BoundOK {
+			return Decision{}, true, ErrConflict
+		}
+		c := in.Bound
+		next.DeviceCopies = cloneStrings(state.DeviceCopies)
+		if next.DeviceCopies == nil {
+			next.DeviceCopies = map[string]string{}
+		}
+		next.DeviceCopies[c.DeviceID] = c.ID
+		rows := make([]Listening, 0, len(in.Listening))
+		for _, row := range in.Listening {
+			if row.LineageID != state.ID && row.CopyID != c.ID {
+				continue
+			}
+			row.Selected = row.CopyID == c.ID || row.ID == c.ID
+			if row.Selected {
+				row.LineageID, row.CopyID = state.ID, c.ID
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) > 0 {
+			effects = append(effects, Effect{PutListening: rows})
+		}
+	}
+	return Decision{State: next, Effects: effects}, true, nil
+}
+
 // DecideRun handles run, observer, lease, start-failure and progress reports
 // that only mutate the aggregate. bound is the copy already validated by the
 // caller. Store reads and writes remain in the transaction.
