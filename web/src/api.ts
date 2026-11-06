@@ -198,6 +198,18 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorized = handler;
 }
 
+export type AccessTokenMetadata = {
+  id: string;
+  label: string;
+  allowedRepos: string[];
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  status: "active" | "revoked" | "expired";
+};
+export type AccessTokenPage = { tokens: AccessTokenMetadata[]; nextCursor?: string };
+export type CreatedAccessToken = AccessTokenMetadata & { token: string };
+
 export type PairingCode = {
   token: string;
   deviceName: string;
@@ -212,49 +224,98 @@ export class ApiError extends Error {
   readonly status: number;
   readonly launchId?: string;
   readonly launchStatus?: string;
+  readonly retryAfter?: number;
 
-  constructor(message: string, status: number, launchId?: string, launchStatus?: string) {
+  constructor(message: string, status: number, launchId?: string, launchStatus?: string, retryAfter?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.launchId = launchId;
     this.launchStatus = launchStatus;
+    this.retryAfter = retryAfter;
   }
 }
 
 type ErrorBody = { error?: string; launchId?: string; status?: string };
 
-export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+/** Only delta-seconds Retry-After is accepted; dates/overflow are not trusted. */
+export function retryAfterSeconds(value: string | null): number | undefined {
+  if (!value || !/^[0-9]{1,10}$/.test(value)) return undefined;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) ? Math.max(1, Math.min(seconds, 3600)) : undefined;
+}
+
+export function securityError(cause: unknown, fallback: string): string {
+  if (cause instanceof ApiError && cause.status === 429) {
+    return cause.retryAfter ? `操作过于频繁，请等待 ${cause.retryAfter} 秒后重试。` : "操作过于频繁，请稍后重试。";
+  }
+  if (cause instanceof ApiError && cause.status === 403) return "没有执行此操作的权限。";
+  if (cause instanceof ApiError && cause.status === 400) return "请求无效，请检查名称和仓库授权范围。";
+  return fallback;
+}
+
+export async function api<T>(path: string, method = "GET", body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
   const epoch = sessionEpoch();
-  let response: Response;
+  const controller = new AbortController();
+  const signals = [sessionSignal(), options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
+  const abort = () => controller.abort();
+  signals.forEach((signal) => {
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
   try {
-    response = await fetch("/api" + path, {
+    const response = await fetch("/api" + path, {
       method,
-      signal: sessionSignal(),
+      signal: controller.signal,
       headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
       body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
     });
+    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
+    if (!response.ok) {
+      if (response.status === 401 && path !== "/auth/login") onUnauthorized?.();
+      const value = (await response.json().catch(() => ({}))) as ErrorBody;
+      // Credential endpoints never reflect server-provided text (which may echo input).
+      const sensitive = path.startsWith("/auth/") || path.includes("/pairing-tokens");
+      const message = response.status === 429 ? "操作过于频繁，请稍后重试。"
+        : sensitive ? (response.status === 401 ? "登录失败，请检查登录方式与凭据。" : "凭据管理操作失败。")
+        : value.error ?? `HTTP ${response.status}`;
+      throw new ApiError(message, response.status, value.launchId, value.status,
+        response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined);
+    }
+    const value = await response.json() as T;
+    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
+    return value;
   } catch (cause) {
-    if (isAbortError(cause) || !sessionCurrent(epoch)) {
-      throw new ApiError("请求已取消", 0);
-    }
+    // The 401 handler invalidates the epoch itself; retain its HTTP status while
+    // component generation guards prevent old-identity state from repainting.
+    if (cause instanceof ApiError && cause.status === 401) throw cause;
+    if (isAbortError(cause) || controller.signal.aborted || !sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
     throw cause;
+  } finally {
+    signals.forEach((signal) => signal.removeEventListener("abort", abort));
   }
-  if (!sessionCurrent(epoch)) {
-    throw new ApiError("请求已取消", 0);
-  }
-  if (!response.ok) {
-    const value = (await response.json().catch(() => ({ error: `HTTP ${response.status}` }))) as ErrorBody;
-    if (
-      response.status === 401 &&
-      path !== "/auth/login" &&
-      sessionCurrent(epoch)
-    ) {
+}
+
+let streamAuthProbe: { epoch: number; promise: Promise<boolean> } | undefined;
+/** SSE/WS do not expose HTTP 401 to JS. Probe before retrying a failed stream. */
+export function checkStreamAuthentication(): Promise<boolean> {
+  const epoch = sessionEpoch();
+  if (streamAuthProbe?.epoch === epoch) return streamAuthProbe.promise;
+  const promise: Promise<boolean> = api<AuthStatus>("/auth/status").then((status) => {
+    if (!sessionCurrent(epoch)) return false;
+    if (status.mode === "hub" && !status.authenticated) {
       onUnauthorized?.();
+      return false;
     }
-    throw new ApiError(value.error ?? `HTTP ${response.status}`, response.status, value.launchId, value.status);
-  }
-  return response.json() as Promise<T>;
+    return true;
+  }).catch((cause) => {
+    if (cause instanceof ApiError && (cause.status === 0 || cause.status === 401)) return false;
+    throw cause;
+  }).finally(() => {
+    if (streamAuthProbe?.promise === promise) streamAuthProbe = undefined;
+  });
+  streamAuthProbe = { epoch, promise };
+  return promise;
 }
 
 /**

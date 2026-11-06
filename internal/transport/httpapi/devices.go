@@ -26,11 +26,17 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		DeviceName   string   `json:"deviceName"`
 		AllowedRepos []string `json:"allowedRepos"`
+		ConfirmAllRepos bool `json:"confirmAllRepos"`
 	}
-	if !readJSON(w, r, &body) {
+	if !readAuthJSON(w, r, &body) {
 		return
 	}
-	pairing, err := s.Devices.CreatePairing(r.Context(), body.DeviceName, body.AllowedRepos)
+	repos, err := s.validateNewGrant(body.AllowedRepos, body.ConfirmAllRepos)
+	if err != nil {
+		writeGrantError(w, err)
+		return
+	}
+	pairing, err := s.Devices.CreatePairing(r.Context(), body.DeviceName, repos)
 	if err != nil {
 		writeHubError(w, err)
 		return
@@ -44,7 +50,7 @@ func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body hubwire.PairRequest
-	if !readJSON(w, r, &body) {
+	if !readAuthJSON(w, r, &body) {
 		return
 	}
 	token, err := s.Devices.Pair(r.Context(), devices.PairInput(body))

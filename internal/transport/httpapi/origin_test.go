@@ -41,29 +41,32 @@ func TestHubPublicOriginAllowsProxyAndExternalHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.PublicOrigins = origins
+	srv.TrustTailscaleServe = true
 	for host := range hosts {
 		srv.AllowedHosts[host] = true
 	}
 
-	// A TLS proxy rewrites Host to loopback but the browser Origin stays https.
-	proxied := callHost(t, srv, http.MethodPost, "/api/auth/login", "127.0.0.1:7433", "https://hub.example.com", `{"password":"nope"}`)
+	// Explicitly trusted Serve traffic arrives from a loopback TCP peer. The
+	// proxy may rewrite Host to loopback while the browser Origin stays https.
+	const proxyPeer = "127.0.0.1:45123"
+	proxied := callHost(t, srv, http.MethodPost, "/api/auth/login", "127.0.0.1:7433", "https://hub.example.com", `{"password":"nope"}`, proxyPeer)
 	if proxied.Code != http.StatusUnauthorized {
 		t.Fatalf("proxied login = %d %s", proxied.Code, proxied.Body.String())
 	}
-	external := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "")
+	external := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "", proxyPeer)
 	if external.Code != http.StatusOK || !strings.Contains(external.Body.String(), `"mode":"hub"`) {
 		t.Fatalf("external status = %d %s", external.Code, external.Body.String())
 	}
-	alt := callHost(t, srv, http.MethodGet, "/api/auth/status", "alt.example.com:8443", "https://alt.example.com:8443", "")
+	alt := callHost(t, srv, http.MethodGet, "/api/auth/status", "alt.example.com:8443", "https://alt.example.com:8443", "", proxyPeer)
 	if alt.Code != http.StatusOK {
 		t.Fatalf("alt status = %d %s", alt.Code, alt.Body.String())
 	}
 
-	foreignOrigin := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://evil.example", "")
+	foreignOrigin := callHost(t, srv, http.MethodGet, "/api/auth/status", "hub.example.com", "https://evil.example", "", proxyPeer)
 	if foreignOrigin.Code != http.StatusForbidden {
 		t.Fatalf("foreign origin = %d %s", foreignOrigin.Code, foreignOrigin.Body.String())
 	}
-	foreignHost := callHost(t, srv, http.MethodGet, "/api/auth/status", "evil.example", "https://hub.example.com", "")
+	foreignHost := callHost(t, srv, http.MethodGet, "/api/auth/status", "evil.example", "https://hub.example.com", "", proxyPeer)
 	if foreignHost.Code != http.StatusForbidden {
 		t.Fatalf("foreign host = %d %s", foreignHost.Code, foreignHost.Body.String())
 	}
@@ -94,10 +97,13 @@ func TestLocalModeStillRejectsExternalOrigin(t *testing.T) {
 	}
 }
 
-func callHost(t *testing.T, srv *Server, method, path, host, origin, body string) *httptest.ResponseRecorder {
+func callHost(t *testing.T, srv *Server, method, path, host, origin, body string, peer ...string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Host = host
+	if len(peer) != 0 {
+		req.RemoteAddr = peer[0]
+	}
 	if method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set("Content-Type", "application/json")
 	}

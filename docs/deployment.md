@@ -108,6 +108,7 @@ sudo install -o root -g root -m 0644 deploy/linux/agentrepo-hub.service \
 ```sh
 AGENTREPO_ADMIN_PASSWORD=<独立的长随机管理员口令>
 AGENTREPO_PUBLIC_ORIGIN=https://<Hub机器名>.<tailnet>.ts.net
+AGENTREPO_TRUST_TAILSCALE_SERVE=true
 ```
 
 备份配置字段如下，值与安装路径一致：
@@ -142,7 +143,7 @@ sudo systemctl enable --now agentrepo-backup.timer
 
 1. 安装并登录官方 Tailscale 客户端。个人模式电脑/手机使用自己的账号；共享 Hub 使用维护者账号，成员各自登录后接受共享。按 [节点共享文档](https://tailscale.com/docs/features/sharing)确认用户身份、设备 tag 和接收资格等限制，不假设所有跨 tailnet 组合均可用。
 2. 查看机器的完整 `*.ts.net` 名称，开启所需 MagicDNS/HTTPS 功能；证书透明日志会公开证书域名，机器命名不要包含敏感信息。参考 [Serve 文档](https://tailscale.com/docs/features/tailscale-serve)。
-3. 将 Hub 的 `AGENTREPO_PUBLIC_ORIGIN` 填成这个 HTTPS Origin，再人工重启 Hub。
+3. 将 Hub 的 `AGENTREPO_PUBLIC_ORIGIN` 填成这个 HTTPS Origin，显式配置 `AGENTREPO_TRUST_TAILSCALE_SERVE=true`，再人工重启 Hub。HTTPS 外部来源缺少该同机代理信任配置会在打开数据库前拒绝启动；此设置不信任任意转发头，也不自动登录 Tailscale 用户。
 4. 在 Hub 主机执行以下示例，只代理已确认是 `hub` 的回环端口：
 
 ```sh
@@ -173,7 +174,7 @@ sudo tailscale serve status
 
 - 管理员口令不分给普通成员。成员使用管理员签发的限定仓库令牌；Tailscale 用户能连上 HTTPS 不代表自动登录。
 - 配对码只用于首次接入，后续自启使用本机持久设备令牌；不要把一次性码写进长期 unit、计划任务或日志。
-- 访问令牌/配对范围的 UI 和撤销语义仍由 [#65](https://github.com/Slion2C/CCMemory/issues/65)完善。当前能力不足时不要给不信任的多个团队发全局授权。
+- 访问令牌与设备配对必须显式选择稳定仓库范围，全部仓库需要额外确认。管理员访问令牌页面可以签发、列出元数据和撤销；明文只显示一次。撤销访问令牌同时使派生网页登录失效，不自动撤销独立设备令牌。迁移与代理边界详见 [认证安全与升级](<authentication-security.md>)，仍须完成 #65 的实际验收，不能据此向不信任团队授予全局权限。
 - 不自动信任请求中的 Tailscale 身份头以绕过登录；可信代理身份映射需要单独设计和验证。
 
 ## 6. Runner、个人电脑与手机
@@ -286,6 +287,8 @@ sudo runuser -u agentrepo -- sh -c '
 5. 同时把 `/etc/agentrepo/backup.env` 中 `AGENTREPO_DATA_DIR` 调整为新目录；重新载入 unit，人工启动 Hub 做业务烟测，确认登录/历史和设备状态后再启用 timer。旧生产目录与恢复来源保持原样以便调查/回退。回退前确认数据库迁移和运行权副作用，不假设旧二进制可以直接打开升级后的数据库。
 
 ## 9. 升级与失败处理
+
+认证加固迁移会统一作废旧网页登录和旧 `ars_` 访问令牌，需管理员用口令重新登录并重发 `art_` 成员令牌；设备令牌不因此失效。升级前保留旧二进制对应的数据库 + CAS 成套备份，并补充新的 Serve 信任配置；不得只换回旧二进制打开新 schema。界面源码需重建前端才能使用，本任务未更新已提交的 web/dist，也未实际执行迁移。详见 [认证迁移说明](<authentication-security.md>)。
 
 - 固定发布源码和二进制摘要，备份并完成恢复演练后安排窗口；协议兼容尚未定义时 Hub/Runner 统一版本，不进行无计划滚动升级。
 - 暂停 timer，正常停止 Runner（使用 `runner-stop`，未确认停止不得强行接管），停止 Hub，替换经过核对的二进制，再启动 Hub/Runner，最后恢复备份调度。

@@ -167,7 +167,7 @@ func TestDeviceSnapshotPreservesRepeatedGitSuffixAcrossStorage(t *testing.T) {
 	store := testsupport.OpenAuthStore(t)
 	d := devices.NewDevices(store, nil)
 	ctx := context.Background()
-	code, err := d.CreatePairing(ctx, "desk", nil)
+	code, err := d.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestOldConnectionWorkspaceFrameCannotRestoreAfterRepair(t *testing.T) {
 	store := testsupport.OpenAuthStore(t)
 	d := devices.NewDevices(store, nil)
 	ctx := context.Background()
-	code, err := d.CreatePairing(ctx, "desk", nil)
+	code, err := d.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestOldConnectionWorkspaceFrameCannotRestoreAfterRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	unregister()
-	code, err = d.CreatePairing(ctx, "desk", nil)
+	code, err = d.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestNonGitWorkspaceCannotClaimRemoteIdentity(t *testing.T) {
 	store := testsupport.OpenAuthStore(t)
 	d := devices.NewDevices(store, nil)
 	ctx := context.Background()
-	code, err := d.CreatePairing(ctx, "desk", nil)
+	code, err := d.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestLocalDirectoryExcludesRunnerSnapshots(t *testing.T) {
 	svc.EnableAuth("test")
 	ctx := context.Background()
 	d := svc.DeviceHub()
-	code, err := d.CreatePairing(ctx, "remote", nil)
+	code, err := d.CreatePairing(ctx, "remote", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}

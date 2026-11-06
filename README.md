@@ -53,6 +53,8 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 多设备或手机访问请使用 [Tailscale 部署说明](docs/deployment.md)：支持云服务器共享 Hub，或电脑同机 Hub + Runner（不需要每位用户拥有云服务器或公网 IP）。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。
 
+认证升级、同机 Serve 信任、访问令牌撤销与显式仓库授权见 [Hub 认证安全](docs/authentication-security.md)。升级会作废旧网页登录与旧访问令牌，需重新登录和签发；设备令牌不受影响。当前安全改动及管理界面仍待构建和实际回归，不代表已完成安全验收。
+
 ## 计划历程
 
 | 里程碑 | 用户获得的能力 | 进展 |
@@ -78,6 +80,7 @@ docs/
 ├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛
 ├── directory-structure.md   目录结构：仓库目录、Go 包职责与运行时数据目录
 ├── deployment.md            Tailscale 部署、Linux Hub 与一致性备份恢复（待实机验收）
+├── authentication-security.md Hub 认证、令牌撤销、仓库授权与升级迁移（待回归）
 ├── adr/                     架构决策记录
 │   ├── 0001-first-agent-combination.md   首个 Agent 组合（Claude Code）与认证就绪探针
 │   └── 0002-codex-native-state.md        Codex 原生会话与历史基底链恢复

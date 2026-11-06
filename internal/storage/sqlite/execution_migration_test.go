@@ -14,21 +14,41 @@ import (
 func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "migration.db")
-	s, err := Open(path)
+	// Construct the actual v9 schema instead of opening the newest Store and
+	// deleting migration receipts. Replaying later ALTER TABLE migrations over
+	// an already-upgraded schema would not represent a legacy database.
+	dsn, err := fileDSN(path, writerQuery())
 	if err != nil {
 		t.Fatal(err)
 	}
+	write, err := openPool(dsn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{path: path, write: write}
+	t.Cleanup(func() { _ = s.Close() })
 	ctx := context.Background()
-	for _, table := range []string{"project_workspace_catalog", "protocol_listening", "execution_operation_journal", "protocol_entity_ids", "protocol_live_items", "protocol_live_batches", "protocol_live_heads", "protocol_live_pins", "protocol_runtime_replacements", "protocol_live_status"} {
-		if _, err = s.write.ExecContext(ctx, `DROP TABLE `+table); err != nil {
+	if _, err = s.write.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		checksum TEXT NOT NULL,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	migrations, err := EmbeddedMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range migrations {
+		if migration.Version > 9 {
+			break
+		}
+		if err = s.applyOne(ctx, migration, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=10`); err != nil {
-		t.Fatal(err)
-	}
-	migrations, _ := EmbeddedMigrations()
-	if _, err = s.write.ExecContext(ctx, migrations[7].SQL); err != nil {
+	if err = s.ensureLocalDevice(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.write.ExecContext(ctx, `INSERT INTO executions VALUES('old',?)`, raw); err != nil {
@@ -38,9 +58,13 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 		t.Fatal(err)
 	}
 	if collision {
-		if err = s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-			return tx.PutState(lineage.State{ID: "old", RepoKey: "git:existing"})
-		}); err != nil {
+		// Seed only the v9 row needed for the collision. Newer transaction
+		// helpers may depend on tables that this legacy fixture must not have.
+		state, err := json.Marshal(lineage.State{ID: "old", RepoKey: "git:existing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.write.ExecContext(ctx, `INSERT INTO protocol_lineages(lineage_id,state_json) VALUES('old',?)`, string(state)); err != nil {
 			t.Fatal(err)
 		}
 	}

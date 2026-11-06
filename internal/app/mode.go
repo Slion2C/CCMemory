@@ -92,6 +92,8 @@ type Config struct {
 	// PublicOrigins are trusted browser origins for hub mode behind a TLS
 	// proxy, for example https://hub.example.com. Local mode ignores them.
 	PublicOrigins []string
+	// TrustTailscaleServe opts into the explicitly configured same-host HTTPS proxy.
+	TrustTailscaleServe bool
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
@@ -261,7 +263,7 @@ func runLocal(ctx context.Context, cfg Config) error {
 }
 
 func runHub(ctx context.Context, cfg Config) error {
-	if _, _, err := httpapi.ParsePublicOrigins(cfg.PublicOrigins); err != nil {
+	if err := httpapi.ValidateServeTrust(cfg.PublicOrigins, cfg.TrustTailscaleServe); err != nil {
 		return err
 	}
 	// Same server.lock as local mode, taken before the database is opened.
@@ -583,6 +585,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			app.AllowedHosts[host] = true
 		}
 		app.PublicOrigins = origins
+		app.TrustTailscaleServe = cfg.TrustTailscaleServe
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)

@@ -88,7 +88,7 @@ func TestRunnerHandlerDoesNotRegisterAfterClose(t *testing.T) {
 func TestRevokeDropsSilentSocketsWithoutHandshake(t *testing.T) {
 	srv, _, _, _, _ := newHubServer(t)
 	ctx := context.Background()
-	pairing, err := srv.Devices.CreatePairing(ctx, "desk", nil)
+	pairing, err := srv.Devices.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func silentRunner(t *testing.T) (*Server, *websocket.Conn) {
 	t.Helper()
 	srv, _, _, _, _ := newHubServer(t)
 	ctx := context.Background()
-	pairing, err := srv.Devices.CreatePairing(ctx, "desk", nil)
+	pairing, err := srv.Devices.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}

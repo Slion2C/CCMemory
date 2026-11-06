@@ -18,6 +18,8 @@ func TestAuthSessionRoundTripExpiryAndRevoke(t *testing.T) {
 		Label:        "管理员",
 		Admin:        true,
 		AllowedRepos: []string{"*"},
+		Kind:         auth.KindBrowser,
+		CreatedAt:    time.Now().Add(-time.Minute).UTC(),
 		ExpiresAt:    expires,
 	})
 	if err != nil {
@@ -34,7 +36,8 @@ func TestAuthSessionRoundTripExpiryAndRevoke(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	if err := s.InsertAuthSession(ctx, auth.NewAuthSession{
 		ID: "sess-old", TokenHash: auth.HashToken("ars_old"), Label: "过期",
-		AllowedRepos: []string{"alpha"}, ExpiresAt: past,
+		Kind: auth.KindBrowser, Admin: true, CreatedAt: past.Add(-time.Minute),
+		AllowedRepos: []string{"*"}, ExpiresAt: past,
 	}); err != nil {
 		t.Fatal(err)
 	}

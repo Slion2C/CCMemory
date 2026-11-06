@@ -4,6 +4,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { chunkTerminalInput, CTRL_C } from "./input";
+import { checkStreamAuthentication } from "./api";
+import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import {
   FRAME_MODE,
   FRAME_SIZE,
@@ -53,6 +55,10 @@ export default function LiveTerminal({
   useEffect(() => {
     const container = host.current;
     if (!container) return;
+    let disposed = false;
+    const epoch = sessionEpoch();
+    const authSignal = sessionSignal();
+    const current = () => !disposed && sessionCurrent(epoch) && !authSignal.aborted;
 
     setConnection("connecting");
     setWritable(false);
@@ -99,11 +105,12 @@ export default function LiveTerminal({
     // Chunks are at most 16 KiB, so a large paste never trips the worker's
     // 64 KiB WebSocket read limit.
     term.onData((data) => {
-      if (!allowedRef.current || ws.readyState !== WebSocket.OPEN) return;
+      if (!current() || !allowedRef.current || ws.readyState !== WebSocket.OPEN) return;
       for (const chunk of chunkTerminalInput(data)) ws.send(chunk);
     });
 
     ws.onopen = () => {
+      if (!current()) { ws.close(); return; }
       setConnection("connected");
       try {
         // Local layout only: the shared PTY is not touched on connect. The
@@ -115,6 +122,7 @@ export default function LiveTerminal({
       }
     };
     ws.onmessage = (event) => {
+      if (!current()) return;
       if (typeof event.data !== "string") {
         term.write(new Uint8Array(event.data as ArrayBuffer));
         return;
@@ -146,11 +154,25 @@ export default function LiveTerminal({
         }
       }
     };
-    ws.onclose = () =>
-      setConnection((current) => (current === "failed" ? current : "closed"));
-    ws.onerror = () => setConnection("failed");
+    const probeAuthentication = () => {
+      if (current()) void checkStreamAuthentication().catch(() => { /* network loss is not an auth verdict */ });
+    };
+    ws.onclose = () => {
+      if (!current()) return;
+      setConnection((value) => value === "failed" ? value : "closed");
+      probeAuthentication();
+    };
+    ws.onerror = () => {
+      if (!current()) return;
+      setConnection("failed");
+      probeAuthentication();
+    };
+    const abortStream = () => { allowedRef.current = false; ws.close(); };
+    authSignal.addEventListener("abort", abortStream, { once: true });
 
     return () => {
+      disposed = true;
+      authSignal.removeEventListener("abort", abortStream);
       allowedRef.current = false;
       wsRef.current = null;
       if (pendingTimer.current !== undefined) {

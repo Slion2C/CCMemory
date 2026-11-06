@@ -102,7 +102,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}))
 	defer faultProxy.Close()
 	for _, spec := range []struct{ name, home string }{{"A", homeA}, {"B", homeB}} {
-		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
+		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`","allowedRepos":["*"],"confirmAllRepos":true}`)
 		var pairing struct{ Token string }
 		json.Unmarshal(raw, &pairing)
 		interval := 100 * time.Millisecond

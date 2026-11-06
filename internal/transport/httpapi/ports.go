@@ -20,6 +20,9 @@ type AuthService interface {
 	Authenticate(ctx context.Context, token string) (auth.AuthPrincipal, error)
 	Logout(ctx context.Context, token string) error
 	IssueToken(ctx context.Context, label string, repos []string) (string, time.Time, []string, error)
+	IssueAccessToken(ctx context.Context, label string, repos []string) (auth.IssuedAccessToken, error)
+	ListAccessTokens(ctx context.Context, cursor string, limit int) (auth.TokenPage, error)
+	RevokeAccessToken(ctx context.Context, id string) error
 }
 
 // DeviceService is the capability surface consumed by HTTP handlers.

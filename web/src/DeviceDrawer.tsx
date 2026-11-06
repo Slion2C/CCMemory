@@ -1,7 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useLiveRefresh } from "./liveRefresh";
 import { X } from "lucide-react";
-import { api, type DeviceInfo, type PairingCode } from "./api";
+import { api, securityError, type DeviceInfo, type PairingCode } from "./api";
+import RepoScopePicker, { emptyRepoScope, scopePayload, scopeReady } from "./RepoScopePicker";
+import { usePrivateDialog, usePrivateRequest, useRetryCooldown } from "./privateRequests";
 import RuntimeReplacement, { type ReplacementRequest } from "./RuntimeReplacement";
 
 type Props = { onClose: () => void };
@@ -25,52 +27,87 @@ export default function DeviceDrawer({ onClose }: Props) {
   const [name, setName] = useState("");
   const [pairing, setPairing] = useState<PairingCode>();
   const [busy, setBusy] = useState(false);
+  const [scope, setScope] = useState(emptyRepoScope);
+  const [revokeId, setRevokeId] = useState("");
+  const mutation = usePrivateRequest();
+  const metadataRequest = usePrivateRequest();
+  const { begin: beginMetadata } = metadataRequest;
+  const mutating = useRef(false);
+  const cooldown = useRetryCooldown();
+  const close = () => {
+    mutation.cancel();
+    metadataRequest.cancel();
+    setPairing(undefined);
+    onClose();
+  };
+  const dialog = usePrivateDialog(close);
 
   const load = useCallback(async (isCurrent: () => boolean = () => true) => {
+    const request = beginMetadata();
     try {
       const [result, snapshot] = await Promise.all([
-        api<{ devices: DeviceInfo[] }>("/hub/devices"),
-        api<{ replacements?: ReplacementRequest[] }>("/hub/protocol/snapshot"),
+        api<{ devices: DeviceInfo[] }>("/hub/devices", "GET", undefined, { signal: request.signal }),
+        api<{ replacements?: ReplacementRequest[] }>("/hub/protocol/snapshot", "GET", undefined, { signal: request.signal }),
       ]);
-      if (!isCurrent()) return;
+      if (!isCurrent() || !request.current()) return;
       setDevices(result.devices);
       setReplacements((snapshot.replacements ?? []).filter((item) => !item.usedAt));
       setError("");
-    } catch (cause) {
-      if (!isCurrent()) return;
-      setError(cause instanceof Error ? cause.message : "无法读取设备");
+    } catch {
+      if (!isCurrent() || !request.current()) return;
+      setError("无法读取设备。");
     }
-  }, []);
+  }, [beginMetadata]);
 
   useLiveRefresh(load, "devices");
 
   const createPairing = async () => {
+    if (mutating.current || cooldown.remaining || !scopeReady(scope)) return;
+    mutating.current = true;
+    const request = mutation.begin();
     setBusy(true);
+    setPairing(undefined);
     setError("");
     try {
-      setPairing(
-        await api<PairingCode>("/hub/devices/pairing-tokens", "POST", {
-          deviceName: name.trim(),
-        }),
-      );
+      const result = await api<PairingCode>("/hub/devices/pairing-tokens", "POST", {
+        deviceName: name.trim(), ...scopePayload(scope),
+      }, { signal: request.signal });
+      if (!request.current()) return;
+      if (typeof result.token !== "string" || result.token.length > 512 || !/^arp_[A-Za-z0-9_-]+$/.test(result.token)) {
+        setError("生成的配对码无法安全显示，请重新生成。");
+        return;
+      }
+      setPairing(result);
       setName("");
+      setScope(emptyRepoScope());
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法生成配对码");
+      if (!request.current()) return;
+      cooldown.apply(cause);
+      setError(securityError(cause, "无法生成配对码。"));
     } finally {
-      setBusy(false);
+      mutating.current = false;
+      if (request.current()) setBusy(false);
     }
   };
 
   const revoke = async (id: string) => {
+    if (mutating.current || cooldown.remaining || revokeId !== id) return;
+    mutating.current = true;
+    const request = mutation.begin();
     setBusy(true);
     setError("");
     try {
-      await api(`/hub/devices/${encodeURIComponent(id)}/revoke`, "POST", {});
+      await api(`/hub/devices/${encodeURIComponent(id)}/revoke`, "POST", {}, { signal: request.signal });
+      if (!request.current()) return;
+      setRevokeId("");
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法撤销设备");
+      if (!request.current()) return;
+      cooldown.apply(cause);
+      setError(securityError(cause, "无法撤销设备。"));
     } finally {
-      setBusy(false);
+      mutating.current = false;
+      if (request.current()) setBusy(false);
     }
   };
 
@@ -79,9 +116,11 @@ export default function DeviceDrawer({ onClose }: Props) {
       <button
         className="new-session-backdrop"
         aria-label="关闭设备管理"
-        onClick={onClose}
+        onClick={close}
       />
       <div
+        ref={dialog}
+        tabIndex={-1}
         className="new-session-dialog device-drawer"
         role="dialog"
         aria-modal="true"
@@ -96,7 +135,7 @@ export default function DeviceDrawer({ onClose }: Props) {
             type="button"
             className="icon"
             aria-label="关闭"
-            onClick={onClose}
+            onClick={close}
           >
             <X size={18} aria-hidden />
           </button>
@@ -116,7 +155,8 @@ export default function DeviceDrawer({ onClose }: Props) {
               onChange={(event) => setName(event.target.value)}
             />
           </label>
-          <button className="primary" type="submit" disabled={busy}>
+          <RepoScopePicker value={scope} onChange={setScope} disabled={busy} />
+          <button className="primary" type="submit" disabled={busy || cooldown.remaining > 0 || !scopeReady(scope)}>
             生成配对码
           </button>
         </form>
@@ -124,6 +164,7 @@ export default function DeviceDrawer({ onClose }: Props) {
           <div className="pairing-reveal" data-testid="pairing-code">
             <p>配对码（关闭此窗口后不再显示）</p>
             <code>{pairing.token}</code>
+            <button type="button" onClick={() => setPairing(undefined)}>隐藏并清除配对码</button>
             <p className="new-session-note">
               在 Runner 上使用 --pair-token。15 分钟内一次性有效。
             </p>
@@ -134,6 +175,7 @@ export default function DeviceDrawer({ onClose }: Props) {
             {error}
           </p>
         )}
+        {cooldown.remaining > 0 && <p role="status">请等待 {cooldown.remaining} 秒后再操作。</p>}
         {replacements.map((request) => (
           <RuntimeReplacement key={request.id} request={request} onConfirmed={() => load()} />
         ))}
@@ -164,15 +206,13 @@ export default function DeviceDrawer({ onClose }: Props) {
                 </p>
                 <p>{capabilityLine(device)}</p>
                 {device.runtimeId && <p>本次运行 {device.runtimeId}</p>}
-                {device.status !== "revoked" && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void revoke(device.id)}
-                  >
-                    撤销
-                  </button>
-                )}
+                {device.status !== "revoked" && (revokeId === device.id ? (
+                  <div className="token-revoke-confirm">
+                    <p>确认撤销此设备？已有连接会断开，后续接入需重新授权。</p>
+                    <button type="button" disabled={busy || cooldown.remaining > 0} onClick={() => void revoke(device.id)}>确认撤销设备</button>
+                    <button type="button" disabled={busy} onClick={() => setRevokeId("")}>取消撤销</button>
+                  </div>
+                ) : <button type="button" disabled={busy} onClick={() => setRevokeId(device.id)}>撤销</button>))}
               </li>
             ))
           )}
