@@ -2,7 +2,7 @@
 
 状态：Phase A 已实施（2026-11-06），对应 [ADR-0004](adr/0004-orchestration-engines.md)。实施时每一刀保持行为不变。
 
-实施进度：slice 0-3 已完成，`runnerengine.Engine.Run` 已接管 Runner 生命周期，`app` 非测试代码约 1540 行；剩余 slice 4 的 `Config` 按模式拆分与最终文档收尾。legacy `sessions.ExecutionView` 的删除仍等待兼容窗口决策。
+实施进度：slice 0-3 已完成，`runnerengine.Engine.Run` 已接管 Runner 生命周期，`Config` 已按 Agent / Local / Hub / Runner 嵌入拆分，`app` 非测试代码约 1563 行。legacy `sessions.ExecutionView` 的删除仍等待兼容窗口决策。
 
 本设计是 [目标模块架构](module-architecture.md) 的 **Phase A**：先抽出 `runnerengine` / `checkpointengine`，让 app 退回组合根。`catalog`、`execution`、`workspace`、`live`、`access` 的拆分属于后续 Phase B–E，本文不替代那份目标结构。
 

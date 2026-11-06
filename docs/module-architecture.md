@@ -2,7 +2,7 @@
 
 状态：目标设计（2026-11-06）。对应 [ADR-0005](adr/0005-capability-modules.md)。当前目录见 [directory-structure.md](directory-structure.md)；Phase A 的拆分细节见 [app-orchestration.md](app-orchestration.md)。
 
-实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；Phase B–E 尚未开始。当前 `app` 只保留组合、local 胶水、Hub maintenance/backup/verify、legacy executor adapter 与 CLI。
+实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；`lineage` 的所有协议动作已迁入纯决策模块（见 [lineage-decision.md](lineage-decision.md)），历史链原语已进入 `kernel/history`，项目与工作区类型及纯规则已进入 `workspace`。Phase B–E 的 `catalog`、`access`、`execution`、`protocol/live` 与 legacy 兼容窗口仍未开始。当前 `app` 只保留组合、local 胶水、Hub maintenance/backup/verify、legacy executor adapter、CLI，非测试代码约 1563 行。
 
 ## 1. 判定标准
 
