@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Illustrative only. runnerctl.py uses plistlib to generate escaped absolute
+     paths and config digest. Do not bootstrap this placeholder file. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agentrepo.runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>REPLACE_ABSOLUTE_PYTHON3</string>
+    <string>REPLACE_INSTALLED_RUNNERCTL_PY</string>
+    <string>run</string>
+    <string>--config</string><string>REPLACE_ABSOLUTE_CONFIG</string>
+    <string>--expected-digest</string><string>REPLACE_CONFIG_SHA256</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+  <key>Umask</key><integer>63</integer>
+  <key>WorkingDirectory</key><string>REPLACE_USER_HOME</string>
+  <key>StandardOutPath</key><string>REPLACE_PRIVATE_LOG_DIRECTORY/runner.stdout.log</string>
+  <key>StandardErrorPath</key><string>REPLACE_PRIVATE_LOG_DIRECTORY/runner.stderr.log</string>
+</dict>
+</plist>

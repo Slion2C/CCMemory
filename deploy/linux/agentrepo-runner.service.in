@@ -1,0 +1,22 @@
+# Illustrative template only; runnerctl.py generates and owns the final unit.
+# Each @...@ token is a complete systemd-quoted argument (not shell text).
+# Do not install this file literally or add unreviewed drop-ins.
+[Unit]
+Description=AgentRepo per-user Runner
+
+[Service]
+Type=simple
+ExecStart=@PYTHON@ @INSTALLED_RUNNERCTL@ run --config @CONFIG@ --expected-digest @CONFIG_SHA256@
+ExecStop=@PYTHON@ @INSTALLED_RUNNERCTL@ manager-stop --config @CONFIG@
+Restart=no
+TimeoutStopSec=60
+# Deliberately preserve processes if stop proof fails. This setting is deprecated
+# in systemd; no normal kill fallback may replace authenticated runner-stop.
+KillMode=none
+SendSIGKILL=no
+UMask=0077
+# No ProtectHome, RestrictNamespaces or copied Hub hardening: the user Runner
+# needs its actual Agent home/workspace and Linux user/PID namespaces.
+
+[Install]
+WantedBy=default.target
