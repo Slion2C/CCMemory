@@ -508,16 +508,14 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if state.HiddenBranch() && (q.Action == "start.reserve" || q.Action == "init.reserve") {
 		return Result{}, ErrConflict
 	}
-	switch q.Action {
-	case "workspace.aborted":
-		run, ok := state.Runs[q.RunID]
-		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || run.AbortIntegration != "pending" || (q.Stage != "done" && q.Stage != "failed") {
-			return Result{}, ErrConflict
+	if next, handled, err := DecideWorkspace(*state, q); handled {
+		if err != nil {
+			return Result{}, err
 		}
-		run.AbortIntegration = q.Stage
-		run.AbortMessage = q.Detail
-		state.Runs[q.RunID] = run
+		*state = next
 		return Result{}, nil
+	}
+	switch q.Action {
 	case "workspace.bind":
 		run, ok := state.Runs[q.RunID]
 		if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
@@ -550,48 +548,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 				return Result{}, err
 			}
 		}
-		return Result{}, nil
-	case "workspace.integration":
-		run, ok := state.Runs[q.RunID]
-		if !ok || run.Runtime != q.Runtime || run.State != "pending" || q.Integration == nil {
-			return Result{}, ErrConflict
-		}
-		if len(q.Integration.Message) > 8192 || len(q.Integration.Conflicts) > 10000 {
-			return Result{}, ErrConflict
-		}
-		run.Integration = q.Integration
-		state.Runs[q.RunID] = run
-		return Result{}, nil
-	case "worktree.report":
-		run, ok := state.Runs[q.RunID]
-		w := q.Worktree
-		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || w == nil || len(w.RepositoryPath) > 4096 || len(w.Path) > 4096 || w.Path == "" {
-			return Result{}, ErrConflict
-		}
-		if run.Worktree == nil {
-			if run.State != "pending" || w.Status != "restored" || state.Checkpoints[w.CheckpointID].Workspace == nil {
-				return Result{}, ErrConflict
-			}
-		} else {
-			if run.Worktree.Bound != w.Bound || run.Worktree.RepositoryPath != w.RepositoryPath || run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
-				return Result{}, ErrConflict
-			}
-			switch w.Status {
-			case "restored":
-				if run.State != "pending" {
-					return Result{}, ErrConflict
-				}
-			case "clean", "modified", "blocked", "removed":
-			default:
-				return Result{}, ErrConflict
-			}
-			pendingCleanup := run.Worktree.Status == "cleanup_requested" || run.Worktree.Status == "discard_requested"
-			if run.Worktree.Status == "removed" || (w.Status == "removed" && !pendingCleanup) || (pendingCleanup && w.Status != "blocked" && w.Status != "removed") {
-				return Result{}, ErrConflict
-			}
-		}
-		run.Worktree = w
-		state.Runs[q.RunID] = run
 		return Result{}, nil
 	case "checkpoint.discarded":
 		cp, ok := state.Checkpoints[q.CheckpointID]
