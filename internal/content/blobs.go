@@ -15,6 +15,7 @@ import (
 	"time"
 
 	auth "agentrepo/internal/auth"
+	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions"
 )
 
@@ -281,7 +282,6 @@ type VerifyReport struct {
 // Blobs is the Hub-side content-addressed store. File work never runs inside a
 // SQLite transaction; the physical object is published before its row commits.
 type Blobs struct {
-	files      Files
 	objectsDir string
 	uploadsDir string
 	store      Store
@@ -295,11 +295,16 @@ type Blobs struct {
 }
 
 // NewBlobs attaches a CAS to an open store under dataDir.
-func NewBlobs(store Store, files Files) *Blobs {
+// ObjectsDir is where content-addressed objects live below the data directory.
+func ObjectsDir(dir string) string { return filepath.Join(dir, "hub", "objects") }
+
+// UploadsDir is where in-progress upload parts live below the data directory.
+func UploadsDir(dir string) string { return filepath.Join(dir, "hub", "uploads") }
+
+func NewBlobs(store Store, dir string) *Blobs {
 	return &Blobs{
-		objectsDir: files.ObjectsDir(),
-		files:      files,
-		uploadsDir: files.UploadsDir(),
+		objectsDir: ObjectsDir(dir),
+		uploadsDir: UploadsDir(dir),
 		store:      store,
 		now:        time.Now,
 	}
@@ -348,7 +353,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 		if !ok || object.Size != normalized.Size {
 			continue
 		}
-		if info, err := b.files.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
+		if info, err := os.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
 			if ref.Kind != normalized.Kind {
 				ref.Kind = normalized.Kind
 				ref.CreatedAt = b.now()
@@ -397,7 +402,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 	if err := b.store.CreateBlobUpload(ctx, upload); err != nil {
 		return UploadState{}, err
 	}
-	if err := b.files.MkdirAll(b.uploadDir(id), 0o700); err != nil {
+	if err := os.MkdirAll(b.uploadDir(id), 0o700); err != nil {
 		_ = b.store.DeleteBlobUpload(ctx, id)
 		return UploadState{}, fmt.Errorf("无法创建上传目录：%w", err)
 	}
@@ -440,10 +445,10 @@ func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller,
 	if !ok {
 		return BlobPart{}, fmt.Errorf("%w：分片序号超出范围", ErrBlobBadRequest)
 	}
-	if err := b.files.MkdirAll(b.uploadDir(uploadID), 0o700); err != nil {
+	if err := os.MkdirAll(b.uploadDir(uploadID), 0o700); err != nil {
 		return BlobPart{}, fmt.Errorf("无法创建上传目录：%w", err)
 	}
-	tmp, err := b.files.CreateTemp(b.uploadDir(uploadID), fmt.Sprintf("%d.part-*.tmp", partNo))
+	tmp, err := os.CreateTemp(b.uploadDir(uploadID), fmt.Sprintf("%d.part-*.tmp", partNo))
 	if err != nil {
 		return BlobPart{}, fmt.Errorf("无法写入分片：%w", err)
 	}
@@ -457,20 +462,20 @@ func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller,
 		copyErr = closeErr
 	}
 	if copyErr != nil {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, fmt.Errorf("无法写入分片：%w", copyErr)
 	}
 	if written != expected {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, ErrPartSizeMismatch
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))
 	if actual != declaredSHA {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, ErrPartHashMismatch
 	}
-	if err := b.files.Replace(tmpName, b.partPath(uploadID, partNo)); err != nil {
-		_ = b.files.Remove(tmpName)
+	if err := atomicfile.Replace(tmpName, b.partPath(uploadID, partNo)); err != nil {
+		_ = os.Remove(tmpName)
 		return BlobPart{}, fmt.Errorf("无法保存分片：%w", err)
 	}
 	part := BlobPart{
@@ -518,7 +523,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 		if part.Size != expected {
 			return CompleteResult{}, fmt.Errorf("%w：第 %d 片", ErrPartSizeMismatch, n)
 		}
-		info, err := b.files.Stat(b.partPath(uploadID, n))
+		info, err := os.Stat(b.partPath(uploadID, n))
 		if err != nil || info.Size() != expected {
 			return CompleteResult{}, fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
 		}
@@ -528,10 +533,10 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	// exists. Reusing the object without this check would let any same-scope
 	// caller claim a known digest by uploading arbitrary same-size parts.
 	shardDir := filepath.Join(b.objectsDir, upload.SHA256[:2])
-	if err := b.files.MkdirAll(shardDir, 0o700); err != nil {
+	if err := os.MkdirAll(shardDir, 0o700); err != nil {
 		return CompleteResult{}, fmt.Errorf("无法创建内容目录：%w", err)
 	}
-	tmp, err := b.files.CreateTemp(shardDir, ".tmp-*")
+	tmp, err := os.CreateTemp(shardDir, ".tmp-*")
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("无法写入内容对象：%w", err)
 	}
@@ -555,7 +560,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		if isVerifyFailure(writeErr) {
 			b.dropUpload(ctx, uploadID)
 		}
@@ -565,17 +570,17 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	objectLock := b.objectLock(upload.SHA256)
 	objectLock.Lock()
 	deduplicated := false
-	if info, statErr := b.files.Stat(b.objectPath(upload.SHA256)); statErr == nil {
+	if info, statErr := os.Stat(b.objectPath(upload.SHA256)); statErr == nil {
 		if info.Size() != upload.Size {
 			objectLock.Unlock()
-			_ = b.files.Remove(tmpName)
+			_ = os.Remove(tmpName)
 			return CompleteResult{}, fmt.Errorf("%w：物理对象大小不一致", ErrBlobConflict)
 		}
 		deduplicated = true
-		_ = b.files.Remove(tmpName)
-	} else if renameErr := b.files.Replace(tmpName, b.objectPath(upload.SHA256)); renameErr != nil {
+		_ = os.Remove(tmpName)
+	} else if renameErr := atomicfile.Replace(tmpName, b.objectPath(upload.SHA256)); renameErr != nil {
 		objectLock.Unlock()
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return CompleteResult{}, fmt.Errorf("无法发布内容对象：%w", renameErr)
 	}
 	objectLock.Unlock()
@@ -584,7 +589,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	if err != nil {
 		return CompleteResult{}, err
 	}
-	_ = b.files.RemoveAll(b.uploadDir(uploadID))
+	_ = os.RemoveAll(b.uploadDir(uploadID))
 	return result, nil
 }
 
@@ -645,7 +650,7 @@ func (b *Blobs) OpenObject(ctx context.Context, sha256 string) (*os.File, BlobOb
 	if !ok {
 		return nil, BlobObject{}, ErrBlobNotFound
 	}
-	file, err := b.files.Open(b.objectPath(sha256))
+	file, err := os.Open(b.objectPath(sha256))
 	if err != nil {
 		return nil, object, ErrBlobCorrupt
 	}
@@ -755,7 +760,7 @@ func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
 			Detail: fmt.Sprintf("%s / %s / %s", ref.Project, ref.SessionKey, ref.Kind)})
 	}
 
-	entries, err := b.files.ReadDir(b.objectsDir)
+	entries, err := os.ReadDir(b.objectsDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", err)
 	}
@@ -773,7 +778,7 @@ func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
 			add(VerifyIssue{Kind: "unexpected_entry", Path: name})
 			continue
 		}
-		files, readErr := b.files.ReadDir(filepath.Join(b.objectsDir, name))
+		files, readErr := os.ReadDir(filepath.Join(b.objectsDir, name))
 		if readErr != nil {
 			return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", readErr)
 		}
@@ -820,7 +825,7 @@ func (b *Blobs) CleanupExpired(ctx context.Context) (int, error) {
 			lock.Unlock()
 			return removed, err
 		}
-		_ = b.files.RemoveAll(b.uploadDir(id))
+		_ = os.RemoveAll(b.uploadDir(id))
 		lock.Unlock()
 		removed++
 	}
@@ -842,7 +847,7 @@ func (b *Blobs) maybeCleanup(ctx context.Context) {
 func (b *Blobs) mergeParts(upload BlobUpload, stored map[int]BlobPart, count int, dst io.Writer, whole io.Writer, merged *int64) error {
 	buf := make([]byte, 128<<10)
 	for n := 1; n <= count; n++ {
-		part, err := b.files.Open(b.partPath(upload.UploadID, n))
+		part, err := os.Open(b.partPath(upload.UploadID, n))
 		if err != nil {
 			return fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
 		}
@@ -926,7 +931,7 @@ func (b *Blobs) state(ctx context.Context, upload BlobUpload) (UploadState, erro
 	}
 	uploaded := make([]int, 0, len(parts))
 	for _, part := range parts {
-		info, err := b.files.Stat(b.partPath(upload.UploadID, part.PartNo))
+		info, err := os.Stat(b.partPath(upload.UploadID, part.PartNo))
 		if err == nil && info.Size() == part.Size {
 			uploaded = append(uploaded, part.PartNo)
 		}
@@ -945,7 +950,7 @@ func (b *Blobs) state(ctx context.Context, upload BlobUpload) (UploadState, erro
 
 func (b *Blobs) dropUpload(ctx context.Context, uploadID string) {
 	_ = b.store.DeleteBlobUpload(ctx, uploadID)
-	_ = b.files.RemoveAll(b.uploadDir(uploadID))
+	_ = os.RemoveAll(b.uploadDir(uploadID))
 }
 
 func (b *Blobs) objectPath(sha256 string) string {
@@ -1045,7 +1050,7 @@ type fileDigest struct {
 }
 
 func (b *Blobs) hashFile(path string) (fileDigest, error) {
-	file, err := b.files.Open(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return fileDigest{}, err
 	}

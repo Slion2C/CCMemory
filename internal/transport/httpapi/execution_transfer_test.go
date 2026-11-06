@@ -16,7 +16,6 @@ import (
 	"agentrepo/internal/content"
 	"agentrepo/internal/protocol/hub"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/contentfs"
 	"github.com/coder/websocket"
 )
 
@@ -34,7 +33,7 @@ func testHandoff(t *testing.T, guided bool) {
 	srv, st, cleanup := newHistoryServer(t, dir)
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
-	srv.Blobs = content.NewBlobs(st, contentfs.New(dir))
+	srv.Blobs = content.NewBlobs(st, dir)
 	srv.StateEngine = agents.StateEngine()
 	admin := loginAdmin(t, srv)
 	key := sessions.Key("claude", authIDA)

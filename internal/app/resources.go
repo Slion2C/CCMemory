@@ -8,7 +8,6 @@ import (
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
@@ -48,7 +47,7 @@ func openResources(dir string, roots []sessions.Root, local, readOnly bool) (*re
 		support.Refreshed = deviceHub.BroadcastRefresh
 	}
 	svc := sessions.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
-	blobs := content.NewBlobs(st, contentfs.New(dir))
+	blobs := content.NewBlobs(st, dir)
 	if !readOnly {
 		_, _ = blobs.CleanupExpired(context.Background())
 	}

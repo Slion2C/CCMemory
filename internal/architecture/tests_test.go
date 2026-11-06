@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -56,6 +57,17 @@ func TestProductionDependencies(t *testing.T) {
 			file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
 			if err != nil {
 				return err
+			}
+			// The legacy execution presentation must not leak into the new
+			// orchestration engines while its compatibility window is open.
+			if pkg == "internal/runnerengine" || pkg == "internal/checkpointengine" {
+				raw, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return readErr
+				}
+				if strings.Contains(string(raw), "ExecutionView") {
+					t.Errorf("legacy execution type leaked into orchestration engine: %s", rel)
+				}
 			}
 			if graph[pkg] == nil {
 				graph[pkg] = map[string]bool{}

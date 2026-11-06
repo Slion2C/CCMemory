@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	content "agentrepo/internal/content"
-	"agentrepo/internal/storage/contentfs"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -40,7 +39,7 @@ func TestLivePublishEndToEndOverHTTP(t *testing.T) {
 	data := t.TempDir()
 	srv, st, cleanup := newHistoryServer(t, data)
 	defer cleanup()
-	srv.Blobs = content.NewBlobs(st, contentfs.New(data))
+	srv.Blobs = content.NewBlobs(st, data)
 	srv.Protocol = lineage.New(st, lineage.Options{})
 	token := pairBlobDevice(t, srv, "e2e-device", []string{"git:host/org/repo"})
 	server := httptest.NewServer(srv.Handler())

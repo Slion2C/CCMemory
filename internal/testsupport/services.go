@@ -10,7 +10,6 @@ import (
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	sqlite "agentrepo/internal/storage/sqlite"
@@ -50,7 +49,7 @@ func open(dir string, roots []sessions.Root, local, readonly bool) (*Service, er
 	if local {
 		src = sessionfs.Source{Catalog: sessionfs.New(roots, agents.Transcripts()...), Directory: sqlite.Source{Store: db, DeviceID: db.DeviceID(), LocalOnly: true}}
 	}
-	fixture := &Service{DB: db, DataDir: dir, blobs: content.NewBlobs(db, contentfs.New(dir))}
+	fixture := &Service{DB: db, DataDir: dir, blobs: content.NewBlobs(db, dir)}
 	support := sessions.RepositorySupport{Enrich: gitmeta.Enrich, Online: func(id string) bool {
 		if fixture.devices != nil {
 			return fixture.devices.Online(id)
