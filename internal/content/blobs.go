@@ -76,141 +76,32 @@ type BlobCaller struct {
 	SnapshotProvidedByDevice map[string]bool
 }
 
-func (c BlobCaller) snapshotProvided() bool {
-	return c.SessionsProvided || c.Sessions != nil
+func (c BlobCaller) access() sessions.BlobAccess {
+	return sessions.BlobAccess{
+		Repos: c.Repos, DeviceID: c.DeviceID, Admin: c.Admin, Local: c.Local,
+		Sessions: c.Sessions, SessionsProvided: c.SessionsProvided,
+		SnapshotProvidedByDevice: c.SnapshotProvidedByDevice,
+	}
 }
+
+func (c BlobCaller) snapshotProvided() bool { return c.access().SnapshotProvided() }
 
 func (c BlobCaller) snapshotProvidedFor(deviceID string) bool {
-	if c.SnapshotProvidedByDevice != nil {
-		return c.SnapshotProvidedByDevice[deviceID]
-	}
-	return c.snapshotProvided()
+	return c.access().SnapshotProvidedFor(deviceID)
 }
 
-func (c BlobCaller) canProject(project string) bool {
-	if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvided() {
-		// A legacy caller that has not supplied any snapshot may still use its
-		// explicit project grant. Once a complete snapshot is supplied, even
-		// an empty one, the identity must resolve through RepoKey below.
-		for _, grant := range c.Repos {
-			if !strings.HasPrefix(grant, "local:") && !strings.HasPrefix(grant, "git:") && grant == project {
-				return true
-			}
-		}
-		return false
-	}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.Project == project && item.RepoKey != "" {
-			return true
-		}
-	}
-	return false
-}
+func (c BlobCaller) canProject(project string) bool { return c.access().CanProject(project) }
 
-// canBlobSpec checks the identity that a new reference will carry. With a
-// complete snapshot, a project path must resolve to one stable repository key
-// inside the caller's grant set.
 func (c BlobCaller) canBlobSpec(spec BlobSpec) bool {
-	if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvided() {
-		return c.canProject(spec.Project)
-	}
-	_, ok := c.blobRepoKey(BlobRef{
-		Project:       spec.Project,
-		SessionKey:    spec.SessionKey,
-		OwnerDeviceID: c.DeviceID,
-	})
-	return ok
+	return c.access().CanBlobSpec(spec.Project, spec.SessionKey)
 }
 
-// canBlobRef authorizes the persisted repository identity and then applies the
-// same device/project/session boundaries as FilterSessions. A runner's device
-// boundary is checked before a wildcard grant is honored. Restricted callers
-// must also prove that the owner device has submitted a snapshot in its
-// current pairing generation; a missing repo key is legacy data and is never
-// authorized for them.
 func (c BlobCaller) canBlobRef(ref BlobRef) bool {
-	if c.Admin || c.Local {
-		return true
-	}
-	if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID {
-		return false
-	}
-	if auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvidedFor(ref.OwnerDeviceID) {
-		// A runner may finish an upload before its first workspace frame is
-		// delivered. Keep that device's own in-flight/legacy lifecycle usable;
-		// browser and other restricted callers still require the owner's current
-		// snapshot and therefore cannot use this path.
-		return c.DeviceID != "" && ref.OwnerDeviceID == c.DeviceID && c.canProject(ref.Project)
-	}
-	if ref.RepoKey == "" || ref.OwnerDeviceID == "" {
-		return false
-	}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.RepoKey != ref.RepoKey || item.Project != ref.Project {
-			continue
-		}
-		if ref.OwnerDeviceID != "" && item.DeviceID != ref.OwnerDeviceID {
-			continue
-		}
-		if ref.SessionKey != "" && !blobRefSessionMatches(item, ref.SessionKey) {
-			continue
-		}
-		if item.RepoKey != "" {
-			return true
-		}
-	}
-	return false
+	return c.access().CanBlobRef(ref.Project, ref.SessionKey, ref.OwnerDeviceID, ref.RepoKey)
 }
 
-// blobRepoKey resolves the identity for a newly created reference from the
-// complete snapshot already attached to the caller. It only considers
-// sessions inside the caller's grant set, retaining path/device boundaries.
 func (c BlobCaller) blobRepoKey(ref BlobRef) (string, bool) {
-	if !c.snapshotProvided() {
-		return "", true
-	}
-	keys := map[string]struct{}{}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.RepoKey == "" || item.Project != ref.Project {
-			continue
-		}
-		if ref.OwnerDeviceID != "" && item.DeviceID != ref.OwnerDeviceID {
-			continue
-		}
-		if ref.SessionKey != "" && !blobRefSessionMatches(item, ref.SessionKey) {
-			continue
-		}
-		keys[item.RepoKey] = struct{}{}
-	}
-	if len(keys) != 1 {
-		if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-			return "", true
-		}
-		return "", false
-	}
-	for key := range keys {
-		return key, true
-	}
-	return "", false
-}
-
-func blobRefSessionMatches(item sessions.Session, key string) bool {
-	if item.Key == key {
-		return true
-	}
-	// Hub directory keys namespace remote sessions while blob declarations keep
-	// the runner's native session key. Accept that one representation pair only.
-	prefix := "device:" + item.DeviceID + ":"
-	return strings.HasPrefix(item.Key, prefix) && strings.TrimPrefix(item.Key, prefix) == key
+	return c.access().BlobRepoKey(ref.Project, ref.SessionKey, ref.OwnerDeviceID)
 }
 
 // BlobSpec is a client's upload declaration. OwnerDeviceID is ignored: the
