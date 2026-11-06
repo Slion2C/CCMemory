@@ -265,3 +265,57 @@ func TestDecideInitStopAndBindCopy(t *testing.T) {
 		t.Fatal("bind mutated the original state")
 	}
 }
+
+func runDecideFixture() (State, Request, Copy) {
+	rt := Runtime{DeviceID: "A"}
+	claim := Claim{LeaseID: "L", Runtime: rt, CopyID: "copy"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	state := State{
+		ID: "lin", Runs: map[string]Run{"run": {ID: "run", Runtime: rt, CopyID: "copy", State: "running"}},
+		Lease: &Lease{Claim: claim, Mode: "observed"},
+	}
+	q := Request{RunID: "run", Runtime: rt, Copy: c, Claim: claim}
+	return state, q, c
+}
+
+func TestDecideRunStopAndObserver(t *testing.T) {
+	state, q, c := runDecideFixture()
+	q.Action = "run.stop"
+	d, handled, err := DecideRun(state, q, c, time.Now())
+	if err != nil || !handled || d.State.Runs["run"].State != "stopping" || d.State.InputVersion != state.InputVersion+1 {
+		t.Fatalf("stop = %+v, %v", d.State, err)
+	}
+	if state.Runs["run"].State != "running" {
+		t.Fatal("stop mutated the original state")
+	}
+
+	q.Action = "observer.heartbeat"
+	d, handled, err = DecideRun(state, q, c, time.Now())
+	if err != nil || !handled || !d.State.Lease.ExpiresAt.After(state.Lease.ExpiresAt) {
+		t.Fatalf("heartbeat = %+v, %v", d.State, err)
+	}
+	q.Action = "observer.release"
+	d, handled, err = DecideRun(state, q, c, time.Now())
+	if err != nil || !handled || d.State.Lease != nil {
+		t.Fatalf("release = %+v, %v", d.State, err)
+	}
+}
+
+func TestDecideRunFailAndProgress(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	state := State{ID: "lin", Runs: map[string]Run{"run": {ID: "run", Runtime: rt, State: "pending"}}}
+	q := Request{RunID: "run", Runtime: rt, Failure: &StartFailure{Reason: "preparation_failed", ProcessState: "not_created", SessionAcquired: "never"}}
+	q.Action = "run.fail"
+	d, handled, err := DecideRun(state, q, Copy{}, time.Now())
+	if err != nil || !handled || d.State.Runs["run"].State != "not_started" {
+		t.Fatalf("run fail = %+v, %v", d.State, err)
+	}
+
+	state, q, c := runDecideFixture()
+	q.Action = "checkpoint.progress"
+	q.CheckpointID, q.Stage = "cp", "UPLOADING"
+	d, handled, err = DecideRun(state, q, c, time.Now())
+	if err != nil || !handled || d.State.CheckpointSync == nil || d.State.CheckpointSync.ID != "cp" {
+		t.Fatalf("progress = %+v, %v", d.State, err)
+	}
+}

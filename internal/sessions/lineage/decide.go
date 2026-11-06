@@ -152,6 +152,104 @@ func DecideWorkspaceBind(state State, q Request, catalog WorkspaceCatalog, now t
 	return Decision{State: next, Effects: effects}, true, nil
 }
 
+// DecideRun handles run, observer, lease, start-failure and progress reports
+// that only mutate the aggregate. bound is the copy already validated by the
+// caller. Store reads and writes remain in the transaction.
+func DecideRun(state State, q Request, bound Copy, now time.Time) (Decision, bool, error) {
+	switch q.Action {
+	case "run.stop":
+		next := cloneRunState(state)
+		r, ok := next.Runs[q.RunID]
+		if !ok || r.Runtime != q.Runtime || r.CopyID != bound.ID {
+			return Decision{}, true, ErrFenced
+		}
+		if r.State != "stopped" && r.State != "not_started" {
+			r.State = "stopping"
+			next.Runs[r.ID] = r
+			next.InputHolder = ""
+			next.InputVersion++
+		}
+		return Decision{State: next}, true, nil
+	case "observer.heartbeat":
+		next := cloneRunState(state)
+		if err := owns(&next, q); err != nil {
+			return Decision{}, true, err
+		}
+		next.Lease.ExpiresAt = now.Add(leaseDuration)
+		return Decision{State: next}, true, nil
+	case "observer.release":
+		next := cloneRunState(state)
+		if err := owns(&next, q); err != nil {
+			return Decision{}, true, err
+		}
+		if next.Lease.Mode != "observed" || next.Reservation != nil {
+			return Decision{}, true, ErrConflict
+		}
+		next.Lease = nil
+		return Decision{State: next}, true, nil
+	case "lease.upgrade", "lease.activate":
+		next := cloneRunState(state)
+		if _, err := activate(&next, q, now); err != nil {
+			return Decision{}, true, err
+		}
+		return Decision{State: next}, true, nil
+	case "start_failed":
+		next := cloneRunState(state)
+		if _, err := startFailed(&next, q); err != nil {
+			return Decision{}, true, err
+		}
+		return Decision{State: next}, true, nil
+	case "run.fail":
+		next := cloneRunState(state)
+		if _, err := runFail(&next, q, now); err != nil {
+			return Decision{}, true, err
+		}
+		return Decision{State: next}, true, nil
+	case "checkpoint.progress":
+		next := cloneRunState(state)
+		if owns(&next, q) != nil || (q.CheckpointRequestID != "" && (next.CheckpointRequest == nil || next.CheckpointRequest.ID != q.CheckpointRequestID)) {
+			return Decision{}, true, ErrFenced
+		}
+		if (q.Stage != "LOCAL_CAPTURED" && q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
+			return Decision{}, true, ErrConflict
+		}
+		next.CheckpointSync = &CheckpointRequest{ID: q.CheckpointID, DeviceID: q.Runtime.DeviceID, CreatedAt: now, Stage: q.Stage, Detail: q.Detail}
+		if q.CheckpointRequestID != "" {
+			next.CheckpointRequest.Stage, next.CheckpointRequest.Detail = q.Stage, q.Detail
+		}
+		return Decision{State: next}, true, nil
+	}
+	return Decision{}, false, nil
+}
+
+func cloneRunState(state State) State {
+	next := state
+	next.Runs = cloneRuns(state.Runs)
+	if state.Lease != nil {
+		lease := *state.Lease
+		next.Lease = &lease
+	}
+	if state.Reservation != nil {
+		reservation := *state.Reservation
+		next.Reservation = &reservation
+	}
+	if state.IssuedClaims != nil {
+		next.IssuedClaims = make(map[string]Claim, len(state.IssuedClaims))
+		for k, v := range state.IssuedClaims {
+			next.IssuedClaims[k] = v
+		}
+	}
+	if state.CheckpointSync != nil {
+		sync := *state.CheckpointSync
+		next.CheckpointSync = &sync
+	}
+	if state.CheckpointRequest != nil {
+		request := *state.CheckpointRequest
+		next.CheckpointRequest = &request
+	}
+	return next
+}
+
 // InitInputs carries the reads an initialization decision needs.
 type InitInputs struct {
 	Caller        Caller

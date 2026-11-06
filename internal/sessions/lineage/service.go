@@ -594,42 +594,37 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 	}
 	if q.Action == "run.fail" {
-		return runFail(state, q, now)
+		decision, handled, err := DecideRun(*state, q, Copy{}, now)
+		if !handled {
+			return Result{}, ErrUnsupported
+		}
+		if err != nil {
+			return Result{}, err
+		}
+		if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+			return Result{}, err
+		}
+		return Result{}, nil
 	}
 	c, err := boundCopy(tx, state, q)
 	if err != nil {
 		return Result{}, err
 	}
+	if decision, handled, err := DecideRun(*state, q, c, now); handled {
+		if err != nil {
+			return Result{}, err
+		}
+		if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+			return Result{}, err
+		}
+		return Result{}, nil
+	}
 	switch q.Action {
-	case "run.stop":
-		r, ok := state.Runs[q.RunID]
-		if !ok || r.Runtime != q.Runtime || r.CopyID != c.ID {
-			return Result{}, ErrFenced
-		}
-		if r.State != "stopped" && r.State != "not_started" {
-			r.State = "stopping"
-			state.Runs[r.ID] = r
-			state.InputHolder = ""
-			state.InputVersion++
-		}
 	case "observer.register", "reconcile":
 		if bound := state.DeviceCopies[q.Runtime.DeviceID]; bound != "" && bound != c.ID {
 			return Result{}, ErrFenced
 		}
 		return reconcile(tx, state, q, now)
-	case "observer.heartbeat":
-		if err := owns(state, q); err != nil {
-			return Result{}, err
-		}
-		state.Lease.ExpiresAt = now.Add(leaseDuration)
-	case "observer.release":
-		if err := owns(state, q); err != nil {
-			return Result{}, err
-		}
-		if state.Lease.Mode != "observed" || state.Reservation != nil {
-			return Result{}, ErrConflict
-		}
-		state.Lease = nil
 	case "history.batch":
 		if err := owns(state, q); err != nil {
 			return Result{}, err
@@ -672,22 +667,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return s.livePublish(tx, state, c, q)
 	case "start.reserve":
 		return s.reserve(tx, caller, state, q, now)
-	case "lease.upgrade", "lease.activate":
-		return activate(state, q, now)
-	case "start_failed":
-		return startFailed(state, q)
-	case "checkpoint.progress":
-		if owns(state, q) != nil || (q.CheckpointRequestID != "" && (state.CheckpointRequest == nil || state.CheckpointRequest.ID != q.CheckpointRequestID)) {
-			return Result{}, ErrFenced
-		}
-		if (q.Stage != "LOCAL_CAPTURED" && q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
-			return Result{}, ErrConflict
-		}
-		state.CheckpointSync = &CheckpointRequest{ID: q.CheckpointID, DeviceID: q.Runtime.DeviceID, CreatedAt: now, Stage: q.Stage, Detail: q.Detail}
-		if q.CheckpointRequestID != "" {
-			state.CheckpointRequest.Stage, state.CheckpointRequest.Detail = q.Stage, q.Detail
-		}
-		return Result{}, nil
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
 	case "stop.evidence", "archive.stale":
