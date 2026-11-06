@@ -469,18 +469,12 @@ func checkpointID(lineageID, copyID string, claim lineage.Claim, head lineage.He
 	return "checkpoint-" + digestID(lineageID, copyID, claim.LeaseID, head.Hash)
 }
 
+// CapturedID identifies the frozen package, not just its display-history cut.
+// Native metadata or dependencies can change while that cut stays the same.
+// Manual saves and live baselines must use this same identity rule.
 func CapturedID(r ProtocolReceipt, cp lineage.Checkpoint) string {
 	id := checkpointID(r.LineageID, r.Copy.ID, r.Claim, cp.CoversThrough)
-	if cp.Workspace != nil {
-		return "checkpoint-" + digestID(id, cp.Manifest)
-	}
-	return id
-}
-
-// CheckpointID is the identity of one checkpoint cut. Manual saves and live
-// baselines both use it, so one cut has one checkpoint ID.
-func CheckpointID(lineageID, copyID string, claim lineage.Claim, head lineage.Head) string {
-	return checkpointID(lineageID, copyID, claim, head)
+	return "checkpoint-" + digestID(id, cp.Manifest)
 }
 
 // captureJob is one scheduled capture pass. Its runner is a clone made on the Step
@@ -631,6 +625,9 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 				id = request.ID
 			}
 			detail := "本机保存未完成，等待安全采集边界或连接恢复。"
+			if errors.Is(err, lineage.ErrConflict) {
+				detail = "检查点保存发生协议冲突，请重试；持续出现时请检查 Runner 日志。"
+			}
 			// Git may include credential-bearing URLs in its stderr. Only surface
 			// the locally defined preflight diagnostics to the browser.
 			for _, prefix := range []string{"检查点暂不支持", "等待受管", "等待 Agent", "原生文件编码", "未配置检查点", "原生记录脱敏"} {

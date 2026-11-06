@@ -145,6 +145,15 @@ func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
 	if cp.Manifest == "" || cp.NativeCut.Offset == 0 || cp.Workspace != nil || cp.Recoverability != "partial" || cp.CaptureMode != "live" {
 		t.Fatalf("unexpected native checkpoint: %+v", cp)
 	}
+	// Repeating a manual save must freeze the same package, not a new manifest
+	// solely because its export wall clock changed.
+	again, err := p.Capture(context.Background(), r, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Manifest != cp.Manifest || again.ID != cp.ID {
+		t.Fatalf("unchanged native files changed checkpoint: %s/%s -> %s/%s", cp.ID, cp.Manifest, again.ID, again.Manifest)
+	}
 	r.Run.ID = "managed"
 	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
 		t.Fatal("manual managed workspace capture must still require its supervisor")

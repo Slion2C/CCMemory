@@ -756,6 +756,42 @@ func TestRunnerDivergenceWaitsForBranchDecision(t *testing.T) {
 	if branch.Head.Records != 2 || views[0].State.HistoryHead != head {
 		t.Fatal("divergent histories were mixed")
 	}
+	configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
+	stepCapture := func() {
+		t.Helper()
+		if err := p.Step(ctx, "token"); err != nil {
+			t.Fatal(err)
+		}
+		p.WaitCaptures()
+	}
+	stepCapture() // The initial branch automatically requests a checkpoint.
+	first := snapshotState(t, tr, branch.ID)
+	if first.CheckpointRequest != nil || len(first.Checkpoints) != 1 {
+		t.Fatalf("initial branch checkpoint not saved: %+v", first.CheckpointRequest)
+	}
+	// Native metadata/dependencies can change without changing display history.
+	// A new package at the same history cut must not collide with the old ID.
+	manifest := strings.Repeat("c", 64)
+	registerProtocolManifest(t, tr, manifest)
+	capture := p.Capture
+	p.Capture = func(ctx context.Context, r runner.ProtocolReceipt, mode string) (lineage.Checkpoint, error) {
+		cp, err := capture(ctx, r, mode)
+		cp.Manifest = manifest
+		return cp, err
+	}
+	for i := 0; i < 2; i++ {
+		if err := tr.service.ResolveBranch(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, branch.ID, "checkpoint"); err != nil {
+			t.Fatal(err)
+		}
+		stepCapture()
+		got := snapshotState(t, tr, branch.ID)
+		if got.CheckpointRequest != nil || len(got.Checkpoints) != 2 {
+			t.Fatalf("branch save must preserve both packages and complete repeated requests: checkpoints=%d request=%+v", len(got.Checkpoints), got.CheckpointRequest)
+		}
+		if parent := snapshotState(t, tr, id); parent.HistoryHead != head || len(parent.Checkpoints) != 0 {
+			t.Fatal("branch checkpoint changed original session")
+		}
+	}
 	before, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
@@ -839,15 +875,21 @@ func configureProtocolCapture(t *testing.T, p *runner.ProtocolRunner, tr *protoc
 		}
 		return lineage.Checkpoint{Manifest: strings.Repeat("b", 64), NativeCut: got.Cut, CoversThrough: got.Heads[len(got.Heads)-1], Recoverability: "verified", CaptureMode: mode, Claim: r.Claim}, nil
 	}
-	blob, now := strings.Repeat("b", 64), time.Now()
-	ctx := context.Background()
-	if err := tr.store.CreateBlobUpload(ctx, content.BlobUpload{UploadID: "capture-upload", SHA256: blob, Size: 0, PartSize: 1, OwnerDeviceID: "a", RepoKey: "git:repo", SessionKey: "device:a:native", Kind: "session-manifest", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tr.store.FinishBlobUpload(ctx, "capture-upload", content.BlobObject{SHA256: blob, Size: 0, CreatedAt: now}, content.BlobRef{SHA256: blob, RepoKey: "git:repo", SessionKey: "device:a:native", OwnerDeviceID: "a", Kind: "session-manifest", CreatedAt: now}, now); err != nil {
-		t.Fatal(err)
-	}
+	registerProtocolManifest(t, tr, strings.Repeat("b", 64))
 	return modes
+}
+
+func registerProtocolManifest(t *testing.T, tr *protocolTransport, blob string) {
+	t.Helper()
+	now := time.Now()
+	ctx := context.Background()
+	uploadID := "capture-" + blob
+	if err := tr.store.CreateBlobUpload(ctx, content.BlobUpload{UploadID: uploadID, SHA256: blob, Size: 0, PartSize: 1, OwnerDeviceID: "a", RepoKey: "git:repo", SessionKey: "device:a:native", Kind: "session-manifest", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.store.FinishBlobUpload(ctx, uploadID, content.BlobObject{SHA256: blob, Size: 0, CreatedAt: now}, content.BlobRef{SHA256: blob, RepoKey: "git:repo", SessionKey: "device:a:native", OwnerDeviceID: "a", Kind: "session-manifest", CreatedAt: now}, now); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {

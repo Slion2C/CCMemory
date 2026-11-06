@@ -1170,9 +1170,8 @@ func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.
 	if err != nil {
 		return err
 	}
-	// Capture does not name the cut. A live baseline needs the same ID as a manual
-	// save, because the Hub resolves a rebase by checkpoint ID.
-	cp.ID = runner.CheckpointID(s.ID, c.ID, r.Claim, cp.CoversThrough)
+	// A live baseline and a manual save of the same package share an ID.
+	cp.ID = runner.CapturedID(r, cp)
 	r.Checkpoint = &cp
 	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
 	if err != nil {

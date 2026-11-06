@@ -288,21 +288,24 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if err != nil {
 				return lineage.Checkpoint{}, err
 			}
-			info, err := os.Stat(item.File)
-			if err != nil {
-				return lineage.Checkpoint{}, err
-			}
-			result.Manifest.CreatedAt = info.ModTime().UTC()
 			result.Manifest.Workspace = workspace
-			data, err := engine.MarshalManifest(result.Manifest)
-			if err != nil {
-				return lineage.Checkpoint{}, err
-			}
-			sum := sha256.Sum256(data)
-			result.ManifestSHA256 = hex.EncodeToString(sum[:])
-			if err = atomicfile.Write(objectPath(result.ManifestSHA256), data); err != nil {
-				return lineage.Checkpoint{}, err
-			}
+		}
+		// A repeated capture of unchanged files must not differ only because
+		// Export used a new wall-clock timestamp. Apply this to native-only
+		// observer captures as well as supervised workspace captures.
+		info, err := os.Stat(item.File)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		result.Manifest.CreatedAt = info.ModTime().UTC()
+		data, err := engine.MarshalManifest(result.Manifest)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		sum := sha256.Sum256(data)
+		result.ManifestSHA256 = hex.EncodeToString(sum[:])
+		if err = atomicfile.Write(objectPath(result.ManifestSHA256), data); err != nil {
+			return lineage.Checkpoint{}, err
 		}
 		var scan lineage.Transcript
 		objects := map[string]bool{}

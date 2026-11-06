@@ -24,7 +24,7 @@ func manualCheckpoint(t *testing.T, ctx context.Context, live *liveSync, f persi
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.ID = runner.CheckpointID(s.ID, f.copy.ID, r.Claim, cp.CoversThrough)
+	cp.ID = runner.CapturedID(r, cp)
 	cp.Claim = r.Claim
 	if s.Checkpoints == nil {
 		s.Checkpoints = map[string]lineage.Checkpoint{}
