@@ -8,6 +8,7 @@ import (
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/transport/hubclient"
 )
 
 // CheckpointRestorer restores a legacy bundle-only checkpoint into a target
@@ -37,10 +38,22 @@ type Options struct {
 	DataDir string
 	HubURL  string
 
+	PairToken  string
+	DeviceName string
+
 	CodexHome  string
 	ClaudeHome string
 	CodexBin   string
 	ClaudeBin  string
+
+	RefreshInterval    time.Duration
+	CheckpointInterval time.Duration
+
+	Source     *Source
+	Transport  *hubclient.ControlClient
+	Executor   *runner.Executor
+	Adapters   map[string]sessions.TranscriptAdapter
+	Ready      func()
 
 	Checkpoints        Checkpoints
 	CheckpointRestorer CheckpointRestorer

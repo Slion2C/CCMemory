@@ -1,4 +1,4 @@
-package app
+package runnerengine
 
 import (
 	"context"
@@ -134,12 +134,11 @@ func (c *runnerControl) finish(runErr error) error {
 	return errors.Join(err, removeErr)
 }
 
-func stopRunner(ctx context.Context, cfg Config) error {
-	dir, err := canonicalRunnerDir(cfg.DataDir)
+func StopRunner(ctx context.Context, dataDir string, out io.Writer) error {
+	dir, err := canonicalRunnerDir(dataDir)
 	if err != nil {
 		return errors.New("runner data directory is unavailable")
 	}
-	out := cfg.Output
 	if out == nil {
 		out = os.Stdout
 	}

@@ -29,7 +29,6 @@ import (
 	"agentrepo/internal/runnerengine"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/sqlite"
@@ -172,7 +171,7 @@ func Run(ctx context.Context, cfg Config) error {
 	case Hub:
 		return runHub(ctx, cfg)
 	case RunnerStop:
-		return stopRunner(ctx, cfg)
+		return runnerengine.StopRunner(ctx, cfg.DataDir, cfg.Output)
 	case CodeReclaim:
 		return checkpointengine.Reclaim(ctx, checkpointengine.ReclaimOptions{
 			DataDir:            cfg.DataDir,
@@ -417,39 +416,9 @@ func writeReport(out io.Writer, report sqlite.BackupReport) error {
 	return err
 }
 
-func runRunner(ctx context.Context, cfg Config) (runErr error) {
+func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
-	}
-	if cfg.CheckpointInterval < 0 {
-		cfg.CheckpointInterval = 0
-	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return fmt.Errorf("无法创建数据目录：%w", err)
-	}
-	lock, err := datalock.Acquire(cfg.DataDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
-	ctx, cancelRunner := context.WithCancel(ctx)
-	defer cancelRunner()
-	control, err := startRunnerControl(cfg.DataDir, cancelRunner)
-	if err != nil {
-		return err
-	}
-	defer func() { runErr = errors.Join(runErr, control.finish(runErr)) }()
-	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
-		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
-		if cfg.Ready != nil {
-			cfg.Ready(Info{Kind: Runner})
-		}
-		<-ctx.Done()
-		log.Print("Runner 已停止")
-		return nil
-	}
-	if cfg.HubURL == "" {
-		return errors.New("缺少 Hub 地址")
 	}
 	roots := []sessions.Root{}
 	if cfg.CodexHome != "" {
@@ -462,24 +431,13 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 	for _, adapter := range agents.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	client := &runner.Client{
-		Source:          &runnerengine.Source{Roots: roots, Dir: cfg.DataDir},
-		RefreshInterval: cfg.RefreshInterval,
-		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
-		DataDir:         cfg.DataDir,
-		PairToken:       cfg.PairToken,
-		DeviceName:      cfg.DeviceName,
-		CodexBin:        cfg.CodexBin,
-		ClaudeBin:       cfg.ClaudeBin,
-		RedactText:      redact.Text,
-	}
-	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), cfg.WorkerExecutable)
+	source := &runnerengine.Source{Roots: roots, Dir: cfg.DataDir}
+	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
+	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
 		return err
 	}
-	client.Executor = executor
-	protocolSource := client.Source.(*runnerengine.Source).ProtocolView()
-	transport := client.Transport.(*hubclient.ControlClient)
+	protocolSource := source.ProtocolView()
 	checkpoints := checkpointengine.New(checkpointengine.Options{
 		DataDir:          cfg.DataDir,
 		HubURL:           cfg.HubURL,
@@ -494,71 +452,34 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 		PublishWorkspace: gitcheckpoint.Publish,
 		TestUpload:       testCheckpointUploadHook,
 	})
-	client.Protocol = runnerengine.NewProtocolRunner(runnerengine.Options{
-		DataDir:            cfg.DataDir,
-		CodexHome:          cfg.CodexHome,
-		SessionAcquisition: cfg.SessionAcquisition,
+	engine := runnerengine.New(runnerengine.Options{
+		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
+		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
+		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
+		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
+		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
+		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
+		Ready: func() {
+			if cfg.Ready != nil {
+				cfg.Ready(Info{Kind: Runner})
+			}
+		},
 		Checkpoints:        checkpointService{engine: checkpoints},
+		CheckpointRestorer: checkpointRestorer{},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
 			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
 				return captureQuiescence{receipt: r}
 			}
 			return nil
 		},
-	}, protocolSource, transport, executor, adapterMap)
-	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
-	schedule, closeJobs := runnerengine.ConfigureCheckpointJobs(ctx, client.Protocol)
-	defer closeJobs()
-	runnerengine.ConfigureHubRunner(runnerengine.Options{
-		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
-		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
-		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
-		CheckpointRestorer: checkpointRestorer{},
-	}, client.Protocol, protocolSource, transport, executor, schedule)
-	// Bodies wait for the live worker's delta schedule only when that worker runs.
-	// Otherwise canonical history would never advance.
-	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
-	var live *runnerengine.LiveSync
-	liveCtx, cancelLive := context.WithCancel(ctx)
-	defer cancelLive()
-	if cfg.DeltaInterval > 0 {
-		live = runnerengine.NewLiveSync(runnerengine.Options{
-			DataDir: cfg.DataDir, HubURL: cfg.HubURL, State: cfg.recoveryEngine(),
-			DeltaInterval: cfg.DeltaInterval, DeltaBytesPerHour: cfg.DeltaBytesPerHour,
-			LiveBootstrap: cfg.LiveBootstrap,
-		}, client.Protocol, protocolSource, transport, adapterMap)
-		client.Protocol.Live = live.Offer
-		go live.Run(liveCtx)
-	}
-	var joinOnce sync.Once
-	var joinErr error
-	client.BeforeClose = func() error {
-		joinOnce.Do(func() {
-			cancelLive()
-			if live != nil {
-				select {
-				case <-live.Done():
-				case <-time.After(5 * time.Second):
-					joinErr = errors.New("live worker did not join before shutdown")
-				}
-			}
-		})
-		return joinErr
-	}
-	log.Print("Runner 正在连接 Hub")
-	err = client.Run(ctx, func() {
-		if cfg.Ready != nil {
-			cfg.Ready(Info{Kind: Runner})
-		}
+		SessionAcquisition: cfg.SessionAcquisition,
+		State:              cfg.recoveryEngine(),
+		ResumeProbe:        cfg.resumeProbe,
+		DeltaInterval:      cfg.DeltaInterval,
+		DeltaBytesPerHour:  cfg.DeltaBytesPerHour,
+		LiveBootstrap:      cfg.LiveBootstrap,
 	})
-	if workerErr := client.BeforeClose(); workerErr != nil {
-		return errors.Join(err, workerErr)
-	}
-	if !client.Protocol.LocalStopped {
-		return errors.Join(err, client.ShutdownError, errors.New("runner local shutdown remains unconfirmed"))
-	}
-	// Hub failures leave durable local evidence for replay, not an invented failure to stop.
-	return err
+	return engine.Run(ctx)
 }
 
 func refreshLoop(ctx context.Context, svc *sessions.Service, every time.Duration) {

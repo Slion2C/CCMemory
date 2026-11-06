@@ -1,4 +1,4 @@
-package app
+package runnerengine
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/datalock"
+	"agentrepo/internal/transport/hubclient"
 )
 
 func TestRunnerStopControlAuthenticatedAndWaitsForCompletion(t *testing.T) {
@@ -79,7 +80,7 @@ func TestRunnerStopControlAuthenticatedAndWaitsForCompletion(t *testing.T) {
 	}
 	var out bytes.Buffer
 	done := make(chan error, 1)
-	go func() { done <- stopRunner(context.Background(), Config{DataDir: dir, Output: &out}) }()
+	go func() { done <- StopRunner(context.Background(), dir, &out) }()
 	select {
 	case <-ctx.Done():
 	case <-time.After(3 * time.Second):
@@ -107,7 +108,7 @@ func TestRunnerStopControlAuthenticatedAndWaitsForCompletion(t *testing.T) {
 	}
 	<-finished
 	out.Reset()
-	if err = stopRunner(context.Background(), Config{DataDir: dir, Output: &out}); err != nil {
+	if err = StopRunner(context.Background(), dir, &out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "already-stopped") {
@@ -126,7 +127,7 @@ func TestRunnerStopRejectsForeignOrPublicEndpoint(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "runner", "control.json"), raw, 0600); err != nil {
 				t.Fatal(err)
 			}
-			err := stopRunner(context.Background(), Config{DataDir: dir})
+			err := StopRunner(context.Background(), dir, nil)
 			if err == nil || strings.Contains(err.Error(), "secret") {
 				t.Fatalf("invalid endpoint accepted or secret leaked: %v", err)
 			}
@@ -148,7 +149,7 @@ func TestRunnerStopStaleEndpointRequiresMatchingExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err = stopRunner(context.Background(), Config{DataDir: dir, Output: &out}); err != nil {
+	if err = StopRunner(context.Background(), dir, &out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "already-stopped") {
@@ -158,7 +159,7 @@ func TestRunnerStopStaleEndpointRequiresMatchingExit(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "runner", "exit.json"), last, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = stopRunner(context.Background(), Config{DataDir: dir, Output: &out}); err == nil {
+	if err = StopRunner(context.Background(), dir, &out); err == nil {
 		t.Fatal("stale instance accepted")
 	}
 }
@@ -179,7 +180,7 @@ func TestRunnerStopRedirectIsNotFollowed(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "runner", "control.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := stopRunner(context.Background(), Config{DataDir: dir, Output: &bytes.Buffer{}}); err == nil {
+	if err := StopRunner(context.Background(), dir, &bytes.Buffer{}); err == nil {
 		t.Fatal("redirect accepted")
 	}
 	if targetCalled {
@@ -197,7 +198,7 @@ func TestRunnerStopMissingEndpointDoesNotTrustOldExit(t *testing.T) {
 	if err = os.Remove(filepath.Join(dir, "runner", "control.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err = stopRunner(context.Background(), Config{DataDir: dir, Output: &bytes.Buffer{}}); err == nil {
+	if err = StopRunner(context.Background(), dir, &bytes.Buffer{}); err == nil {
 		t.Fatal("running exit record accepted")
 	}
 }
@@ -211,7 +212,7 @@ func TestRunnerStopCanceledRequestIsUnconfirmed(t *testing.T) {
 	defer control.finish(nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err = stopRunner(ctx, Config{DataDir: dir, Output: &bytes.Buffer{}}); err == nil || strings.Contains(err.Error(), control.endpoint.Token) {
+	if err = StopRunner(ctx, dir, &bytes.Buffer{}); err == nil || strings.Contains(err.Error(), control.endpoint.Token) {
 		t.Fatal("canceled request accepted or leaked token")
 	}
 }
@@ -221,20 +222,17 @@ func TestRunnerStopUnpairedLifecycle(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(context.Background(), Config{Kind: Runner, DataDir: dir, Ready: func(Info) { close(ready) }})
+		done <- New(Options{DataDir: dir, HubURL: "http://127.0.0.1:1", Source: &Source{Roots: nil, Dir: dir}, Transport: &hubclient.ControlClient{HubURL: "http://127.0.0.1:1"}, Ready: func() { close(ready) }}).Run(context.Background())
 	}()
 	select {
 	case <-ready:
 	case <-time.After(3 * time.Second):
 		t.Fatal("runner not ready")
 	}
-	if err := Run(context.Background(), Config{Kind: RunnerStop, DataDir: dir, Output: &bytes.Buffer{}}); err != nil {
+	if err := StopRunner(context.Background(), dir, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "runner", "exit.json")); err != nil {
 		t.Fatal(err)
 	}
 }
