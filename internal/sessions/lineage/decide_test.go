@@ -401,3 +401,33 @@ func TestDecideHistoryBatch(t *testing.T) {
 		t.Fatalf("receipt mismatch = %v", err)
 	}
 }
+
+func TestDecideStopEvidence(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	claim := Claim{LeaseID: "L", Runtime: rt, CopyID: "copy"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	zero := uint32(0)
+	state := State{
+		ID: "lin", HistoryHead: EmptyHead(), Lease: &Lease{Claim: claim, RunID: "run", Mode: "managed"},
+		Runs: map[string]Run{"run": {ID: "run", Runtime: rt, CopyID: c.ID, State: "running"}},
+	}
+	q := Request{Action: "stop.evidence", RunID: "run", Runtime: rt, Copy: c, Claim: claim, Evidence: &Evidence{ID: "e", RunID: "run", Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: EmptyHead()}}
+	d, handled, err := DecideStop(state, q)
+	if err != nil || !handled || d.State.Lease != nil || d.State.Runs["run"].State != "stopped" || d.Result.Archived {
+		t.Fatalf("stop = %+v, %v", d, err)
+	}
+	if state.Lease == nil || state.Runs["run"].State != "running" {
+		t.Fatal("stop mutated the original state")
+	}
+
+	q.Action = "archive.stale"
+	q.Evidence.ActiveProcesses = &zero
+	if _, _, err := DecideStop(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("archive on active run = %v", err)
+	}
+	q.Action = "stop.evidence"
+	q.Evidence.Supervisor = "user"
+	if _, _, err := DecideStop(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("invalid supervisor = %v", err)
+	}
+}

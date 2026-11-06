@@ -1,7 +1,6 @@
 package lineage
 
 import (
-	"agentrepo/internal/sessions"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -634,6 +633,15 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if err != nil {
 		return Result{}, err
 	}
+	if decision, handled, err := DecideStop(*state, q); handled {
+		if err != nil {
+			return Result{}, err
+		}
+		if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+			return Result{}, err
+		}
+		return decision.Result, nil
+	}
 	if q.Action == "history.batch" {
 		key := state.ID + ":" + q.Claim.LeaseID
 		existing, err := tx.Receipt(key, "history.batch", q.BatchID)
@@ -698,8 +706,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return s.livePublish(tx, state, c, q)
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
-	case "stop.evidence", "archive.stale":
-		return stop(tx, state, q)
 	case "fork.create", "branch.capture":
 		return fork(tx, state, c, caller, q, now)
 	default:
@@ -1069,53 +1075,6 @@ func betterBranchCheckpoint(a, b Checkpoint) bool {
 		return a.CoversThrough.Hash > b.CoversThrough.Hash
 	}
 	return a.ID < b.ID
-}
-
-func stop(tx Transaction, state *State, q Request) (Result, error) {
-	p := q.Evidence
-	if p == nil || len(p.ExitError) > 1024 || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
-		return Result{}, ErrConflict
-	}
-	r, ok := state.Runs[q.RunID]
-	if !ok || r.Runtime != q.Runtime || r.CopyID != q.Copy.ID || p.EpochAtStop != r.Epoch || r.State == "not_started" {
-		return Result{}, ErrFenced
-	}
-	if r.Evidence != nil {
-		return Result{}, ErrConflict
-	}
-	if !p.FinalHistory.Valid() {
-		return Result{}, ErrConflict
-	}
-	if p.CheckpointID != "" {
-		cp, ok := state.Checkpoints[p.CheckpointID]
-		if !ok || cp.Claim != q.Claim || cp.CoversThrough != p.FinalHistory {
-			return Result{}, ErrCheckpointLag
-		}
-	}
-	active := state.Lease != nil && state.Lease.RunID == r.ID && owns(state, q) == nil
-	if state.Lease != nil && state.Lease.RunID == r.ID && !active {
-		return Result{}, ErrFenced
-	}
-	if q.Action == "archive.stale" && active {
-		return Result{}, ErrConflict
-	}
-	if active && p.FinalHistory != state.HistoryHead {
-		return Result{}, ErrConflict
-	}
-	// Old evidence establishes the old process fact only. Its local tail may
-	// diverge and must not move the current lineage head or release its lease.
-	r.State, r.Evidence = "stopped", p
-	if p.ExitError != "" {
-		r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: p.ExitError}
-	}
-	state.Runs[r.ID] = r
-	if active {
-		state.Lease = nil
-	}
-	if state.Reservation != nil && state.Reservation.RunID == r.ID {
-		state.Reservation = nil
-	}
-	return Result{Archived: !active}, nil
 }
 
 func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now time.Time) (Result, error) {

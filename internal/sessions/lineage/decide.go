@@ -267,6 +267,58 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 	return Decision{State: next, Effects: effects}, true, nil
 }
 
+// DecideStop accepts stop evidence or an archived stale run. It only mutates
+// the aggregate; the evidence facts are already complete on the request.
+func DecideStop(state State, q Request) (Decision, bool, error) {
+	if q.Action != "stop.evidence" && q.Action != "archive.stale" {
+		return Decision{}, false, nil
+	}
+	p := q.Evidence
+	if p == nil || len(p.ExitError) > 1024 || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
+		return Decision{}, true, ErrConflict
+	}
+	r, ok := state.Runs[q.RunID]
+	if !ok || r.Runtime != q.Runtime || r.CopyID != q.Copy.ID || p.EpochAtStop != r.Epoch || r.State == "not_started" {
+		return Decision{}, true, ErrFenced
+	}
+	if r.Evidence != nil {
+		return Decision{}, true, ErrConflict
+	}
+	if !p.FinalHistory.Valid() {
+		return Decision{}, true, ErrConflict
+	}
+	if p.CheckpointID != "" {
+		cp, ok := state.Checkpoints[p.CheckpointID]
+		if !ok || cp.Claim != q.Claim || cp.CoversThrough != p.FinalHistory {
+			return Decision{}, true, ErrCheckpointLag
+		}
+	}
+	active := state.Lease != nil && state.Lease.RunID == r.ID && owns(&state, q) == nil
+	if state.Lease != nil && state.Lease.RunID == r.ID && !active {
+		return Decision{}, true, ErrFenced
+	}
+	if q.Action == "archive.stale" && active {
+		return Decision{}, true, ErrConflict
+	}
+	if active && p.FinalHistory != state.HistoryHead {
+		return Decision{}, true, ErrConflict
+	}
+	next := cloneRunState(state)
+	r = next.Runs[r.ID]
+	r.State, r.Evidence = "stopped", p
+	if p.ExitError != "" {
+		r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: p.ExitError}
+	}
+	next.Runs[r.ID] = r
+	if active {
+		next.Lease = nil
+	}
+	if next.Reservation != nil && next.Reservation.RunID == r.ID {
+		next.Reservation = nil
+	}
+	return Decision{State: next, Result: Result{Archived: !active}}, true, nil
+}
+
 // DecideHistoryBatch accepts a canonical history batch. existing is the
 // durable receipt for the same batch ID, when one exists.
 func DecideHistoryBatch(state State, q Request, bound Copy, existing *Receipt, now time.Time) (Decision, bool, error) {
