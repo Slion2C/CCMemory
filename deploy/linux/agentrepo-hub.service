@@ -1,0 +1,34 @@
+[Unit]
+Description=AgentRepo Hub (loopback; publish with Tailscale Serve)
+Wants=network-online.target
+After=network-online.target tailscaled.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=agentrepo
+Group=agentrepo
+EnvironmentFile=/etc/agentrepo/hub.env
+Environment=HOME=/var/lib/agentrepo
+WorkingDirectory=/var/lib/agentrepo
+ExecStart=/usr/local/bin/agentrepo hub --port 7433 --data-dir /var/lib/agentrepo
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+StateDirectory=agentrepo
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

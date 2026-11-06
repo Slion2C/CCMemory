@@ -1,0 +1,18 @@
+[Unit]
+Description=AgentRepo offline consistent SQLite and CAS backup
+After=agentrepo-hub.service
+# Do NOT add Requires/PartOf: the script must stop and restart Hub independently.
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/agentrepo/backup.env
+ExecStart=/bin/bash /usr/local/libexec/agentrepo/backup-hub.sh
+UMask=0077
+# Large CAS copies must not time out and leave Hub interrupted.
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+KillMode=control-group
+# Root is needed only for systemctl, runuser and private backup publication.
+# Do not copy Hub's ProtectSystem/ReadWritePaths settings to this orchestration unit.
