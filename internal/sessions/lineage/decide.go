@@ -81,6 +81,22 @@ type Effect struct {
 	PutListening []Listening
 	Append       *AppendEffect
 	PutReceipt   *ReceiptEffect
+	Verify       *VerifyEffect
+	Pin          *PinEffect
+}
+
+// VerifyEffect validates a checkpoint binding before it is persisted.
+type VerifyEffect struct {
+	Copy       Copy
+	Checkpoint Checkpoint
+	Required   bool
+}
+
+// PinEffect retains the checkpoint's CAS references.
+type PinEffect struct {
+	State      State
+	Copy       Copy
+	Checkpoint Checkpoint
 }
 
 // AppendEffect appends complete history lines and returns the event.
@@ -265,6 +281,89 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// DecideCheckpointPut validates one checkpoint and returns the state plus the
+// verify/pin effects. headAt reads a durable history head.
+func DecideCheckpointPut(state State, q Request, bound Copy, headAt func(int64) (Head, error), now time.Time) (Decision, bool, error) {
+	if q.Action != "checkpoint.put" {
+		return Decision{}, false, nil
+	}
+	if q.Checkpoint == nil {
+		return Decision{}, true, ErrConflict
+	}
+	cp := *q.Checkpoint
+	if !cp.CoversThrough.Valid() {
+		return Decision{}, true, ErrConflict
+	}
+	if !validID(cp.ID) || !ValidHash(cp.Manifest) || cp.Claim != q.Claim || cp.Claim.Runtime != q.Runtime || cp.Claim.CopyID != bound.ID {
+		return Decision{}, true, ErrConflict
+	}
+	if cp.Recoverability != "partial" && cp.Recoverability != "verified" {
+		return Decision{}, true, ErrConflict
+	}
+	if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
+		return Decision{}, true, ErrConflict
+	}
+	if cp.NativeCut.Offset < 0 || cp.NativeCut.Records < 0 || !ValidHash(cp.NativeCut.Hash) || !validID(cp.NativeCut.AdapterVersion) {
+		return Decision{}, true, ErrConflict
+	}
+	if cp.Claim.Epoch <= 0 || cp.Claim.Epoch > state.Epoch {
+		return Decision{}, true, ErrFenced
+	}
+	next := cloneRunState(state)
+	if existing, exists := state.Checkpoints[cp.ID]; exists {
+		if existing.Recoverability == "deleting" || !SameCheckpointContent(existing, cp) {
+			return Decision{}, true, ErrConflict
+		}
+		if !existing.Archived && q.CheckpointRequestID != "" && next.CheckpointRequest != nil && next.CheckpointRequest.ID == q.CheckpointRequestID {
+			next.CheckpointRequest = nil
+		}
+		if owns(&next, q) == nil {
+			next.CheckpointSync = nil
+		}
+		linkStoppedCheckpoint(&next, bound, existing)
+		refreshRecoverable(&next)
+		return Decision{State: next, Result: Result{Archived: existing.Archived}}, true, nil
+	}
+	cp.Archived = owns(&next, q) != nil
+	sameObserver := next.Lease != nil && next.Lease.Mode == "observed" && next.Lease.Runtime == cp.Claim.Runtime && next.Lease.CopyID == bound.ID
+	idleFinal := (next.Lease == nil && next.Epoch == cp.Claim.Epoch) || sameObserver
+	if cp.Archived && idleFinal && next.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
+		r := next.Runs[next.CurrentRun]
+		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == bound.ID && r.Evidence.FinalHistory == cp.CoversThrough && next.HistoryHead == cp.CoversThrough {
+			cp.Archived = false
+		}
+	}
+	if !cp.Archived {
+		ok, err := prefixWith(headAt, next.ID, cp.CoversThrough)
+		if err != nil {
+			return Decision{}, true, err
+		}
+		if !ok {
+			return Decision{}, true, ErrConflict
+		}
+	} else if next.IssuedClaims[cp.Claim.LeaseID] != cp.Claim {
+		return Decision{}, true, ErrFenced
+	}
+	if cp.Recoverability == "verified" && cp.CoversThrough != next.HistoryHead {
+		return Decision{}, true, ErrCheckpointLag
+	}
+	if !cp.Archived {
+		next.CheckpointSync = nil
+	}
+	cp.SavedAt = now.UTC()
+	next.Checkpoints[cp.ID] = cp
+	if !cp.Archived && q.CheckpointRequestID != "" && next.CheckpointRequest != nil && next.CheckpointRequest.ID == q.CheckpointRequestID {
+		next.CheckpointRequest = nil
+	}
+	linkStoppedCheckpoint(&next, bound, cp)
+	refreshRecoverable(&next)
+	effects := []Effect{
+		{Verify: &VerifyEffect{Copy: bound, Checkpoint: cp, Required: cp.Recoverability == "verified"}},
+		{Pin: &PinEffect{State: state, Copy: bound, Checkpoint: cp}},
+	}
+	return Decision{State: next, Effects: effects, Result: Result{Archived: cp.Archived}}, true, nil
 }
 
 // DecideStop accepts stop evidence or an archived stale run. It only mutates
@@ -517,6 +616,10 @@ func DecideRun(state State, q Request, bound Copy, now time.Time) (Decision, boo
 func cloneRunState(state State) State {
 	next := state
 	next.Runs = cloneRuns(state.Runs)
+	next.Checkpoints = make(map[string]Checkpoint, len(state.Checkpoints))
+	for k, v := range state.Checkpoints {
+		next.Checkpoints[k] = v
+	}
 	if state.Lease != nil {
 		lease := *state.Lease
 		next.Lease = &lease

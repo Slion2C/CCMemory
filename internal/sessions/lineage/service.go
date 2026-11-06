@@ -633,6 +633,20 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if err != nil {
 		return Result{}, err
 	}
+	if q.Action == "checkpoint.put" {
+		decision, handled, err := DecideCheckpointPut(*state, q, c, func(records int64) (Head, error) {
+			return tx.HeadAt(state.ID, records)
+		}, now)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return decision.Result, nil
+		}
+	}
 	if decision, handled, err := DecideStop(*state, q); handled {
 		if err != nil {
 			return Result{}, err
@@ -704,8 +718,6 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	switch q.Action {
 	case "live.publish":
 		return s.livePublish(tx, state, c, q)
-	case "checkpoint.put":
-		return s.checkpoint(ctx, tx, state, c, q)
 	case "fork.create", "branch.capture":
 		return fork(tx, state, c, caller, q, now)
 	default:
@@ -746,6 +758,18 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 				if err := tx.PutListening(row); err != nil {
 					return err
 				}
+			}
+		case effect.Verify != nil:
+			if s.verify == nil {
+				if effect.Verify.Required {
+					return ErrUnsupported
+				}
+			} else if err := s.verify(ctx, effect.Verify.Copy, effect.Verify.Checkpoint); err != nil {
+				return err
+			}
+		case effect.Pin != nil:
+			if err := tx.Pin(effect.Pin.State, effect.Pin.Copy, effect.Pin.Checkpoint); err != nil {
+				return err
 			}
 		}
 	}
@@ -910,104 +934,6 @@ func runFail(state *State, q Request, now time.Time) (Result, error) {
 	}
 	state.UpdatedAt = now
 	return Result{}, nil
-}
-
-func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, copy Copy, q Request) (Result, error) {
-	if q.Checkpoint == nil {
-		return Result{}, ErrConflict
-	}
-	cp := *q.Checkpoint
-	if !cp.CoversThrough.Valid() {
-		return Result{}, ErrConflict
-	}
-	if !validID(cp.ID) || !ValidHash(cp.Manifest) || cp.Claim != q.Claim || cp.Claim.Runtime != q.Runtime || cp.Claim.CopyID != copy.ID {
-		return Result{}, ErrConflict
-	}
-	if cp.Recoverability != "partial" && cp.Recoverability != "verified" {
-		return Result{}, ErrConflict
-	}
-	if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
-		return Result{}, ErrConflict
-	}
-	if cp.NativeCut.Offset < 0 || cp.NativeCut.Records < 0 || !ValidHash(cp.NativeCut.Hash) || !validID(cp.NativeCut.AdapterVersion) {
-		return Result{}, ErrConflict
-	}
-	if cp.Claim.Epoch <= 0 || cp.Claim.Epoch > state.Epoch {
-		return Result{}, ErrFenced
-	}
-	if existing, exists := state.Checkpoints[cp.ID]; exists {
-		// Old deterministic IDs remain readable and exact retries remain valid,
-		// but an ID never substitutes for proof of identical snapshot contents.
-		// In particular do not clear a manual save intent for a conflicting body.
-		if existing.Recoverability == "deleting" || !SameCheckpointContent(existing, cp) {
-			return Result{}, ErrConflict
-		}
-		if !existing.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
-			state.CheckpointRequest = nil
-		}
-		if owns(state, q) == nil {
-			state.CheckpointSync = nil
-		}
-		linkStoppedCheckpoint(state, copy, existing)
-		refreshRecoverable(state)
-		return Result{Archived: existing.Archived}, nil
-	}
-	cp.Archived = owns(state, q) != nil
-	// A frozen final package can finish after ordinary stop released the lease.
-	sameObserver := state.Lease != nil && state.Lease.Mode == "observed" && state.Lease.Runtime == cp.Claim.Runtime && state.Lease.CopyID == copy.ID
-	idleFinal := (state.Lease == nil && state.Epoch == cp.Claim.Epoch) || sameObserver
-	if cp.Archived && idleFinal && state.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
-		r := state.Runs[state.CurrentRun]
-		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == copy.ID && r.Evidence.FinalHistory == cp.CoversThrough && state.HistoryHead == cp.CoversThrough {
-			cp.Archived = false
-		}
-	}
-
-	if !cp.Archived {
-		ok, err := prefix(tx, state.ID, cp.CoversThrough)
-		if err != nil {
-			return Result{}, err
-		}
-		if !ok {
-			return Result{}, ErrConflict
-		}
-	} else {
-		// Only an issued lease can archive, including an expired observation
-		// lease. Archival cannot manufacture a new writer claim.
-		if state.IssuedClaims[cp.Claim.LeaseID] != cp.Claim {
-			return Result{}, ErrFenced
-		}
-	}
-	if cp.Recoverability == "verified" {
-		// A verified checkpoint must cover the head exactly. Anything else is a lag, not a
-		// claim the Hub will name as recoverable.
-		if cp.CoversThrough != state.HistoryHead {
-			return Result{}, ErrCheckpointLag
-		}
-		if s.verify == nil {
-			return Result{}, ErrUnsupported
-		}
-	}
-	if s.verify != nil {
-		if err := s.verify(ctx, copy, cp); err != nil {
-			return Result{}, err
-		}
-	}
-	if err := tx.Pin(*state, copy, cp); err != nil {
-		return Result{}, err
-	}
-	if !cp.Archived {
-		state.CheckpointSync = nil
-	}
-	cp.SavedAt = s.now().UTC()
-	state.Checkpoints[cp.ID] = cp
-	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
-		state.CheckpointRequest = nil
-	}
-	linkStoppedCheckpoint(state, copy, cp)
-
-	refreshRecoverable(state)
-	return Result{Archived: cp.Archived}, nil
 }
 
 func hasWorkspaceCheckpoint(state State) bool {

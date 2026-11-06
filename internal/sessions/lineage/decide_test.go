@@ -2,6 +2,7 @@ package lineage
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -429,5 +430,34 @@ func TestDecideStopEvidence(t *testing.T) {
 	q.Evidence.Supervisor = "user"
 	if _, _, err := DecideStop(state, q); !errors.Is(err, ErrConflict) {
 		t.Fatalf("invalid supervisor = %v", err)
+	}
+}
+
+func TestDecideCheckpointPut(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	claim := Claim{LeaseID: "L", Epoch: 1, Runtime: rt, CopyID: "copy"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	hash := strings.Repeat("a", 64)
+	state := State{
+		ID: "lin", HistoryHead: EmptyHead(), Epoch: 1,
+		Lease: &Lease{Claim: claim, Mode: "managed"}, Runs: map[string]Run{},
+		Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{"L": claim},
+	}
+	cp := &Checkpoint{ID: "cp", Manifest: hash, Claim: claim, CoversThrough: EmptyHead(), Recoverability: "partial", CaptureMode: "live", NativeCut: NativeCut{Hash: hash, AdapterVersion: "v1"}}
+	q := Request{Action: "checkpoint.put", Runtime: rt, Claim: claim, Checkpoint: cp}
+	headAt := func(int64) (Head, error) { return EmptyHead(), nil }
+	d, handled, err := DecideCheckpointPut(state, q, c, headAt, time.Now())
+	if err != nil || !handled || d.State.Checkpoints["cp"].ID != "cp" || len(d.Effects) != 2 {
+		t.Fatalf("checkpoint = %+v, %v", d.State, err)
+	}
+	if d.Effects[0].Verify == nil || d.Effects[1].Pin == nil {
+		t.Fatalf("checkpoint effects = %+v", d.Effects)
+	}
+	if _, ok := state.Checkpoints["cp"]; ok {
+		t.Fatal("checkpoint decision mutated the original state")
+	}
+	q.Checkpoint = &Checkpoint{ID: "cp"}
+	if _, _, err := DecideCheckpointPut(state, q, c, headAt, time.Now()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("invalid checkpoint = %v", err)
 	}
 }
