@@ -125,6 +125,8 @@ func (t *protocolTx) PutState(s lineage.State) error {
 	s.Recovery = nil
 	s.Recoverable = false
 	s.RecoverableCheckpoint = ""
+	s.Restorable = false
+	s.RestorableCheckpoint = ""
 	if err := t.write(s, `INSERT INTO protocol_lineages(lineage_id,state_json) VALUES(?,?) ON CONFLICT(lineage_id) DO UPDATE SET state_json=excluded.state_json`, s.ID); err != nil {
 		return err
 	}
@@ -313,6 +315,13 @@ func (t *protocolTx) ForkHistory(parent, child string, head lineage.Head) error 
 		return lineage.ErrConflict
 	}
 	_, err = t.tx.ExecContext(t.ctx, `INSERT INTO protocol_history(lineage_id,record_count,history_offset,chain_hash,line) SELECT ?,record_count,history_offset,chain_hash,line FROM protocol_history WHERE lineage_id=? AND record_count<=?`, child, parent, head.Records)
+	return err
+}
+func (t *protocolTx) UnpinWorkspace(st lineage.State, cp lineage.Checkpoint) error {
+	if _, err := t.tx.ExecContext(t.ctx, "DELETE FROM blob_refs WHERE kind=? AND repo_key=? AND owner_device_id=?", lineage.WorkspaceBlobKind(cp.ID), st.RepoKey, cp.Claim.Runtime.DeviceID); err != nil {
+		return err
+	}
+	_, err := t.tx.ExecContext(t.ctx, "DELETE FROM protocol_object_pins WHERE lineage_id=? AND checkpoint_id=?", st.ID, cp.ID)
 	return err
 }
 func (t *protocolTx) Pin(state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) error {

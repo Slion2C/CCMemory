@@ -21,6 +21,11 @@ type capabilityTransaction struct{ Transaction }
 
 func (capabilityTransaction) States() ([]State, error) { return nil, nil }
 func (capabilityTransaction) Copies() ([]Copy, error)  { return nil, nil }
+func (capabilityTransaction) WorkspaceCatalog() (WorkspaceCatalog, error) {
+	return WorkspaceCatalog{}, nil
+}
+func (capabilityTransaction) PutWorkspaceCatalog(WorkspaceCatalog) error { return nil }
+func (capabilityTransaction) Listening(string) ([]Listening, error)      { return nil, nil }
 func (capabilityTransaction) Replacements(string, time.Time) ([]RuntimeReplacement, error) {
 	return nil, nil
 }

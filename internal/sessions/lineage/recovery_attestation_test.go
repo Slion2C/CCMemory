@@ -578,7 +578,7 @@ func TestPassedAttestationDoesNotAuthorizeCheckpoint(t *testing.T) {
 		ID: b.CheckpointID, NativeCut: b.NativeCut, CoversThrough: b.CoversThrough,
 		Manifest: b.ManifestSHA256, Recoverability: "verified", Code: b.Code,
 	}
-	if RecoveryAuthorized(cp) {
+	if (State{}).CanRecover(cp) {
 		t.Fatal("a passed attestation authorized a checkpoint")
 	}
 	ev := ResumeEvidence{SessionID: b.OriginalSessionID, FullHistoryTurns: true, UniqueUserMarker: true, FollowupAssistantTurn: true}

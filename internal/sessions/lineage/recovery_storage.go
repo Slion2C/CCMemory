@@ -11,7 +11,7 @@ import (
 )
 
 // Recovery evidence is stored beside the lineage protocol. The records here are inert data: they
-// never authorize a checkpoint. RecoveryAuthorized does not read them. A trusted caller issues a
+// never authorize a checkpoint. The attempt predicate does not read them. A trusted caller issues a
 // task, the verifier answers it, and the caller stores the signed acceptance only after
 // authentication. Storage keeps each record exactly as first written, so a stored key, profile,
 // challenge or acceptance cannot be rewritten. Revocation is the only change, and it is recorded

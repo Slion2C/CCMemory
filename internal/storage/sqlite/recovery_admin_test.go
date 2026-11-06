@@ -99,8 +99,8 @@ func TestRecoveryDefaultDisabledPersistsRecordsWithoutAuthority(t *testing.T) {
 	if err != nil || len(profiles) != 1 || profiles[0].ID != "profile-1" {
 		t.Fatalf("stored profiles = %+v, err %v; want profile-1", profiles, err)
 	}
-	// Registered trust grants nothing: the legacy checkpoint gate stays closed.
-	if lineage.RecoveryAuthorized(lineage.Checkpoint{Recoverability: "verified"}) {
+	// Registered trust grants nothing: no accepted evidence backs the checkpoint.
+	if (lineage.State{}).CanRecover(lineage.Checkpoint{Recoverability: "verified"}) {
 		t.Fatal("registered key and profile made a verified checkpoint authorized")
 	}
 }

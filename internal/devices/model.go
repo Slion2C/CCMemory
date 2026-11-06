@@ -32,7 +32,8 @@ type Device struct {
 // DeviceCapabilities is the Agent executable and version summary a runner
 // reports. It must never carry credential file contents.
 type DeviceCapabilities struct {
-	Agents []AgentCapability `json:"agents"`
+	WorkspaceIntegration bool              `json:"workspaceIntegration"`
+	Agents               []AgentCapability `json:"agents"`
 }
 
 // AgentCapability is one local Agent CLI probe.

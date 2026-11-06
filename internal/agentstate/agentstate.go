@@ -18,7 +18,7 @@ const ManifestFormatV2 = "agentrepo.native-state/2"
 
 const (
 	MaxLineBytes  = 16 << 20
-	maxProbeBytes = 512
+	maxProbeBytes = 64 << 10
 	probeTimeout  = 3 * time.Second
 	// maxAgentDataBytes bounds the adapter-owned manifest extension. It is
 	// settings, not session content, so a small cap keeps the manifest atomic.

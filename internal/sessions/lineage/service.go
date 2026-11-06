@@ -129,6 +129,9 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		if caller.Principal == "" {
 			return ErrForbidden
 		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
+		}
 		if caller.DeviceID != "" {
 			r, err := tx.Runtime(caller.DeviceID)
 			if err != nil && !errors.Is(err, ErrMissing) {
@@ -242,6 +245,52 @@ func currentRuntime(tx Transaction, r Runtime) error {
 	return err
 }
 
+// RequireWorkspaceVerification invalidates source-side Git attestations after a database restore.
+func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[string]bool) error {
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		for _, state := range states {
+			changed := false
+			for id, r := range state.Runs {
+				if r.Worktree != nil && (r.Worktree.Status == "cleanup_requested" || r.Worktree.Status == "discard_requested") {
+					r.Worktree.Status = "blocked"
+					state.Runs[id] = r
+					changed = true
+				}
+			}
+			for id, cp := range state.Checkpoints {
+				if !cp.Archived && (cp.Recoverability == "partial" || cp.Recoverability == "verified" || cp.Recoverability == "git_pending" || cp.Recoverability == "git_unavailable" || cp.Recoverability == "cas_unavailable" || cp.Recoverability == "deleting") {
+					incomplete := missing[cp.Manifest]
+					if cp.Code != nil {
+						incomplete = incomplete || missing[cp.Code.ManifestSHA256] || missing[cp.Code.BundleSHA256]
+					}
+					for _, digest := range cp.Objects {
+						incomplete = incomplete || missing[digest]
+					}
+					if incomplete {
+						cp.Recoverability = "cas_unavailable"
+					} else if cp.Workspace != nil {
+						cp.Recoverability = "git_pending"
+					} else {
+						continue
+					}
+					state.Checkpoints[id] = cp
+					changed = true
+				}
+			}
+			if changed {
+				refreshRestorable(&state)
+				if err := tx.PutState(state); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
 func (s *Service) Get(ctx context.Context, caller Caller, id string) (State, error) {
 	var state State
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
@@ -321,6 +370,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 				state = State{ID: q.LineageID, RepoKey: q.RepoKey, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 			} else if err != nil {
 				return err
+			}
+			if state.DiscardedBranch() {
+				return ErrFenced
 			}
 			if !allowed(caller, state.RepoKey) {
 				return ErrForbidden
@@ -533,7 +585,132 @@ func grant(state *State, q Request, mode string, now time.Time) {
 }
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
+	if state.HiddenBranch() && (q.Action == "start.reserve" || q.Action == "init.reserve") {
+		return Result{}, ErrConflict
+	}
 	switch q.Action {
+	case "workspace.aborted":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || run.AbortIntegration != "pending" || (q.Stage != "done" && q.Stage != "failed") {
+			return Result{}, ErrConflict
+		}
+		run.AbortIntegration = q.Stage
+		run.AbortMessage = q.Detail
+		state.Runs[q.RunID] = run
+		return Result{}, nil
+	case "workspace.bind":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.State != "pending" || run.Runtime != q.Runtime || run.Origin != "hub" || q.WorkspacePath == "" || len(q.WorkspacePath) > 4096 || strings.ContainsAny(q.WorkspacePath, "\x00\r\n") {
+			return Result{}, ErrConflict
+		}
+		if state.DeviceWorkspaces == nil {
+			state.DeviceWorkspaces = map[string]string{}
+		}
+		state.DeviceWorkspaces[q.Runtime.DeviceID] = q.WorkspacePath
+		c, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return Result{}, err
+		}
+		if p, ok := c.Projects[state.ProjectID]; ok {
+			w := registerWorkspace(&c, p, q.Runtime.DeviceID, q.WorkspacePath, now)
+			if w.ProjectID != p.ID {
+				return Result{}, ErrConflict
+			}
+			run.WorkspaceID = w.ID
+			state.Runs[q.RunID] = run
+			if state.WorkspaceBindings == nil {
+				state.WorkspaceBindings = map[string]string{}
+			}
+			if run.WorkspaceMode == "default" || (run.WorkspaceMode == "bound" && !run.CreateWorkspace && run.RequestedWorkspacePath == "" && state.WorkspaceBindings[q.Runtime.DeviceID] == "") {
+				state.WorkspaceBindings[q.Runtime.DeviceID] = ""
+			} else {
+				state.WorkspaceBindings[q.Runtime.DeviceID] = w.ID
+			}
+			if err = tx.PutWorkspaceCatalog(c); err != nil {
+				return Result{}, err
+			}
+		}
+		return Result{}, nil
+	case "workspace.integration":
+		run, ok := state.Runs[q.RunID]
+		if !ok || run.Runtime != q.Runtime || run.State != "pending" || q.Integration == nil {
+			return Result{}, ErrConflict
+		}
+		if len(q.Integration.Message) > 8192 || len(q.Integration.Conflicts) > 10000 {
+			return Result{}, ErrConflict
+		}
+		run.Integration = q.Integration
+		state.Runs[q.RunID] = run
+		return Result{}, nil
+	case "worktree.report":
+		run, ok := state.Runs[q.RunID]
+		w := q.Worktree
+		if !ok || run.Runtime.DeviceID != q.Runtime.DeviceID || w == nil || len(w.RepositoryPath) > 4096 || len(w.Path) > 4096 || w.Path == "" {
+			return Result{}, ErrConflict
+		}
+		if run.Worktree == nil {
+			if run.State != "pending" || w.Status != "restored" || state.Checkpoints[w.CheckpointID].Workspace == nil {
+				return Result{}, ErrConflict
+			}
+		} else {
+			if run.Worktree.Bound != w.Bound || run.Worktree.RepositoryPath != w.RepositoryPath || run.Worktree.Path != w.Path || run.Worktree.CheckpointID != w.CheckpointID {
+				return Result{}, ErrConflict
+			}
+			switch w.Status {
+			case "restored":
+				if run.State != "pending" {
+					return Result{}, ErrConflict
+				}
+			case "clean", "modified", "blocked", "removed":
+			default:
+				return Result{}, ErrConflict
+			}
+			pendingCleanup := run.Worktree.Status == "cleanup_requested" || run.Worktree.Status == "discard_requested"
+			if run.Worktree.Status == "removed" || (w.Status == "removed" && !pendingCleanup) || (pendingCleanup && w.Status != "blocked" && w.Status != "removed") {
+				return Result{}, ErrConflict
+			}
+		}
+		run.Worktree = w
+		state.Runs[q.RunID] = run
+		return Result{}, nil
+	case "checkpoint.discarded":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Recoverability != "deleting" || cp.Claim.Runtime.DeviceID != q.Runtime.DeviceID {
+			return Result{}, ErrConflict
+		}
+		if err := tx.UnpinWorkspace(*state, cp); err != nil {
+			return Result{}, err
+		}
+		delete(state.Checkpoints, cp.ID)
+		refreshRestorable(state)
+		return Result{}, nil
+	case "checkpoint.audit":
+		cp, ok := state.Checkpoints[q.CheckpointID]
+		if !ok || cp.Workspace == nil || cp.Archived || (cp.Recoverability != "git_pending" && cp.Recoverability != "git_unavailable") {
+			return Result{}, ErrConflict
+		}
+		switch q.Stage {
+		case "verified":
+			// The Git audit enables another restore attempt, without claiming native resume.
+			cp.Recoverability = "partial"
+			c, err := tx.Copy(cp.Claim.CopyID)
+			if err != nil {
+				return Result{}, err
+			}
+			if s.verify == nil {
+				return Result{}, ErrUnsupported
+			}
+			if err = s.verify(ctx, c, cp); err != nil {
+				return Result{}, err
+			}
+		case "git_unavailable":
+			cp.Recoverability = q.Stage
+		default:
+			return Result{}, ErrConflict
+		}
+		state.Checkpoints[cp.ID] = cp
+		refreshRestorable(state)
+		return Result{}, nil
 	case "lineage.create":
 		if state.RepoKey != q.RepoKey {
 			return Result{}, ErrConflict
@@ -600,11 +777,14 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		if q.Action == "init.stop" {
 			e := q.Evidence
-			if e == nil || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
+			if e == nil || len(e.ExitError) > 1024 || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
 				return Result{}, ErrConflict
 			}
 			r.State = "stopped"
 			r.Evidence = e
+			if e.ExitError != "" {
+				r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: e.ExitError}
+			}
 			state.Runs[r.ID] = r
 			state.Reservation = nil
 			return Result{}, nil
@@ -622,6 +802,9 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			r.State = "starting"
 			state.Runs[r.ID] = r
 			p.CopyID = c.ID
+			if err := bindDeviceCopy(tx, state, c); err != nil {
+				return Result{}, err
+			}
 		}
 		return Result{}, nil
 	}
@@ -645,6 +828,9 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			state.InputVersion++
 		}
 	case "observer.register", "reconcile":
+		if bound := state.DeviceCopies[q.Runtime.DeviceID]; bound != "" && bound != c.ID {
+			return Result{}, ErrFenced
+		}
 		return reconcile(tx, state, q, now)
 	case "observer.heartbeat":
 		if err := owns(state, q); err != nil {
@@ -691,7 +877,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		state.HistoryHead = head
 		state.UpdatedAt = now
-		refreshRecoverable(state)
+		refreshRestorable(state)
 		result := Result{State: state, Event: event}
 		if err := tx.PutReceipt(key, "history.batch", q.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
 			return Result{}, err
@@ -705,11 +891,23 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		return activate(tx, state, q, now)
 	case "start_failed":
 		return startFailed(state, q)
+	case "checkpoint.progress":
+		if owns(state, q) != nil || (q.CheckpointRequestID != "" && (state.CheckpointRequest == nil || state.CheckpointRequest.ID != q.CheckpointRequestID)) {
+			return Result{}, ErrFenced
+		}
+		if (q.Stage != "LOCAL_CAPTURED" && q.Stage != "UPLOADING" && q.Stage != "FAILED") || len(q.Detail) > 1024 {
+			return Result{}, ErrConflict
+		}
+		state.CheckpointSync = &CheckpointRequest{ID: q.CheckpointID, DeviceID: q.Runtime.DeviceID, CreatedAt: now, Stage: q.Stage, Detail: q.Detail}
+		if q.CheckpointRequestID != "" {
+			state.CheckpointRequest.Stage, state.CheckpointRequest.Detail = q.Stage, q.Detail
+		}
+		return Result{}, nil
 	case "checkpoint.put":
 		return s.checkpoint(ctx, tx, state, c, q)
 	case "stop.evidence", "archive.stale":
 		return stop(tx, state, q)
-	case "fork.create":
+	case "fork.create", "branch.capture":
 		return fork(tx, state, c, caller, q, now)
 	default:
 		// Unknown operations never fall back to a compatibility reducer.
@@ -792,14 +990,18 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, copy Copy
 		p.Observed = &claim
 	} else if state.HistoryHead != EmptyHead() {
 		// The reserved copy is the registered descriptor tx returned, never the request body.
-		// A proof for another copy never authorizes this execution.
-		if err := coveredForTarget(state, q.CheckpointID, q.Runtime, copy); err != nil {
+		// The restore attempt is prechecked at the exact head. Execution verifies the native package,
+		// code, lease, epoch, runtime and copy before the Agent starts.
+		if err := CheckRestoreCheckpoint(state, q.CheckpointID); err != nil {
 			return Result{}, err
 		}
 	}
 	for _, r := range state.Runs {
 		if r.State != "stop_unknown" {
 			continue
+		}
+		if hasWorkspaceCheckpoint(*state) {
+			return Result{}, ErrConflict
 		}
 		// Same-copy observed upgrade is not recovery, but an earlier unknown
 		// managed Run on another runtime still needs explicit acknowledgement.
@@ -822,15 +1024,54 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, copy Copy
 	state.Runs[q.RunID] = run
 	state.CurrentRun = q.RunID
 	state.UpdatedAt = now
+	if run.Origin == "hub" {
+		copy, err := tx.Copy(q.Copy.ID)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := bindDeviceCopy(tx, state, copy); err != nil {
+			return Result{}, err
+		}
+	}
 	return Result{}, nil
 }
 
-// coveredForTarget requires accepted evidence for the exact checkpoint identity on this exact
-// runtime and copy. It replaces the old label-based gate: a stored "verified" string, a proof for
-// another copy, or a partial checkpoint never authorizes execution.
-func coveredForTarget(state *State, id string, target Runtime, copy Copy) error {
+// A managed binding chooses one upload copy per logical session and device.
+// Retained files from older runs remain available without competing for leases.
+func bindDeviceCopy(tx Transaction, state *State, copy Copy) error {
+	if state.DeviceCopies == nil {
+		state.DeviceCopies = map[string]string{}
+	}
+	state.DeviceCopies[copy.DeviceID] = copy.ID
+	rows, err := tx.Listening(copy.DeviceID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.LineageID != state.ID && row.CopyID != copy.ID {
+			continue
+		}
+		row.Selected = row.CopyID == copy.ID || row.ID == copy.ID
+		if row.Selected {
+			row.LineageID, row.CopyID = state.ID, copy.ID
+		}
+		if err := tx.PutListening(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckRestoreCheckpoint is the attempt precheck for a restore or a start. When id is empty it
+// checks RestorableCheckpoint. It passes when the stored label allows an attempt and the checkpoint
+// covers HistoryHead exactly. It grants no proof: a label never makes a checkpoint verified, and
+// execution re-verifies the native package, CAS objects, code, lease, epoch, runtime and copy.
+func CheckRestoreCheckpoint(state *State, id string) error {
+	if id == "" {
+		id = state.RestorableCheckpoint
+	}
 	cp, ok := state.Checkpoints[id]
-	if !ok || cp.CoversThrough != state.HistoryHead || !state.CanRecoverTarget(cp, target, copy) {
+	if !ok || !CanAttemptRestore(cp) || cp.CoversThrough != state.HistoryHead {
 		return ErrCheckpointLag
 	}
 	return nil
@@ -872,7 +1113,7 @@ func activate(tx Transaction, state *State, q Request, now time.Time) (Result, e
 			if copy.ID != p.CopyID {
 				return Result{}, ErrFenced
 			}
-			if err := coveredForTarget(state, p.CheckpointID, p.Runtime, copy); err != nil {
+			if err := CheckRestoreCheckpoint(state, p.CheckpointID); err != nil {
 				return Result{}, err
 			}
 		}
@@ -996,14 +1237,17 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		// Old deterministic IDs remain readable and exact retries remain valid,
 		// but an ID never substitutes for proof of identical snapshot contents.
 		// In particular do not clear a manual save intent for a conflicting body.
-		if !SameCheckpointContent(existing, cp) {
+		if existing.Recoverability == "deleting" || !SameCheckpointContent(existing, cp) {
 			return Result{}, ErrConflict
 		}
 		if !existing.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 			state.CheckpointRequest = nil
 		}
+		if owns(state, q) == nil {
+			state.CheckpointSync = nil
+		}
 		linkStoppedCheckpoint(state, copy, existing)
-		refreshRecoverable(state)
+		refreshRestorable(state)
 		return Result{Archived: existing.Archived}, nil
 	}
 	cp.Archived = owns(state, q) != nil
@@ -1041,6 +1285,8 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 		if s.verify == nil {
 			return Result{}, ErrUnsupported
 		}
+	}
+	if s.verify != nil {
 		if err := s.verify(ctx, copy, cp); err != nil {
 			return Result{}, err
 		}
@@ -1048,14 +1294,27 @@ func (s *Service) checkpoint(ctx context.Context, tx Transaction, state *State, 
 	if err := tx.Pin(*state, copy, cp); err != nil {
 		return Result{}, err
 	}
+	if !cp.Archived {
+		state.CheckpointSync = nil
+	}
+	cp.SavedAt = s.now().UTC()
 	state.Checkpoints[cp.ID] = cp
 	if !cp.Archived && q.CheckpointRequestID != "" && state.CheckpointRequest != nil && state.CheckpointRequest.ID == q.CheckpointRequestID {
 		state.CheckpointRequest = nil
 	}
 	linkStoppedCheckpoint(state, copy, cp)
 
-	refreshRecoverable(state)
+	refreshRestorable(state)
 	return Result{Archived: cp.Archived}, nil
+}
+
+func hasWorkspaceCheckpoint(state State) bool {
+	for _, cp := range state.Checkpoints {
+		if cp.Workspace != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // linkStoppedCheckpoint fills only an exact source-run link, never a later
@@ -1081,22 +1340,21 @@ func linkStoppedCheckpoint(state *State, copy Copy, cp Checkpoint) {
 	state.Runs[r.ID] = r
 }
 
-// refreshRecoverable names the checkpoint that makes the current head recoverable. Only a
-// checkpoint backed by accepted evidence on some current target, unarchived, whose CoversThrough
-// equals HistoryHead exactly qualifies, comparing offset, record count and chain hash. If several
-// qualify, the smallest ID wins. Without an exact match, nothing is named. This is snapshot
-// readiness only; execution gates additionally require the exact target copy.
-func refreshRecoverable(state *State) {
-	state.RecoverableCheckpoint, state.Recoverable = "", false
+// refreshRestorable names the checkpoint that makes the current head restorable. An attempt is
+// allowed for an unarchived checkpoint whose label is partial or verified and whose CoversThrough
+// equals HistoryHead exactly. The name is a hint only and grants no proof. When several qualify, the
+// latest saved workspace wins, then the smallest ID. Without an exact match, nothing is named.
+func refreshRestorable(state *State) {
+	state.RestorableCheckpoint, state.Restorable = "", false
+	var candidates []string
 	for id, cp := range state.Checkpoints {
-		if cp.Archived || !state.CanRecover(cp) || cp.CoversThrough != state.HistoryHead {
+		if !CanAttemptRestore(cp) || cp.CoversThrough != state.HistoryHead {
 			continue
 		}
-		if state.RecoverableCheckpoint == "" || id < state.RecoverableCheckpoint {
-			state.RecoverableCheckpoint = id
-		}
+		candidates = append(candidates, id)
 	}
-	state.Recoverable = state.RecoverableCheckpoint != ""
+	state.RestorableCheckpoint = preferredCheckpoint(state, candidates)
+	state.Restorable = state.RestorableCheckpoint != ""
 }
 
 // betterBranchCheckpoint orders fork candidates deterministically: more records, then
@@ -1117,7 +1375,7 @@ func betterBranchCheckpoint(a, b Checkpoint) bool {
 
 func stop(tx Transaction, state *State, q Request) (Result, error) {
 	p := q.Evidence
-	if p == nil || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
+	if p == nil || len(p.ExitError) > 1024 || p.LegacyCursor != nil || !validID(p.ID) || p.RunID != q.RunID || !p.InputClosed || !sessions.ValidStopSupervisor(p.Supervisor) || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 {
 		return Result{}, ErrConflict
 	}
 	r, ok := state.Runs[q.RunID]
@@ -1149,6 +1407,9 @@ func stop(tx Transaction, state *State, q Request) (Result, error) {
 	// Old evidence establishes the old process fact only. Its local tail may
 	// diverge and must not move the current lineage head or release its lease.
 	r.State, r.Evidence = "stopped", p
+	if p.ExitError != "" {
+		r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: p.ExitError}
+	}
 	state.Runs[r.ID] = r
 	if active {
 		state.Lease = nil
@@ -1160,6 +1421,9 @@ func stop(tx Transaction, state *State, q Request) (Result, error) {
 }
 
 func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now time.Time) (Result, error) {
+	if state.HiddenBranch() {
+		return Result{}, ErrConflict
+	}
 	if !validID(q.ForkID) || !validID(q.ForkCopyID) || q.ForkID == state.ID || q.ForkCopyID == copy.ID {
 		return Result{}, ErrConflict
 	}
@@ -1170,13 +1434,13 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		return Result{}, ErrConflict
 	}
 	cp, ok := state.Checkpoints[q.CheckpointID]
-	if q.CheckpointID != "" && (!ok || cp.Archived || cp.CoversThrough != q.Base) {
-		return Result{}, ErrConflict
+	for _, run := range state.Runs {
+		if run.State == "stop_unknown" && hasWorkspaceCheckpoint(*state) {
+			return Result{}, ErrConflict
+		}
 	}
-	if q.CheckpointID != "" && !state.CanRecover(cp) {
-		// A fork may reuse the artifact copy, but the parent checkpoint must carry accepted
-		// evidence for some current target. The proof itself is not copied to the child.
-		return Result{}, ErrCheckpointLag
+	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !CanAttemptRestore(cp)) || cp.CoversThrough != q.Base) {
+		return Result{}, ErrConflict
 	}
 	if q.CheckpointID == "" {
 		ok, err := prefix(tx, state.ID, q.Base)
@@ -1203,7 +1467,22 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 		}
 		return Result{}, ErrConflict
 	}
-	child := State{ID: q.ForkID, RepoKey: state.RepoKey, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if err := inheritForkMetadata(tx, state); err != nil {
+		return Result{}, err
+	}
+	title, agent := sessionMetadata(*state)
+	child := State{ID: q.ForkID, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: state.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	if q.Action == "branch.capture" || !caller.Admin {
+		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}
+		child.CheckpointRequest = &CheckpointRequest{ID: newID(), DeviceID: copy.DeviceID, CreatedAt: now}
+	}
+	child.ProjectID = state.ProjectID
+	if path := state.DeviceWorkspaces[copy.DeviceID]; path != "" {
+		child.DeviceWorkspaces = map[string]string{copy.DeviceID: path}
+	}
+	if id := state.WorkspaceBindings[copy.DeviceID]; id != "" {
+		child.WorkspaceBindings = map[string]string{copy.DeviceID: id}
+	}
 	if q.CheckpointID == "" {
 		child.Checkpoints = map[string]Checkpoint{}
 	}
@@ -1224,6 +1503,25 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 	if err := tx.PutCopy(childCopy); err != nil {
 		return Result{}, err
 	}
+	rows, err := tx.Listening(copy.DeviceID)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, row := range rows {
+		if row.CopyID != copy.ID && row.ID != copy.ID {
+			continue
+		}
+		row.CopyID, row.LineageID, row.Selected = childCopy.ID, child.ID, true
+		if err := tx.PutListening(row); err != nil {
+			return Result{}, err
+		}
+	}
+	if state.DeviceCopies[copy.DeviceID] == copy.ID {
+		delete(state.DeviceCopies, copy.DeviceID)
+	}
+	if err := bindDeviceCopy(tx, &child, childCopy); err != nil {
+		return Result{}, err
+	}
 	// Reuse only already pinned parent objects, preserving the parent's owner.
 	if q.CheckpointID != "" {
 		if err := tx.Pin(child, Copy{DeviceID: cp.Claim.Runtime.DeviceID, NativeKey: copy.NativeKey}, cp); err != nil {
@@ -1232,7 +1530,7 @@ func fork(tx Transaction, state *State, copy Copy, caller Caller, q Request, now
 	}
 	q.Copy.ID = childCopy.ID
 	grant(&child, q, "observed", now)
-	refreshRecoverable(&child)
+	refreshRestorable(&child)
 	if err := tx.PutState(child); err != nil {
 		return Result{}, err
 	}

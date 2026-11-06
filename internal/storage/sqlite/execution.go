@@ -182,7 +182,22 @@ func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*se
 			var match *lineage.Copy
 			for _, known := range registered {
 				if known.ID == c.ID && known.HomeID != "" {
-					if known.DeviceID != c.DeviceID || known.NativeKey != c.NativeKey || known.LineageID != key {
+					retiredHistory := known.LineageID == ""
+					if retiredHistory {
+						// A fork keeps historical Runs referring to their old copy ID.
+						// Recovery may retain that reference, never reactivate its binding.
+						for id, run := range next.Runs {
+							if run.CopyID != c.ID {
+								continue
+							}
+							previous := state.Runs[id]
+							if previous.CopyID != c.ID || (run.State != "stopped" && run.State != "failed" && run.State != "not_started") {
+								retiredHistory = false
+								break
+							}
+						}
+					}
+					if known.DeviceID != c.DeviceID || known.NativeKey != c.NativeKey || (known.LineageID != key && !retiredHistory) {
 						return lineage.ErrConflict
 					}
 					v := known

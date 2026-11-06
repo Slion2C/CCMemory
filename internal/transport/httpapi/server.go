@@ -184,6 +184,9 @@ func Hosts(port string) map[string]bool {
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/hub/projects", s.hubProjects)
+	mux.HandleFunc("POST /api/hub/projects/commands", s.hubWorkspaceCommand)
+	mux.HandleFunc("POST /api/hub/projects/observations", s.hubWorkspaceObservations)
 	mux.HandleFunc("GET /api/hub/sessions", s.hubSessions)
 	mux.HandleFunc("POST /api/hub/sessions", s.hubSessions)
 	mux.HandleFunc("DELETE /api/hub/sessions/{id}", s.hubSessionDelete)

@@ -25,7 +25,7 @@ func Text(value string) string {
 	value = authRE.ReplaceAllString(value, `${1}[REDACTED:AUTH]`)
 	value = assignmentRE.ReplaceAllStringFunc(value, func(match string) string {
 		parts := assignmentRE.FindStringSubmatch(match)
-		if len(parts) != 4 || !sensitiveKeyName(parts[1]) {
+		if len(parts) != 4 || !SecretKey(parts[1]) {
 			return match
 		}
 		return parts[1] + parts[2] + "[REDACTED:SECRET]"
@@ -33,7 +33,8 @@ func Text(value string) string {
 	return value
 }
 
-func sensitiveKeyName(key string) bool {
+// SecretKey reports whether a structured credential field requires masking.
+func SecretKey(key string) bool {
 	parts := sensitiveKeyParts(key)
 	if len(parts) == 0 {
 		return false

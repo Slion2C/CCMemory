@@ -9,13 +9,16 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-// Sessions lists logical sessions. A lineage is the session; product metadata
+// Sessions lists promoted and original sessions, excluding parked streams. Product metadata
 // lives in its state so there is no parallel session table.
 func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, error) {
 	out := []SessionView{}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
+		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
 		}
 		states, err := tx.States()
 		if err != nil {
@@ -30,8 +33,11 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			return err
 		}
 		for _, state := range states {
-			if !visible(caller, state.RepoKey) {
+			if state.HiddenBranch() || !visible(caller, state.RepoKey) {
 				continue
+			}
+			if err = inheritForkMetadata(tx, &state); err != nil {
+				return err
 			}
 			if err = Expire(tx, &state, s.now().UTC()); err != nil {
 				return err
@@ -39,7 +45,7 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
-			view := SessionView{State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
+			view := SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
 			view.ID = state.ID
 			view.Title, view.Agent = sessionMetadata(state)
 			view.UpdatedAt = state.UpdatedAt
@@ -68,8 +74,14 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if err != nil {
 			return err
 		}
+		if state.HiddenBranch() {
+			return ErrMissing
+		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
+		}
+		if err = inheritForkMetadata(tx, &state); err != nil {
+			return err
 		}
 		if err = Expire(tx, &state, s.now().UTC()); err != nil {
 			return err
@@ -85,7 +97,11 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if err != nil {
 			return err
 		}
-		view = SessionView{ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
+		states, err := tx.States()
+		if err != nil {
+			return err
+		}
+		view = SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
 		view.Title, view.Agent = sessionMetadata(state)
 		view.UpdatedAt = state.UpdatedAt
 		for _, copy := range copies {
@@ -236,6 +252,9 @@ func (s *Service) replaceListening(tx Transaction, caller Caller, device string,
 			if state.Agent == "" {
 				state.Agent = v.Agent
 			}
+			if bound := state.DeviceCopies[device]; bound != "" && bound != row.CopyID {
+				row.Selected = false
+			}
 			if v.UpdatedAt.After(state.UpdatedAt) {
 				state.UpdatedAt = v.UpdatedAt
 			}
@@ -289,6 +308,9 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 			if err != nil {
 				return err
 			}
+			if selected && state.DiscardedBranch() {
+				return ErrConflict
+			}
 			if !selected && live(state) {
 				return ErrConflict
 			}
@@ -319,14 +341,46 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 // RequestStart records an administrator start intent as a pending Run. The Run
 // is the order: no parallel request record exists.
 func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime ...string) (Run, error) {
+	runtime := ""
+	if len(expectedRuntime) > 0 {
+		runtime = expectedRuntime[0]
+	}
+	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, "", false)
+}
+
+// StartInWorkspace optionally selects an existing directory on the target device.
+type WorkspaceSelection struct {
+	ID          string
+	Mode        string
+	SourceRunID string
+}
+
+func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID, device, runID string, recovery bool, expectedRuntime, workspacePath string, createWorkspace bool, selections ...WorkspaceSelection) (Run, error) {
 	var out Run
+	selection := WorkspaceSelection{}
+	if len(selections) > 0 {
+		selection = selections[0]
+	}
+	if selection.Mode != "" && selection.Mode != "bound" && selection.Mode != "default" && selection.Mode != "worktree" && selection.Mode != "existing" {
+		return out, ErrConflict
+	}
+	if (createWorkspace && workspacePath != "") || len(workspacePath) > 4096 || strings.ContainsAny(workspacePath, "\x00\r\n") {
+		return out, ErrConflict
+	}
 	if !caller.Admin || !productID(runID) {
 		return out, ErrForbidden
 	}
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		catalog, err := migrateWorkspaceCatalog(tx, s.now().UTC())
+		if err != nil {
+			return err
+		}
 		state, err := tx.State(lineageID)
 		if err != nil {
 			return err
+		}
+		if state.HiddenBranch() {
+			return ErrConflict
 		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
@@ -335,7 +389,7 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 			return err
 		}
 		if old, ok := state.Runs[runID]; ok {
-			if old.Runtime.DeviceID != device || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
+			if old.Runtime.DeviceID != device || old.RequestedWorkspacePath != workspacePath || old.WorkspaceMode != selection.Mode || old.SourceRunID != selection.SourceRunID || (selection.ID != "" && old.WorkspaceID != selection.ID) || old.CreateWorkspace != createWorkspace || old.RecoveryConfirmed != recovery || old.Origin != "hub" {
 				return ErrConflict
 			}
 			out = old
@@ -345,6 +399,12 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 			return ErrConflict
 		}
 		for _, run := range state.Runs {
+			if run.AbortIntegration == "pending" {
+				return ErrConflict
+			}
+			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) {
+				return ErrConflict
+			}
 			if run.State == "stop_unknown" && !recovery {
 				return ErrRecoveryConfirmation
 			}
@@ -356,11 +416,58 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 		if err != nil || rt.ID == "" {
 			return ErrFenced
 		}
-		if len(expectedRuntime) > 0 && rt.ID != expectedRuntime[0] {
+		if expectedRuntime != "" && rt.ID != expectedRuntime {
 			return ErrFenced
 		}
 		now := s.now().UTC()
-		out = Run{ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		requestedPath := workspacePath
+		workspaceID := selection.ID
+		if workspaceID == "" && workspacePath == "" && !createWorkspace {
+			if selection.Mode != "default" {
+				workspaceID = state.WorkspaceBindings[device]
+			}
+			if workspaceID == "" {
+				workspaceID = catalog.Projects[state.ProjectID].Defaults[device]
+			}
+		}
+		if workspaceID != "" {
+			w, ok := catalog.Workspaces[workspaceID]
+			if !ok || w.DeviceID != device || w.ProjectID != state.ProjectID {
+				return ErrConflict
+			}
+			workspacePath = w.Path
+		}
+		if selection.SourceRunID != "" {
+			prior, ok := state.Runs[selection.SourceRunID]
+			if !ok || prior.Runtime.DeviceID != device || (prior.State != "stopped" && prior.State != "not_started") || selection.Mode != "worktree" {
+				return ErrConflict
+			}
+			// Switch from the actual workspace used by that attempt even when
+			// the project's default has changed in the meantime.
+			if prior.Worktree != nil {
+				workspacePath = prior.Worktree.Path
+			} else {
+				workspacePath = prior.WorkspacePath
+			}
+			workspaceID = prior.WorkspaceID
+		}
+		if selection.Mode == "worktree" && state.Checkpoints[state.RestorableCheckpoint].Workspace == nil {
+			return ErrCheckpointUnverified
+		}
+		out = Run{RequestedWorkspacePath: requestedPath, WorkspaceID: workspaceID, WorkspaceMode: selection.Mode, SourceRunID: selection.SourceRunID, CreateWorkspace: createWorkspace, WorkspacePath: workspacePath, ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
+		if state.Checkpoints[state.RestorableCheckpoint].Workspace != nil {
+			out.RestoreCheckpointID = state.RestorableCheckpoint
+		}
+		if selection.SourceRunID != "" {
+			prior := state.Runs[selection.SourceRunID]
+			out.CodeCheckpointID = prior.RestoreCheckpointID
+			if prior.CodeCheckpointID != "" {
+				out.CodeCheckpointID = prior.CodeCheckpointID
+			}
+			if cp := state.Checkpoints[out.CodeCheckpointID]; cp.Workspace == nil || !CanAttemptRestore(cp) {
+				return ErrCheckpointUnverified
+			}
+		}
 		state.Runs[runID] = out
 		state.CurrentRun = runID
 		state.UpdatedAt = now
@@ -392,6 +499,10 @@ func (s *Service) StopSession(ctx context.Context, caller Caller, id string) err
 			state.InputVersion++
 		case "pending":
 			run.State = "not_started"
+			if run.Origin == "hub" {
+				run.AbortIntegration = "pending"
+				run.AbortAttempt++
+			}
 			run.SessionAcquired = "never"
 			run.Failure = &StartFailure{Reason: "cancelled", ProcessState: "not_created", SessionAcquired: "never", Message: "启动请求已取消"}
 			state.Runs[run.ID] = run
@@ -429,7 +540,7 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 				out = *old
 				return tx.PutState(state)
 			}
-			if now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+			if old.Stage != "FAILED" && now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
 				return ErrConflict
 			}
 		}
@@ -472,6 +583,9 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 		if err != nil {
 			return err
 		}
+		if state.HiddenBranch() {
+			return ErrConflict
+		}
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
 		}
@@ -480,7 +594,7 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 		}
 		blocked := live(state) || state.Reservation != nil || state.Lease != nil
 		for _, run := range state.Runs {
-			if run.State == "pending" || run.State == "stop_unknown" {
+			if run.State == "pending" || run.State == "stop_unknown" || (run.Worktree != nil && run.Worktree.Status != "removed") {
 				blocked = true
 			}
 		}
@@ -490,7 +604,7 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 				return err
 			}
 			for _, other := range states {
-				if other.Parent != nil && other.Parent.LineageID == id {
+				if !other.DiscardedBranch() && other.Parent != nil && other.Parent.LineageID == id {
 					blocked = true
 					break
 				}
@@ -522,7 +636,7 @@ func (s *Service) ApprovedRecovery(ctx context.Context, caller Caller, q Request
 	return approved
 }
 
-func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id string) (SessionView, error) {
+func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, checkpointID string) (SessionView, error) {
 	if !caller.Admin || !productID(id) {
 		return SessionView{}, ErrForbidden
 	}
@@ -532,8 +646,11 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		if err != nil {
 			return err
 		}
+		if state.HiddenBranch() {
+			return ErrConflict
+		}
 		if old, e := tx.State(id); e == nil {
-			if old.Parent == nil || old.Parent.LineageID != parent {
+			if old.Parent == nil || old.Parent.LineageID != parent || (checkpointID != "" && old.Parent.CheckpointID != checkpointID) {
 				return ErrConflict
 			}
 			child = old
@@ -543,16 +660,23 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id str
 		}
 		var cp Checkpoint
 		for _, v := range state.Checkpoints {
-			// The parent needs accepted evidence for some current target. Only the artifact copy
-			// permission travels with the child; no accepted proof does.
-			if !state.CanRecover(v) {
+			// A fork starts from an attempt-level checkpoint. The parent's accepted proof is never copied
+			// to the child, and the child's restore re-verifies the package and target.
+			if (checkpointID != "" && v.ID != checkpointID) || !CanAttemptRestore(v) {
 				continue
 			}
 			if cp.ID == "" || betterBranchCheckpoint(v, cp) {
 				cp = v
 			}
 		}
-		if cp.ID == "" {
+		if cp.Workspace != nil {
+			for _, run := range state.Runs {
+				if run.State == "stop_unknown" {
+					return ErrConflict
+				}
+			}
+		}
+		if cp.ID == "" || !CanAttemptRestore(cp) {
 			return ErrCheckpointLag
 		}
 		copy, err := tx.Copy(cp.Claim.CopyID)
@@ -646,6 +770,34 @@ func workspaceFor(state State, rows []Listening) *sessions.RepoWorkspace {
 				UpdatedAt: row.UpdatedAt,
 			}
 		}
+	}
+	return nil
+}
+
+// Older automatic forks omitted product metadata. Recover it from ancestry
+// before applying display defaults, and let the caller persist the repair.
+func inheritForkMetadata(tx Transaction, state *State) error {
+	parent := state.Parent
+	seen := map[string]bool{state.ID: true}
+	for parent != nil && (state.Agent == "" || state.Title == "") {
+		if seen[parent.LineageID] {
+			break
+		}
+		seen[parent.LineageID] = true
+		source, err := tx.State(parent.LineageID)
+		if errors.Is(err, ErrMissing) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if state.Agent == "" {
+			state.Agent = source.Agent
+		}
+		if state.Title == "" && source.Title != "" {
+			state.Title = source.Title + "（分支）"
+		}
+		parent = source.Parent
 	}
 	return nil
 }

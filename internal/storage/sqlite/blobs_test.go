@@ -12,6 +12,37 @@ import (
 
 const testSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+func TestInterruptedCheckpointGC(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.write.Exec("INSERT INTO blob_objects(sha256,size,created_at) VALUES(?,0,'2026-01-01T00:00:00Z')", testSHA); err != nil {
+		t.Fatal(err)
+	}
+	errUnlink := errors.New("unlink failed")
+	if err := s.PruneUnreferenced(ctx, func(string) error { return errUnlink }); !errors.Is(err, errUnlink) {
+		t.Fatal(err)
+	}
+	if objects, err := s.ListBlobObjects(ctx); err != nil || len(objects) != 0 {
+		t.Fatalf("backup still references GC files: %v %v", objects, err)
+	}
+	calls := 0
+	remove := func(hash string) error {
+		if hash != testSHA {
+			t.Fatal(hash)
+		}
+		calls++
+		return nil
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.PruneUnreferenced(ctx, remove); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("retried file removals: %d", calls)
+	}
+}
+
 func TestBlobUploadLifecycle(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

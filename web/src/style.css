@@ -1687,6 +1687,8 @@ code {
 .hub-session-list .hub-session-button { display: grid; justify-content: stretch; gap: 6px; text-align: left; overflow-wrap: anywhere; }
 .hub-list-empty { margin: 0; color: var(--muted); font-size: 12px; }
 .hub-session-list small, .hub-id, .hub-sidebar-note { color: var(--muted); font-size: 12px; }
+.hub-session-relation { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hub-parent { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .hub-sidebar-note { margin-top: auto; line-height: 1.7; }
 .hub-main { min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--paper); }
 .hub-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
@@ -1698,7 +1700,9 @@ code {
 .hub-run { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px 0; }
 .hub-run > p, .hub-run > details { width: 100%; }
 .hub-run > button, .hub-start { margin-left: auto; }
-.hub-start { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.hub-run .panel-hint, .hub-start label { max-width: 100%; overflow-wrap: anywhere; }
+.hub-start select, .hub-start input { max-width: 100%; }
+.hub-start { min-width: 0; max-width: 100%; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
 .hub-create { max-width: 520px; display: grid; gap: 16px; }
 .hub-content label { display: grid; gap: 6px; font-size: 12px; }
 .hub-content select, .hub-content input { max-width: 100%; min-width: 0; }
@@ -1734,6 +1738,29 @@ code {
 .hub-session-list .hub-session-button.lease-managed { border-color: #bad3c4; }
 .hub-session-list .hub-session-button.lease-managed.selected { background: #e7f2eb; border-color: #235a48; color: var(--ink); }
 .hub-session-list .hub-session-button.lease-none.selected { background: #e5e8e5; border-color: #69716b; color: var(--ink); }
+.hub-project-overview-link { font-size: .8rem; margin: 0 0 .4rem 1.8rem; color: var(--muted); }
+.project-overview { max-width: 960px; }
+.project-device { margin: 1.6rem 0; border-top: 1px solid var(--line); padding-top: 1rem; }
+.project-device h3 small { font-size: .8rem; font-weight: normal; }
+.project-workspace { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: .8rem 0; }
+.project-workspace header { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-bottom: .6rem; }
+.project-workspace code { overflow-wrap: anywhere; }
+.project-sessions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.project-sessions button { text-align: left; }
+.project-binding, .workspace-register label { display: grid; gap: .4rem; margin: .8rem 0; }
+.project-binding select, .workspace-register input, .workspace-register select { width: 100%; min-width: 0; }
+.integration-result, .worktree-alternative { flex-basis: 100%; border-left: 3px solid var(--line); padding: .8rem 1rem; }
+.integration-result small { display: block; margin-top: .5rem; }
+.integration-result code { overflow-wrap: anywhere; }
+
+.checkpoint-branches h3 { margin: 0; font-size: 1rem; }
+.checkpoint-branches > ul { list-style: none; padding: 0; margin: 1rem 0 0; }
+.checkpoint-branches > ul > li { padding: 1rem 0; border-top: 1px solid var(--line); }
+.branch-summary, .branch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.branch-summary { justify-content: space-between; }
+.branch-summary time { font-size: .85rem; color: var(--muted); }
+.branch-discard { margin-top: 1rem; }
+.branch-discard button + button { margin-left: .5rem; }
 
 /* History-only projection view: readable text, never canonical or recoverable. */
 .hub-live { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }

@@ -99,7 +99,7 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		return Package{}, err
 	}
 
-	staging, err := os.MkdirTemp(outDir, ".staging-"+id+"-")
+	staging, err := os.MkdirTemp(outDir, ".staging-")
 	if err != nil {
 		return Package{}, err
 	}

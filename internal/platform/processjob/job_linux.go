@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -54,6 +57,38 @@ func (j *Job) Active() (uint32, error) {
 	default:
 		return 1, nil
 	}
+}
+
+// IdlePair requires the live namespace init worker and its single child Agent.
+func (j *Job) IdlePair() bool {
+	if n, err := j.Active(); err != nil || n != 1 {
+		return false
+	}
+	children, err := processChildren(strconv.Itoa(j.cmd.Process.Pid))
+	if err != nil || len(children) != 1 {
+		return false
+	}
+	other, err := processChildren(children[0])
+	if err != nil || len(other) != 0 {
+		return false
+	}
+	n, err := j.Active()
+	return err == nil && n == 1
+}
+func processChildren(pid string) ([]string, error) {
+	tasks, err := os.ReadDir(filepath.Join("/proc", pid, "task"))
+	if err != nil {
+		return nil, err
+	}
+	var children []string
+	for _, task := range tasks {
+		data, err := os.ReadFile(filepath.Join("/proc", pid, "task", task.Name(), "children"))
+		if err != nil {
+			return nil, err
+		}
+		children = append(children, strings.Fields(string(data))...)
+	}
+	return children, nil
 }
 
 func (j *Job) Stop(ctx context.Context) error {

@@ -162,7 +162,9 @@ func TestRecoveryGateDefaultClosedUntilStoreEnabled(t *testing.T) {
 	if hint := closed.Recovery[g.cp.ID]; hint.EffectiveRecoverability != "partial" {
 		t.Fatalf("disabled read effective label = %q, want partial", hint.EffectiveRecoverability)
 	}
-	g.f.reject(g.reserveRequest(), lineage.ErrCheckpointLag)
+	// A verified label is a restore attempt: the attempt precheck accepts it even while proof is
+	// disabled. Proof only controls the displayed READY state, checked below.
+	g.f.apply(g.reserveRequest())
 
 	// The history display path resolves from its own read snapshot and is disabled until the
 	// store policy is enabled.
@@ -187,7 +189,6 @@ func TestRecoveryGateDefaultClosedUntilStoreEnabled(t *testing.T) {
 		hint.Targets[0].Runtime != g.f.a || hint.Targets[0].Copy != g.f.ca || len(hint.EvidenceIDs) != 1 || hint.EvidenceIDs[0] != g.acc.ID {
 		t.Fatalf("typed summary = %+v", hint)
 	}
-	g.f.apply(g.reserveRequest())
 	if r := g.f.state().Reservation; r == nil || r.CopyID != g.f.ca.ID || r.CheckpointID != g.cp.ID {
 		t.Fatalf("reservation = %+v", r)
 	}
@@ -200,39 +201,69 @@ func TestRecoveryGateDefaultClosedUntilStoreEnabled(t *testing.T) {
 	}
 }
 
-// Accepted evidence authorizes the exact signed runtime and copy only. Another copy on the same
-// device, another runtime, and a stale head are all refused by the core execution gate.
+// Proof is exact: accepted evidence backs only the signed runtime and copy. An attempt is a weaker
+// permission. The attempt precheck passes for any registered target copy bound to its runtime and
+// lineage, so a checkpoint may be tried on another copy or another device. Execution still verifies
+// the target, and only a signed target gains proof.
 func TestRecoveryGateAuthorizesExactTargetOnly(t *testing.T) {
-	g := newGateWorld(t)
-	g.f.store.SetRecoveryVerificationEnabled(true)
-	extra := lineage.Copy{ID: "copy-a2", DeviceID: "a", HomeID: "home-a2", FileInstanceID: "file-a2", NativeKey: "codex:session-2", LineageID: "x0"}
-	g.must(func(tx lineage.RecoveryTransaction) error { return tx.PutCopy(extra) })
-
-	otherCopy := g.reserveRequest()
-	otherCopy.Copy = extra
-	g.f.reject(otherCopy, lineage.ErrCheckpointLag)
-
-	otherRuntime := g.f.q("start.reserve", g.f.b)
-	otherRuntime.RunID, otherRuntime.ReservationID = "gate-run-b", "gate-res-b"
-	otherRuntime.ExpectedHead, otherRuntime.CheckpointID = g.head, g.cp.ID
-	g.f.reject(otherRuntime, lineage.ErrCheckpointLag)
-
-	// The first two refusals changed no state, so the exact target still activates the reservation.
-	g.f.apply(g.reserveRequest())
-	reservation := g.f.state().Reservation
-	if reservation == nil || reservation.CopyID != g.f.ca.ID {
-		t.Fatalf("exact reservation = %+v", reservation)
-	}
-
-	// Revocation stops the queued activation immediately.
-	g.must(func(tx lineage.RecoveryTransaction) error {
-		return tx.RevokeRecoveryAcceptance(g.acc.ID, recoveryT0.Add(20*time.Minute), "operator-review")
+	t.Run("signed target has proof and an attempt", func(t *testing.T) {
+		g := newGateWorld(t)
+		g.f.store.SetRecoveryVerificationEnabled(true)
+		if !g.f.state().CanRecoverTarget(g.cp, g.f.a, g.f.ca) {
+			t.Fatal("signed target lost proof")
+		}
+		g.f.apply(g.reserveRequest())
+		if r := g.f.state().Reservation; r == nil || r.CopyID != g.f.ca.ID {
+			t.Fatalf("exact reservation = %+v", r)
+		}
 	})
-	activate := g.reserveRequest()
-	activate.Action, activate.RequestID = "lease.activate", "gate-activate"
-	activate.ReservationID, activate.SessionAcquired, activate.ProcessHandle = "gate-res", "yes", "job-gate"
-	activate.Claim = lineage.Claim{}
-	g.f.reject(activate, lineage.ErrCheckpointLag)
+
+	t.Run("another copy on the same device has an attempt but no proof", func(t *testing.T) {
+		g := newGateWorld(t)
+		g.f.store.SetRecoveryVerificationEnabled(true)
+		extra := lineage.Copy{ID: "copy-a2", DeviceID: "a", HomeID: "home-a2", FileInstanceID: "file-a2", NativeKey: "codex:session-2", LineageID: "x0"}
+		g.must(func(tx lineage.RecoveryTransaction) error { return tx.PutCopy(extra) })
+		if g.f.state().CanRecoverTarget(g.cp, g.f.a, extra) {
+			t.Fatal("proof matched another copy")
+		}
+		otherCopy := g.reserveRequest()
+		otherCopy.Copy = extra
+		g.f.apply(otherCopy)
+		if r := g.f.state().Reservation; r == nil || r.CopyID != extra.ID {
+			t.Fatalf("attempt on the registered copy = %+v", r)
+		}
+	})
+
+	t.Run("source copy restores onto a different device copy as an attempt", func(t *testing.T) {
+		g := newGateWorld(t)
+		g.f.store.SetRecoveryVerificationEnabled(true)
+		g.must(func(tx lineage.RecoveryTransaction) error { return tx.PutCopy(g.f.cb) })
+		if g.f.state().CanRecoverTarget(g.cp, g.f.b, g.f.cb) {
+			t.Fatal("proof matched another device")
+		}
+		q := g.reserveRequest()
+		q.Runtime, q.Copy = g.f.b, g.f.cb
+		g.f.apply(q)
+		if r := g.f.state().Reservation; r == nil || r.CopyID != g.f.cb.ID || r.Runtime != g.f.b {
+			t.Fatalf("cross-device attempt = %+v", r)
+		}
+	})
+
+	t.Run("unregistered target copy is refused", func(t *testing.T) {
+		g := newGateWorld(t)
+		ghost := lineage.Copy{ID: "copy-ghost", DeviceID: "b", HomeID: "home-b", FileInstanceID: "file-ghost", NativeKey: "codex:session", LineageID: "x0"}
+		q := g.reserveRequest()
+		q.Runtime, q.Copy = g.f.b, ghost
+		g.f.reject(q, lineage.ErrMissing)
+	})
+
+	t.Run("stale target runtime generation is refused", func(t *testing.T) {
+		g := newGateWorld(t)
+		q := g.reserveRequest()
+		q.Runtime = g.f.a
+		q.Runtime.Generation++
+		g.f.reject(q, lineage.ErrFenced)
+	})
 }
 
 // Revocation, head growth, a replaced runtime, a revoked key and a revoked profile all stop
@@ -270,13 +301,15 @@ func TestRecoveryGateChangesTakeEffectImmediately(t *testing.T) {
 			if g.f.state().Recoverable {
 				t.Fatal("change did not stop derived readiness")
 			}
-			q := g.reserveRequest()
 			if c.name == "replaced runtime" {
-				q.Runtime = g.f.a
-				q.Runtime.Generation++
-				q.Copy = g.f.ca
+				// The store now holds the next generation. The request still names the old one.
+				q := g.reserveRequest()
+				g.f.reject(q, lineage.ErrFenced)
+				return
 			}
-			g.f.reject(q, lineage.ErrCheckpointLag)
+			// Withdrawn proof does not revoke the attempt precheck: the same checkpoint and target
+			// may still be tried, and execution verifies the package before any Agent starts.
+			g.f.apply(g.reserveRequest())
 		})
 	}
 
@@ -445,7 +478,7 @@ func TestRecoveryGateForkChildInheritsNoProof(t *testing.T) {
 	g.f.putObject(g.cp.Code.BundleSHA256, 13, "a", "codex:session", "code-bundle")
 
 	admin := lineage.Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}
-	child, err := g.f.svc.ForkSession(context.Background(), admin, "x0", "child-1")
+	child, err := g.f.svc.ForkSession(context.Background(), admin, "x0", "child-1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +550,7 @@ func TestRecoveryGateServiceForkNeedsSnapshotProof(t *testing.T) {
 	again := g.f.q("fork.create", g.f.a)
 	again.Copy = secondCopy
 	again.Base, again.CheckpointID, again.ForkID, again.ForkCopyID = g.head, cp.ID, "x2", "fork-copy-2"
-	g.f.reject(again, lineage.ErrCheckpointLag)
+	g.f.reject(again, lineage.ErrConflict)
 }
 
 // Readiness for a handoff is stricter than "a snapshot exists at this head": the source stop

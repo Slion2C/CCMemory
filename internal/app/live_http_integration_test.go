@@ -331,8 +331,10 @@ func (f *liveHTTPFixture) bootstrap(worker *liveSync, now time.Time) lineage.Che
 		f.t.Fatalf("real bootstrap capture and checkpoint.put: %v", err)
 	}
 	_, state := f.snapshot()
-	if len(state.Checkpoints) != 1 || state.Recoverable {
-		f.t.Fatalf("bootstrap must store exactly one nonrecoverable checkpoint: %+v", state)
+	// Complete native packages may be attempted even without a trusted resume
+	// proof; that policy must not upgrade their actual partial evidence label.
+	if len(state.Checkpoints) != 1 || !state.Restorable {
+		f.t.Fatalf("bootstrap must store one checkpoint eligible for a restore attempt: %+v", state)
 	}
 	for _, cp := range state.Checkpoints {
 		if cp.Recoverability != "partial" || cp.CaptureMode != "live" || cp.CoversThrough != state.HistoryHead {
@@ -397,7 +399,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 		t.Fatalf("explicit bootstrap after baseline-required: %v", err)
 	}
 	_, state = f.snapshot()
-	if len(state.Checkpoints) != 1 || state.Recoverable {
+	if len(state.Checkpoints) != 1 || !state.Restorable {
 		t.Fatalf("production partial baseline = %+v", state)
 	}
 	base := f.ledger(worker)

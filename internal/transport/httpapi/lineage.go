@@ -91,6 +91,10 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		s.wakeHubRunners()
 	}
+	if q.Action == "branch.capture" || q.Action == "fork.create" {
+		s.notifyChange("directory")
+		s.notifyChange("executions")
+	}
 	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
 		s.notifyChange("devices")
 		s.notifyChange("executions")
@@ -99,7 +103,7 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch q.Action {
-	case "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
+	case "workspace.aborted", "workspace.integration", "workspace.bind", "worktree.report", "checkpoint.discarded", "checkpoint.audit", "checkpoint.progress", "checkpoint.put", "init.reserve", "init.bind_copy", "init.stop", "start.reserve", "lease.upgrade", "lease.activate", "start_failed", "run.fail", "run.stop", "stop.evidence", "archive.stale", "runtime.register", "runtime.release":
 		s.notifyChange("executions")
 	}
 	response(w, result)
@@ -130,6 +134,8 @@ func protocolError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "protocol_not_found"
 	case errors.Is(err, lineage.ErrCheckpointLag):
 		code = lineage.ErrCheckpointLag.Error()
+	case errors.Is(err, lineage.ErrCheckpointUnverified):
+		code = lineage.ErrCheckpointUnverified.Error()
 	case errors.Is(err, lineage.ErrRecoveryConfirmation):
 		code = lineage.ErrRecoveryConfirmation.Error()
 	case errors.Is(err, lineage.ErrUnsupported):

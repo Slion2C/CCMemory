@@ -75,7 +75,8 @@ type Bridge struct {
 	deliveries map[string]inputDelivery // guarded by inputMu; never evict dedup keys
 	mu         sync.Mutex
 	inputMu    sync.Mutex
-	paused     bool // protected by inputMu; irreversible for this worker
+	lastInput  time.Time // protected by inputMu
+	paused     bool      // protected by inputMu; irreversible for this worker
 	pty        pty.Pty
 	ring       []byte
 	total      int64
@@ -177,6 +178,7 @@ func (b *Bridge) WriteInput(p []byte) (int, error) {
 	if b.paused {
 		return 0, fmt.Errorf("执行正在停止，输入已关闭")
 	}
+	b.lastInput = time.Now()
 	return b.pty.Write(p)
 }
 
@@ -498,6 +500,7 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 			b.deliveries = map[string]inputDelivery{}
 		}
 		b.deliveries[q.ID] = inputDelivery{hash: digest}
+		b.lastInput = time.Now()
 		n, err := b.pty.Write([]byte(q.Text))
 		if err != nil || n != len(q.Text) {
 			http.Error(w, "input outcome unknown", 409)
@@ -505,6 +508,31 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 		}
 		b.deliveries[q.ID] = inputDelivery{hash: digest, done: true}
 		w.WriteHeader(204)
+	})
+	// Hold the common PTY input lock only while the authenticated request is alive.
+	// A disconnected Runner releases the gate without re-opening a stopped worker.
+	handler.HandleFunc("POST /checkpoint-gate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		if !b.inputMu.TryLock() {
+			http.Error(w, "input busy", 409)
+			return
+		}
+		defer b.inputMu.Unlock()
+		if b.paused || time.Since(b.lastInput) < 2*time.Second {
+			http.Error(w, "input busy", 409)
+			return
+		}
+		w.WriteHeader(200)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(12 * time.Second):
+		}
 	})
 	handler.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {

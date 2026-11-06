@@ -33,38 +33,87 @@ import {
   type RecoveryMap,
   type RecoveryTarget,
 } from "./recoveryCheckpoint";
+import CheckpointBranches from "./CheckpointBranches";
+import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
 type Run = {
+  abortIntegration?: string;
+  abortMessage?: string;
+  workspaceId?: string;
+  integration?: {
+    status: string;
+    message: string;
+    conflicts?: string[];
+    at: string;
+  };
+  restoreCheckpointId?: string;
+  worktree?: {
+    path: string;
+    status: string;
+    checkpointId: string;
+    bound?: boolean;
+  };
   id: string;
   state: string;
   runtime: Runtime;
   copyId: string;
   failure?: Failure;
+  evidence?: unknown;
   recoveryConfirmed?: boolean;
 };
 type Lease = {
   leaseId: string;
+  copyId: string;
   mode: string;
   epoch: number;
   runtime: Runtime;
   expiresAt: string;
 };
+
 type State = {
+  projectId?: string;
+  workspaceBindings?: Record<string, string>;
+  deviceCopies?: Record<string, string>;
+  deviceWorkspaces?: Record<string, string>;
+  checkpointSync?: {
+    stage: string;
+    detail?: string;
+    deviceId: string;
+    createdAt: string;
+  };
   lineageId: string;
   currentRun?: string;
   runs: Record<string, Run>;
   lease?: Lease;
   historyHead: HistoryPosition;
+  restorable?: boolean;
+  restorableCheckpoint?: string;
   recoverable: boolean;
   recoverableCheckpoint?: string;
   recovery?: RecoveryMap;
   historyGap?: boolean;
   parent?: { lineageId: string };
   checkpoints?: Record<string, Checkpoint>;
-  checkpointRequest?: { id: string; deviceId?: string; createdAt: string };
+  checkpointRequest?: {
+    stage?: string;
+    detail?: string;
+    id: string;
+    deviceId?: string;
+    createdAt: string;
+  };
 };
+
 type View = {
+  branches?: {
+    id: string;
+    deviceId: string;
+    createdAt: string;
+    head: HistoryPosition;
+    base: HistoryPosition;
+    checkpoint?: Checkpoint;
+    progress?: State["checkpointRequest"];
+  }[];
   id: string;
   title: string;
   agent: Agent;
@@ -125,11 +174,72 @@ const states: Record<string, string> = {
 function repoGroupKey(key: string) {
   return key.startsWith("local:hub:") ? "hub:new" : key || "";
 }
-function workspaceGroupKey(v: View) {
-  const w = v.workspace;
-  return w?.cwd
-    ? `workspace:${w.deviceId}\u0000${w.cwd}`
-    : repoGroupKey(v.repoKey);
+function sessionTitle(v: View) {
+  return v.state.parent
+    ? `分支 · ${v.title.replace(/（分支）$/, "")}`
+    : v.title;
+}
+function orderSessionFamily(items: View[]) {
+  const byId = new Map(items.map((v) => [v.id, v]));
+  const ordered: View[] = [];
+  const visited = new Set<string>();
+  const visit = (v: View) => {
+    if (visited.has(v.id)) return;
+    visited.add(v.id);
+    ordered.push(v);
+    for (const child of items)
+      if (child.state.parent?.lineageId === v.id) visit(child);
+  };
+  for (const v of items)
+    if (!byId.has(v.state.parent?.lineageId ?? "")) visit(v);
+  for (const v of items) visit(v);
+  return ordered;
+}
+function repositoryGroups(views: View[]) {
+  // A legacy local identity can acquire remote evidence in a checkpoint.
+  // Share that evidence across its sessions/forks without changing protocol IDs.
+  const remoteKeys = new Map<string, string>();
+  for (const v of views) {
+    const checkpointKey = Object.values(v.state.checkpoints ?? {})
+      .filter((cp) => cp.workspace?.repoKey?.startsWith("git:"))
+      .sort((a, b) => (b.savedAt ?? "").localeCompare(a.savedAt ?? ""))[0]
+      ?.workspace?.repoKey;
+    const remote = v.repoKey.startsWith("git:")
+      ? v.repoKey
+      : v.workspace?.repoKey?.startsWith("git:")
+        ? v.workspace.repoKey
+        : checkpointKey;
+    if (v.repoKey && remote && !remoteKeys.has(v.repoKey))
+      remoteKeys.set(v.repoKey, remote);
+  }
+  const groups = new Map<string, { label: string; items: View[] }>();
+  for (const v of views) {
+    const key = repoGroupKey(remoteKeys.get(v.repoKey) ?? v.repoKey);
+    const group = groups.get(key);
+    if (group) group.items.push(v);
+    else groups.set(key, { label: repoLabel(key), items: [v] });
+  }
+  for (const [key, group] of groups) {
+    if (!key.startsWith("local:")) continue;
+    // Prefer the source session's directory name over a restored fork's path.
+    const source =
+      group.items.find((v) => !v.state.parent && v.workspace?.cwd) ??
+      group.items.find((v) => v.workspace?.cwd);
+    group.label =
+      source?.workspace?.repoName ||
+      source?.workspace?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ||
+      "本地项目";
+  }
+  const labelCounts = new Map<string, number>();
+  for (const group of groups.values())
+    labelCounts.set(group.label, (labelCounts.get(group.label) ?? 0) + 1);
+  for (const [key, group] of groups) {
+    if ((labelCounts.get(group.label) ?? 0) <= 1) continue;
+    group.label = key.startsWith("git:")
+      ? key.slice(4)
+      : `${group.label} · ${key.split(":").at(-1)?.slice(0, 8)}`;
+  }
+  return groups;
 }
 function repoLabel(key: string) {
   if (key.startsWith("git:")) {
@@ -145,15 +255,17 @@ function repoLabel(key: string) {
 }
 const failure = (e: unknown) => {
   const text = e instanceof Error ? e.message : String(e);
-  return text.includes("checkpoint_lag")
-    ? "恢复检查点尚未覆盖云端最新历史，请等待补齐或从已有检查点创建分支。"
-    : text.includes("recovery_confirmation_required")
-      ? "旧运行尚无停止证明，需要显式确认异常恢复。"
-      : text.includes("fenced")
-        ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
-        : text.includes("protocol_conflict")
-          ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
-          : text;
+  return text.includes("checkpoint_unverified")
+    ? "上次启动被旧版恢复校验阻止，可以重新尝试恢复。"
+    : text.includes("checkpoint_lag")
+      ? "恢复检查点尚未覆盖云端最新历史，请在源 Runner 保存最新检查点。"
+      : text.includes("recovery_confirmation_required")
+        ? "旧运行尚无停止证明，需要显式确认异常恢复。"
+        : text.includes("fenced")
+          ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
+          : text.includes("protocol_conflict")
+            ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
+            : text;
 };
 export default function HubWorkspace({
   admin,
@@ -165,10 +277,17 @@ export default function HubWorkspace({
   const [views, setViews] = useState<View[]>([]),
     [devices, setDevices] = useState<DeviceInfo[]>([]),
     [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [catalog, setCatalog] = useState<Catalog>({
+      projects: {},
+      workspaces: {},
+    }),
+    [projectId, setProjectId] = useState("");
   const [entry, setEntry] = useState<"hub" | "local">("hub"),
     [selected, setSelected] = useState(""),
     [device, setDevice] = useState(""),
     [target, setTarget] = useState(""),
+    [workspaceMode, setWorkspaceMode] = useState("default"),
+    [workspacePath, setWorkspacePath] = useState(""),
     [query, setQuery] = useState(""),
     [candidateQuery, setCandidateQuery] = useState("");
   const [error, setError] = useState(""),
@@ -189,13 +308,18 @@ export default function HubWorkspace({
         if (!current()) return;
         setViews(v);
         if (admin) {
-          const [ds, inv] = await Promise.all([
+          const [ds, inv, projects] = await Promise.all([
             api<{ devices: DeviceInfo[] }>("/hub/devices"),
             api<{ candidates: Candidate[] }>("/hub/candidates"),
+            api<Catalog>("/hub/projects"),
           ]);
           if (!current()) return;
           setDevices(ds.devices);
           setCandidates(inv.candidates);
+          setCatalog({
+            projects: projects.projects ?? {},
+            workspaces: projects.workspaces ?? {},
+          });
         }
         setError("");
       } catch (e) {
@@ -210,14 +334,55 @@ export default function HubWorkspace({
   const v = views.find((v) => v.id === selected),
     run = v?.state.runs[v.state.currentRun ?? ""],
     lease = v?.state.lease;
+  const boundCopies = new Map(Object.entries(v?.state.deviceCopies ?? {}));
+  // Imported sessions can be listening before their first managed binding.
+  if (lease?.copyId && !boundCopies.has(lease.runtime.deviceId))
+    boundCopies.set(lease.runtime.deviceId, lease.copyId);
+  for (const c of candidates) {
+    if (
+      c.lineageId === v?.id &&
+      c.selected &&
+      c.present &&
+      !boundCopies.has(c.deviceId)
+    )
+      boundCopies.set(c.deviceId, c.copyId || c.id);
+  }
+  const currentCopies = (v?.copies ?? []).filter(
+    (c) => boundCopies.get(c.deviceId) === c.copyId,
+  );
+  const historicalCopies = (v?.copies ?? []).filter(
+    (c) => boundCopies.get(c.deviceId) !== c.copyId,
+  );
   useEffect(() => {
     setTarget("");
     setConfirm(false);
     setRemoveArmed(false);
     setTab("terminal");
   }, [selected]);
+  useEffect(() => {
+    setWorkspaceMode("default");
+    setWorkspacePath("");
+  }, [selected, target]);
+  const savedPath = v?.state.deviceWorkspaces?.[target];
+  const nativePath = candidates.find(
+    (c) => c.deviceId === target && c.lineageId === selected && c.present,
+  )?.cwd;
+  const project = catalog.projects[v?.state.projectId ?? ""];
+  const projectDefault = catalog.workspaces[project?.defaults[target] ?? ""];
+  const boundWorkspace =
+    catalog.workspaces[v?.state.workspaceBindings?.[target] ?? ""];
+  const knownPath =
+    boundWorkspace?.path || projectDefault?.path || savedPath || nativePath;
+  const manualWorkspace = workspaceMode === "manual";
+  const missingPath = manualWorkspace && !workspacePath.trim();
   const createID = useRef(`hub-${crypto.randomUUID()}`);
-  const act = async (action: string, recovery = false) => {
+  const act = async (
+    action: string,
+    recovery = false,
+    checkpointId?: string,
+    runId?: string,
+    extra: Record<string, unknown> = {},
+  ) => {
     if (!v) return;
     setBusy(true);
     setError("");
@@ -233,9 +398,42 @@ export default function HubWorkspace({
               ? `hub-${crypto.randomUUID()}`
               : crypto.randomUUID(),
           recoveryConfirmed: recovery,
+          ...(action === "start" && manualWorkspace
+            ? { workspacePath: workspacePath.trim() }
+            : {}),
+          ...(action === "start" &&
+          !manualWorkspace &&
+          (workspaceMode === "auto" || !knownPath)
+            ? { createWorkspace: true }
+            : {}),
+          checkpointId,
+          runId,
+          ...(action === "start" && project
+            ? {
+                workspaceMode:
+                  workspaceMode === "worktree"
+                    ? "worktree"
+                    : workspaceMode === "project-default"
+                      ? "default"
+                      : workspaceMode.startsWith("workspace:")
+                        ? "existing"
+                        : "bound",
+                ...(workspaceMode.startsWith("workspace:")
+                  ? {
+                      workspaceId: workspaceMode.slice(10),
+                      createWorkspace: false,
+                    }
+                  : {}),
+                ...(workspaceMode === "project-default"
+                  ? { createWorkspace: !projectDefault }
+                  : {}),
+              }
+            : {}),
+          ...extra,
         },
       );
-      if (action === "fork" && result.id) setSelected(result.id);
+      if ((action === "fork" || action === "branch_promote") && result.id)
+        setSelected(result.id);
       await reload(() => true);
     } catch (e) {
       setError(failure(e));
@@ -311,6 +509,14 @@ export default function HubWorkspace({
     (r) => r.state === "stop_unknown",
   );
   const checkpointRequest = v?.state.checkpointRequest;
+  const checkpointFailed = checkpointRequest?.stage === "FAILED";
+  const stoppedOnSource =
+    run?.state === "stopped" &&
+    !!run.evidence &&
+    run.copyId === lease?.copyId &&
+    run.runtime.deviceId === lease.runtime.deviceId;
+  const observedNative = lease?.mode === "observed" && !stoppedOnSource;
+  const workspaceCheckpoint = !observedNative && v?.repoKey.startsWith("git:");
   const checkpointList = Object.entries(v?.state.checkpoints ?? {})
     .map(([id, cp]) => ({
       id,
@@ -322,10 +528,20 @@ export default function HubWorkspace({
         v?.state.historyHead ?? emptyHistoryPosition,
       ),
     }))
-    .sort((a, b) => b.coversThrough.recordCount - a.coversThrough.recordCount);
+    .sort(
+      (a, b) =>
+        b.coversThrough.recordCount - a.coversThrough.recordCount ||
+        (b.savedAt ?? "").localeCompare(a.savedAt ?? ""),
+    );
   // Selection and summaries use the derived status, never the immutable raw label.
+  // A restore attempt names the attempt hint; only the proof hint earns the verified badge.
+  const restorableId = v?.state.restorable
+    ? v.state.restorableCheckpoint
+    : undefined;
   const latestCheckpoint = checkpointList.find(
-    (cp) => cp.status.key === "recoverable",
+    (cp) =>
+      !cp.archived &&
+      (cp.recoverability === "verified" || cp.recoverability === "partial"),
   );
   const readyCheckpoint =
     v && v.state.recoverable && v.state.recoverableCheckpoint
@@ -335,12 +551,22 @@ export default function HubWorkspace({
             cp.status.key === "recoverable",
         )
       : undefined;
+  const checkpointSourceOffline =
+    latestCheckpoint?.workspace &&
+    devices.some(
+      (d) => d.id === latestCheckpoint.claim?.runtime.deviceId && !d.online,
+    );
   const live =
     run &&
     ["running", "starting", "initializing", "stopping"].includes(run.state);
   const pending = run?.state === "pending";
-  const failureText = run?.failure?.message
-    ? failure(run.failure.message)
+  // A persisted failure may refer to the former native-proof requirement or an older head.
+  const startFailure =
+    run?.failure?.message?.includes("checkpoint_lag") && v?.state.restorable
+      ? "检查点已覆盖最新历史，可以重新尝试恢复。"
+      : run?.failure?.message;
+  const failureText = startFailure
+    ? failure(startFailure)
     : run?.failure
       ? `启动未完成：${run.failure.reason}`
       : "";
@@ -365,17 +591,29 @@ export default function HubWorkspace({
       .toLowerCase()
       .includes(candidateText);
   });
-  const filteredViews = views.filter((v) =>
-    `${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
-  );
-  const viewGroups = new Map<string, View[]>();
-  for (const v of filteredViews) {
-    const key = workspaceGroupKey(v);
-    const bucket = viewGroups.get(key);
-    if (bucket) bucket.push(v);
-    else viewGroups.set(key, [v]);
+  // Resolve names before search so a fork-only result keeps its project name.
+  const viewGroups = repositoryGroups(views);
+  if (Object.keys(catalog.projects).length) {
+    viewGroups.clear();
+    for (const item of views) {
+      const p = catalog.projects[item.state.projectId ?? ""];
+      const key = p?.id ?? repoGroupKey(item.repoKey);
+      const g = viewGroups.get(key);
+      if (g) g.items.push(item);
+      else
+        viewGroups.set(key, {
+          label: p?.name ?? repoLabel(item.repoKey),
+          items: [item],
+        });
+    }
+  }
+  for (const [key, group] of viewGroups) {
+    group.items = group.items.filter((v) =>
+      `${group.label} ${key} ${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+    );
+    if (group.items.length === 0) viewGroups.delete(key);
   }
   return (
     <div className="hub-app">
@@ -415,23 +653,13 @@ export default function HubWorkspace({
               onChange={(e) => setQuery(e.target.value)}
             />
             <div className="hub-session-list">
-              {filteredViews.length === 0 && (
+              {viewGroups.size === 0 && (
                 <p className="hub-list-empty">没有匹配的会话。</p>
               )}
-              {[...viewGroups.entries()].map(([key, items]) => {
+              {[...viewGroups.entries()].map(([key, { label, items }]) => {
                 const folded = !query && collapsed.has(key);
-                const workspace = items[0].workspace;
-                const label = workspace?.cwd
-                  ? [deviceName(workspace.deviceId), workspace.cwd]
-                      .filter(Boolean)
-                      .join(" · ")
-                  : repoLabel(key);
-                const hint = workspace?.cwd
-                  ? label
-                  : key === "hub:new"
-                    ? label
-                    : key || label;
-                const git = items[0].repoKey.startsWith("git:");
+                const hint = key === "hub:new" ? label : key || label;
+                const git = key.startsWith("git:");
                 return (
                   <section
                     className="hub-project-group"
@@ -466,8 +694,19 @@ export default function HubWorkspace({
                       <span className="hub-project-name">{label}</span>
                       <span className="hub-project-count">{items.length}</span>
                     </button>
+                    {catalog.projects[key] && (
+                      <button
+                        className="hub-project-overview-link"
+                        onClick={() => {
+                          setProjectId(key);
+                          setCreating(false);
+                        }}
+                      >
+                        项目概览与工作区
+                      </button>
+                    )}
                     {!folded &&
-                      items.map((v) => (
+                      orderSessionFamily(items).map((v) => (
                         <button
                           type="button"
                           className={`hub-session-button lease-${leaseMode(v.state.lease)}${selected === v.id ? " selected" : ""}`}
@@ -475,10 +714,43 @@ export default function HubWorkspace({
                           key={v.id}
                           onClick={() => {
                             setSelected(v.id);
+                            setProjectId("");
                             setCreating(false);
                           }}
                         >
-                          <strong>{v.title}</strong>
+                          <strong>{sessionTitle(v)}</strong>
+                          {!!v.branches?.length && (
+                            <small>
+                              {v.branches.length} 个检查点分支待处理
+                            </small>
+                          )}
+                          {v.state.parent ? (
+                            <small
+                              className="hub-session-relation"
+                              title={
+                                views.find(
+                                  (p) => p.id === v.state.parent?.lineageId,
+                                )?.title ?? v.state.parent.lineageId
+                              }
+                            >
+                              分支自：
+                              {views.find(
+                                (p) => p.id === v.state.parent?.lineageId,
+                              )?.title ?? v.state.parent.lineageId}
+                            </small>
+                          ) : views.some(
+                              (c) => c.state.parent?.lineageId === v.id,
+                            ) ? (
+                            <small>
+                              原会话 ·{" "}
+                              {
+                                views.filter(
+                                  (c) => c.state.parent?.lineageId === v.id,
+                                ).length
+                              }{" "}
+                              个分支
+                            </small>
+                          ) : null}
                           <LeaseBadge
                             lease={v.state.lease}
                             holder={deviceName(v.state.lease?.runtime.deviceId)}
@@ -633,15 +905,47 @@ export default function HubWorkspace({
                 取消
               </button>
             </form>
+          ) : projectId && catalog.projects[projectId] ? (
+            <ProjectWorkspaces
+              key={projectId}
+              project={catalog.projects[projectId]}
+              catalog={catalog}
+              devices={devices}
+              sessions={views.filter((s) => s.state.projectId === projectId)}
+              admin={admin}
+              onSession={(id) => {
+                setSelected(id);
+                setProjectId("");
+              }}
+              onChanged={() => reload(() => true)}
+            />
           ) : v ? (
             <>
               <div className="hub-title">
                 <span className={`agent-badge ${v.agent}`}>
                   {agentName(v.agent)}
                 </span>
-                <h2>{v.title}</h2>
+                <h2>{sessionTitle(v)}</h2>
               </div>
               <p className="hub-id">{v.id}</p>
+              {v.state.parent && (
+                <p className="hub-parent">
+                  分支来源：
+                  {views.find((p) => p.id === v.state.parent?.lineageId)
+                    ?.title ?? v.state.parent.lineageId}
+                  {views.some((p) => p.id === v.state.parent?.lineageId) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelected(v.state.parent!.lineageId);
+                        setCreating(false);
+                      }}
+                    >
+                      查看来源会话
+                    </button>
+                  )}
+                </p>
+              )}
               <div className="panel-tabs">
                 <button
                   aria-pressed={tab === "terminal"}
@@ -668,8 +972,91 @@ export default function HubWorkspace({
                     ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
                     : "尚未启动"}
                 </strong>
+                {run?.worktree && run.worktree.status !== "removed" && (
+                  <p className="panel-hint">
+                    会话工作区：<code>{run.worktree.path}</code>
+                  </p>
+                )}
                 {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
                 {failureText && <p className="banner error">{failureText}</p>}
+                {run?.abortIntegration && (
+                  <p role="status">
+                    {run.abortIntegration === "pending"
+                      ? "等待 Runner 安全撤销本次准备"
+                      : run.abortMessage}
+                  </p>
+                )}
+                {admin &&
+                  run?.integration?.status === "conflict" &&
+                  ["stopped", "not_started"].includes(run.state) &&
+                  !run.abortIntegration && (
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act("abort_merge", false, undefined, run.id)
+                      }
+                    >
+                      撤销本次未完成的合并
+                    </button>
+                  )}
+                {run?.integration && (
+                  <div className="integration-result" role="status">
+                    <strong>{run.integration.message}</strong>
+                    <small>
+                      本次尝试：{new Date(run.integration.at).toLocaleString()}
+                      ；后续冲突处理由会话或用户完成。
+                    </small>
+                    {!!run.integration.conflicts?.length && (
+                      <details>
+                        <summary>
+                          本次冲突文件（{run.integration.conflicts.length}）
+                        </summary>
+                        <ul>
+                          {run.integration.conflicts.map((f) => (
+                            <li key={f}>
+                              <code>{f}</code>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                    {!live && !pending && <p>当前会话尚未运行。</p>}
+                  </div>
+                )}
+                {admin &&
+                  run?.integration &&
+                  ["conflict", "refused", "interrupted"].includes(
+                    run.integration.status,
+                  ) && (
+                    <div className="worktree-alternative">
+                      <p>
+                        可在会话中处理，也可改用独立
+                        worktree；新工作树不携带此目录的未提交修改。
+                      </p>
+                      {live || pending ? (
+                        <p>
+                          先点击“停止运行”，确认停止后即可创建独立 worktree。
+                        </p>
+                      ) : (
+                        <button
+                          disabled={
+                            busy ||
+                            !["stopped", "not_started"].includes(run.state)
+                          }
+                          onClick={() =>
+                            void act("start", false, undefined, undefined, {
+                              deviceId: run.runtime.deviceId,
+                              workspaceMode: "worktree",
+                              sourceRunId: run.id,
+                              createWorkspace: false,
+                            })
+                          }
+                        >
+                          从本次来源创建独立 worktree 并启动
+                        </button>
+                      )}
+                    </div>
+                  )}
                 {admin && (live || pending) ? (
                   <button
                     disabled={busy || run.state === "stopping"}
@@ -710,14 +1097,104 @@ export default function HubWorkspace({
                           ))}
                         </select>
                       </label>
+                      {target && (
+                        <>
+                          <label>
+                            会话工作区
+                            <select
+                              value={
+                                workspaceMode === "default" && !knownPath
+                                  ? "auto"
+                                  : workspaceMode
+                              }
+                              onChange={(e) => setWorkspaceMode(e.target.value)}
+                              disabled={busy}
+                            >
+                              {knownPath && (
+                                <option value="default">
+                                  使用已记录的目录 · {knownPath}
+                                </option>
+                              )}
+                              {project && (
+                                <option value="project-default">
+                                  沿用项目默认
+                                  {projectDefault
+                                    ? ` · ${projectDefault.path}`
+                                    : " · 首次自动创建"}
+                                </option>
+                              )}
+                              {Object.values(catalog.workspaces)
+                                .filter(
+                                  (w) =>
+                                    w.projectId === project?.id &&
+                                    w.deviceId === target,
+                                )
+                                .map((w) => (
+                                  <option
+                                    key={w.id}
+                                    value={`workspace:${w.id}`}
+                                  >
+                                    已有工作区 · {w.path}
+                                  </option>
+                                ))}
+                              {project &&
+                                v.state.checkpoints?.[
+                                  v.state.restorableCheckpoint ?? ""
+                                ]?.workspace && (
+                                  <option value="worktree">
+                                    创建独立 worktree
+                                  </option>
+                                )}
+                              <option value="auto">自动创建工作区</option>
+                              <option value="manual">选择已有本地仓库</option>
+                            </select>
+                          </label>
+                          {manualWorkspace && (
+                            <label>
+                              {deviceName(target)} 上的仓库绝对路径
+                              <input
+                                value={workspacePath}
+                                onChange={(e) =>
+                                  setWorkspacePath(e.target.value)
+                                }
+                                list="runner-workspace-paths"
+                                disabled={busy}
+                              />
+                              <datalist id="runner-workspace-paths">
+                                {[
+                                  ...new Set(
+                                    candidates
+                                      .filter(
+                                        (c) =>
+                                          c.deviceId === target &&
+                                          c.present &&
+                                          c.cwd,
+                                      )
+                                      .map((c) => c.cwd),
+                                  ),
+                                ].map((path) => (
+                                  <option key={path} value={path} />
+                                ))}
+                              </datalist>
+                            </label>
+                          )}
+                        </>
+                      )}
                       <button
                         className="primary"
-                        disabled={busy || !target || unknown}
+                        disabled={busy || !target || unknown || missingPath}
                         onClick={() => void act("start")}
                       >
                         <Play size={15} />
                         在所选 Runner 启动
                       </button>
+                      {project && (
+                        <p className="panel-hint">
+                          默认值仅适用于此项目与
+                          Runner。允许共享目录，但不推荐多个会话同时使用，建议独立
+                          worktree。
+                        </p>
+                      )}
                     </div>
                   )
                 )}
@@ -744,7 +1221,7 @@ export default function HubWorkspace({
                       我确认接受旧执行者可能仍存在及外部副作用重复的风险
                     </label>
                     <button
-                      disabled={busy || !confirm || !target}
+                      disabled={busy || !confirm || !target || missingPath}
                       onClick={() => void act("start", true)}
                     >
                       确认恢复到所选 Runner
@@ -752,14 +1229,17 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
-              {admin && run?.failure?.message?.includes("checkpoint_lag") && (
-                <p className="panel-hint">
-                  原会话及其最新历史会保留。
-                  <button disabled={busy} onClick={() => void act("fork")}>
-                    从最新已验证快照创建分支
-                  </button>
-                </p>
-              )}
+              {admin &&
+                startFailure?.includes("checkpoint_lag") &&
+                !restorableId &&
+                latestCheckpoint && (
+                  <p className="panel-hint">
+                    原会话及其最新历史会保留。
+                    <button disabled={busy} onClick={() => void act("fork")}>
+                      从最新可恢复检查点创建分支
+                    </button>
+                  </p>
+                )}
               <section className="session-lease" aria-label="会话租约">
                 <strong>会话租约</strong>
                 <p>
@@ -801,54 +1281,98 @@ export default function HubWorkspace({
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
               </section>
+              <CheckpointBranches
+                branches={(v.branches ?? []).map((branch) => ({
+                  id: branch.id,
+                  source: deviceName(branch.deviceId),
+                  createdAt: branch.createdAt,
+                  records: branch.head.recordCount,
+                  baseRecords: branch.base.recordCount,
+                  checkpointLabel: branch.checkpoint
+                    ? checkpointStatus(branch.checkpoint, "", undefined, branch.head).label
+                    : "恢复检查点尚未保存",
+                  savedRecords: branch.checkpoint?.coversThrough.recordCount,
+                  hasCode: !!branch.checkpoint?.workspace,
+                  saving:
+                    !!branch.progress && branch.progress.stage !== "FAILED",
+                  detail: branch.progress?.detail,
+                }))}
+                admin={admin}
+                busy={busy}
+                onAction={(action, branchId) =>
+                  act(action, false, undefined, undefined, { branchId })
+                }
+              />
               <LiveSyncStatus lineageId={v.state.lineageId} />
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">
-                  <strong>原生检查点</strong>
+                  <strong>
+                    {workspaceCheckpoint ? "代码与会话检查点" : "原生检查点"}
+                  </strong>
                   {admin && (
                     <>
                       <p>
-                        手动保存会把当前原生会话文件和已同步历史打包上传，供其他
-                        Runner
-                        恢复。运行中的会话在两次写入之间保存；若此刻正在写入，
-                        Runner 会自动重试。
+                        {observedNative
+                          ? "Runner 正在监听这个会话。手动保存会采集原生会话文件和对应历史；保存 Git 工作区需要由 Runner 受管运行。"
+                          : workspaceCheckpoint
+                            ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
+                            : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
                       </p>
                       <button
                         disabled={
                           busy ||
-                          !!checkpointRequest ||
+                          (!!checkpointRequest && !checkpointFailed) ||
                           (!v.copies.length &&
                             v.state.historyHead.recordCount === 0)
                         }
                         onClick={() => void act("checkpoint")}
                       >
                         <Save size={14} />
-                        {checkpointRequest
-                          ? "等待 Runner 保存"
-                          : "保存原生检查点"}
+                        {checkpointFailed
+                          ? "重试保存"
+                          : checkpointRequest
+                            ? "等待 Runner 保存"
+                            : workspaceCheckpoint
+                              ? "保存代码与会话检查点"
+                              : "保存原生检查点"}
                       </button>
                       {checkpointRequest && (
                         <p role="status">
-                          已请求保存
-                          {checkpointRequest.deviceId
-                            ? `，等待 ${deviceName(checkpointRequest.deviceId)} 上传`
-                            : "，等待在线 Runner 上传"}
-                          。
+                          {checkpointFailed
+                            ? `本次保存未完成。${checkpointRequest.detail ?? ""}`
+                            : checkpointRequest.stage === "UPLOADING"
+                              ? "正在上传检查点。"
+                              : `已请求保存，等待 ${checkpointRequest.deviceId ? deviceName(checkpointRequest.deviceId) : "在线 Runner"} 上传。`}
                         </p>
                       )}
                     </>
                   )}
                   <p className="checkpoint-summary">
-                    {latestCheckpoint
-                      ? `已验证快照覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
+                    {restorableId && latestCheckpoint
+                      ? `可尝试恢复的检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
                           latestCheckpoint.captureMode === "live"
                             ? "运行中保存"
                             : "停止后保存"
                         }）。`
                       : checkpointList.length > 0
-                        ? "没有覆盖当前历史头的已验证快照；启动或交接仍由服务端校验。"
+                        ? "没有覆盖当前历史头的可恢复检查点；启动或交接仍由服务端校验。"
                         : "还没有已上传的原生检查点。"}
                   </p>
+                  {checkpointSourceOffline && (
+                    <p>
+                      源设备已离线。可恢复范围以最后确认的检查点为准，离线后的本地修改尚无法核实。
+                    </p>
+                  )}
+                  {v.state.checkpointSync && !checkpointRequest && (
+                    <p>
+                      {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
+                      {v.state.checkpointSync.detail}（
+                      {new Date(
+                        v.state.checkpointSync.createdAt,
+                      ).toLocaleTimeString()}
+                      ）
+                    </p>
+                  )}
                   {checkpointList.length > 0 && (
                     <details className="checkpoint-list">
                       <summary>查看检查点（{checkpointList.length}）</summary>
@@ -894,6 +1418,86 @@ export default function HubWorkspace({
                                   当前已验证快照
                                 </span>
                               )}
+                              {cp.workspace && (
+                                <details>
+                                  <summary>
+                                    代码快照 {cp.workspace.commit.slice(0, 12)}
+                                  </summary>
+                                  <p>
+                                    从 {cp.workspace.remote}{" "}
+                                    恢复到独立工作区。恢复文件内容，原 HEAD
+                                    和暂存划分不会还原。WIP
+                                    的构建、测试和本机依赖需另行验证。
+                                  </p>
+                                  <p>
+                                    代码树{" "}
+                                    {(
+                                      cp.workspace.codeBytes / 1024
+                                    ).toLocaleString(undefined, {
+                                      maximumFractionDigits: 1,
+                                    })}{" "}
+                                    KiB · 原生文件脱敏{" "}
+                                    {cp.workspace.redactions ?? 0} 处 · 手动清理
+                                  </p>
+                                  <p>
+                                    {cp.savedAt &&
+                                      new Date(cp.savedAt).toLocaleString()}{" "}
+                                    ·{" "}
+                                    {cp.id === restorableId
+                                      ? "当前恢复点受保护"
+                                      : "历史版本"}
+                                  </p>
+                                  <p>
+                                    纳入的新文件：
+                                    {cp.workspace.included?.join("、") || "无"}
+                                  </p>
+                                  <p>
+                                    Git 忽略：
+                                    {cp.workspace.excluded?.join("、") || "无"}
+                                  </p>
+                                  {admin &&
+                                    !cp.archived &&
+                                    (cp.recoverability === "verified" ||
+                                      cp.recoverability === "partial") && (
+                                      <button
+                                        disabled={busy || !!unknown}
+                                        onClick={() =>
+                                          void act("fork", false, cp.id)
+                                        }
+                                      >
+                                        从此版本创建会话
+                                      </button>
+                                    )}
+                                  {admin &&
+                                    (cp.recoverability === "verified" ||
+                                      cp.recoverability === "partial") &&
+                                    cp.id !== restorableId &&
+                                    cp.id !== v.state.recoverableCheckpoint && (
+                                      <button
+                                        disabled={busy}
+                                        onClick={() => {
+                                          if (
+                                            window.confirm(
+                                              "删除这个检查点及其 Git 引用？",
+                                            )
+                                          )
+                                            void act(
+                                              "discard_checkpoint",
+                                              false,
+                                              cp.id,
+                                            );
+                                        }}
+                                      >
+                                        清理此版本
+                                      </button>
+                                    )}
+                                </details>
+                              )}
+                              {cp.id === restorableId && (
+                                <span className="checkpoint-current">
+                                  当前恢复点
+                                </span>
+                              )}
                             </li>
                           );
                         })}
@@ -924,14 +1528,105 @@ export default function HubWorkspace({
                   选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
                 </p>
               )}
+              {Object.values(v.state.runs)
+                .filter(
+                  (r) =>
+                    r.worktree &&
+                    !r.worktree.bound &&
+                    r.worktree.status !== "removed",
+                )
+                .map((r) => {
+                  const w = r.worktree!;
+                  const stopped = ["stopped", "failed", "not_started"].includes(
+                    r.state,
+                  );
+                  return (
+                    <details key={r.id} className="hub-copies">
+                      <summary>
+                        {stopped ? "历史隔离工作区" : "运行隔离工作区"} ·{" "}
+                        {deviceName(r.runtime.deviceId)}
+                      </summary>
+                      <p>{w.path}</p>
+                      <p>
+                        {
+                          {
+                            restored: "已检出检查点",
+                            clean: "内容与检出版本一致",
+                            modified: "有本地变化",
+                            blocked: "清理已阻止，请先保存修改",
+                            cleanup_requested: "等待设备安全清理",
+                            discard_requested: "等待设备丢弃目录",
+                          }[w.status]
+                        }
+                      </p>
+                      {admin && stopped && (
+                        <button
+                          disabled={busy}
+                          onClick={() =>
+                            void act("cleanup_worktree", false, undefined, r.id)
+                          }
+                        >
+                          安全清理
+                        </button>
+                      )}
+                      {admin && stopped && w.status === "blocked" && (
+                        <button
+                          disabled={busy}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "永久丢弃此隔离目录中的全部本地修改和忽略文件？",
+                              )
+                            )
+                              void act(
+                                "discard_worktree",
+                                false,
+                                undefined,
+                                r.id,
+                              );
+                          }}
+                        >
+                          确认丢弃修改
+                        </button>
+                      )}
+                    </details>
+                  );
+                })}
+              {admin &&
+                run?.state === "not_started" &&
+                run.failure?.reason === "preparation_failed" &&
+                run.restoreCheckpointId && (
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void act("retry_restore", false, undefined, run.id)
+                    }
+                  >
+                    重试此工作区恢复
+                  </button>
+                )}
               <details className="hub-copies">
-                <summary>本地副本（{v.copies.length}）</summary>
-                {v.copies.map((c) => (
+                <summary>本地副本（{currentCopies.length}）</summary>
+                {currentCopies.length === 0 && <p>暂无当前绑定的本地副本。</p>}
+                {currentCopies.map((c) => (
                   <p key={c.copyId}>
                     {deviceName(c.deviceId)} · {c.nativeKey}
                   </p>
                 ))}
               </details>
+              {historicalCopies.length > 0 && (
+                <details className="hub-copies">
+                  <summary>副本历史（{historicalCopies.length}）</summary>
+                  <p>
+                    以下记录已不再是 Runner 当前绑定的副本，不计入本地副本数量。
+                  </p>
+                  {historicalCopies.map((c) => (
+                    <p key={c.copyId}>
+                      {deviceName(c.deviceId)} · {c.nativeKey}
+                    </p>
+                  ))}
+                </details>
+              )}
               {admin && (
                 <details className="hub-danger">
                   <summary>删除会话</summary>

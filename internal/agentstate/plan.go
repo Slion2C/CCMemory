@@ -25,6 +25,7 @@ type PlannedFile struct {
 	TargetSHA      string
 	Size           int64
 	Skip           bool
+	PreviousSHA    string
 	RewriteOptions *RewriteOptions
 }
 
@@ -230,6 +231,12 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 			pf.Size = info.Size()
 		}
 		skip, err := checkDestination(dst, pf.TargetSHA)
+		if err != nil && target.ReplaceExisting && errors.Is(err, ErrTargetCollision) {
+			info, statErr := os.Lstat(dst)
+			if statErr == nil && info.Mode().IsRegular() {
+				pf.PreviousSHA, err = HashFile(dst)
+			}
+		}
 		if err != nil {
 			return plan, err
 		}

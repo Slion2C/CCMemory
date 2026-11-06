@@ -29,6 +29,7 @@ import (
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
@@ -81,6 +82,7 @@ type Config struct {
 	AttachmentPolicy *agentstate.AttachmentPolicy
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
+	PruneObjects     bool
 	// SessionAcquisition overrides the temporary default of accepting worker
 	// readiness as native acquisition. A configured verifier must still succeed.
 	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
@@ -344,6 +346,26 @@ func runVerify(ctx context.Context, cfg Config) error {
 		_ = lock.Close()
 	}()
 
+	if cfg.PruneObjects {
+		st, err := sqlite.Open(db)
+		if err != nil {
+			return err
+		}
+		err = st.PruneUnreferenced(ctx, func(digest string) error {
+			if !lineage.ValidHash(digest) {
+				return fmt.Errorf("无效的 CAS 摘要")
+			}
+			err := os.Remove(filepath.Join(contentfs.ObjectsDir(cfg.DataDir), digest[:2], digest))
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		})
+		closeErr := st.Close()
+		if err = errors.Join(err, closeErr); err != nil {
+			return err
+		}
+	}
 	svc, err := openResources(cfg.DataDir, nil, false, true)
 	if err != nil {
 		return err
@@ -405,7 +427,7 @@ func runBackup(ctx context.Context, cfg Config) (runErr error) {
 		return err
 	}
 	defer func() { runErr = errors.Join(runErr, st.Close()) }()
-	if err := st.BackupTo(ctx, cfg.BackupPath); err != nil {
+	if err := backupCheckpointBundle(ctx, st, cfg); err != nil {
 		return err
 	}
 	report, err := sqlite.VerifyBackup(ctx, cfg.BackupPath)
@@ -424,7 +446,7 @@ func runRestore(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
-	report, err := sqlite.RestoreAndVerify(ctx, cfg.RestorePath, cfg.DataDir)
+	report, err := restoreCheckpointBundle(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -526,10 +548,12 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
 	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	schedule, closeJobs := configureCheckpointJobs(ctx, client.Protocol)
+	defer closeJobs()
+	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor, schedule)
 	// Bodies wait for the live worker's delta schedule only when that worker runs.
 	// Otherwise canonical history would never advance.
 	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
-	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor)
 	var live *liveSync
 	liveCtx, cancelLive := context.WithCancel(ctx)
 	defer cancelLive()

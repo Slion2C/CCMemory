@@ -53,6 +53,17 @@ export type RecoveryStatus = {
 export type RecoveryMap = Record<string, RecoveryStatus>;
 
 export type Checkpoint = {
+  savedAt?: string;
+  claim?: { runtime: { deviceId: string } };
+  workspace?: {
+    repoKey?: string;
+    codeBytes: number;
+    redactions?: number;
+    commit: string;
+    remote: string;
+    included?: string[];
+    excluded?: string[];
+  };
   coversThrough: HistoryPosition;
   recoverability: string;
   captureMode: string;

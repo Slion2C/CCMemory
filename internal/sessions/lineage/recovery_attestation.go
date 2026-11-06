@@ -15,7 +15,7 @@ import (
 // checkpoint copy. A passing attestation shows that the holder of the trusted private key signed
 // this observation for this exact challenge. It does not prove that the verifier, the OS or the
 // model was uncompromised: a model can echo the marker, and a compromised OS can feed the verifier
-// false observations. An attestation never authorizes a checkpoint. RecoveryAuthorized does not
+// false observations. An attestation never authorizes a checkpoint. the attempt predicate does not
 // read it. The caller owns key trust, outcome policy and single use of each nonce. This package
 // keeps no state, so it cannot reject a second use inside the validity window.
 

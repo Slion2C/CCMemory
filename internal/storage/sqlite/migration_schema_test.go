@@ -42,7 +42,7 @@ func openSchemaAt(t *testing.T, path string, version int) *Store {
 		t.Fatal(err)
 	}
 	for _, m := range migrations[:version] {
-		if err := s.applyOne(ctx, m); err != nil {
+		if err := s.applyOne(ctx, m, false); err != nil {
 			t.Fatal(err)
 		}
 	}

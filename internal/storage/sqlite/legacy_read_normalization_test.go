@@ -36,8 +36,11 @@ func TestLegacyVerifiedStaysRawAndDisplaysPartial(t *testing.T) {
 	if state == nil {
 		t.Fatal("snapshot lost the lineage")
 	}
+	if !state.Restorable || state.RestorableCheckpoint != "legacy-snap" {
+		t.Fatalf("snapshot lost the legacy checkpoint for recovery attempts: restorable=%v checkpoint=%q", state.Restorable, state.RestorableCheckpoint)
+	}
 	if state.Recoverable || state.RecoverableCheckpoint != "" {
-		t.Fatalf("snapshot advertises recovery from a legacy label: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
+		t.Fatalf("legacy label without evidence was displayed as proven: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
 	}
 	cp := state.Checkpoints["legacy-snap"]
 	if cp.Recoverability != "verified" || cp.StoredRecoverability != "" {
@@ -106,8 +109,8 @@ func TestLegacyVerifiedDerivedInSessionsAndSessionViews(t *testing.T) {
 			continue
 		}
 		found = true
-		if v.State.Recoverable || v.State.RecoverableCheckpoint != "" {
-			t.Fatalf("directory advertises recovery from a legacy label: %+v", v.State)
+		if !v.State.Restorable || v.State.RestorableCheckpoint != "legacy-dir" {
+			t.Fatalf("directory lost the legacy checkpoint for recovery attempts: %+v", v.State)
 		}
 		if hint := v.State.Recovery["legacy-dir"]; hint.EffectiveRecoverability != "partial" {
 			t.Fatalf("directory effective label = %q", hint.EffectiveRecoverability)
@@ -120,8 +123,8 @@ func TestLegacyVerifiedDerivedInSessionsAndSessionViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if single.State.Recoverable || single.State.RecoverableCheckpoint != "" {
-		t.Fatalf("session view advertises recovery from a legacy label: %+v", single.State)
+	if !single.State.Restorable || single.State.RestorableCheckpoint != "legacy-dir" {
+		t.Fatalf("session view lost the legacy checkpoint for recovery attempts: %+v", single.State)
 	}
 	cp := single.State.Checkpoints["legacy-dir"]
 	if cp.Recoverability != "verified" {

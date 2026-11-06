@@ -109,7 +109,7 @@ Windows 中断矩阵独立复现确认了测试输出收尾竞态：修复前同
 
 ### 第二阶段：检查点身份与增量依赖持久化（2026-11-05）
 
-**检查点身份**。旧 ID 由 lineage / copy / lease / 规范头派生，同一历史头可能对应不同的原生包、代码绑定、capture mode 或 manifest。新捕获改由 `runner.NewCheckpointID` 生成一次随机快照身份，在绑定代码证据之前确定，重发沿用同一 ID；旧确定性 ID 仍可读取，也仍能原样重放旧请求。Hub 遇到已存在的同一 ID 时先按 `lineage.SameCheckpointContent` 核对全部字段（仅忽略服务端派生的 `Archived`，对象按集合比较），不同内容直接返回 `protocol_conflict`，且只有内容一致的非归档候选才清除手动保存意图。
+**检查点身份**。旧 ID 由 lineage / copy / lease / 规范头派生，同一历史头可能对应不同的原生包、代码绑定、capture mode 或 manifest。新捕获改由 `runner.NewCheckpointID` 生成一次随机快照身份，在绑定代码证据之前确定，重发沿用同一 ID；旧确定性 ID 仍可读取，也仍能原样重放旧请求。Hub 遇到已存在的同一 ID 时先按 `lineage.SameCheckpointContent` 核对全部字段（仅忽略服务端派生的 `Archived` 和 `SavedAt`，对象按集合比较），不同内容直接返回 `protocol_conflict`，且只有内容一致的非归档候选才清除手动保存意图。
 
 客户端不再把“HTTP 成功”或“ID 相同”当成已存储。`lineage.ErrCheckpointReceipt` 是独立的确认失败，不会被当成 Hub 拒绝而丢弃待确认任务。Runner 与 app live 基线都以响应中的权威 `State.Checkpoints[id]` 为准；缺少 State 时再读一次快照确认，仍缺失则失败关闭。基线 ledger 只根据实际存储的包构造。停止路径上，普通停止在包冲突时仍可确认精确进程与最终历史证据，`CheckpointID` 留空并保留本地冻结候选；handoff 与封存材料保持阻塞。Hub 在内容一致且属于当前已停止 Run、同 copy / runtime / epoch、`FinalHistory` 与 `CoversThrough` 相符时，才会把包补链接到证据；绝不会把后来 epoch 的包挂到旧 Run 或把归档包提升为可恢复。
 

@@ -473,7 +473,7 @@ func TestProductionCheckpointVerifierStillRejectsBareVerifiedClaim(t *testing.T)
 	f := newRecoveryPackageFixture(t, recoveryTextTranscript(t))
 	verified := f.cp
 	verified.Recoverability = "verified"
-	if err := hubCheckpointVerifier(f.dataDir)(context.Background(), f.copy, verified); !errors.Is(err, lineage.ErrUnsupported) {
+	if err := protocolCheckpointVerifier(f.dataDir)(context.Background(), f.copy, verified); !errors.Is(err, lineage.ErrUnsupported) {
 		t.Fatalf("bare verified claim: %v, want ErrUnsupported", err)
 	}
 	if err := protocolCheckpointVerifier(f.dataDir)(context.Background(), f.copy, f.cp); err != nil {

@@ -36,6 +36,8 @@
 
 每次启动会话由独立 Worker 进程驱动一个 PTY 和一个 Agent 进程，关闭网页不会结束 Agent。当前包职责与文件布局见[目录结构](docs/directory-structure.md)，目标架构（交接协调、协作、知识记忆等）见[总体架构](docs/architecture.md)。
 
+跨设备 Runner 的用户级安装、自启与安全停止说明见 [Runner 安装与生命周期](docs/runner-installation.md)。三平台配套工具尚待实机验收，不会自动修改本机自启或 Tailscale 设置。
+
 ## 快速开始
 
 需安装 Go、Node.js/npm 和 GNU Make；Windows 下 Makefile 还需 Bash 环境（如 Git Bash）。首次构建先安装依赖：
@@ -48,6 +50,8 @@ make check                     # go vet + go test + Playwright（默认使用本
 ```
 
 `local` 模式没有登录认证，**不得通过反向代理或任何方式暴露到网络**。PATH 中的 `codex` / `claude` 是 npm 包装器时，用 `--codex-bin` / `--claude-bin` 指定可执行入口；完整参数见 `agentrepo --help`。
+
+多设备或手机访问请使用 [Tailscale 部署说明](docs/deployment.md)：支持云服务器共享 Hub，或电脑同机 Hub + Runner（不需要每位用户拥有云服务器或公网 IP）。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。
 
 ## 计划历程
 
@@ -70,8 +74,10 @@ docs/
 ├── requirements.md          需求待办：领域对象、切片任务、约束与验收
 ├── milestones.md            里程碑与发布切片：总览、依赖与交付顺序
 ├── architecture.md          总体架构：控制层、设备执行层、持久化与交接流程
+├── runner-installation.md   Runner 用户级安装、自启、安全停止与卸载
 ├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛
 ├── directory-structure.md   目录结构：仓库目录、Go 包职责与运行时数据目录
+├── deployment.md            Tailscale 部署、Linux Hub 与一致性备份恢复（待实机验收）
 ├── adr/                     架构决策记录
 │   ├── 0001-first-agent-combination.md   首个 Agent 组合（Claude Code）与认证就绪探针
 │   └── 0002-codex-native-state.md        Codex 原生会话与历史基底链恢复

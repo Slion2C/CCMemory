@@ -15,6 +15,18 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
+func (c *ControlClient) Projects(ctx context.Context, token string) (lineage.WorkspaceCatalog, error) {
+	var out lineage.WorkspaceCatalog
+	err := c.executionRequest(ctx, token, "GET", "/api/hub/projects", nil, &out)
+	return out, err
+}
+func (c *ControlClient) ReportWorkspaces(ctx context.Context, token string, rt lineage.Runtime, ws []lineage.ProjectWorkspace) error {
+	return c.executionRequest(ctx, token, "POST", "/api/hub/projects/observations", struct {
+		Runtime    lineage.Runtime            `json:"runtime"`
+		Workspaces []lineage.ProjectWorkspace `json:"workspaces"`
+	}{rt, ws}, nil)
+}
+
 func (c *ControlClient) executionRequest(ctx context.Context, token, method, path string, body any, out any) error {
 	var data []byte
 	var err error
@@ -57,7 +69,7 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 			Error string `json:"error"`
 		}
 		_ = json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body)
-		for _, known := range []error{lineage.ErrFenced, lineage.ErrMissing, lineage.ErrForbidden, lineage.ErrConflict, lineage.ErrCheckpointLag, lineage.ErrRecoveryConfirmation, lineage.ErrUnsupported} {
+		for _, known := range []error{lineage.ErrFenced, lineage.ErrMissing, lineage.ErrForbidden, lineage.ErrConflict, lineage.ErrCheckpointLag, lineage.ErrCheckpointUnverified, lineage.ErrRecoveryConfirmation, lineage.ErrUnsupported} {
 			if body.Error == known.Error() {
 				return known
 			}
@@ -72,6 +84,9 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 	}
 	if res.StatusCode != 200 {
 		return fmt.Errorf("执行请求被拒绝（HTTP %d）", res.StatusCode)
+	}
+	if out == nil {
+		return nil
 	}
 	return json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(out)
 }

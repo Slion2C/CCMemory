@@ -90,6 +90,48 @@ func TestApplyRestoreIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestApplyRestoreUpdatesBoundHomeAndRejectsConcurrentChanges(t *testing.T) {
+	result, staged := exportToStaged(t, newClaudeFixture(t))
+	target := targetFor(t, t.TempDir())
+	engine := testStateEngine()
+	plan, err := engine.PlanRestore(result.Manifest, staged, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ApplyRestore(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	main := plan.Files[len(plan.Files)-1]
+	want := readTestFile(t, main.Dst)
+	if err := os.WriteFile(main.Dst, []byte("previous native state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.PlanRestore(result.Manifest, staged, target); !errors.Is(err, agentstate.ErrTargetCollision) {
+		t.Fatal("unbound restore allowed overwrite", err)
+	}
+	target.ReplaceExisting = true
+	plan, err = engine.PlanRestore(result.Manifest, staged, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(main.Dst, []byte("concurrent writer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ApplyRestore(context.Background(), plan); !errors.Is(err, agentstate.ErrPlanChanged) {
+		t.Fatal("concurrent mutation accepted", err)
+	}
+	plan, err = engine.PlanRestore(result.Manifest, staged, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ApplyRestore(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestFile(t, main.Dst); got != want {
+		t.Fatal("native state not replaced in place")
+	}
+}
+
 func TestApplyRestoreStopsBeforeMainTranscriptOnCompanionFailure(t *testing.T) {
 	result, staged := exportToStaged(t, newClaudeFixture(t))
 	target := targetFor(t, t.TempDir())

@@ -10,10 +10,41 @@ import (
 
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
 
 const toolSecret = "TOOL-STDOUT-SECRET"
+
+func TestStoppedRunFlushesDeferredHistoryBeforeReleasingLease(t *testing.T) {
+	p, rec, id, file := deferredSetup(t)
+	defer p.Close()
+	ctx := context.Background()
+	process := &protocolProcess{}
+	p.Acquire = func(context.Context, sessions.RunView) (runner.AcquiredProcess, error) {
+		return runner.AcquiredProcess{Process: process, Handle: "native"}, nil
+	}
+	p.StoppedHistory = func(context.Context, runner.ProtocolReceipt) (lineage.Transcript, error) {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return lineage.Transcript{}, err
+		}
+		return lineage.ReadTranscript(ctx, strings.NewReader(string(raw)), claude.Transcript{})
+	}
+	reserveProtocol(t, rec.inner, id, "stop-tail")
+	if err := p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	appendToolRecord(t, file)
+	process.exitError = "finished"
+	if err := p.Step(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	s := snapshotState(t, rec.inner, id)
+	if s.Runs["stop-tail"].State != "stopped" || s.HistoryHead.Records != 2 || s.Runs["stop-tail"].Evidence.FinalHistory != s.HistoryHead {
+		t.Fatalf("stop acknowledged without final history: %+v", s)
+	}
+}
 
 // recordingTransport wraps the in-process Hub protocol and records every action
 // the Runner sends. A test can drop the ACK of the next history.batch.

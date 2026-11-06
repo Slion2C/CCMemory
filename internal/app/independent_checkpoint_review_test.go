@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -13,15 +16,17 @@ import (
 	"agentrepo/internal/storage/contentfs"
 )
 
-// The production Hub verifier must not promote readable native bytes to a
-// verified resume merely because a Runner changes its recoverability string.
-func TestIndependentVerifierRejectsClaimOnlyVerified(t *testing.T) {
+// Evidence labels never replace object validation, even when native proof is optional.
+// The production verifier refuses a stored verified label. The evidence check validates the
+// same package bytes for any label, so a legacy verified package is still checked byte by byte.
+func TestIndependentVerifierChecksNativePackageWithoutResumeEvidence(t *testing.T) {
 	item, _ := newCaptureClaude(t)
 	dir := t.TempDir()
+	ctx := context.Background()
 	copy := lineage.Copy{ID: "copy-review", NativeKey: item.Key, HomeID: item.Home}
 	p := runnerProtocol(Config{DataDir: dir}, fixedSource{items: []sessions.Session{item}}, nil, nil,
 		map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}})
-	cp, err := p.Capture(context.Background(), runner.ProtocolReceipt{Copy: copy}, "live")
+	cp, err := p.Capture(ctx, runner.ProtocolReceipt{Copy: copy}, "live")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,8 +46,21 @@ func TestIndependentVerifierRejectsClaimOnlyVerified(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	evidence := func(cp lineage.Checkpoint) error {
+		return verifyCheckpointEvidence(ctx, dir, agents.StateEngine(), copy, cp)
+	}
+	if err := protocolCheckpointVerifier(dir)(ctx, copy, cp); err != nil {
+		t.Fatalf("partial native package was rejected: %v", err)
+	}
 	cp.Recoverability = "verified"
-	if err := protocolCheckpointVerifier(dir)(context.Background(), copy, cp); err == nil {
-		t.Fatal("production verifier accepted verified without native resume or code binding evidence")
+	if err := protocolCheckpointVerifier(dir)(ctx, copy, cp); !errors.Is(err, lineage.ErrUnsupported) {
+		t.Fatalf("bare verified label: %v, want ErrUnsupported", err)
+	}
+	if err := evidence(cp); err != nil {
+		t.Fatalf("valid legacy verified native package was rejected by evidence check: %v", err)
+	}
+	cp.Manifest = strings.Repeat("f", 64)
+	if err := evidence(cp); err == nil {
+		t.Fatal("a label with a missing native manifest was accepted")
 	}
 }

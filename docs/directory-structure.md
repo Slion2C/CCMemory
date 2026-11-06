@@ -49,7 +49,8 @@ internal/
 │   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用、历史游标/消息和 Hub 事件；migrations/ 内嵌且只向前（历史同步为 0007）
 │   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
 │   ├── contentfs/        数据目录下的对象、上传分片与临时文件
-│   └── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│   ├── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│   └── gitcheckpoint/    采集代码、推送和校验隐藏引用、按收据合并代码、安全撤销与创建 worktree
 │
 ├── transport/
 │   ├── httpapi/          HTTP / WebSocket 服务：会话、认证、设备、内容与终端接口；/api/events 提供授权后的历史 SSE
@@ -146,8 +147,14 @@ docs/
 ├── runner/listening.json             候选监听选择
 ├── runner/workspaces/<lineageId>/    Hub 会话自动创建的工作目录
 ├── runner/stopped-runtime.json        正常退出记录，用于先重放旧证据再更换 generation
-├── runner/checkpoint-objects/<sha256> 停止后在本地固定的检查点对象
-├── runner/homes/<run-hash>/<agent>/   接力恢复或 Hub 启动的独立原生 home
+├── runner/checkpoint-objects/<sha256> 原生检查点采集与补传使用的本地对象
+├── runner/checkpoint-uploads/         等待 Hub 确认的冻结检查点收据
+├── runner/repositories/<lineageId>/   自动创建并持续复用的会话 Git 工作区
+├── runner/worktrees/<run-hash>/       旧版本保留的隔离 Git worktree
+├── runner/project-worktrees/<lineage>/<run>/ 用户显式创建并绑定的 Git worktree（不自动删除）
+├── runner/project-worktrees/<lineage>/<run>.agentrepo-create.json worktree 创建意图收据
+├── runner/integrations/<run>.json     合并前信息、尝试结果、撤销归属指纹；重试不重复合并
+├── runner/homes/<lineageId>/<agent>/  会话固定原生 home，后续恢复覆盖对应文件
 └── metadata.json           旧版管理属性文件，只读导入，不会被改写
 ```
 
@@ -155,4 +162,4 @@ docs/
 
 ## Hub 会话补充
 
-Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<runId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。

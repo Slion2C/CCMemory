@@ -125,6 +125,44 @@ func TestRealCaptureWithoutProbeIsPartial(t *testing.T) {
 	}
 }
 
+func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
+	item, _ := newCaptureClaude(t)
+	item.CWD = repoFixture(t, "https://example.invalid/org/repo.git")
+	home, err := filepath.EvalSymlinks(item.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := runnerProtocol(Config{DataDir: t.TempDir()}, fixedSource{items: []sessions.Session{item}}, nil, nil, map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}})
+	r := runner.ProtocolReceipt{
+		LineageID: "local-lineage", Copy: lineage.Copy{ID: "copy", NativeKey: item.Key, HomeID: home},
+		Claim: lineage.Claim{Runtime: lineage.Runtime{DeviceID: "A"}}, WorkspaceCapture: true,
+	}
+	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
+		t.Fatal("automatic workspace capture requires a supervised idle boundary")
+	}
+	r.ManualCheckpoint = true
+	cp, err := p.Capture(context.Background(), r, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Manifest == "" || cp.NativeCut.Offset == 0 || cp.Workspace != nil || cp.Recoverability != "partial" || cp.CaptureMode != "live" {
+		t.Fatalf("unexpected native checkpoint: %+v", cp)
+	}
+	// Repeating a manual save must freeze the same package, not a new manifest
+	// solely because its export wall clock changed.
+	again, err := p.Capture(context.Background(), r, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Manifest != cp.Manifest || again.ID == cp.ID {
+		t.Fatalf("new captures need distinct snapshot IDs but stable native content: %s/%s -> %s/%s", cp.ID, cp.Manifest, again.ID, again.Manifest)
+	}
+	r.Run.ID = "managed"
+	if _, err := p.Capture(context.Background(), r, "live"); err == nil {
+		t.Fatal("manual managed workspace capture must still require its supervisor")
+	}
+}
+
 // Protocol-flow check only: with the labelled test fixtures, the same real
 // Capture reaches the structural "verified" label, so the mapping is not stuck
 // at partial. This label is not native resume evidence and authorizes nothing;

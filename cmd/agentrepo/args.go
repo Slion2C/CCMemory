@@ -93,6 +93,9 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.StringVar(&cfg.ReclaimExpectedLedgerHash, "expected-ledger-hash", "", "Confirm the exact ledger hash from preview")
 		fs.StringVar(&cfg.ReclaimAttempt, "attempt", "", "Preview one restore attempt; default previews all (no archive/delete)")
 	}
+	if kind == app.Verify {
+		fs.BoolVar(&cfg.PruneObjects, "prune-unreferenced", false, "在停止的 Hub 中清理没有引用、pin 或上传任务的 CAS 对象")
+	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")
 	}

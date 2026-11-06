@@ -1,7 +1,5 @@
 package lineage
 
-import "sort"
-
 // RecoveryStatus is derived display metadata for one checkpoint. It is a hint for the UI and for
 // clients planning a recovery, never an authority. The effective label is computed from the
 // resolved proof set, so a stored "verified" label that no accepted evidence backs is shown as
@@ -27,8 +25,9 @@ type RecoveryTarget struct {
 // bindings stay exactly as stored. The private set is never serialized, and a State that was not
 // passed through this function has no proofs, so it authorizes nothing. Recoverable and
 // RecoverableCheckpoint are derived for snapshot readiness: a checkpoint must be unarchived, backed
-// by some current target, and cover HistoryHead exactly. The smallest checkpoint ID wins, so map
-// iteration order never decides the answer.
+// by some current target, and cover HistoryHead exactly. The latest SavedAt wins, then the smallest
+// ID, so map iteration order never decides the answer. The attempt hints (Restorable and
+// RestorableCheckpoint) are re-derived here from the stored labels and never from the proof set.
 func ApplyRecoveryProofs(state *State, set RecoveryProofSet) {
 	if state == nil {
 		return
@@ -42,10 +41,9 @@ func ApplyRecoveryProofs(state *State, set RecoveryProofSet) {
 		}
 		exact = append(exact, id)
 	}
-	sort.Strings(exact)
-	if len(exact) > 0 {
-		state.RecoverableCheckpoint, state.Recoverable = exact[0], true
-	}
+	state.RecoverableCheckpoint = preferredCheckpoint(state, exact)
+	state.Recoverable = state.RecoverableCheckpoint != ""
+	refreshRestorable(state)
 
 	var hints map[string]RecoveryStatus
 	for id, cp := range state.Checkpoints {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
@@ -42,70 +43,77 @@ func protocolCheckpointVerifierWithEngine(dataDir string, engine *agentstate.Eng
 		engine = agents.StateEngine()
 	}
 	return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
-		// A "verified" label is not proof. Proving it needs a trusted native resume and
-		// a package-bound code identity, and neither exists yet. The production verifier
-		// therefore refuses every verified checkpoint, and never accepts the label from
-		// the request body, a model, or an echoed binding. Partial checkpoints are still
-		// checked below. A test may inject a clearly synthetic verifier, but production
-		// has no fallback.
+		// A "verified" label is never proof, and this verifier holds no trusted native resume
+		// evidence. READY/verified comes only from an accepted signed attestation, which the
+		// recovery service verifies. A stored verified label is refused here, before any byte
+		// is read. A legacy verified package reaches restore through the recovery view, which
+		// demotes the label to partial before it calls this verifier.
 		if cp.Recoverability == "verified" {
-			if err := verifyCodeBindingContext(ctx, dataDir, cp); err != nil {
-				return err
-			}
-			// The code evidence is sound, and it still does not prove a native resume. Trusted
-			// native resume evidence is not implemented, so verified stays refused.
 			return lineage.ErrUnsupported
 		}
-		// "live" is accepted because Export re-reads the entire closure after
-		// upload and refuses a mixed snapshot. The mode records that no process
-		// stop was proven; the package itself is still byte-consistent.
-		if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
-			return lineage.ErrUnsupported
-		}
-		raw, err := casReadBounded(ctx, dataDir, cp.Manifest, maxCheckpointMetadataBytes)
-		if err != nil {
-			return err
-		}
-		manifest, err := engine.ReadManifest(raw)
-		if err != nil {
-			return err
-		}
-		if manifest.SessionKey != copy.NativeKey {
-			return lineage.ErrConflict
-		}
-		adapter, ok := engine.For(manifest.Agent)
-		if !ok {
-			return lineage.ErrUnsupported
-		}
-		transcript := transcriptFor(manifest.Agent)
-		expected := map[string]bool{}
-		for _, digest := range cp.Objects {
-			expected[digest] = true
-		}
-		closure := map[string]bool{}
-		for _, file := range manifest.Files {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			closure[file.SHA256] = true
-			if !expected[file.SHA256] {
-				return lineage.ErrConflict
-			}
-			obj, err := openCAS(dataDir, file.SHA256)
-			if err != nil {
-				return err
-			}
-			err = verifyNativeObject(ctx, obj, file.Kind == adapter.MainKind(), transcript, cp)
-			obj.close()
-			if err != nil {
-				return err
-			}
-		}
-		if len(expected) != len(closure) {
-			return lineage.ErrConflict
-		}
-		return nil
+		return verifyCheckpointEvidence(ctx, dataDir, engine, copy, cp)
 	}
+}
+
+// verifyCheckpointEvidence checks the stored bytes of a checkpoint package: the code evidence,
+// the native manifest, the digest of every closure object, and the main transcript's NativeCut
+// and CoversThrough. It does not read Recoverability to grant anything. Authorizing a verified
+// label is a separate decision, made by the caller and the recovery service.
+func verifyCheckpointEvidence(ctx context.Context, dataDir string, engine *agentstate.Engine, copy lineage.Copy, cp lineage.Checkpoint) error {
+	if cp.Code != nil {
+		if err := verifyCodeBindingContext(ctx, dataDir, cp); err != nil {
+			return err
+		}
+	}
+	// "live" is accepted because Export re-reads the entire closure after
+	// upload and refuses a mixed snapshot. The mode records that no process
+	// stop was proven; the package itself is still byte-consistent.
+	if cp.CaptureMode != "live" && cp.CaptureMode != "quiesced" {
+		return lineage.ErrUnsupported
+	}
+	raw, err := casReadBounded(ctx, dataDir, cp.Manifest, maxCheckpointMetadataBytes)
+	if err != nil {
+		return err
+	}
+	manifest, err := engine.ReadManifest(raw)
+	if err != nil {
+		return err
+	}
+	if manifest.SessionKey != copy.NativeKey || !reflect.DeepEqual(manifest.Workspace, cp.Workspace) {
+		return lineage.ErrConflict
+	}
+	adapter, ok := engine.For(manifest.Agent)
+	if !ok {
+		return lineage.ErrUnsupported
+	}
+	transcript := transcriptFor(manifest.Agent)
+	expected := map[string]bool{}
+	for _, digest := range cp.Objects {
+		expected[digest] = true
+	}
+	closure := map[string]bool{}
+	for _, file := range manifest.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		closure[file.SHA256] = true
+		if !expected[file.SHA256] {
+			return lineage.ErrConflict
+		}
+		obj, err := openCAS(dataDir, file.SHA256)
+		if err != nil {
+			return err
+		}
+		err = verifyNativeObject(ctx, obj, file.Kind == adapter.MainKind(), transcript, cp)
+		obj.close()
+		if err != nil {
+			return err
+		}
+	}
+	if len(expected) != len(closure) {
+		return lineage.ErrConflict
+	}
+	return nil
 }
 
 // verifyNativeObject streams one closure object and checks its bytes against their digest.
@@ -142,7 +150,7 @@ func transcriptFor(agent string) sessions.TranscriptAdapter {
 
 // testVerifierFactory is the single hook a protocol-flow test may set to replace the
 // checkpoint verifier. Production never sets it, so the Hub always gets the production
-// verifier, which refuses "verified". A test that sets it must label its verifier as
+// verifier. A test that sets it must label its verifier as
 // synthetic, and must restore the previous value when it finishes.
 var testVerifierFactory func(dataDir string) lineage.CheckpointVerifier
 

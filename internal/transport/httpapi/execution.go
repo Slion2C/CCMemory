@@ -10,6 +10,9 @@ import (
 )
 
 func isExecutionPath(path string) bool {
+	if strings.HasPrefix(path, "/api/hub/projects") {
+		return true
+	}
 	return path == "/api/hub/executions" || strings.HasPrefix(path, "/api/hub/executions/") || strings.HasPrefix(path, "/api/hub/protocol/") || strings.HasPrefix(path, "/api/hub/sessions/") || strings.HasPrefix(path, "/api/hub/candidates") || strings.HasPrefix(path, "/api/hub/listening")
 }
 

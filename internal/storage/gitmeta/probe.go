@@ -293,6 +293,11 @@ func gitExitResult(data []byte, err error) ([]byte, int, error) {
 
 // discoverGit follows only the .git pointer and commondir files. It never
 // invokes Git, so a repository config include cannot influence discovery.
+// HasRepository distinguishes an absent repository from a failed metadata probe.
+func HasRepository(ctx context.Context, cwd string) bool {
+	_, _, _, ok := discoverGitContext(ctx, cwd)
+	return ok
+}
 func discoverGit(cwd string) (gitDir, commonDir, root string, ok bool) {
 	return discoverGitContext(context.Background(), cwd)
 }

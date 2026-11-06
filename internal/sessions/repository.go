@@ -2,8 +2,34 @@ package sessions
 
 import "time"
 
+// CodeIntegration describes a completed automatic attempt, not current Git health.
+type CodeIntegration struct {
+	Status    string    `json:"status"`
+	Message   string    `json:"message"`
+	Before    string    `json:"before,omitempty"`
+	Target    string    `json:"target"`
+	Result    string    `json:"result,omitempty"`
+	Conflicts []string  `json:"conflicts,omitempty"`
+	At        time.Time `json:"at"`
+}
+
 // RepoWorkspace is one device's observation of a session working directory.
 // StatusKnown distinguishes a failed Git probe from a dirty working tree.
+// WorkspaceCheckpoint describes the immutable code tree bound to a native manifest.
+type WorkspaceCheckpoint struct {
+	RemoteURL     string   `json:"remoteUrl,omitempty"`
+	IdentityURL   string   `json:"identityUrl,omitempty"`
+	CodeBytes     int64    `json:"codeBytes"`
+	Redactions    int      `json:"redactions,omitempty"`
+	SourceLineage string   `json:"sourceLineage"`
+	RepoKey       string   `json:"repoKey"`
+	Commit        string   `json:"commit"`
+	Remote        string   `json:"remote"`
+	Subdir        string   `json:"subdir,omitempty"`
+	Included      []string `json:"included,omitempty"`
+	Excluded      []string `json:"excluded,omitempty"`
+}
+
 type RepoWorkspace struct {
 	DeviceID     string    `json:"deviceId"`
 	DeviceName   string    `json:"deviceName"`
