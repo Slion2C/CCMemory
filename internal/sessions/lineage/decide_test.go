@@ -218,3 +218,50 @@ func TestDecideCopyRegister(t *testing.T) {
 		t.Fatalf("foreign lineage = %v", err)
 	}
 }
+
+func initState() State {
+	rt := Runtime{DeviceID: "A"}
+	run := Run{ID: "run", Runtime: rt, State: "initializing"}
+	return State{ID: "lin", RepoKey: "git:repo", Runs: map[string]Run{"run": run}, Reservation: &Reservation{ID: "run", RunID: "run", Runtime: rt}, HistoryHead: EmptyHead()}
+}
+
+func TestDecideInitReserveAndConflicts(t *testing.T) {
+	state := State{ID: "lin", RepoKey: "git:repo", Runs: map[string]Run{}, HistoryHead: EmptyHead()}
+	rt := Runtime{DeviceID: "A"}
+	q := Request{Action: "init.reserve", RunID: "run", Runtime: rt}
+	in := InitInputs{Caller: Caller{Principal: "a"}, AllowRecovery: func(string) bool { return true }, Now: time.Now()}
+	d, handled, err := DecideInit(state, q, in)
+	if err != nil || !handled || d.State.Runs["run"].State != "initializing" || d.State.Reservation == nil {
+		t.Fatalf("reserve = %+v, %v", d.State, err)
+	}
+	state.HistoryHead = Head{Offset: 1, Records: 1, Hash: "head"}
+	if _, _, err := DecideInit(state, q, in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-empty history = %v", err)
+	}
+}
+
+func TestDecideInitStopAndBindCopy(t *testing.T) {
+	state := initState()
+	rt := Runtime{DeviceID: "A"}
+	zero := uint32(0)
+	q := Request{Action: "init.stop", RunID: "run", Runtime: rt, Evidence: &Evidence{ID: "e", RunID: "run", Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero}}
+	in := InitInputs{Now: time.Now(), AllowRecovery: func(string) bool { return true }}
+	d, handled, err := DecideInit(state, q, in)
+	if err != nil || !handled || d.State.Runs["run"].State != "stopped" || d.State.Reservation != nil {
+		t.Fatalf("stop = %+v, %v", d.State, err)
+	}
+
+	q = Request{Action: "init.bind_copy", RunID: "run", Runtime: rt}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin", HomeID: "home", FileInstanceID: "file", NativeKey: "native"}
+	in = InitInputs{Now: time.Now(), Bound: c, BoundOK: true, Listening: []Listening{{ID: "l", DeviceID: "A", CopyID: "copy"}}}
+	d, handled, err = DecideInit(state, q, in)
+	if err != nil || !handled || d.State.Runs["run"].State != "starting" || d.State.Runs["run"].CopyID != "copy" || d.State.DeviceCopies["A"] != "copy" {
+		t.Fatalf("bind = %+v, %v", d.State, err)
+	}
+	if len(d.Effects) != 1 || len(d.Effects[0].PutListening) != 1 {
+		t.Fatalf("bind effects = %+v", d.Effects)
+	}
+	if state.Runs["run"].State != "initializing" {
+		t.Fatal("bind mutated the original state")
+	}
+}

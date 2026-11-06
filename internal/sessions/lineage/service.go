@@ -569,82 +569,29 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 
 	}
 
-	if q.Action == "init.reserve" {
-		if state.HistoryHead != EmptyHead() || state.Lease != nil || state.Reservation != nil || !validID(q.RunID) {
-			return Result{}, ErrConflict
-		}
-		for _, r := range state.Runs {
-			if r.ID == q.RunID && r.State == "pending" {
-				continue
-			}
-			if r.State == "stop_unknown" {
-				if !s.allowRecovery(state.RepoKey) {
-					return Result{}, ErrForbidden
-				}
-				if !caller.Admin || !q.RecoveryConfirmed {
-					return Result{}, ErrRecoveryConfirmation
-				}
-				continue
-			}
-			if r.State != "stopped" && r.State != "not_started" && r.State != "failed" {
-				return Result{}, ErrConflict
-			}
-		}
-		run, ok := state.Runs[q.RunID]
-		if ok {
-			// An administrator start intent becomes the initialization Run; it is
-			// not a second request record.
-			if run.State != "pending" || run.Runtime != q.Runtime || run.CopyID != "" || run.Epoch != 0 || run.Evidence != nil {
-				return Result{}, ErrConflict
-			}
-			run.State, run.SessionAcquired = "initializing", "unknown"
-		} else {
-			run = Run{ID: q.RunID, Runtime: q.Runtime, State: "initializing", SessionAcquired: "unknown"}
-		}
-		state.Reservation = &Reservation{ID: q.RunID, RunID: q.RunID, Runtime: q.Runtime, ExpectedHead: state.HistoryHead, ExpiresAt: now.Add(reservationDuration)}
-		state.Runs[q.RunID] = run
-		state.CurrentRun = q.RunID
-		state.UpdatedAt = now
-		return Result{}, nil
-	}
-	if q.Action == "init.heartbeat" || q.Action == "init.bind_copy" || q.Action == "init.stop" {
-		p := state.Reservation
-		r, ok := state.Runs[q.RunID]
-		if !ok || r.Runtime != q.Runtime || r.CopyID != "" || (q.Action != "init.stop" && (p == nil || p.RunID != r.ID || p.Runtime != q.Runtime)) {
-			return Result{}, ErrFenced
-		}
-		if q.Action == "init.stop" {
-			e := q.Evidence
-			if e == nil || len(e.ExitError) > 1024 || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
-				return Result{}, ErrConflict
-			}
-			r.State = "stopped"
-			r.Evidence = e
-			if e.ExitError != "" {
-				r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: e.ExitError}
-			}
-			state.Runs[r.ID] = r
-			state.Reservation = nil
-			return Result{}, nil
-		}
-		if r.State != "initializing" {
-			return Result{}, ErrConflict
-		}
-		p.ExpiresAt = now.Add(reservationDuration)
+	if strings.HasPrefix(q.Action, "init.") {
+		in := InitInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now}
 		if q.Action == "init.bind_copy" {
 			c, err := boundCopy(tx, state, q)
 			if err != nil {
 				return Result{}, err
 			}
-			r.CopyID = c.ID
-			r.State = "starting"
-			state.Runs[r.ID] = r
-			p.CopyID = c.ID
-			if err := bindDeviceCopy(tx, state, c); err != nil {
+			rows, err := tx.Listening(c.DeviceID)
+			if err != nil {
 				return Result{}, err
 			}
+			in.Bound, in.BoundOK, in.Listening = c, true, rows
 		}
-		return Result{}, nil
+		decision, handled, err := DecideInit(*state, q, in)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			return Result{}, nil
+		}
 	}
 	if q.Action == "run.fail" {
 		return runFail(state, q, now)
@@ -779,6 +726,12 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 		case effect.PutCopy != nil:
 			if err := tx.PutCopy(effect.PutCopy.Copy); err != nil {
 				return err
+			}
+		case effect.PutListening != nil:
+			for _, row := range effect.PutListening {
+				if err := tx.PutListening(row); err != nil {
+					return err
+				}
 			}
 		}
 	}

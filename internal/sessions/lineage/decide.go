@@ -3,6 +3,8 @@ package lineage
 import (
 	"strings"
 	"time"
+
+	"agentrepo/internal/sessions"
 )
 
 // DecideWorkspace handles workspace and worktree reports that only mutate one
@@ -71,10 +73,11 @@ func DecideWorkspace(state State, q Request) (State, bool, error) {
 // Effect is a store mutation produced by a decision. The caller applies it in
 // the transaction that surrounded the decision.
 type Effect struct {
-	Unpin      *UnpinEffect
-	Audit      *AuditEffect
-	PutCatalog *CatalogEffect
-	PutCopy    *CopyEffect
+	Unpin        *UnpinEffect
+	Audit        *AuditEffect
+	PutCatalog   *CatalogEffect
+	PutCopy      *CopyEffect
+	PutListening []Listening
 }
 
 // UnpinEffect releases the CAS references owned by one workspace checkpoint.
@@ -147,6 +150,126 @@ func DecideWorkspaceBind(state State, q Request, catalog WorkspaceCatalog, now t
 		effects = append(effects, Effect{PutCatalog: &CatalogEffect{Catalog: catalog}})
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// InitInputs carries the reads an initialization decision needs.
+type InitInputs struct {
+	Caller        Caller
+	AllowRecovery func(string) bool
+	Now           time.Time
+	Bound         Copy
+	BoundOK       bool
+	Listening     []Listening
+}
+
+// DecideInit handles init.reserve, init.heartbeat, init.bind_copy and
+// init.stop. The caller supplies the bound copy and discovery rows for
+// bind_copy; the decision returns the rows to persist.
+func DecideInit(state State, q Request, in InitInputs) (Decision, bool, error) {
+	if !strings.HasPrefix(q.Action, "init.") {
+		return Decision{}, false, nil
+	}
+	next := state
+	switch q.Action {
+	case "init.reserve":
+		if state.HistoryHead != EmptyHead() || state.Lease != nil || state.Reservation != nil || !validID(q.RunID) {
+			return Decision{}, true, ErrConflict
+		}
+		for _, r := range state.Runs {
+			if r.ID == q.RunID && r.State == "pending" {
+				continue
+			}
+			if r.State == "stop_unknown" {
+				if !in.AllowRecovery(state.RepoKey) {
+					return Decision{}, true, ErrForbidden
+				}
+				if !in.Caller.Admin || !q.RecoveryConfirmed {
+					return Decision{}, true, ErrRecoveryConfirmation
+				}
+				continue
+			}
+			if r.State != "stopped" && r.State != "not_started" && r.State != "failed" {
+				return Decision{}, true, ErrConflict
+			}
+		}
+		next.Runs = cloneRuns(state.Runs)
+		run, ok := next.Runs[q.RunID]
+		if ok {
+			if run.State != "pending" || run.Runtime != q.Runtime || run.CopyID != "" || run.Epoch != 0 || run.Evidence != nil {
+				return Decision{}, true, ErrConflict
+			}
+			run.State, run.SessionAcquired = "initializing", "unknown"
+		} else {
+			run = Run{ID: q.RunID, Runtime: q.Runtime, State: "initializing", SessionAcquired: "unknown"}
+		}
+		next.Reservation = &Reservation{ID: q.RunID, RunID: q.RunID, Runtime: q.Runtime, ExpectedHead: state.HistoryHead, ExpiresAt: in.Now.Add(reservationDuration)}
+		next.Runs[q.RunID] = run
+		next.CurrentRun = q.RunID
+		next.UpdatedAt = in.Now
+		return Decision{State: next}, true, nil
+	}
+	p := state.Reservation
+	r, ok := state.Runs[q.RunID]
+	if !ok || r.Runtime != q.Runtime || r.CopyID != "" || (q.Action != "init.stop" && (p == nil || p.RunID != r.ID || p.Runtime != q.Runtime)) {
+		return Decision{}, true, ErrFenced
+	}
+	next.Runs = cloneRuns(state.Runs)
+	if state.Reservation != nil {
+		copied := *state.Reservation
+		next.Reservation = &copied
+	}
+	switch q.Action {
+	case "init.stop":
+		e := q.Evidence
+		if e == nil || len(e.ExitError) > 1024 || !validID(e.ID) || e.RunID != r.ID || e.EpochAtStop != 0 || !sessions.ValidStopSupervisor(e.Supervisor) || !e.InputClosed || e.ActiveProcesses == nil || *e.ActiveProcesses != 0 {
+			return Decision{}, true, ErrConflict
+		}
+		r.State = "stopped"
+		r.Evidence = e
+		if e.ExitError != "" {
+			r.Failure = &StartFailure{Reason: "process_exited", ProcessState: "created_exited_tree_zero", SessionAcquired: r.SessionAcquired, Message: e.ExitError}
+		}
+		next.Runs[r.ID] = r
+		next.Reservation = nil
+		return Decision{State: next}, true, nil
+	}
+	if r.State != "initializing" {
+		return Decision{}, true, ErrConflict
+	}
+	next.Reservation.ExpiresAt = in.Now.Add(reservationDuration)
+	if q.Action == "init.bind_copy" {
+		if !in.BoundOK {
+			return Decision{}, true, ErrFenced
+		}
+		c := in.Bound
+		r.CopyID = c.ID
+		r.State = "starting"
+		next.Runs[r.ID] = r
+		next.Reservation.CopyID = c.ID
+		next.DeviceCopies = cloneStrings(state.DeviceCopies)
+		if next.DeviceCopies == nil {
+			next.DeviceCopies = map[string]string{}
+		}
+		next.DeviceCopies[c.DeviceID] = c.ID
+		rows := make([]Listening, 0, len(in.Listening))
+		for _, row := range in.Listening {
+			if row.LineageID != state.ID && row.CopyID != c.ID {
+				continue
+			}
+			row.Selected = row.CopyID == c.ID || row.ID == c.ID
+			if row.Selected {
+				row.LineageID, row.CopyID = state.ID, c.ID
+			}
+			rows = append(rows, row)
+		}
+		var effects []Effect
+		if len(rows) > 0 {
+			effects = append(effects, Effect{PutListening: rows})
+		}
+		return Decision{State: next, Effects: effects}, true, nil
+	}
+	next.Runs[r.ID] = r
+	return Decision{State: next}, true, nil
 }
 
 // DecideLineageCreate validates the repository identity of a new lineage.
