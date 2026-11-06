@@ -175,3 +175,46 @@ func TestDecideWorkspaceBind(t *testing.T) {
 		t.Fatalf("foreign runtime = %v", err)
 	}
 }
+
+func TestDecideLineageCreate(t *testing.T) {
+	state := State{ID: "lin", RepoKey: "git:repo"}
+	q := Request{Action: "lineage.create", RepoKey: "git:repo"}
+	next, handled, err := DecideLineageCreate(state, q)
+	if err != nil || !handled || next.ID != "lin" {
+		t.Fatalf("create = handled %v, err %v", handled, err)
+	}
+	q.RepoKey = "git:other"
+	if _, _, err := DecideLineageCreate(state, q); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched repo = %v", err)
+	}
+}
+
+func TestDecideCopyRegister(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	state := State{ID: "lin"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin", HomeID: "home", FileInstanceID: "file", NativeKey: "native"}
+	q := Request{Action: "copy.register", Runtime: rt, Copy: c}
+	d, handled, err := DecideCopyRegister(state, q, Copy{}, false)
+	if err != nil || !handled || len(d.Effects) != 1 || d.Effects[0].PutCopy == nil {
+		t.Fatalf("register = handled %v, err %v, effects %+v", handled, err, d.Effects)
+	}
+	if d.Effects[0].PutCopy.Copy != c {
+		t.Fatalf("registered copy = %+v", d.Effects[0].PutCopy.Copy)
+	}
+	if _, _, err := DecideCopyRegister(state, q, c, true); err != nil {
+		t.Fatalf("identical existing copy = %v", err)
+	}
+	other := c
+	other.HomeID = "other-home"
+	if _, _, err := DecideCopyRegister(state, q, other, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflicting existing copy = %v", err)
+	}
+	legacy := Copy{DeviceID: "A", LineageID: "lin", NativeKey: "native"}
+	if _, _, err := DecideCopyRegister(state, q, legacy, true); err != nil {
+		t.Fatalf("legacy empty copy = %v", err)
+	}
+	q.Copy.LineageID = "other"
+	if _, _, err := DecideCopyRegister(state, q, Copy{}, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign lineage = %v", err)
+	}
+}

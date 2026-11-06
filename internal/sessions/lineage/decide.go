@@ -74,6 +74,7 @@ type Effect struct {
 	Unpin      *UnpinEffect
 	Audit      *AuditEffect
 	PutCatalog *CatalogEffect
+	PutCopy    *CopyEffect
 }
 
 // UnpinEffect releases the CAS references owned by one workspace checkpoint.
@@ -91,6 +92,11 @@ type AuditEffect struct {
 // CatalogEffect persists a workspace catalog snapshot after a binding change.
 type CatalogEffect struct {
 	Catalog WorkspaceCatalog
+}
+
+// CopyEffect persists one registered physical copy.
+type CopyEffect struct {
+	Copy Copy
 }
 
 // Decision is a pure state transition plus the effects it requires.
@@ -141,6 +147,33 @@ func DecideWorkspaceBind(state State, q Request, catalog WorkspaceCatalog, now t
 		effects = append(effects, Effect{PutCatalog: &CatalogEffect{Catalog: catalog}})
 	}
 	return Decision{State: next, Effects: effects}, true, nil
+}
+
+// DecideLineageCreate validates the repository identity of a new lineage.
+func DecideLineageCreate(state State, q Request) (State, bool, error) {
+	if q.Action != "lineage.create" {
+		return State{}, false, nil
+	}
+	if state.RepoKey != q.RepoKey {
+		return State{}, true, ErrConflict
+	}
+	return state, true, nil
+}
+
+// DecideCopyRegister validates one physical copy and returns the copy to
+// persist. existingOK reports whether the store already has this copy ID.
+func DecideCopyRegister(state State, q Request, existing Copy, existingOK bool) (Decision, bool, error) {
+	if q.Action != "copy.register" {
+		return Decision{}, false, nil
+	}
+	c := q.Copy
+	if c.DeviceID != q.Runtime.DeviceID || c.LineageID != state.ID || !validID(c.ID) || !validID(c.HomeID) || !validID(c.FileInstanceID) || !validID(c.NativeKey) {
+		return Decision{}, true, ErrConflict
+	}
+	if existingOK && existing != c && !(existing.HomeID == "" && existing.FileInstanceID == "" && existing.DeviceID == c.DeviceID && existing.NativeKey == c.NativeKey && existing.LineageID == c.LineageID) {
+		return Decision{}, true, ErrConflict
+	}
+	return Decision{State: state, Effects: []Effect{{PutCopy: &CopyEffect{Copy: c}}}}, true, nil
 }
 
 func DecideCheckpoint(state State, q Request) (Decision, bool, error) {

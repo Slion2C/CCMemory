@@ -515,6 +515,31 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		*state = next
 		return Result{}, nil
 	}
+	if next, handled, err := DecideLineageCreate(*state, q); handled {
+		if err != nil {
+			return Result{}, err
+		}
+		*state = next
+		return Result{}, nil
+	}
+	if q.Action == "copy.register" {
+		old, err := tx.Copy(q.Copy.ID)
+		existing := err == nil
+		if err != nil && !errors.Is(err, ErrMissing) {
+			return Result{}, err
+		}
+		decision, handled, err := DecideCopyRegister(*state, q, old, existing)
+		if handled {
+			if err != nil {
+				return Result{}, err
+			}
+			if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+				return Result{}, err
+			}
+			c := q.Copy
+			return Result{Copy: &c}, nil
+		}
+	}
 	if decision, handled, err := DecideCheckpoint(*state, q); handled {
 		if err != nil {
 			return Result{}, err
@@ -541,24 +566,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 	}
 	switch q.Action {
-	case "lineage.create":
-		if state.RepoKey != q.RepoKey {
-			return Result{}, ErrConflict
-		}
-		return Result{}, nil
-	case "copy.register":
-		c := q.Copy
-		if c.DeviceID != q.Runtime.DeviceID || c.LineageID != state.ID || !validID(c.ID) || !validID(c.HomeID) || !validID(c.FileInstanceID) || !validID(c.NativeKey) {
-			return Result{}, ErrConflict
-		}
-		old, err := tx.Copy(c.ID)
-		if err == nil && old != c && !(old.HomeID == "" && old.FileInstanceID == "" && old.DeviceID == c.DeviceID && old.NativeKey == c.NativeKey && old.LineageID == c.LineageID) {
-			return Result{}, ErrConflict
-		}
-		if err != nil && !errors.Is(err, ErrMissing) {
-			return Result{}, err
-		}
-		return Result{Copy: &c}, tx.PutCopy(c)
+
 	}
 
 	if q.Action == "init.reserve" {
@@ -766,6 +774,10 @@ func (s *Service) applyDecision(ctx context.Context, tx Transaction, state *Stat
 			}
 		case effect.PutCatalog != nil:
 			if err := tx.PutWorkspaceCatalog(effect.PutCatalog.Catalog); err != nil {
+				return err
+			}
+		case effect.PutCopy != nil:
+			if err := tx.PutCopy(effect.PutCopy.Copy); err != nil {
 				return err
 			}
 		}
