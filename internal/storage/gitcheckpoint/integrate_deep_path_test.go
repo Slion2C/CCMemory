@@ -17,7 +17,7 @@ func TestIntegrateSucceedsUnderDeepRepositoryPath(t *testing.T) {
 	root := t.TempDir()
 	dir := root
 	// The repository directory must stay a valid process cwd, while the old 64-hex ref path
-	// (dir + .gitefsagentrepointegrations<64>source) must exceed MAX_PATH (260).
+	// (dir + .git/refs/agentrepo/integrations/<64>/source) must exceed MAX_PATH (260).
 	for len(dir) < 175 {
 		dir = filepath.Join(dir, "dddddddddd")
 	}
