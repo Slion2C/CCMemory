@@ -29,6 +29,9 @@ func main() {
 
 	if len(os.Args) >= 2 && os.Args[1] == "migrate" {
 		if err := runMigrate(os.Args[2:], os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
 			log.Fatal(err)
 		}
 		return
