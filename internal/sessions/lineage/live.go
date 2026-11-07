@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	protolive "agentrepo/internal/protocol/live"
-	"agentrepo/internal/sessions"
 )
 
 // Live uploads are low-bandwidth evidence: a redacted projection of messages
@@ -129,14 +128,7 @@ type LiveItem struct {
 
 // LiveProjectionRecord is the JSON shape of one projected record, both in the
 // manifest and in storage.
-type LiveProjectionRecord struct {
-	RecordID  string                   `json:"recordId"`
-	Offset    int64                    `json:"offset"`
-	EndOffset int64                    `json:"endOffset"`
-	RawHash   string                   `json:"rawHash"`
-	Omitted   bool                     `json:"omitted,omitempty"`
-	Messages  []sessions.SyncedMessage `json:"messages"`
-}
+type LiveProjectionRecord = protolive.ProjectionRecord
 
 // LiveDeltaItem records the sanitized range and companion objects of one delta.
 type LiveDeltaItem struct {
@@ -177,47 +169,11 @@ type LiveCursor = protolive.Cursor
 
 // LiveProjectionManifest is the projection envelope. Canonical and Recoverable
 // must be false, and Mode must be history-only.
-type LiveProjectionManifest struct {
-	Schema       string                 `json:"schema"`
-	Mode         string                 `json:"mode"`
-	Canonical    bool                   `json:"canonical"`
-	Recoverable  bool                   `json:"recoverable"`
-	BatchID      string                 `json:"batchId"`
-	SourceKey    string                 `json:"sourceKey"`
-	Generation   int64                  `json:"generation"`
-	FileHead     string                 `json:"fileHeadHash"`
-	Rebase       bool                   `json:"rebase"`
-	Identity     string                 `json:"identity,omitempty"`
-	PrefixSHA256 string                 `json:"prefixSha256,omitempty"`
-	Fence        LiveFence              `json:"fence"`
-	Start        LiveCursor             `json:"start"`
-	End          LiveCursor             `json:"end"`
-	Records      []LiveProjectionRecord `json:"records"`
-}
+type LiveProjectionManifest = protolive.ProjectionManifest
 
 // LiveDeltaManifest describes one delta. Its scope and dependency objects must
 // already be stored under this copy before the manifest is published.
-type LiveDeltaManifest struct {
-	Schema            string           `json:"schema"`
-	Mode              string           `json:"mode"`
-	Canonical         bool             `json:"canonical"`
-	Recoverable       string           `json:"recoverable"`
-	BatchID           string           `json:"batchId"`
-	LineageID         string           `json:"lineageId"`
-	CopyID            string           `json:"copyId"`
-	BaseManifest      string           `json:"baseManifest"`
-	BaseOffset        int64            `json:"baseOffset"`
-	FromOffset        int64            `json:"fromOffset"`
-	ToOffset          int64            `json:"toOffset"`
-	FromPrefix        string           `json:"fromPrefixSha256"`
-	FileHeadHash      string           `json:"fileHeadHash"`
-	RawSHA256         string           `json:"rawSha256"`
-	RawSize           int64            `json:"rawSize"`
-	ScopeSHA256       string           `json:"scopeSha256"`
-	ScopeSize         int64            `json:"scopeSize"`
-	DependencyUpdates []LiveDependency `json:"dependencyUpdates,omitempty"`
-	Fence             LiveFence        `json:"fence"`
-}
+type LiveDeltaManifest = protolive.DeltaManifest
 
 // objectRef is a CAS object that a publish depends on. The transaction
 // verifies each one against this copy's ownership before any write.

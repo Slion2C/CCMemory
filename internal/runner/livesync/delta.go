@@ -245,30 +245,7 @@ func CheckFence(planned, current Fence) error {
 // timestamps, so the same range and authority always give the same bytes. Its
 // BatchID binds the lineage, copy, baseline, byte range, scope content,
 // dependencies and fence.
-type DeltaManifest struct {
-	Schema       string `json:"schema"`
-	Mode         string `json:"mode"`
-	Canonical    bool   `json:"canonical"`
-	Recoverable  string `json:"recoverable"`
-	BatchID      string `json:"batchId"`
-	LineageID    string `json:"lineageId"`
-	CopyID       string `json:"copyId"`
-	BaseManifest string `json:"baseManifest"`
-	BaseOffset   int64  `json:"baseOffset"`
-	FromOffset   int64  `json:"fromOffset"`
-	ToOffset     int64  `json:"toOffset"`
-	FromPrefix   string `json:"fromPrefixSha256"`
-	FileHeadHash string `json:"fileHeadHash"`
-	// RawSHA256 and RawSize describe the native bytes [From, To). They prove the
-	// cursor advance without uploading those bytes.
-	RawSHA256 string `json:"rawSha256"`
-	RawSize   int64  `json:"rawSize"`
-	// ScopeSHA256 and ScopeSize describe the sanitized object actually uploaded.
-	ScopeSHA256       string          `json:"scopeSha256"`
-	ScopeSize         int64           `json:"scopeSize"`
-	DependencyUpdates []DependencyRef `json:"dependencyUpdates,omitempty"`
-	Fence             Fence           `json:"fence"`
-}
+type DeltaManifest = protolive.DeltaManifest
 
 // NewDeltaManifest builds the manifest for a delta decision. scope is the exact
 // byte range [From, To) that the caller read, and From must be the cursor.
