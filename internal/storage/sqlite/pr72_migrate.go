@@ -117,7 +117,18 @@ func MigratePR72(ctx context.Context, dataDir, backupPath string) (MigrationRepo
 }
 
 func openRawWriter(path string) (*sql.DB, error) {
-	dsn, err := fileDSN(path, writerQuery())
+	// Opening an offline candidate must not change its persistent journal mode
+	// before its history and schema have been recognized and backed up.
+	query := writerQuery()
+	pragmas := query["_pragma"][:0]
+	for _, pragma := range query["_pragma"] {
+		if !strings.HasPrefix(pragma, "journal_mode(") {
+			pragmas = append(pragmas, pragma)
+		}
+	}
+	query["_pragma"] = pragmas
+	query.Set("mode", "rw") // Refuse to create a database if the candidate disappeared.
+	dsn, err := fileDSN(path, query)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +266,131 @@ func checkPR72Schema(ctx context.Context, db *sql.DB, shape string) error {
 			return fmt.Errorf("PR #72 候选库不应包含 %s，拒绝迁移", strings.TrimPrefix(forbidden, "table:"))
 		}
 	}
+	return checkKnownPR72DDL(ctx, db, shape)
+}
+
+// Compare the actual SQLite DDL with a fresh known RC schema, including columns,
+// constraints, indexes, views and triggers. Names alone cannot prove that a
+// migration whose row survived has actually retained its original structure.
+func checkKnownPR72DDL(ctx context.Context, db *sql.DB, shape string) error {
+	expected, err := openPool(":memory:", 1)
+	if err != nil {
+		return err
+	}
+	defer expected.Close()
+	if _, err := expected.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		checksum TEXT NOT NULL,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	ms, err := EmbeddedMigrations()
+	if err != nil {
+		return err
+	}
+	store := &Store{write: expected}
+	for _, m := range ms {
+		if m.Version <= 15 || m.Version == 18 || (m.Version == 19 && shape == "pr72-rc-16-17") {
+			if err := store.applyOne(ctx, m, false); err != nil {
+				return fmt.Errorf("无法构造已知 PR #72 结构：%w", err)
+			}
+		}
+	}
+	read := func(db *sql.DB) (map[string]string, error) {
+		rows, err := db.QueryContext(ctx, `SELECT type, name, sql FROM sqlite_master WHERE substr(name, 1, 7) <> 'sqlite_' AND sql IS NOT NULL`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var typ, name, ddl string
+			if err := rows.Scan(&typ, &name, &ddl); err != nil {
+				return nil, err
+			}
+			out[typ+":"+name] = normalizeSchemaSQL(ddl)
+		}
+		return out, rows.Err()
+	}
+	want, err := read(expected)
+	if err != nil {
+		return err
+	}
+	got, err := read(db)
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return errors.New("数据库结构与已知 PR #72 候选库不一致，拒绝迁移")
+	}
+	for name, ddl := range want {
+		if got[name] != ddl {
+			return fmt.Errorf("%s 的结构与已知 PR #72 候选库不一致，拒绝迁移", name)
+		}
+	}
 	return nil
+}
+
+// SQLite's whitespace is ASCII. Unicode spaces can be identifier characters,
+// and whitespace inside quoted literals/identifiers or comments is significant.
+func normalizeSchemaSQL(sql string) string {
+	var out strings.Builder
+	space := false
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		if c == ' ' || c >= '\t' && c <= '\r' {
+			space = out.Len() > 0
+			i++
+			continue
+		}
+		if space {
+			out.WriteByte(' ')
+			space = false
+		}
+		start := i
+		switch {
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			end := c
+			if c == '[' {
+				end = ']'
+			}
+			i++
+			for i < len(sql) {
+				if sql[i] == end {
+					i++
+					if end != ']' && i < len(sql) && sql[i] == end {
+						i++ // SQL escapes a quote by doubling it.
+						continue
+					}
+					break
+				}
+				i++
+			}
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) {
+				i++ // Preserve the line-comment terminator.
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+		default:
+			i++
+		}
+		out.WriteString(sql[start:i])
+	}
+	return out.String()
 }
 
 func schemaObjects(ctx context.Context, db *sql.DB) (map[string]bool, error) {

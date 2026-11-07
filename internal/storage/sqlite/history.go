@@ -568,9 +568,11 @@ func validateMigrations(ctx context.Context, db *sql.DB) error {
 			return errors.New("旧版工作区迁移记录不一致")
 		}
 		latest = 12
-	} else if maxApplied == 15 {
-		latest = 15
-	} // Last released main schema.
+	} else if maxApplied >= 15 && maxApplied <= 17 {
+		// Main published these schemas before the PR72 recovery migrations.
+		// Each row above has already matched its exact name and checksum.
+		latest = maxApplied
+	}
 	if maxApplied != latest {
 		return fmt.Errorf("备份迁移版本不完整：当前 %d，要求 %d", maxApplied, latest)
 	}

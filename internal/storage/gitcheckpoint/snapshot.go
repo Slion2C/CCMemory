@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,20 +29,8 @@ type Snapshot struct {
 type repository struct{ dir, index string }
 
 func (r repository) run(ctx context.Context, input []byte, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = r.dir
-	for _, env := range os.Environ() {
-		key, _, _ := strings.Cut(strings.ToUpper(env), "=")
-		switch key {
-		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
-			continue
-		}
-		cmd.Env = append(cmd.Env, env)
-	}
-	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
-	if r.index != "" {
-		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+r.index)
-	}
+	cmd := r.command(ctx, args...)
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -54,6 +43,26 @@ func (r repository) run(ctx context.Context, input []byte, args ...string) (stri
 		return "", gitFailure(args, stderr.String(), err)
 	}
 	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+// command enables long paths for every local operation, including child merge
+// processes, without writing configuration or overriding other Git policies.
+func (r repository) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", longPathsOption}, args...)...)
+	cmd.Dir = r.dir
+	for _, env := range os.Environ() {
+		key, _, _ := strings.Cut(strings.ToUpper(env), "=")
+		switch key {
+		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
+	if r.index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+r.index)
+	}
+	return cmd
 }
 
 // gitFailure names the git subcommand (not the "-c" option) and appends the
@@ -339,29 +348,56 @@ const longPathsOption = "core.longpaths=true"
 // remoteCommand builds the arguments for sub (push, fetch, or ls-remote) against remote.
 // The ref lock on a bare remote is created by its helper process (receive-pack or
 // upload-pack), so for a local path the option is repeated on that helper's command
-// line, after the subcommand. A client "-c" alone does not reach the helper. URL
-// remotes keep Git's default helper, because a remote host may restrict its commands.
+// line, after the subcommand. A client "-c" alone does not reach the helper.
+// Network remotes keep Git's default helper, because a remote host may restrict
+// its commands. File URLs keep their transport, including Git's protocol policy.
 func remoteCommand(ctx context.Context, r repository, remote, helper, sub string, args ...string) []string {
 	out := []string{"-c", longPathsOption}
 	if sub == "push" {
 		out = append(out, "-c", "remote."+remote+".mirror=false")
 	}
 	out = append(out, sub)
-	if localRemote(ctx, r, remote) {
+	if localRemote(ctx, r, remote, sub == "push") {
 		out = append(out, "--"+helper+"=git -c "+longPathsOption+" "+helper)
 	}
 	return append(out, args...)
 }
 
-// localRemote reports whether remote is a path on this machine rather than a URL.
-func localRemote(ctx context.Context, r repository, remote string) bool {
-	url, err := r.run(ctx, nil, "remote", "get-url", remote)
-	if err != nil || strings.Contains(url, "://") {
+// localRemote checks the effective URLs for this direction. In particular a
+// local fetch URL must never replace the helper used by a network push URL.
+func localRemote(ctx context.Context, r repository, remote string, push bool) bool {
+	args := []string{"remote", "get-url"}
+	if push {
+		// Push uses every configured push URL; fetch uses only its first URL.
+		args = append(args, "--push", "--all")
+	}
+	raw, err := r.run(ctx, nil, append(args, remote)...)
+	if err != nil || raw == "" {
 		return false
 	}
-	path := url
+	for _, address := range strings.Split(raw, "\n") {
+		if !localAddress(r.dir, address) {
+			return false
+		}
+	}
+	return true
+}
+
+func localAddress(dir, address string) bool {
+	path := address
+	if strings.Contains(address, "://") {
+		u, err := url.Parse(address)
+		if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		path = filepath.FromSlash(u.Path)
+		// Windows file URLs spell drive letters as /C:/path.
+		if len(path) >= 3 && (path[0] == '/' || path[0] == '\\') && filepath.VolumeName(path[1:]) != "" {
+			path = path[1:]
+		}
+	}
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(r.dir, path)
+		path = filepath.Join(dir, path)
 	}
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()

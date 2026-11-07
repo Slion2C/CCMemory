@@ -189,17 +189,8 @@ func Integrate(ctx context.Context, dir, receipt, commit string) (Integration, e
 		if out.Before == "" {
 			args = []string{"checkout", "--detach", "--no-overwrite-ignore", commit}
 		}
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = root
-		for _, env := range os.Environ() {
-			k, _, _ := strings.Cut(strings.ToUpper(env), "=")
-			switch k {
-			case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
-				continue
-			}
-			cmd.Env = append(cmd.Env, env)
-		}
-		cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_MERGE_AUTOEDIT=no")
+		cmd := r.command(ctx, args...)
+		cmd.Env = append(cmd.Env, "GIT_MERGE_AUTOEDIT=no")
 		output, e := cmd.CombinedOutput()
 		if e == nil {
 			out.Result, err = r.run(ctx, nil, "rev-parse", "HEAD")
