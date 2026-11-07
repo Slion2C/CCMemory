@@ -91,27 +91,30 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, e
 		if err != nil {
 			return err
 		}
-		var states []lineage.State
+		// Close the cursor before resolving proofs: the single writer connection cannot run the
+		// proof reads while this query is still open.
+		var raws []string
 		for rows.Next() {
 			var raw string
 			if err = rows.Scan(&raw); err != nil {
 				rows.Close()
 				return err
 			}
-			var state lineage.State
-			if err = json.Unmarshal([]byte(raw), &state); err != nil {
-				rows.Close()
-				return err
-			}
-			lineage.NormalizeLegacyState(&state)
-			states = append(states, state)
+			raws = append(raws, raw)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return err
 		}
-		for _, state := range states {
+		for _, raw := range raws {
+			var state lineage.State
+			if err = json.Unmarshal([]byte(raw), &state); err != nil {
+				return err
+			}
+			if err = t.applyRecovery(&state); err != nil {
+				return err
+			}
 			e, err := t.executionView(state)
 			if err != nil {
 				return err
@@ -255,7 +258,10 @@ func (s *Store) ChangeExecution(ctx context.Context, key string, change func(*se
 			}
 			if state.Lease == nil && state.HistoryHead != lineage.EmptyHead() {
 				cp, ok := state.Checkpoints[checkpoint]
-				if !ok || cp.Archived || !lineage.RecoveryAuthorized(cp) || cp.CoversThrough != state.HistoryHead {
+				// A start intent has not chosen its final physical copy yet, so it may rely on a
+				// proof for the current runtime with any signed registered copy. Reserve and
+				// activate re-check the exact copy before any execution authority is issued.
+				if !ok || cp.Archived || !state.CanRecoverRuntime(cp, r.Runtime) || cp.CoversThrough != state.HistoryHead {
 					if out.Transfer != nil {
 						return lineage.ErrCheckpointLag
 					}

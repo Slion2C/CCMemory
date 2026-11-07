@@ -39,6 +39,11 @@ type ExportResult struct {
 // detail comes from the Agent's adapter.
 func (e *Engine) Export(ctx context.Context, session sessions.Session, upload UploadFunc) (ExportResult, error) {
 	var result ExportResult
+	if e.attachments.readOnly {
+		// A restore/verify-only engine must never inspect the source home, hash
+		// a source file or upload anything. Reject before Layout/Collect.
+		return result, fmt.Errorf("%w：只读能力引擎不能导出原生状态包", ErrAttachmentReadOnly)
+	}
 	if upload == nil {
 		return result, errors.New("未提供上传函数")
 	}
@@ -49,6 +54,13 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 	layout, err := adapter.Layout(session)
 	if err != nil {
 		return result, err
+	}
+	discoverer, canDiscover := adapter.(AttachmentDiscoverer)
+	if e.attachments.enabled && canDiscover {
+		// Collect may otherwise fail closed on a native reference the engine is
+		// about to declare. The discovery pass below still fails closed for any
+		// shape it cannot represent.
+		layout.AttachmentsEnabled = true
 	}
 	files, skipped, err := adapter.Collect(layout)
 	if err != nil {
@@ -90,6 +102,16 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 	if !haveMain || mainScan.Records == 0 {
 		return result, fmt.Errorf("%w：主记录没有可解析的记录", ErrIncompleteTranscript)
 	}
+	// Discovery runs before any version gate, upload or manifest publication. A
+	// local reference with an unsupported shape must block the whole export even
+	// if a later check would also have blocked it.
+	var refs []AttachmentRefSource
+	if e.attachments.enabled && canDiscover {
+		refs, err = discoverer.DiscoverAttachments(ctx, layout, files)
+		if err != nil {
+			return result, err
+		}
+	}
 	version, ok := highestVersion(scans)
 	if !ok {
 		return result, fmt.Errorf("%w：记录中没有版本信息", ErrCLIVersionUnsupported)
@@ -97,10 +119,37 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 	if !VersionInRange(adapter, version) {
 		return result, fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, version)
 	}
-	sourceCWD, err := adapter.SourceCWD(scans, layout, runtime.GOOS)
+	var sourceCWD string
+	if len(refs) > 0 {
+		withAttachments, ok := adapter.(AttachmentSourceCWD)
+		if !ok {
+			return result, fmt.Errorf("%w：适配器不支持声明的附件闭包", ErrAttachmentUnsupported)
+		}
+		mainLogical := ""
+		for _, file := range files {
+			if file.Kind == adapter.MainKind() {
+				mainLogical = file.Logical
+				break
+			}
+		}
+		mainRefs := make([]AttachmentRefSource, 0, len(refs))
+		for _, ref := range refs {
+			if ref.Transcript == mainLogical {
+				mainRefs = append(mainRefs, ref)
+			}
+		}
+		sourceCWD, err = withAttachments.SourceCWDWithAttachments(scans, layout, runtime.GOOS, mainRefs)
+	} else {
+		sourceCWD, err = adapter.SourceCWD(scans, layout, runtime.GOOS)
+	}
 	if err != nil {
 		return result, err
 	}
+	prepared, err := e.prepareAttachments(ctx, session.ID, adapter, files, refs)
+	if err != nil {
+		return result, err
+	}
+	defer prepared.cleanup()
 
 	sort.Slice(files, func(i, j int) bool { return files[i].Logical < files[j].Logical })
 	manifestFiles := make([]File, 0, len(files))
@@ -130,6 +179,23 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 		manifestFiles = append(manifestFiles, File{Path: f.Logical, Kind: f.Kind, SHA256: digest})
 	}
 
+	// Attachment snapshots are uploaded only after every source was captured;
+	// their bytes are exactly the snapshot bytes, not a reread of a mutable file.
+	for _, file := range prepared.attachmentFiles() {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		snapshot := prepared.objectSnapshots[file.Path]
+		digest, err := upload(ctx, snapshot, KindAttachment)
+		if err != nil {
+			return result, fmt.Errorf("无法上传附件对象：%w", err)
+		}
+		if !validSHA256(digest) || digest != file.SHA256 {
+			return result, fmt.Errorf("附件上传返回的哈希与快照不一致")
+		}
+		manifestFiles = append(manifestFiles, file)
+	}
+
 	agentData, err := adapter.EncodeData(ctx, session, layout, files)
 	if err != nil {
 		return result, err
@@ -149,6 +215,9 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 			return result, fmt.Errorf("%w：%s", ErrSourceChanged, f.Logical)
 		}
 	}
+	if err := prepared.recheck(ctx, e.attachments); err != nil {
+		return result, err
+	}
 	manifest := Manifest{
 		Format:           ManifestFormat,
 		Agent:            session.Agent,
@@ -161,6 +230,20 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 		AgentData:        agentData,
 		Files:            manifestFiles,
 		CreatedAt:        time.Now().UTC(),
+	}
+	if len(prepared.objects) > 0 {
+		manifest.Format = ManifestFormatV2
+		manifest.Attachments = make([]Attachment, 0, len(prepared.objects))
+		for _, object := range prepared.objects {
+			manifest.Attachments = append(manifest.Attachments, Attachment{
+				Path:   object.Path,
+				Kind:   object.Kind,
+				MIME:   object.MIME,
+				Size:   object.Size,
+				SHA256: object.SHA256,
+			})
+		}
+		manifest.References = prepared.refs
 	}
 	manifestJSON, err := e.MarshalManifest(manifest)
 	if err != nil {

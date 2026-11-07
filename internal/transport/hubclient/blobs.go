@@ -60,18 +60,24 @@ type BlobClient struct {
 	// Nil preserves the existing transfer behavior. The hook must not change
 	// upload offsets or assume its requested part-size hint was accepted.
 	OnUploadPlan func(initBodyBytes, maxUnsentPartBytes int64) error
+	// PreparedFile, when set, lets the stepped init skip the whole-file hash of
+	// the file it names. It is valid only for a private, immutable frozen object.
+	// See PrepareFrozenBlob. It is never serialized, so JSON cannot forge it.
+	PreparedFile *FrozenBlobProof `json:"-"`
 }
 
 var blobTransferClient = &http.Client{}
 
 type blobUploadState struct {
-	UploadID      string `json:"uploadId"`
-	SHA256        string `json:"sha256"`
-	Size          int64  `json:"size"`
-	PartSize      int64  `json:"partSize"`
-	PartCount     int    `json:"partCount"`
-	UploadedParts []int  `json:"uploadedParts"`
-	Deduplicated  bool   `json:"deduplicated"`
+	UploadID      string    `json:"uploadId"`
+	SHA256        string    `json:"sha256"`
+	Size          int64     `json:"size"`
+	PartSize      int64     `json:"partSize"`
+	PartCount     int       `json:"partCount"`
+	UploadedParts []int     `json:"uploadedParts"`
+	Deduplicated  bool      `json:"deduplicated"`
+	CreatedAt     time.Time `json:"createdAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
 }
 
 // Upload hashes path, creates or resumes an upload, sends only the parts the
@@ -292,8 +298,9 @@ func (c *BlobClient) putPart(ctx context.Context, uploadID string, partNo int, c
 				return nil
 			}
 			lastErr = err
-			// Only transport faults and overload are worth another attempt.
-			if res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
+			// Only transport faults and server errors are worth another attempt. A 429
+			// is a quota decision, and an immediate retry would only be refused again.
+			if res.StatusCode < 500 {
 				return lastErr
 			}
 		}
@@ -478,6 +485,10 @@ func blobStatus(action string, res *http.Response) error {
 }
 
 func blobHTTPError(action string, res *http.Response) error {
+	// A quota refusal is typed and static. Its body is not read into the message.
+	if res.StatusCode == http.StatusTooManyRequests {
+		return blobThrottleError(res)
+	}
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	detail := strings.TrimSpace(string(raw))
 	var payload struct {

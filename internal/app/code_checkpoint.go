@@ -6,11 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 
 	"agentrepo/internal/codecheckpoint"
-	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -81,36 +80,74 @@ func captureCodeEvidence(ctx context.Context, in codeEvidenceInput) (*lineage.Co
 		}
 		return nil, err
 	}
-	manifestRaw, err := os.ReadFile(pkg.ManifestPath)
-	if err != nil {
-		return nil, err
-	}
-	bundleRaw, err := os.ReadFile(pkg.BundlePath)
+	m := pkg.Manifest
+	// The manifest is metadata. It is read whole, but only after its size is checked
+	// against maxCheckpointMetadataBytes, and the read stops at that limit even if the
+	// file grows after the check.
+	manifestRaw, err := readCodeManifest(ctx, pkg.ManifestPath, maxCheckpointMetadataBytes)
 	if err != nil {
 		return nil, err
 	}
 	manifestSHA := sha256Hex(manifestRaw)
-	bundleSHA := sha256Hex(bundleRaw)
-	m := pkg.Manifest
-	if m.BundleSHA256 != bundleSHA {
+	if m.SnapshotSHA == "" || m.TreeSHA == "" || m.ExcludeRules == "" || in.adapterVersion == "" {
+		return nil, fmt.Errorf("代码清单缺少必要字段")
+	}
+	// The bundle is never read whole. The helper streams it into the CAS directory under its
+	// own digest. The digest must match the manifest before any binding is returned.
+	bundleSHA, err := stageCheckpointObject(ctx, in.objectDir, pkg.BundlePath)
+	if err != nil {
+		return nil, err
+	}
+	if bundleSHA != m.BundleSHA256 {
 		return nil, fmt.Errorf("代码包的 bundle 摘要与清单不一致")
 	}
-	binding := &lineage.CodeBinding{
-		SnapshotSHA: m.SnapshotSHA, TreeSHA: m.TreeSHA, ManifestSHA256: manifestSHA, BundleSHA256: bundleSHA,
-		SourceHEAD: m.SourceHEAD, AdapterVersion: in.adapterVersion, ExcludeRules: m.ExcludeRules, CheckpointID: in.checkpointID,
+	// The manifest copy must be the same bytes that were hashed above. A file that changed
+	// between the two reads gives a different digest and is refused.
+	stagedManifest, err := stageCheckpointObjectLimited(ctx, in.objectDir, pkg.ManifestPath, maxCheckpointMetadataBytes)
+	if err != nil {
+		return nil, err
 	}
-	if binding.SnapshotSHA == "" || binding.TreeSHA == "" || binding.ExcludeRules == "" || binding.AdapterVersion == "" {
-		return nil, fmt.Errorf("代码清单缺少必要字段")
+	if stagedManifest != manifestSHA {
+		return nil, fmt.Errorf("代码清单在暂存时发生变化")
 	}
 	// The CAS copies are written under their digests, so the Publish hook uploads them
 	// the same way it uploads native objects.
-	if err := atomicfile.Write(filepath.Join(in.objectDir, manifestSHA), manifestRaw); err != nil {
+	return &lineage.CodeBinding{
+		SnapshotSHA: m.SnapshotSHA, TreeSHA: m.TreeSHA, ManifestSHA256: manifestSHA, BundleSHA256: bundleSHA,
+		SourceHEAD: m.SourceHEAD, AdapterVersion: in.adapterVersion, ExcludeRules: m.ExcludeRules, CheckpointID: in.checkpointID,
+	}, nil
+}
+
+// readCodeManifest reads the code manifest whole and never more than limit bytes. The size
+// is checked with a stat before any buffer is allocated. The read stops at limit+1 bytes and
+// stops when ctx is done, so a file that grows after the stat still cannot exceed limit.
+func readCodeManifest(ctx context.Context, path string, limit int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := atomicfile.Write(filepath.Join(in.objectDir, bundleSHA), bundleRaw); err != nil {
+	f, err := os.Open(path)
+	if err != nil {
 		return nil, err
 	}
-	return binding, nil
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("代码清单不是常规文件")
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("代码清单为 %d 字节，超过上限 %d", info.Size(), limit)
+	}
+	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx: ctx, r: f}, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("代码清单超过上限 %d 字节", limit)
+	}
+	return raw, nil
 }
 
 // sha256Hex is the hex SHA-256 digest of raw.

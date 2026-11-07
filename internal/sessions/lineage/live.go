@@ -48,6 +48,20 @@ const (
 	maxLiveQuery     = 256
 )
 
+// CapabilityLivePrefixFence is advertised in Snapshot when this Hub accepts
+// LiveFenceModePrefix. Clients send the opt-in mode only after seeing it.
+const CapabilityLivePrefixFence = "live-prefix-fence/v1"
+
+// CapabilityLiveQuotaStatus is advertised in Snapshot when this Hub accepts the
+// "quota" live diagnostic code. Runners send that code only after seeing it.
+// An older Hub rejects the code, so a runner downgrades it to "unknown" first.
+const CapabilityLiveQuotaStatus = "live-quota-status/v1"
+
+// LiveFenceModePrefix is an opt-in live.publish fence. Its ExpectedHead is the
+// canonical head the batch was planned at. That head may be older than the tip,
+// as long as it is still a canonical record of the same lineage.
+const LiveFenceModePrefix = "prefix-v1"
+
 // LiveObject names one content-addressed object by digest and exact size.
 type LiveObject struct {
 	SHA256 string `json:"sha256"`
@@ -64,6 +78,9 @@ type LivePublish struct {
 	BaselineCheckpointID string     `json:"baselineCheckpointId,omitempty"`
 	Object               LiveObject `json:"object"`
 	Manifest             []byte     `json:"manifest"`
+	// FenceMode is empty for the exact-head fence, which requires ExpectedHead to
+	// be the current canonical tip. LiveFenceModePrefix is the opt-in mode.
+	FenceMode string `json:"fenceMode,omitempty"`
 }
 
 // NewLivePublish builds the request body for manifest bytes that are already
@@ -252,6 +269,10 @@ func authorityOf(kind string) string {
 
 func validKind(kind string) bool { return kind == KindProjection || kind == KindDelta }
 
+// validFenceMode accepts the exact-head default and the prefix opt-in. Any other
+// name is refused, so an unknown mode can never fall back to a weaker check.
+func validFenceMode(mode string) bool { return mode == "" || mode == LiveFenceModePrefix }
+
 // manifestKind is the CAS kind under which the manifest object of a kind is stored.
 func manifestKind(kind string) string {
 	if kind == KindDelta {
@@ -282,13 +303,14 @@ func decodeStrict[T any](raw []byte, out *T) error {
 
 // checkLiveFence compares a manifest fence with the current authority. A lease,
 // epoch or runtime change is a fence. A head change means the work was planned
-// against a different canonical history.
-func checkLiveFence(state *State, f LiveFence) error {
+// against a different canonical history. anchor is the head the fence must name:
+// the current tip in exact mode, or the planned ExpectedHead in prefix mode.
+func checkLiveFence(state *State, f LiveFence, anchor Head) error {
 	l := state.Lease
 	if l == nil || f.LeaseID != l.LeaseID || f.ClaimEpoch != l.Epoch || f.RuntimeGeneration != l.Runtime.Generation {
 		return ErrFenced
 	}
-	if f.HeadRecords != state.HistoryHead.Records || f.HeadHash != state.HistoryHead.Hash {
+	if f.HeadRecords != anchor.Records || f.HeadHash != anchor.Hash {
 		return ErrConflict
 	}
 	return nil
@@ -311,7 +333,7 @@ func checkBaseline(state *State, copy Copy, id, previous, manifestBase string) e
 // and the live head, or nothing. The canonical HistoryHead is never touched.
 func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request) (Result, error) {
 	l := q.Live
-	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) {
+	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) || !validFenceMode(l.FenceMode) {
 		return Result{}, ErrConflict
 	}
 	if l.Object.Size != int64(len(l.Manifest)) || l.Object.Size <= 0 || l.Object.Size > maxLiveManifest || !ValidHash(l.Object.SHA256) {
@@ -356,7 +378,21 @@ func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request
 	} else if state.Lease.Mode != "observed" || state.Lease.RunID != "" {
 		return Result{}, ErrFenced
 	}
-	if q.ExpectedHead != state.HistoryHead {
+	// The anchor is the canonical head that the manifest fence must name. Exact
+	// mode requires ExpectedHead to be the current tip. Prefix mode accepts any
+	// canonical record of this lineage, so canonical history may advance between
+	// planning and publishing. Neither mode moves the canonical head.
+	anchor := state.HistoryHead
+	if l.FenceMode == LiveFenceModePrefix {
+		member, err := prefix(tx, state.ID, q.ExpectedHead)
+		if err != nil {
+			return Result{}, err
+		}
+		if !member {
+			return Result{}, ErrConflict
+		}
+		anchor = q.ExpectedHead
+	} else if q.ExpectedHead != state.HistoryHead {
 		return Result{}, ErrConflict
 	}
 	head, err := tx.LiveHead(state.ID, copy.ID, l.Kind)
@@ -371,9 +407,9 @@ func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request
 	var items []LiveItem
 	var needs []objectRef
 	if l.Kind == KindProjection {
-		next, items, needs, err = projectionPublish(state, copy, l, head, exists)
+		next, items, needs, err = projectionPublish(state, copy, l, head, exists, anchor)
 	} else {
-		next, items, needs, err = deltaPublish(state, copy, l, head, exists)
+		next, items, needs, err = deltaPublish(state, copy, l, head, exists, anchor)
 	}
 	if err != nil {
 		return Result{}, err
@@ -415,7 +451,7 @@ func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request
 
 // projectionPublish checks the envelope against the projection head and the
 // records it carries. Each record must continue the Runner's offset and chain.
-func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool) (LiveHead, []LiveItem, []objectRef, error) {
+func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool, anchor Head) (LiveHead, []LiveItem, []objectRef, error) {
 	var m LiveProjectionManifest
 	if err := decodeStrict(l.Manifest, &m); err != nil {
 		return LiveHead{}, nil, nil, err
@@ -427,7 +463,7 @@ func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, e
 	if !ValidHash(m.FileHead) {
 		return LiveHead{}, nil, nil, ErrConflict
 	}
-	if err := checkLiveFence(state, m.Fence); err != nil {
+	if err := checkLiveFence(state, m.Fence, anchor); err != nil {
 		return LiveHead{}, nil, nil, err
 	}
 	start := LiveCursor{Offset: m.Start.Offset, Records: m.Start.Records, Head: m.Start.Head}
@@ -483,7 +519,7 @@ func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, e
 // deltaPublish checks a delta manifest against the delta head. The chain
 // proves offsets, the baseline and batch order, but not byte equality. The Hub
 // stores no native bytes, so it cannot check FromPrefix.
-func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool) (LiveHead, []LiveItem, []objectRef, error) {
+func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool, anchor Head) (LiveHead, []LiveItem, []objectRef, error) {
 	var m LiveDeltaManifest
 	if err := decodeStrict(l.Manifest, &m); err != nil {
 		return LiveHead{}, nil, nil, err
@@ -492,7 +528,7 @@ func deltaPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists
 		m.BatchID != l.BatchID || m.LineageID != state.ID || m.CopyID != copy.ID {
 		return LiveHead{}, nil, nil, ErrConflict
 	}
-	if err := checkLiveFence(state, m.Fence); err != nil {
+	if err := checkLiveFence(state, m.Fence, anchor); err != nil {
 		return LiveHead{}, nil, nil, err
 	}
 	// Offsets are native byte positions and cannot be negative. The prefix digest and

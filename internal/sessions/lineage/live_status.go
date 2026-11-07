@@ -57,7 +57,7 @@ func validDiagnostic(c LiveChannelDiagnostic) bool {
 		return false
 	}
 	switch c.ErrorCode {
-	case "none", "baseline_required", "budget", "budget_capacity", "receipt", "fenced", "source", "transport", "unknown":
+	case "none", "baseline_required", "budget", "budget_capacity", "quota", "receipt", "fenced", "source", "transport", "unknown":
 	default:
 		return false
 	}

@@ -23,6 +23,7 @@ import (
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
+	"agentrepo/internal/content"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	sessions "agentrepo/internal/sessions"
@@ -51,6 +52,9 @@ const (
 	Verify  Kind = "verify"
 	Backup  Kind = "backup"
 	Restore Kind = "restore"
+	// BaselineTasks is the offline operator command for the private live
+	// baseline task surface. It owns no server, engine or directory.
+	BaselineTasks Kind = "baseline-tasks"
 )
 
 // Info is reported once the process is ready to serve, or ready to wait.
@@ -67,6 +71,15 @@ type Config struct {
 	// stateEngine replaces the production recovery engine. Only tests set it,
 	// to validate protocol flow with explicitly labelled fixtures.
 	stateEngine *agentstate.Engine
+	// engine is the validated recovery engine built once by Run. It caches the
+	// v1 default or the opt-in v2 attachment engine so every production path
+	// shares one policy. Tests that skip Run may set stateEngine instead.
+	engine *agentstate.Engine
+	// AttachmentPolicy opts this process into the v2 native attachment closure.
+	// Nil keeps the existing v1 default-deny engine. local and runner use the
+	// explicit roots and limits; hub and verify force a read-only policy with no
+	// source roots.
+	AttachmentPolicy *agentstate.AttachmentPolicy
 	// WorkerExecutable injects a real worker binary for process integration tests.
 	WorkerExecutable string
 	PruneObjects     bool
@@ -110,8 +123,12 @@ type Config struct {
 	// new one after a rewrite, automatically. Off by default: without it the
 	// operator must save a full checkpoint, and live capture waits for it.
 	LiveBootstrap bool
-	Assets        fs.FS
-	Ready         func(Info)
+	// RecoveryVerificationEnabled lets hub mode issue recovery verification
+	// challenges. It is false by default and only hub mode reads it. Admin key
+	// and profile management does not depend on this switch.
+	RecoveryVerificationEnabled bool
+	Assets                      fs.FS
+	Ready                       func(Info)
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
@@ -128,6 +145,13 @@ type Config struct {
 	ReclaimRetire             bool
 	ReclaimExpectedLedgerHash string
 	ReclaimAttempt            string
+	// BaselineAdmin selects the offline baseline task command. Only Kind
+	// BaselineTasks reads it, and Run dispatches that kind before any server
+	// resource is created. It carries expected identifiers, never a path.
+	BaselineAdmin *BaselineAdminRequest
+	// UploadPolicy bounds pending resumable uploads in hub and local mode. Nil
+	// selects content.DefaultUploadPolicy.
+	UploadPolicy *content.UploadPolicy
 }
 
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
@@ -138,13 +162,28 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Kind = Local
 	}
 	switch cfg.Kind {
-	case Local, Hub, Runner, RunnerStop, CodeReclaim, Verify, Backup, Restore:
+	case Local, Hub, Runner, RunnerStop, CodeReclaim, Verify, Backup, Restore, BaselineTasks:
 	default:
 		return fmt.Errorf("未知运行模式：%s", cfg.Kind)
+	}
+	// Offline baseline administration is a local operator command. Dispatch it
+	// before the port check, recovery-engine construction, path resolution,
+	// directory creation and every lock: it must leave a missing data directory
+	// missing, and the offline API takes the only lock itself for its action.
+	if cfg.Kind == BaselineTasks {
+		return runBaselineAdmin(ctx, cfg)
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return fmt.Errorf("无效端口：%d", cfg.Port)
 	}
+	// Build and validate the native state engine before any lock is taken, any
+	// directory is created or any goroutine starts. An invalid attachment policy
+	// must stop startup; it must never silently fall back to the v1 engine.
+	engine, err := cfg.buildRecoveryEngine()
+	if err != nil {
+		return err
+	}
+	cfg.engine = engine
 	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome, &cfg.BackupPath, &cfg.RestorePath} {
 		if *dir == "" {
 			continue
@@ -185,7 +224,7 @@ func NotifyContext(parent context.Context) (context.Context, context.CancelFunc)
 	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 }
 
-func runLocal(ctx context.Context, cfg Config) error {
+func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	// The lock must be held before SQLite is opened. Refresh replaces the
 	// persisted session snapshot, so a local process that loses the race with
 	// a hub must fail here instead of wiping that snapshot and only then
@@ -199,14 +238,14 @@ func runLocal(ctx context.Context, cfg Config) error {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResources(cfg.DataDir, []sessions.Root{
+	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, []sessions.Root{
 		{Agent: "codex", Home: cfg.CodexHome},
 		{Agent: "claude", Home: cfg.ClaudeHome},
-	}, true, false)
+	}, true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = svc.Close() }()
+	defer func() { runErr = errors.Join(runErr, svc.Close()) }()
 
 	if problem := svc.Problem(); problem != nil {
 		log.Printf("警告：%v", problem)
@@ -262,7 +301,8 @@ func runLocal(ctx context.Context, cfg Config) error {
 	return err
 }
 
-func runHub(ctx context.Context, cfg Config) error {
+func runHub(ctx context.Context, cfg Config) (runErr error) {
+	// ValidateServeTrust also checks the origins, and it must run before the database opens.
 	if err := httpapi.ValidateServeTrust(cfg.PublicOrigins, cfg.TrustTailscaleServe); err != nil {
 		return err
 	}
@@ -276,11 +316,11 @@ func runHub(ctx context.Context, cfg Config) error {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResources(cfg.DataDir, nil, false, false)
+	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, nil, false, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = svc.Close() }()
+	defer func() { runErr = errors.Join(runErr, svc.Close()) }()
 	if problem := svc.Problem(); problem != nil {
 		log.Printf("警告：%v", problem)
 		log.Print("服务将以只读属性模式启动：修复或移走该文件后自动恢复保存。")
@@ -356,15 +396,40 @@ func runVerify(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-func runBackup(ctx context.Context, cfg Config) error {
+func runBackup(ctx context.Context, cfg Config) (runErr error) {
 	if cfg.BackupPath == "" {
 		return errors.New("backup 缺少 --out")
 	}
-	st, err := sqlite.Open(databasePath(cfg.DataDir))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Backup is not initialization. A typo must never create an empty source
+	// database and produce a successful-looking empty backup.
+	path := databasePath(cfg.DataDir)
+	before, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("备份源数据库不可用：%w", err)
+	}
+	if !before.Mode().IsRegular() {
+		return errors.New("备份源数据库必须为普通文件")
+	}
+	lock, err := datalock.Acquire(cfg.DataDir)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
+	after, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return errors.New("备份源数据库在加锁前发生变化")
+	}
+	st, err := sqlite.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { runErr = errors.Join(runErr, st.Close()) }()
 	if err := backupCheckpointBundle(ctx, st, cfg); err != nil {
 		return err
 	}
@@ -508,6 +573,7 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 			if live != nil {
 				select {
 				case <-live.Done():
+					joinErr = live.preparationShutdownError()
 				case <-time.After(5 * time.Second):
 					joinErr = errors.New("live worker did not join before shutdown")
 				}
@@ -589,8 +655,23 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifier(cfg.DataDir)})
-		app.StateEngine = agents.StateEngine()
+		// The store resolves accepted recovery evidence only while this switch
+		// is on. Set it before the first protocol read in Hub mode, and set it
+		// explicitly even when false so a future default cannot turn it on.
+		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
+		engine := cfg.recoveryEngine()
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
+		app.StateEngine = engine
+		app.NativeStateCapabilities = nativeStateCapabilities(engine)
+		// Recovery verification is wired only for the Hub. local, runner and
+		// verify never construct a RecoveryService, and only the hub command
+		// accepts the enabling flag. The service is always present so an
+		// administrator can register trust keys and profiles; Enabled is the
+		// separate switch that lets it issue or submit.
+		app.Recovery = lineage.NewRecoveryService(svc.db, lineage.RecoveryOptions{
+			Enabled:       cfg.RecoveryVerificationEnabled,
+			VerifyPackage: recoveryPackageVerifier(cfg.DataDir),
+		})
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()
 			return err

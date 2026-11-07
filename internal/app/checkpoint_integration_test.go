@@ -105,7 +105,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	state := lineage.State{ID: r.LineageID, RepoKey: cp.Workspace.RepoKey, Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp}, Recoverable: true, RecoverableCheckpoint: cp.ID, HistoryHead: cp.CoversThrough}
+	state := lineage.State{ID: r.LineageID, RepoKey: cp.Workspace.RepoKey, Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp}, Restorable: true, RestorableCheckpoint: cp.ID, HistoryHead: cp.CoversThrough}
 	if err = st.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
 		if err := tx.PutRuntime(rt); err != nil {
 			return err
@@ -168,7 +168,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		st, err := production.Get(ctx, actor, state.ID)
-		if err != nil || !st.Recoverable || st.Checkpoints[cp.ID].Recoverability != "partial" {
+		if err != nil || !st.Restorable || st.Checkpoints[cp.ID].Recoverability != "partial" {
 			t.Fatal("verified objects did not allow a recovery attempt", err)
 		}
 	})
@@ -177,7 +177,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err = svc.Get(ctx, actor, state.ID)
-	if err != nil || !s.Recoverable {
+	if err != nil || !s.Restorable {
 		t.Fatal("audit did not restore readiness", err)
 	}
 	// An old version shares all CAS objects with the current version. Its

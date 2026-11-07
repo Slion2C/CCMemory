@@ -199,7 +199,7 @@ func TestAuthMigrationInvalidatesAllLegacyCredentialsButNotRunnerTokens(t *testi
 		t.Fatal(err)
 	}
 	defer s.Close()
-	// Recreate only the pre-0018 auth table. No production migration is edited.
+	// Recreate only the pre-0020 auth table. No production migration is edited.
 	if _, err := s.write.ExecContext(ctx, `DROP TABLE auth_sessions`); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestAuthMigrationInvalidatesAllLegacyCredentialsButNotRunnerTokens(t *testi
 	)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=18`); err != nil {
+	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=20`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()

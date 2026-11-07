@@ -5,14 +5,32 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
 
+// displayLineage reads one lineage for history display and resolves its proof context from the
+// same read snapshot. Resolution runs on the reader pool, so a read-only inspection store still
+// shows the effective (derived) label without opening the writer. A disabled policy installs the
+// empty proof set, which shows an unbacked verified label as partial and authorizes nothing.
 func (s *Store) displayLineage(ctx context.Context, device, native, repo string) (lineage.State, bool, error) {
+	db := s.read
+	if db == nil {
+		db = s.write
+	}
+	if db == nil {
+		return lineage.State{}, false, sql.ErrConnDone
+	}
+	readTx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return lineage.State{}, false, err
+	}
+	defer readTx.Rollback()
+	t := &protocolTx{ctx: ctx, tx: readTx, recoveryEnabled: s.recoveryEnabled.Load(), recoveryNow: time.Now().UTC()}
 	var raw string
-	err := s.read.QueryRowContext(ctx, `SELECT l.state_json FROM protocol_copies c JOIN protocol_lineages l ON l.lineage_id=c.lineage_id WHERE c.device_id=? AND c.native_key=? AND json_extract(l.state_json,'$.repoKey')=? AND json_extract(l.state_json,'$.historyHead.recordCount')>0 ORDER BY c.rowid DESC LIMIT 1`, device, native, repo).Scan(&raw)
+	err = readTx.QueryRowContext(ctx, `SELECT l.state_json FROM protocol_copies c JOIN protocol_lineages l ON l.lineage_id=c.lineage_id WHERE c.device_id=? AND c.native_key=? AND json_extract(l.state_json,'$.repoKey')=? AND json_extract(l.state_json,'$.historyHead.recordCount')>0 ORDER BY c.rowid DESC LIMIT 1`, device, native, repo).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return lineage.State{}, false, nil
 	}
@@ -20,11 +38,13 @@ func (s *Store) displayLineage(ctx context.Context, device, native, repo string)
 		return lineage.State{}, false, err
 	}
 	var state lineage.State
-	err = json.Unmarshal([]byte(raw), &state)
-	if err == nil {
-		lineage.NormalizeLegacyState(&state)
+	if err = json.Unmarshal([]byte(raw), &state); err != nil {
+		return lineage.State{}, false, err
 	}
-	return state, true, err
+	if err = t.applyRecovery(&state); err != nil {
+		return lineage.State{}, false, err
+	}
+	return state, true, nil
 }
 
 // Messages are a projection of canonical records, not a second writable history.

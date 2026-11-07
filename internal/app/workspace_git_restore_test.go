@@ -77,7 +77,7 @@ func TestHubWorkspaceRestoreUsesGitCheckpointWithLegacyRawCode(t *testing.T) {
 				http.Error(w, "test reached restored worktree", http.StatusServiceUnavailable)
 			}))
 			defer server.Close()
-			state := lineage.State{ID: "session", HistoryHead: cp.CoversThrough, RecoverableCheckpoint: cp.ID, Checkpoints: map[string]lineage.Checkpoint{cp.ID: selected}}
+			state := lineage.State{ID: "session", HistoryHead: cp.CoversThrough, RestorableCheckpoint: cp.ID, Checkpoints: map[string]lineage.Checkpoint{cp.ID: selected}}
 			data := t.TempDir()
 			err := prepareHubStart(ctx, Config{DataDir: data}, nil, &runner.ProtocolRunner{}, &hubclient.ControlClient{HubURL: server.URL}, "token", state,
 				lineage.Run{ID: "run", WorkspacePath: target, Runtime: lineage.Runtime{DeviceID: "B"}}, lineage.Snapshot{}, nil)

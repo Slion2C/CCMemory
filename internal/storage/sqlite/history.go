@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"agentrepo/internal/devices"
+	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions"
 )
 
@@ -292,24 +293,110 @@ type BackupReport struct {
 }
 
 // BackupTo creates an online consistent SQLite snapshot using VACUUM INTO.
+// The snapshot is written to a private temporary file beside the destination
+// and replaces out only after it passes integrity and foreign-key verification.
+// A failure, cancellation or bad destination leaves any previous backup intact.
 func (s *Store) BackupTo(ctx context.Context, out string) error {
 	if strings.TrimSpace(out) == "" {
 		return errors.New("缺少备份路径")
 	}
-	if abs, err := filepath.Abs(out); err == nil {
-		if db, dbErr := filepath.Abs(s.path); dbErr == nil && strings.EqualFold(abs, db) {
-			return errors.New("备份路径不能覆盖当前数据库")
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = os.Remove(out)
-	quoted := "'" + strings.ReplaceAll(filepath.Clean(out), "'", "''") + "'"
+	if s.write == nil {
+		return errors.New("无法备份已关闭的 SQLite 数据库")
+	}
+
+	outPath, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	outPath = filepath.Clean(outPath)
+	srcPath, err := filepath.Abs(s.path)
+	if err != nil {
+		return err
+	}
+	srcPath = filepath.Clean(srcPath)
+	if strings.EqualFold(outPath, srcPath) {
+		return errors.New("备份路径不能覆盖当前数据库")
+	}
+	if info, statErr := os.Lstat(outPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return errors.New("备份路径必须是普通文件")
+		}
+		if sourceInfo, sourceErr := os.Stat(srcPath); sourceErr == nil && os.SameFile(info, sourceInfo) {
+			return errors.New("备份路径不能覆盖当前数据库")
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("无法检查备份路径：%w", statErr)
+	}
+
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".agentrepo-backup-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	owned := true
+	defer func() {
+		_ = tmp.Close()
+		if owned {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	// SQLite accepts an existing empty VACUUM INTO target and rewrites it, so
+	// the CreateTemp file can be used as-is. The real database is never the
+	// target: outPath is checked above, and the temporary name is unique.
+	quoted := "'" + strings.ReplaceAll(filepath.Clean(tmpPath), "'", "''") + "'"
 	if _, err := s.write.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
 		return fmt.Errorf("无法生成 SQLite 备份：%w", err)
 	}
-	_ = os.Chmod(out, 0o600)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return fmt.Errorf("无法设置 SQLite 备份权限：%w", err)
+	}
+
+	report, err := VerifyBackup(ctx, tmpPath)
+	if err != nil {
+		return fmt.Errorf("无法校验 SQLite 备份：%w", err)
+	}
+	if report.Integrity != "ok" || report.ForeignKeys != "ok" {
+		return fmt.Errorf("备份完整性校验失败：integrity=%s foreign_keys=%s", report.Integrity, report.ForeignKeys)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Flush the verified snapshot. VerifyBackup has closed its handles, so the
+	// temp file can be renamed on Windows without a sharing violation.
+	check, err := os.OpenFile(tmpPath, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("无法打开 SQLite 备份：%w", err)
+	}
+	if err := check.Sync(); err != nil {
+		_ = check.Close()
+		return fmt.Errorf("无法刷新 SQLite 备份：%w", err)
+	}
+	if err := check.Close(); err != nil {
+		return fmt.Errorf("无法关闭 SQLite 备份：%w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := atomicfile.Replace(tmpPath, outPath); err != nil {
+		return fmt.Errorf("无法替换 SQLite 备份：%w", err)
+	}
+	owned = false
 	return nil
 }
 
@@ -370,6 +457,21 @@ var requiredBackupTables = []string{
 	"session_messages", "hub_events", "schema_migrations",
 	"protocol_runtimes", "protocol_lineages", "protocol_copies", "protocol_receipts",
 	"protocol_history", "protocol_object_pins", "protocol_live_pins", "protocol_entity_ids", "execution_operation_journal",
+	"protocol_recovery_trust_keys", "protocol_recovery_profiles", "protocol_recovery_challenges",
+	"protocol_recovery_acceptances", "protocol_recovery_revocations", "protocol_recovery_pins",
+}
+
+// recoveryHistoryRecorded reports whether the recorded history includes the recovery evidence
+// migration, under its PR release-candidate name (0016) or its merged name (0018). Main's 0016
+// (checkpoint GC) and 0017 (project workspaces) never create recovery tables, so a history without
+// that name is not required to carry them.
+func recoveryHistoryRecorded(ctx context.Context, db *sql.DB) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE name IN ('0016_recovery_evidence.sql','0018_recovery_evidence.sql')").Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("无法读取备份迁移版本：%w", err)
+	}
+	return n > 0, nil
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {
@@ -389,8 +491,15 @@ func validateSchema(ctx context.Context, db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("无法读取 SQLite 表结构：%w", err)
 	}
+	expectRecovery, err := recoveryHistoryRecorded(ctx, db)
+	if err != nil {
+		return err
+	}
 	missing := make([]string, 0)
 	for _, name := range requiredBackupTables {
+		if strings.HasPrefix(name, "protocol_recovery_") && !expectRecovery {
+			continue
+		}
 		if name == "protocol_live_pins" && present["checkpoint_gc_queue"] && !present["protocol_live_heads"] {
 			var legacy int
 			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations WHERE version=12 AND name='0012_checkpoint_gc.sql'").Scan(&legacy); err == nil && legacy == 1 {
@@ -459,9 +568,11 @@ func validateMigrations(ctx context.Context, db *sql.DB) error {
 			return errors.New("旧版工作区迁移记录不一致")
 		}
 		latest = 12
-	} else if maxApplied == 15 {
-		latest = 15
-	} // Last released main schema.
+	} else if maxApplied >= 15 && maxApplied <= 17 {
+		// Main published these schemas before the PR72 recovery migrations.
+		// Each row above has already matched its exact name and checksum.
+		latest = maxApplied
+	}
 	if maxApplied != latest {
 		return fmt.Errorf("备份迁移版本不完整：当前 %d，要求 %d", maxApplied, latest)
 	}

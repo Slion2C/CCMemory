@@ -14,40 +14,11 @@ import (
 func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "migration.db")
-	// Construct the actual v9 schema instead of opening the newest Store and
-	// deleting migration receipts. Replaying later ALTER TABLE migrations over
-	// an already-upgraded schema would not represent a legacy database.
-	dsn, err := fileDSN(path, writerQuery())
-	if err != nil {
-		t.Fatal(err)
-	}
-	write, err := openPool(dsn, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Store{path: path, write: write}
-	t.Cleanup(func() { _ = s.Close() })
+	// Schema 9 is the layout before the execution entity change. Migration 10 and later then run
+	// on it, as they would on an upgraded legacy database. Nothing is dropped by hand.
+	s := openSchemaAt(t, path, 9)
 	ctx := context.Background()
-	if _, err = s.write.ExecContext(ctx, `CREATE TABLE schema_migrations (
-		version INTEGER PRIMARY KEY,
-		name TEXT NOT NULL,
-		checksum TEXT NOT NULL,
-		applied_at TEXT NOT NULL
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	migrations, err := EmbeddedMigrations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, migration := range migrations {
-		if migration.Version > 9 {
-			break
-		}
-		if err = s.applyOne(ctx, migration, false); err != nil {
-			t.Fatal(err)
-		}
-	}
+	var err error
 	if err = s.ensureLocalDevice(ctx); err != nil {
 		t.Fatal(err)
 	}
