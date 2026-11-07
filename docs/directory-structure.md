@@ -28,6 +28,7 @@ AgentRepo/
 ```text
 internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
+├── kernel/               共享值类型：Session、Root、仓库/历史/警告类型
 ├── kernel/history/       协议历史链原语：Head、EmptyHead、ValidHash、Advance
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
@@ -35,6 +36,8 @@ internal/
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── workspace/            项目与工作区目录类型、稳定身份与纯规则；事务仍由 lineage 持有
 ├── catalog/              会话目录、历史分页、属性与遗留注释导入；类型仍由 sessions 提供
+├── access/               仓库、项目、会话的授权决策；content/devices/httpapi 直接调用
+├── execution/            legacy execution/handoff 状态机与读写适配；兼容窗口内的独立模块
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
 ├── content/              内容寻址对象：分片上传、哈希校验、发布与引用

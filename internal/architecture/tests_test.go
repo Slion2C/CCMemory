@@ -27,6 +27,9 @@ func TestProductionDependencies(t *testing.T) {
 	// files until its HTTP window closes.
 	legacyExecutionFiles := map[string]bool{
 		"internal/app/execution.go":                      true,
+		"internal/execution/execution.go":                true,
+		"internal/execution/input.go":                    true,
+		"internal/execution/transfer.go":                 true,
 		"internal/app/transfer.go":                       true,
 		"internal/runner/execution.go":                   true,
 		"internal/sessions/execution.go":                 true,
