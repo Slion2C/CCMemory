@@ -130,7 +130,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	stops := []context.CancelFunc{}
 	for _, spec := range []struct{ name, home string }{{"A", homeA}, {"B", homeB}} {
-		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
+		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`","allowedRepos":["*"],"confirmAllRepos":true}`)
 		var pair struct{ Token string }
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())
@@ -541,7 +541,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	stops := []context.CancelFunc{}
 	runnerDataA, runnerDataB := t.TempDir(), t.TempDir()
 	for _, spec := range []struct{ name, home, data string }{{"A", homeA, runnerDataA}, {"B", homeB, runnerDataB}} {
-		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
+		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`","allowedRepos":["*"],"confirmAllRepos":true}`)
 		var pair struct{ Token string }
 		json.Unmarshal(raw, &pair)
 		rc, stop := context.WithCancel(context.Background())

@@ -139,5 +139,5 @@ func (s *Server) transferPackage(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, hash, time.Time{}, io.NewSectionReader(f, 0, obj.Size))
+	s.serveAuthenticatedContent(w, r, hash, time.Time{}, io.NewSectionReader(f, 0, obj.Size), func() { _ = f.Close() })
 }

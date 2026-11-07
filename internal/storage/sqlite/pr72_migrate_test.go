@@ -125,8 +125,13 @@ func TestMigratePR72SixteenOnlyHistory(t *testing.T) {
 		t.Fatalf("reopen after migration: %v", err)
 	}
 	defer s.Close()
-	if n, _ := s.migrationCount(context.Background()); n != 19 {
-		t.Fatalf("migration count after reopen = %d, want 19", n)
+	// Expect every embedded migration, so adding a later migration does not break this check.
+	embedded, err := EmbeddedMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.migrationCount(context.Background()); n != len(embedded) {
+		t.Fatalf("migration count after reopen = %d, want %d", n, len(embedded))
 	}
 }
 

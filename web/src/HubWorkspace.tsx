@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
+import TokenDrawer from "./TokenDrawer";
 import HubLiveView from "./HubLiveView";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
@@ -294,6 +295,7 @@ export default function HubWorkspace({
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
     [drawer, setDrawer] = useState(false),
+    [tokensOpen, setTokensOpen] = useState(false),
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
@@ -776,7 +778,8 @@ export default function HubWorkspace({
       <main className="hub-main">
         <header className="hub-toolbar">
           <span>Hub</span>
-          {admin && <button onClick={() => setDrawer(true)}>设备</button>}
+          {admin && <button onClick={() => { setTokensOpen(false); setDrawer(true); }}>设备</button>}
+          {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
           <button onClick={onLogout}>退出</button>
           <button
             aria-label="刷新会话"
@@ -1677,7 +1680,8 @@ export default function HubWorkspace({
           )}
         </div>
       </main>
-      {drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+      {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+      {admin && tokensOpen && <TokenDrawer onClose={() => setTokensOpen(false)} />}
     </div>
   );
 }

@@ -108,7 +108,8 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	defer faultProxy.Close()
 	dataA, dataB := t.TempDir(), t.TempDir()
 	for _, spec := range []struct{ name, home, data string }{{"A", homeA, dataA}, {"B", homeB, dataB}} {
-		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`"}`)
+		// Pairing a wildcard grant requires explicit confirmation under the new authorization rules.
+		_, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"`+spec.name+`","allowedRepos":["*"],"confirmAllRepos":true}`)
 		var pairing struct{ Token string }
 		json.Unmarshal(raw, &pairing)
 		interval := 100 * time.Millisecond

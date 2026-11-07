@@ -3,8 +3,11 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
@@ -109,11 +112,29 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "当前为本地模式，无需登录")
 		return
 	}
+	limiter, limitErr := s.loginLimit()
+	if limitErr != nil {
+		fail(w, http.StatusInternalServerError, "登录暂不可用")
+		return
+	}
+	factor := "invalid"
+	finish, retry := limiter.reserve(s.loginIdentity(r), func() string { return factor })
+	if finish == nil {
+		seconds := int((retry + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		fail(w, http.StatusTooManyRequests, "登录尝试过多，请稍后重试")
+		return
+	}
+	success, countFailure := false, true
+	defer func() { finish(success, countFailure) }()
 	var body struct {
 		Password string `json:"password"`
 		Token    string `json:"token"`
 	}
-	if !readJSON(w, r, &body) {
+	if !readAuthJSON(w, r, &body) {
 		return
 	}
 	var (
@@ -121,28 +142,39 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		principal auth.AuthPrincipal
 		err       error
 	)
-	switch {
-	case strings.TrimSpace(body.Password) != "":
-		raw, principal, err = s.Auth.LoginPassword(r.Context(), body.Password)
-	case strings.TrimSpace(body.Token) != "":
-		raw, principal, err = s.Auth.LoginToken(r.Context(), strings.TrimSpace(body.Token))
-	default:
-		fail(w, http.StatusBadRequest, "请填写管理口令或访问令牌")
+	hasPassword, hasToken := strings.TrimSpace(body.Password) != "", strings.TrimSpace(body.Token) != ""
+	if hasPassword == hasToken {
+		fail(w, http.StatusBadRequest, "请只填写管理口令或访问令牌中的一种")
 		return
+	}
+	if hasPassword {
+		factor = "password"
+		raw, principal, err = s.Auth.LoginPassword(r.Context(), body.Password)
+	} else {
+		factor = "token"
+		raw, principal, err = s.Auth.LoginToken(r.Context(), strings.TrimSpace(body.Token))
 	}
 	if err != nil {
 		if errors.Is(err, auth.ErrLoginFailed) {
 			fail(w, http.StatusUnauthorized, "登录失败")
 			return
 		}
+		countFailure = false
 		fail(w, http.StatusInternalServerError, "无法登录")
 		return
 	}
+	if principal.ExpiresAt.IsZero() {
+		countFailure = false
+		fail(w, http.StatusInternalServerError, "无法确认登录期限")
+		return
+	}
+	success, countFailure = true, false
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    raw,
 		Path:     "/",
-		Expires:  time.Now().Add(auth.SessionTTL),
+		Expires:  principal.ExpiresAt,
+		Secure:   s.secureSessionCookie(r),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
@@ -164,6 +196,8 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
+		Expires:  time.Unix(1, 0),
+		Secure:   s.secureSessionCookie(r),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
@@ -175,21 +209,37 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Label        string   `json:"label"`
-		AllowedRepos []string `json:"allowedRepos"`
+		Label           string   `json:"label"`
+		AllowedRepos    []string `json:"allowedRepos"`
+		ConfirmAllRepos bool     `json:"confirmAllRepos"`
 	}
-	if !readJSON(w, r, &body) {
+	if !readAuthJSON(w, r, &body) {
 		return
 	}
-	raw, expires, repos, err := s.Auth.IssueToken(r.Context(), body.Label, body.AllowedRepos)
+	repos, err := s.validateNewGrant(body.AllowedRepos, body.ConfirmAllRepos)
 	if err != nil {
-		writeHubError(w, err)
+		writeGrantError(w, err)
 		return
 	}
+	if !utf8.ValidString(body.Label) || utf8.RuneCountInString(strings.TrimSpace(body.Label)) > 80 || strings.IndexFunc(body.Label, unicode.IsControl) >= 0 {
+		fail(w, http.StatusBadRequest, "访问令牌名称无效")
+		return
+	}
+	issued, err := s.Auth.IssueAccessToken(r.Context(), body.Label, repos)
+	if err != nil {
+		// No store details, hashes or user-supplied labels in diagnostics.
+		fail(w, http.StatusInternalServerError, "无法签发访问令牌")
+		return
+	}
+	metadata := issued.Metadata
 	response(w, map[string]any{
-		"token":        raw,
-		"allowedRepos": repos,
-		"expiresAt":    expires.UTC(),
+		"token":        issued.Token,
+		"id":           metadata.ID,
+		"label":        metadata.Label,
+		"allowedRepos": metadata.AllowedRepos,
+		"createdAt":    metadata.CreatedAt,
+		"expiresAt":    metadata.ExpiresAt,
+		"status":       metadata.Status,
 	})
 }
 

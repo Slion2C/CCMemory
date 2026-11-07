@@ -51,9 +51,15 @@ type Server struct {
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
-	Auth          AuthService
-	Devices       DeviceService
-	Events        EventService
+	// TrustTailscaleServe explicitly trusts a same-host loopback Serve proxy.
+	// It never enables identity-based login or forwarded-header inference.
+	TrustTailscaleServe bool
+	loginLimitOnce      sync.Once
+	loginLimits         *loginLimiter
+	loginLimitErr       error
+	Auth                AuthService
+	Devices             DeviceService
+	Events              EventService
 	// runners counts control-channel handlers that passed the closing check.
 	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
 	// does not track hijacked connections, and their request context is not
@@ -166,7 +172,7 @@ func (s *Server) trackRequests(next http.Handler) http.Handler {
 			// The pinned SQLite driver's SELECT cancellation race can leak a
 			// statement; shutdown joins this handler before closing the database.
 			// Mutations are idempotent if the caller loses its response.
-			r = r.WithContext(context.WithoutCancel(r.Context()))
+			r = r.WithContext(context.WithoutCancel(withStreamRequestContext(r.Context())))
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -234,6 +240,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.login)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
 	mux.HandleFunc("POST /api/auth/tokens", s.issueToken)
+	mux.HandleFunc("GET /api/auth/tokens", s.listTokens)
+	mux.HandleFunc("POST /api/auth/tokens/{id}/revoke", s.revokeToken)
 	mux.HandleFunc("POST /api/hub/devices/pairing-tokens", s.createPairing)
 	mux.HandleFunc("POST /api/hub/devices/pair", s.pairDevice)
 	mux.HandleFunc("GET /api/hub/devices", s.listDevices)
@@ -285,8 +293,16 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusForbidden, "不接受跨站请求")
 			return
 		}
+		if len(r.Header.Values("Origin")) > 1 {
+			fail(w, http.StatusForbidden, "请求来源不匹配")
+			return
+		}
 		if origin := r.Header.Get("Origin"); origin != "" && !s.originAllowed(r.Host, origin) {
 			fail(w, http.StatusForbidden, "请求来源不匹配")
+			return
+		}
+		if s.Auth != nil && s.externalHTTPSRequest(r) && !s.secureSessionCookie(r) {
+			fail(w, http.StatusForbidden, "HTTPS 代理来源未获信任")
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && !isBlobPartUpload(r) &&
@@ -528,7 +544,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.CloseNow()
-	Proxy(w, r, upstream)
+	s.proxyBrowser(w, r, upstream)
 }
 
 // newSession starts a brand-new Agent session in an existing directory. It

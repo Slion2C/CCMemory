@@ -160,7 +160,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	if cookie == "" {
 		t.Fatal("temporary administrator login did not issue a session")
 	}
-	status, raw, _ := liveHTTPAdminJSON(t, ctx, hub.info.Addr, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"synthetic-live-http","allowedRepos":["*"]}`)
+	status, raw, _ := liveHTTPAdminJSON(t, ctx, hub.info.Addr, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"synthetic-live-http","allowedRepos":["*"],"confirmAllRepos":true}`)
 	var pair devices.PairingToken
 	if err := json.Unmarshal(raw, &pair); err != nil || status != http.StatusOK || pair.Token == "" {
 		t.Fatalf("temporary pairing: HTTP %d, %v, %s", status, err, raw)

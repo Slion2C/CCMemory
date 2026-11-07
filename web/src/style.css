@@ -466,6 +466,44 @@ code {
   margin-top: 8px;
 }
 
+.repo-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.repo-scope legend { padding: 0 4px; font-size: 13px; color: var(--ink); }
+.new-session-form .scope-choice {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.new-session-form .scope-choice input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 2px 0 0;
+}
+.scope-choice > span { min-width: 0; }
+.scope-choice code { display: block; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.repo-scope-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow: auto; }
+.scope-warning { padding: 8px; background: var(--soft); border-radius: 6px; }
+.scope-bootstrap { display: flex; flex-wrap: wrap; gap: 8px; }
+.scope-bootstrap input { min-width: 0; flex: 1 1 180px; }
+.token-list-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.token-list-toolbar h3 { margin: 0; font-size: 14px; }
+.token-revoke-confirm { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.token-revoke-confirm button + button { margin-left: 8px; }
+.token-drawer, .device-drawer { overflow-wrap: anywhere; }
+.pairing-reveal code { max-width: 100%; white-space: normal; overflow-wrap: anywhere; user-select: all; }
+
 .workspace-tools .text-button {
   border: 1px solid var(--line);
   border-radius: 7px;

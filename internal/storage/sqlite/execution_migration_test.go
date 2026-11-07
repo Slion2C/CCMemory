@@ -19,6 +19,9 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 	s := openSchemaAt(t, path, 9)
 	ctx := context.Background()
 	var err error
+	if err = s.ensureLocalDevice(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = s.write.ExecContext(ctx, `INSERT INTO executions VALUES('old',?)`, raw); err != nil {
 		t.Fatal(err)
 	}
@@ -26,9 +29,13 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 		t.Fatal(err)
 	}
 	if collision {
-		if err = s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-			return tx.PutState(lineage.State{ID: "old", RepoKey: "git:existing"})
-		}); err != nil {
+		// Seed only the v9 row needed for the collision. Newer transaction
+		// helpers may depend on tables that this legacy fixture must not have.
+		state, err := json.Marshal(lineage.State{ID: "old", RepoKey: "git:existing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.write.ExecContext(ctx, `INSERT INTO protocol_lineages(lineage_id,state_json) VALUES('old',?)`, string(state)); err != nil {
 			t.Fatal(err)
 		}
 	}

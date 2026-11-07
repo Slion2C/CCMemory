@@ -40,14 +40,14 @@ func ParsePublicOrigins(values []string) (origins map[string]bool, hosts map[str
 func publicOrigin(raw string) (string, []string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", nil, fmt.Errorf("无效的公开来源：%s", raw)
+		return "", nil, fmt.Errorf("无效的公开来源")
 	}
 	if u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return "", nil, fmt.Errorf("无效的公开来源：%s", raw)
+		return "", nil, fmt.Errorf("无效的公开来源")
 	}
 	name := strings.ToLower(u.Hostname())
 	if name == "" || strings.Contains(name, "*") {
-		return "", nil, fmt.Errorf("无效的公开来源：%s", raw)
+		return "", nil, fmt.Errorf("无效的公开来源")
 	}
 	port := u.Port()
 	if port == "" {
@@ -58,7 +58,7 @@ func publicOrigin(raw string) (string, []string, error) {
 		}
 	}
 	if _, err := net.LookupPort("tcp", port); err != nil {
-		return "", nil, fmt.Errorf("无效的公开来源：%s", raw)
+		return "", nil, fmt.Errorf("无效的公开来源")
 	}
 	key := u.Scheme + "://" + net.JoinHostPort(name, port)
 	hosts := []string{strings.ToLower(u.Host)}
@@ -80,7 +80,7 @@ func publicOrigin(raw string) (string, []string, error) {
 // Host to the loopback address the process actually bound.
 func (s *Server) originAllowed(reqHost, origin string) bool {
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || u.Scheme == "" {
+	if err != nil || u.Host == "" || u.Scheme == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return false
 	}
 	if key, ok := canonicalOrigin(u); ok && s.PublicOrigins[key] {

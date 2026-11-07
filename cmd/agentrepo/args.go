@@ -77,6 +77,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	if kind == app.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
+		fs.BoolVar(&cfg.TrustTailscaleServe, "trust-tailscale-serve", false, "显式信任同机 Tailscale Serve HTTPS 入口（也可用 AGENTREPO_TRUST_TAILSCALE_SERVE）")
 		fs.BoolVar(&cfg.RecoveryVerificationEnabled, "recovery-verification-enabled", false, "允许 Hub 为恢复包签发验证挑战（默认关闭；管理员仍可注册信任密钥与配置）")
 	}
 	if kind == app.Runner {
@@ -142,6 +143,21 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
 	if kind == app.Hub {
+		trustFlagSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "trust-tailscale-serve" {
+				trustFlagSet = true
+			}
+		})
+		if !trustFlagSet {
+			if raw := os.Getenv("AGENTREPO_TRUST_TAILSCALE_SERVE"); raw != "" {
+				value, err := strconv.ParseBool(raw)
+				if err != nil {
+					return app.Config{}, fmt.Errorf("AGENTREPO_TRUST_TAILSCALE_SERVE 必须为布尔值")
+				}
+				cfg.TrustTailscaleServe = value
+			}
+		}
 		if len(publicOrigins) == 0 {
 			cfg.PublicOrigins = splitOrigins(os.Getenv("AGENTREPO_PUBLIC_ORIGIN"))
 		} else {

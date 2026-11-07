@@ -26,7 +26,7 @@ func TestRepositoryScopesMatchKeyNameAndLegacyProject(t *testing.T) {
 	srv := &Server{Sessions: svc, Blobs: svc.Blobs(), Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
 	ctx := context.Background()
 	for i, id := range []string{"dev-scoped-A", "dev-scoped-B"} {
-		code, err := srv.Devices.CreatePairing(ctx, id, nil)
+		code, err := srv.Devices.CreatePairing(ctx, id, []string{"*"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +95,7 @@ func TestRestrictedTokenRejectsAmbiguousLegacyShortName(t *testing.T) {
 	srv := &Server{Sessions: svc, Blobs: svc.Blobs(), Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
 	ctx := context.Background()
 	for i, id := range []string{"dev-ambiguous-a", "dev-ambiguous-b"} {
-		code, err := srv.Devices.CreatePairing(ctx, id, nil)
+		code, err := srv.Devices.CreatePairing(ctx, id, []string{"*"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,7 +166,7 @@ func TestRestrictedTokenCannotUseForgedRunnerProject(t *testing.T) {
 	svc.EnableAuth("admin-pass")
 	srv := &Server{Sessions: svc, Blobs: svc.Blobs(), Auth: svc.Authenticator(), Devices: svc.DeviceHub(), AllowedHosts: Hosts("7433")}
 	ctx := context.Background()
-	code, err := srv.Devices.CreatePairing(ctx, "secret-device", nil)
+	code, err := srv.Devices.CreatePairing(ctx, "secret-device", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestRepositoryIdentityPreservesRepeatedGitSuffixEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	for i, remote := range []string{"https://host/org/demo.git.git", "https://host/org/demo.git"} {
 		id := "dev-repeated-http-" + string(rune('a'+i))
-		code, err := srv.Devices.CreatePairing(ctx, id, nil)
+		code, err := srv.Devices.CreatePairing(ctx, id, []string{"*"})
 		if err != nil {
 			t.Fatal(err)
 		}

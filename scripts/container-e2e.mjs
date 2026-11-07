@@ -242,10 +242,12 @@ async function up() {
     const a = await request("/api/hub/devices/pairing-tokens", {
       deviceName: "E2E Runner A",
       allowedRepos: ["*"],
+      confirmAllRepos: true,
     });
     const b = await request("/api/hub/devices/pairing-tokens", {
       deviceName: "E2E Runner B",
       allowedRepos: ["*"],
+      confirmAllRepos: true,
     });
     writeFileSync(
       envFile,

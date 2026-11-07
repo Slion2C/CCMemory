@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -40,6 +41,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		after = parsed
 	}
+	guard, err := s.startStreamAuthorization(r, nil)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, "登录状态已失效")
+		return
+	}
+	defer guard.Stop()
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Time{})
+	guard.OnRevoke(func() { _ = controller.SetWriteDeadline(time.Now()) })
+	output := &streamResponseWriter{ResponseWriter: w, ctx: guard.Context()}
+	// Cancellation stops the stream, not an in-flight SQL SELECT on the pinned driver.
+	queryCtx := context.WithoutCancel(r.Context())
 	repos, limited := s.scope(r)
 	if !limited {
 		repos = []string{"*"}
@@ -50,15 +63,15 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		// A first connection establishes a high-water mark and then waits for
 		// publications after it. Replaying from zero would make every existing
 		// history row look like a new browser refresh event.
-		latest, err := svc.LatestEventSeq(r.Context())
+		latest, err := svc.LatestEventSeq(queryCtx)
 		if err != nil {
-			fail(w, http.StatusInternalServerError, "无法读取事件")
+			fail(output, http.StatusInternalServerError, "无法读取事件")
 			return
 		}
 		after = latest
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store, no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -66,12 +79,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("once") != "1" {
-		if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		if !guard.Check() {
+			return
+		}
+		if _, err := fmt.Fprint(output, ": connected\n\n"); err != nil {
 			return
 		}
 		flusher.Flush()
 	}
 	writeEvent := func(event sessions.HubEvent) bool {
+		if !guard.Check() {
+			return false
+		}
 		allowed, err := svc.AuthorizeEvent(repos, event)
 		if err != nil || !allowed {
 			return true
@@ -80,16 +99,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return false
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: history\ndata: %s\n\n", event.Seq, body); err != nil {
+		if _, err := fmt.Fprintf(output, "id: %d\nevent: history\ndata: %s\n\n", event.Seq, body); err != nil {
 			return false
 		}
 		flusher.Flush()
 		return true
 	}
 	if hasCursor {
-		catchup, err := svc.EventsAfter(r.Context(), repos, after)
+		catchup, err := svc.EventsAfter(queryCtx, repos, after)
 		if err != nil {
-			fail(w, http.StatusInternalServerError, "无法读取事件")
+			fail(output, http.StatusInternalServerError, "无法读取事件")
 			return
 		}
 		for _, event := range catchup {
@@ -107,15 +126,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	defer ping.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-guard.Context().Done():
 			return
 		case event, ok := <-stream:
 			if !ok {
 				return
 			}
+			if !guard.Check() {
+				return
+			}
 			if event.Seq == 0 {
 				if resource := changeResource(event.EventType); resource != "" {
-					if _, err := fmt.Fprintf(w, "event: change\ndata: {\"resource\":%q}\n\n", resource); err != nil {
+					if _, err := fmt.Fprintf(output, "event: change\ndata: {\"resource\":%q}\n\n", resource); err != nil {
 						return
 					}
 					flusher.Flush()
@@ -126,7 +148,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if event.Seq > after+1 {
-				missing, err := svc.EventsAfter(r.Context(), repos, after)
+				missing, err := svc.EventsAfter(queryCtx, repos, after)
 				if err != nil {
 					return
 				}
@@ -140,7 +162,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-ping.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if !guard.Check() {
+				return
+			}
+			if _, err := fmt.Fprint(output, ": ping\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()

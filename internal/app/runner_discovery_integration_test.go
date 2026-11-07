@@ -43,7 +43,7 @@ func TestHubRequestsDiscoveryWhileListeningContinuesWithoutRescans(t *testing.T)
 	}
 	first := "11111111-1111-4111-8111-111111111111"
 	write(first, "selected native session", false)
-	code, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"discovery-runner"}`)
+	code, raw := hubJSON(t, addr, "POST", "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"discovery-runner","allowedRepos":["*"],"confirmAllRepos":true}`)
 	var pairing struct{ Token string }
 	if code != 200 || json.Unmarshal(raw, &pairing) != nil {
 		t.Fatal("pairing failed")

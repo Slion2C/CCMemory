@@ -162,12 +162,9 @@ func NewDevices(store Store, live *RunnerRegistry) *Devices {
 }
 
 // CreatePairing issues a one-time code that expires in 15 minutes.
-// A nil repo list means the device is not restricted here; the browser token
-// still decides what a person can read. An empty list is rejected.
+// Repository grants must be explicit: nil and empty lists are rejected. Callers
+// requesting unrestricted device access must pass []string{"*"} deliberately.
 func (d *Devices) CreatePairing(ctx context.Context, name string, repos []string) (PairingToken, error) {
-	if repos == nil {
-		repos = []string{"*"}
-	}
 	normalized, err := auth.NormalizeRepos(repos)
 	if err != nil {
 		return PairingToken{}, err

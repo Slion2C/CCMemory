@@ -312,7 +312,7 @@ func (s *Server) blobDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+object.SHA256+`"`)
 	w.Header().Set("X-Content-SHA256", object.SHA256)
 	w.Header().Set("Accept-Ranges", "bytes")
-	http.ServeContent(w, r, object.SHA256, object.CreatedAt, file)
+	s.serveAuthenticatedContent(w, r, object.SHA256, object.CreatedAt, file, func() { _ = file.Close() })
 }
 
 func (s *Server) blobVerifyOne(w http.ResponseWriter, r *http.Request) {
