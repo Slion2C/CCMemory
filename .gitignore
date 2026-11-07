@@ -1,5 +1,7 @@
 /.env
 /bin/
+/dist/
+/scripts/release/__pycache__/
 /work/
 /web/node_modules/
 /.impeccable/review/
