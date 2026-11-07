@@ -181,22 +181,23 @@ func (l *LiveSync) tick(ctx context.Context) {
 	_ = l.tickAt(ctx, time.Now())
 }
 
-// TickOnce runs one live pass at an explicit time. Integration tests use it to
-// advance the debounce clock without waiting for the worker's real ticker.
+// TickOnce runs one live pass at an explicit time. Callers that drive the
+// worker deterministically advance the debounce clock without its ticker.
 func (l *LiveSync) TickOnce(ctx context.Context, now time.Time) error {
 	return l.tickAt(ctx, now)
 }
 
 // Dir is the worker's durable state directory. Tests inspect ledgers and tasks
 // through it; production never needs the path.
+// Dir is the worker's durable state directory.
 func (l *LiveSync) Dir() string { return l.dir }
 
-// SetBootstrap enables or disables explicit baseline bootstrap. Tests use it
-// to model an operator enabling the flag mid-run; production sets it in Options.
+// SetBootstrap enables or disables automatic baseline bootstrap at runtime.
+// Options sets the initial value.
 func (l *LiveSync) SetBootstrap(v bool) { l.bootstrap = v }
 
-// SyncLease runs one lease pass at an explicit time. Integration tests drive a
-// specific Hub state through it instead of waiting for the worker ticker.
+// SyncLease runs one lease pass at an explicit time for callers that drive a
+// specific Hub state instead of waiting for the worker ticker.
 func (l *LiveSync) SyncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
 	return l.syncLease(ctx, now, token, snap, s)
 }
@@ -656,6 +657,7 @@ func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string,
 	return b.inner.PutFile(ctx, kind, path)
 }
 
+// LiveBlobStore is the budgeted blob uploader used by the live worker.
 type LiveBlobStore struct {
 	Client     *hubclient.BlobClient
 	SessionKey string
