@@ -69,12 +69,17 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 发布切片（R01–R13）、依赖与顺序见[里程碑](docs/milestones.md)，任务与验收说明见[需求待办](docs/requirements.md)。
 
+## 发布与版本信息
+
+六平台发布构建、SHA-256 校验和、手动 draft Release 及版本查询见 [发布说明](docs/releasing.md)。全局版本入口为 `agentrepo --version` 或 `agentrepo --version --json`，不会启动 Hub/Runner。发布工具和 CI 本次尚未执行验收，不代表已有可下载发行包。
+
 ## 文档目录
 
 ```text
 docs/
 ├── requirements.md          需求待办：领域对象、切片任务、约束与验收
 ├── milestones.md            里程碑与发布切片：总览、依赖与交付顺序
+├── releasing.md             六平台发布、版本信息、校验和与手动 draft Release
 ├── architecture.md          总体架构：控制层、设备执行层、持久化与交接流程
 ├── runner-installation.md   Runner 用户级安装、自启、安全停止与卸载
 ├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛

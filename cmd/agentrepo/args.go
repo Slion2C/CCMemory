@@ -46,6 +46,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "用法：agentrepo [local|hub|runner|runner-stop|code-reclaim|verify|backup|restore] [参数]\n\n")
 		fmt.Fprintf(fs.Output(), "不带子命令时按 local 模式启动，并兼容原有参数。\n\n")
+		fmt.Fprintf(fs.Output(), "全局版本查询：agentrepo --version [--json]（必须作为首个参数，不接受其他参数）。\n\n")
 		if kind == app.Verify {
 			fmt.Fprintf(fs.Output(), "verify 检查已停止的 Hub 的 SQLite 引用与内容文件是否一致，并以 JSON 输出报告。\n\n")
 		}
