@@ -212,7 +212,7 @@ export default function DeviceDrawer({ onClose }: Props) {
                     <button type="button" disabled={busy || cooldown.remaining > 0} onClick={() => void revoke(device.id)}>确认撤销设备</button>
                     <button type="button" disabled={busy} onClick={() => setRevokeId("")}>取消撤销</button>
                   </div>
-                ) : <button type="button" disabled={busy} onClick={() => setRevokeId(device.id)}>撤销</button>))}
+                ) : <button type="button" disabled={busy} onClick={() => setRevokeId(device.id)}>撤销</button>)}
               </li>
             ))
           )}
