@@ -38,6 +38,7 @@ internal/
 ├── catalog/              会话目录、历史分页、属性与遗留注释导入；类型仍由 sessions 提供
 ├── access/               仓库、项目、会话的授权决策；content/devices/httpapi 直接调用
 ├── execution/            legacy execution/handoff 状态机与读写适配；兼容窗口内的独立模块
+│   └── projection/       ExecutionView 读投影：只读 lineage 事实与操作 journal
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
 ├── content/              内容寻址对象：分片上传、哈希校验、发布与引用
