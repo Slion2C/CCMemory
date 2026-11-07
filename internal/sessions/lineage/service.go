@@ -402,7 +402,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 				}
 			}
 			result = old.Result
-			return nil
+			return refreshResultRecovery(tx, &result)
 		}
 		if !errors.Is(err, ErrMissing) {
 			return err
@@ -446,12 +446,51 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 		if err != nil {
 			return err
 		}
+		if err := refreshResultRecovery(tx, &result); err != nil {
+			return err
+		}
 		return tx.PutReceipt(caller.Principal, q.Action, q.RequestID, Receipt{Hash: hash, Result: result})
 	})
 	if err != nil {
 		return Result{}, err
 	}
 	return result, nil
+}
+
+// Receipts preserve the accepted operation's snapshot, event and authorization
+// data. Recovery hints are live metadata: resolve them from this transaction's
+// trusted state instead of replaying serialized proof claims. A checkpoint may
+// retain its historical proof while no longer covering the current history head.
+func refreshResultRecovery(tx Transaction, result *Result) error {
+	if result.State == nil {
+		return nil
+	}
+	current, err := tx.State(result.State.ID)
+	if err != nil {
+		return err
+	}
+	snapshot := *result.State
+	ApplyRecoveryProofs(&snapshot, current.recoveryProofs)
+	if snapshot.Recoverable && snapshot.Checkpoints[snapshot.RecoverableCheckpoint].CoversThrough != current.HistoryHead {
+		snapshot.Recoverable, snapshot.RecoverableCheckpoint = false, ""
+	}
+	// An attempt hint must describe the current authoritative head and an
+	// unchanged, still available checkpoint. The historical snapshot itself is
+	// retained for ACK replay, including any old checkpoint descriptors.
+	snapshot.Restorable, snapshot.RestorableCheckpoint = false, ""
+	var attempts []string
+	if snapshot.HistoryHead == current.HistoryHead {
+		for id, cp := range snapshot.Checkpoints {
+			live, ok := current.Checkpoints[id]
+			if ok && CanAttemptRestore(cp) && CanAttemptRestore(live) && live.CoversThrough == current.HistoryHead && SameCheckpointContent(cp, live) {
+				attempts = append(attempts, id)
+			}
+		}
+	}
+	snapshot.RestorableCheckpoint = preferredCheckpoint(&current, attempts)
+	snapshot.Restorable = snapshot.RestorableCheckpoint != ""
+	result.State = &snapshot
+	return nil
 }
 
 func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
@@ -877,7 +916,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		state.HistoryHead = head
 		state.UpdatedAt = now
-		refreshRestorable(state)
+		ApplyRecoveryProofs(state, state.recoveryProofs)
 		result := Result{State: state, Event: event}
 		if err := tx.PutReceipt(key, "history.batch", q.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
 			return Result{}, err

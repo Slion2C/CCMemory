@@ -522,8 +522,11 @@ func TestRecoveryGateServiceForkNeedsSnapshotProof(t *testing.T) {
 	fork := g.f.q("fork.create", g.f.a)
 	fork.Base, fork.CheckpointID, fork.ForkID, fork.ForkCopyID = g.head, cp.ID, "x1", "fork-copy"
 	result := g.f.apply(fork)
-	if result.State.ID != "x1" || result.State.Recoverable || len(result.State.Recovery) != 0 {
+	if result.State.ID != "x1" || result.State.Recoverable {
 		t.Fatalf("protocol fork child: %+v", result.State)
+	}
+	if hint := result.State.Recovery[cp.ID]; hint.EffectiveRecoverability != "partial" || len(hint.Targets) != 0 || len(hint.EvidenceIDs) != 0 {
+		t.Fatalf("protocol fork child inherited recovery proof: %+v", hint)
 	}
 	var child lineage.State
 	g.must(func(tx lineage.RecoveryTransaction) error {
