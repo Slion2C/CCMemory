@@ -1,4 +1,6 @@
-package agents
+package statetest
+
+import . "agentrepo/internal/agents"
 
 import (
 	"os"

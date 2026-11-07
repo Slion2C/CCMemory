@@ -1,4 +1,4 @@
-package agents
+package statetest
 
 import (
 	"bufio"
