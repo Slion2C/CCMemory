@@ -28,6 +28,7 @@ func TestProductionDependencies(t *testing.T) {
 	legacyExecutionFiles := map[string]bool{
 		"internal/app/execution.go":                      true,
 		"internal/execution/execution.go":                true,
+		"internal/execution/projection/projection.go":    true,
 		"internal/execution/input.go":                    true,
 		"internal/execution/transfer.go":                 true,
 		"internal/app/transfer.go":                       true,
