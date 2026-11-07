@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"agentrepo/internal/access"
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
 )
@@ -231,13 +232,13 @@ func (s *Server) lookupSession(r *http.Request, key string) (sessions.Session, b
 		return item, ok, err
 	}
 	if err != nil || !ok {
-		return sessions.Decide(repos, item, ok, err)
+		return access.Decide(repos, item, ok, err)
 	}
 	items, _, listErr := s.directory().List()
 	if listErr != nil {
 		return sessions.Session{}, false, listErr
 	}
-	return sessions.Decide(repos, item, ok, nil, items)
+	return access.Decide(repos, item, ok, nil, items)
 }
 
 func denyRepo(w http.ResponseWriter) {

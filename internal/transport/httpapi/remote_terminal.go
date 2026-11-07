@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"agentrepo/internal/access"
 	"agentrepo/internal/auth"
 	wire "agentrepo/internal/protocol/terminal"
 	"agentrepo/internal/sessions"
@@ -84,7 +85,7 @@ func (s *Server) remoteAllowed(e sessions.ExecutionView, p auth.AuthPrincipal) b
 	if err != nil {
 		return false
 	}
-	for _, item := range sessions.FilterSessions(all, p.AllowedRepos) {
+	for _, item := range access.FilterSessions(all, p.AllowedRepos) {
 		for _, run := range e.Runs {
 			if item.DeviceID == run.DeviceID && (item.SyncKey == run.NativeKey || item.Key == "device:"+run.DeviceID+":"+run.NativeKey) {
 				return true

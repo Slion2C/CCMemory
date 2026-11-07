@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agentrepo/internal/access"
 	"agentrepo/internal/agentstate"
 	auth "agentrepo/internal/auth"
 	sessions "agentrepo/internal/sessions"
@@ -303,7 +304,7 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 	if err == nil {
 		items = allItems
 		if limited {
-			items = sessions.FilterSessions(allItems, repos)
+			items = access.FilterSessions(allItems, repos)
 		}
 	}
 	if err != nil {
@@ -311,7 +312,7 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 		return
 	}
 	if repo != "" {
-		matched := sessions.FilterByRepo(allItems, repo)
+		matched := access.FilterByRepo(allItems, repo)
 		if !limited || auth.FullAccess(repos) {
 			items = matched
 		} else {

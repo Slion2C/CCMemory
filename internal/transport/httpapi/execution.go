@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"agentrepo/internal/access"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/sessions"
 )
@@ -209,7 +210,7 @@ func (s *Server) executionScope(p auth.AuthPrincipal) (map[string]bool, error) {
 		return nil, err
 	}
 	scope := map[string]bool{}
-	for _, item := range sessions.FilterSessions(items, p.AllowedRepos) {
+	for _, item := range access.FilterSessions(items, p.AllowedRepos) {
 		if item.RepoKey != "" {
 			scope["repo:"+item.RepoKey] = true
 		}

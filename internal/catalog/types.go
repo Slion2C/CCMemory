@@ -1,6 +1,9 @@
 package catalog
 
-import "agentrepo/internal/sessions"
+import (
+	"agentrepo/internal/access"
+	"agentrepo/internal/sessions"
+)
 
 type Session = sessions.Session
 type Root = sessions.Root
@@ -60,9 +63,9 @@ var NewEventBroker = sessions.NewEventBroker
 func ApplyAnnotation(s Session, a Annotation) Session { return sessions.ApplyAnnotation(s, a) }
 
 func FilterSessions(items []Session, repos []string) []Session {
-	return sessions.FilterSessions(items, repos)
+	return access.FilterSessions(items, repos)
 }
 
 func Decide(repos []string, item Session, ok bool, err error, visible ...[]Session) (Session, bool, error) {
-	return sessions.Decide(repos, item, ok, err, visible...)
+	return access.Decide(repos, item, ok, err, visible...)
 }
