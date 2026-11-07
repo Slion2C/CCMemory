@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -16,6 +17,10 @@ var _ lineage.Store = (*Store)(nil)
 type protocolTx struct {
 	ctx context.Context
 	tx  *sql.Tx
+	// recoveryEnabled and recoveryNow are sampled once when the transaction opens. The flag comes
+	// from Store.SetRecoveryVerificationEnabled; the clock orders evidence acceptance.
+	recoveryEnabled bool
+	recoveryNow     time.Time
 }
 
 func (s *Store) ProtocolTransaction(ctx context.Context, change func(lineage.Transaction) error) error {
@@ -30,10 +35,27 @@ func (s *Store) ProtocolTransaction(ctx context.Context, change func(lineage.Tra
 		return err
 	}
 	defer tx.Rollback()
-	if err := change(&protocolTx{ctx: ctx, tx: tx}); err != nil {
+	p := &protocolTx{ctx: ctx, tx: tx, recoveryEnabled: s.recoveryEnabled.Load(), recoveryNow: time.Now().UTC()}
+	if err := change(p); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// applyRecovery installs the proof context a state read is allowed to use. A disabled read installs
+// the empty set without touching the trust tables. A resolver error fails the read closed: it never
+// returns a state with authority it could not verify.
+func (t *protocolTx) applyRecovery(state *lineage.State) error {
+	var set lineage.RecoveryProofSet
+	if t.recoveryEnabled {
+		resolved, err := lineage.ResolveRecoveryProofs(t, *state, true, t.recoveryNow)
+		if err != nil {
+			return err
+		}
+		set = resolved
+	}
+	lineage.ApplyRecoveryProofs(state, set)
+	return nil
 }
 
 func (t *protocolTx) read(out any, query string, args ...any) error {
@@ -88,12 +110,23 @@ func (t *protocolTx) PutCopy(c lineage.Copy) error {
 func (t *protocolTx) State(id string) (lineage.State, error) {
 	var s lineage.State
 	err := t.read(&s, `SELECT state_json FROM protocol_lineages WHERE lineage_id=?`, id)
-	if err == nil {
-		lineage.NormalizeLegacyState(&s)
+	if err != nil {
+		return s, err
 	}
-	return s, err
+	if err := t.applyRecovery(&s); err != nil {
+		return lineage.State{}, err
+	}
+	return s, nil
 }
 func (t *protocolTx) PutState(s lineage.State) error {
+	// Recovery, Recoverable and RecoverableCheckpoint are derived display hints. Dropping them
+	// here keeps immutable checkpoint rows untouched and prevents a persisted boolean from
+	// surviving a restart, a revocation or a disabled resolver as apparent authority.
+	s.Recovery = nil
+	s.Recoverable = false
+	s.RecoverableCheckpoint = ""
+	s.Restorable = false
+	s.RestorableCheckpoint = ""
 	if err := t.write(s, `INSERT INTO protocol_lineages(lineage_id,state_json) VALUES(?,?) ON CONFLICT(lineage_id) DO UPDATE SET state_json=excluded.state_json`, s.ID); err != nil {
 		return err
 	}
@@ -125,6 +158,11 @@ func (t *protocolTx) DeleteState(id string) error {
 		`DELETE FROM protocol_live_status WHERE lineage_id=?`,
 		`DELETE FROM protocol_object_pins WHERE lineage_id=?`,
 		`DELETE FROM protocol_live_pins WHERE lineage_id=?`,
+		// Recovery evidence goes child first: pins, then acceptances, then tasks. The
+		// revocation audit has no foreign key and stays, so a deleted lineage remains auditable.
+		`DELETE FROM protocol_recovery_pins WHERE lineage_id=?`,
+		`DELETE FROM protocol_recovery_acceptances WHERE lineage_id=?`,
+		`DELETE FROM protocol_recovery_challenges WHERE lineage_id=?`,
 		`DELETE FROM protocol_entity_ids WHERE lineage_id=?`,
 		`DELETE FROM execution_operation_journal WHERE lineage_id=?`,
 		`DELETE FROM protocol_copies WHERE lineage_id=?`,
@@ -143,21 +181,34 @@ func (t *protocolTx) States() ([]lineage.State, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []lineage.State{}
+	// Read every row and close the cursor before the per-state proof queries run. One writer
+	// connection cannot resolve a proof while a cursor from the same transaction is open.
+	var raws []string
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
 			return nil, err
 		}
+		raws = append(raws, raw)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lineage.State, 0, len(raws))
+	for _, raw := range raws {
 		var s lineage.State
 		if err := json.Unmarshal([]byte(raw), &s); err != nil {
 			return nil, err
 		}
-		lineage.NormalizeLegacyState(&s)
+		if err := t.applyRecovery(&s); err != nil {
+			return nil, err
+		}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 func (t *protocolTx) Copies() ([]lineage.Copy, error) {
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT state_json FROM protocol_copies ORDER BY copy_id`)
@@ -210,7 +261,7 @@ func (t *protocolTx) Append(id string, base lineage.Head, lines []string) (*sess
 			return nil, err
 		}
 	}
-	state, err := t.State(id)
+	state, err := t.RecoveryState(id)
 	if err != nil {
 		return nil, err
 	}

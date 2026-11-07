@@ -37,12 +37,17 @@ type Server struct {
 	remoteSockets map[*websocket.Conn]bool
 	Executions    *sessions.Executions
 	Protocol      *lineage.Service
+	Recovery      *lineage.RecoveryService
 	StateEngine   *agentstate.Engine
-	Sessions      SessionDirectory
-	Blobs         ContentService
-	Terminal      TerminalService
-	Assets        fs.FS
-	AllowedHosts  map[string]bool
+	// NativeStateCapabilities names optional native-state behavior this process
+	// implements. app sets it from the engine it actually built; a v1 engine
+	// leaves it empty so an unsupported manifest is rejected explicitly.
+	NativeStateCapabilities []string
+	Sessions                SessionDirectory
+	Blobs                   ContentService
+	Terminal                TerminalService
+	Assets                  fs.FS
+	AllowedHosts            map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
@@ -198,6 +203,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live-status", s.protocolLiveStatus)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/search", s.protocolLiveSearch)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/{kind}", s.protocolLiveItems)
+	mux.HandleFunc("GET /api/hub/protocol/recovery/keys", s.recoveryListKeys)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/keys", s.recoveryRegisterKey)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/keys/{id}/revoke", s.recoveryRevokeKey)
+	mux.HandleFunc("GET /api/hub/protocol/recovery/profiles", s.recoveryListProfiles)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/profiles", s.recoveryRegisterProfile)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/profiles/{id}/{version}/revoke", s.recoveryRevokeProfile)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/acceptances/{id}/revoke", s.recoveryRevokeAcceptance)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/challenges", s.recoveryIssueChallenge)
+	mux.HandleFunc("POST /api/hub/protocol/recovery/tasks/{id}/attestation", s.recoverySubmitAttestation)
+	mux.HandleFunc("GET /api/hub/protocol/recovery/tasks", s.recoveryListTasks)
+	mux.HandleFunc("GET /api/hub/protocol/recovery/tasks/{id}", s.recoveryTask)
 	mux.HandleFunc("POST /api/hub/executions/{key}", s.execution)
 	mux.HandleFunc("GET /api/hub/executions", s.listExecutions)
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)

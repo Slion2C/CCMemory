@@ -13,7 +13,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,14 +25,14 @@ import (
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
-	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 )
 
 const (
-	// maxPrefixVerifyBytes bounds how much acknowledged prefix one tick rehashes.
-	// Beyond it the source is not verified, so live capture stops for that source.
-	maxPrefixVerifyBytes int64 = 512 << 20
+	// A prefix proof is streamed with fixed memory in the preparation pool.
+	// This is a source/object admission limit, NOT bytes read per tick or a
+	// claim that arbitrary mutable prefixes can be proven incrementally.
+	maxPrefixVerifyBytes int64 = liveNativeSourceMaxBytes
 	// maxCompanionBytes bounds one companion file uploaded by a delta.
 	maxCompanionBytes int64 = 64 << 20
 	// maxDependencyUpdatesPerDelta bounds the companion updates in one delta manifest.
@@ -99,12 +98,28 @@ type liveSync struct {
 	// store overrides the blob uploader. Only tests set it.
 	store livesync.ObjectStore
 
+	// clock overrides time.Now for budget windows and the scheduler. Only tests set it.
+	clock func() time.Time
+	// unitLimit and unitSpent meter one scheduled unit of work. A zero limit is
+	// unlimited, which is what syncLease uses. Only the worker goroutine touches them.
+	unitLimit, unitSpent int64
+	sched                liveScheduler
+
+	prepareMu             sync.Mutex
+	preparations          *livePreparations
+	preparationCloseError error
+
 	mu      sync.Mutex
 	token   string
 	snap    lineage.Snapshot
 	hasSnap bool
-	track   map[string]*sourceTrack
-	done    chan struct{}
+	// Guarded by mu; only NEW live outboxes opt in after Hub advertisement.
+	livePrefixFence bool
+	// Guarded by mu. A new diagnostic may carry the quota code only when the Hub
+	// advertised CapabilityLiveQuotaStatus. Pending outboxes are never rewritten.
+	liveQuotaStatus bool
+	track           map[string]*sourceTrack
+	done            chan struct{}
 
 	// lastPause holds, per lineage, the pause reason already logged. A tick that repeats
 	// the same reason stays quiet so a persistent condition does not bury the log.
@@ -121,6 +136,9 @@ type sourceTrack struct {
 	// deltaMore and projMore report that the last pass left work for the next tick:
 	// a truncated scope, chunked dependencies, or a partial projection batch.
 	deltaMore, projMore bool
+	// canonMore reports that a bounded canonical flush left record bodies behind.
+	// Delta planning and baselines wait for the tail to reach the Hub.
+	canonMore bool
 	// Dependency discovery is independent of the main transcript signature.
 	// Its low-frequency metadata-only sample never wakes projection/canonical.
 	dependencyNext        time.Time
@@ -154,6 +172,8 @@ func (l *liveSync) Offer(token string, snap lineage.Snapshot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.token, l.snap, l.hasSnap = token, snap, true
+	l.livePrefixFence = supportsLivePrefixFence(snap)
+	l.liveQuotaStatus = supportsLiveQuotaStatus(snap)
 }
 
 // Done closes when Run returns.
@@ -162,6 +182,16 @@ func (l *liveSync) Done() <-chan struct{} { return l.done }
 // Run ticks until ctx ends. A failed item is logged and retried on a later tick.
 func (l *liveSync) Run(ctx context.Context) {
 	defer close(l.done)
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := l.closePreparations(shutdown); err != nil {
+			l.prepareMu.Lock()
+			l.preparationCloseError = err
+			l.prepareMu.Unlock()
+			log.Printf("live preparation shutdown incomplete: %v", err)
+		}
+	}()
 	ticker := time.NewTicker(liveTick)
 	defer ticker.Stop()
 	for {
@@ -171,35 +201,6 @@ func (l *liveSync) Run(ctx context.Context) {
 		case <-ticker.C:
 			l.tick(ctx)
 		}
-	}
-}
-
-func (l *liveSync) tick(ctx context.Context) {
-	l.mu.Lock()
-	token, snap, ok := l.token, l.snap, l.hasSnap
-	l.mu.Unlock()
-	if !ok || ctx.Err() != nil {
-		return
-	}
-	now := time.Now()
-	for _, s := range snap.States {
-		if ctx.Err() != nil {
-			return
-		}
-		if s.Lease == nil || s.Lease.Runtime != snap.Runtime {
-			continue
-		}
-		// syncLease records deduplicated per-channel diagnostics. Idle success is
-		// not recovery, and delta baseline errors do not pause projection.
-		if err := l.syncLease(ctx, now, token, snap, s); err != nil {
-			var sourceErr *liveSourceError
-			if errors.As(err, &sourceErr) {
-				log.Printf("live source unavailable (%s): %v", s.ID, sourceErr)
-			}
-		}
-		reportCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		l.reportDiagnostic(reportCtx, now, token, s)
-		cancel()
 	}
 }
 
@@ -230,105 +231,6 @@ func (l *liveSync) logResume(id string) {
 	}
 }
 
-// syncLease observes one leased source, then runs whichever of projection and
-// delta is due. Pending delta tasks are replayed first, with the same bytes.
-func (l *liveSync) syncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
-	if err := os.MkdirAll(filepath.Join(l.dir, "deltas"), 0o700); err != nil {
-		return &liveSourceError{err}
-	}
-	var c lineage.Copy
-	for _, v := range snap.Copies {
-		if v.ID == s.Lease.CopyID {
-			c = v
-		}
-	}
-	if c.ID == "" {
-		return nil
-	}
-	item, err := l.findSource(ctx, s.Lease.Runtime.DeviceID, c)
-	if err != nil {
-		return &liveSourceError{err}
-	}
-	info, err := os.Stat(item.File)
-	if err != nil {
-		return &liveSourceError{err}
-	}
-	beforeP, beforeD, diagnosticErr := l.channelSnapshot(s.ID, info.Size())
-	if diagnosticErr != nil {
-		log.Printf("live diagnostic initial cursor read failed (%s): %v", s.ID, diagnosticErr)
-	}
-	var projectionErr, deltaErr error
-	defer func() {
-		if diagnosticErr == nil {
-			l.recordLiveStatus(s.ID, now, info.Size(), beforeP, beforeD, projectionErr, deltaErr)
-		}
-	}()
-	tr := l.trackOf(s.ID)
-	sig := fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
-	if sig != tr.sig {
-		tr.sig = sig
-		tr.projChanged, tr.deltaChanged = now, now
-		if tr.projDirty.IsZero() {
-			tr.projDirty = now
-		}
-		if tr.deltaDirty.IsZero() {
-			tr.deltaDirty = now
-		}
-	}
-	dependencyErr := l.pollDependencies(ctx, now, item, s.ID, tr)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	store := l.objectStore(token, c, s.Lease.Runtime.DeviceID, item.RepoKey, s.ID)
-	// Delta and projection are independent streams. Each failure is collected and
-	// the other stream still runs. A pending delta that did not finish blocks a new
-	// delta plan, because the plan would start at the same cursor. Projection is not
-	// blocked by it. Delta runs before projection, so a baseline it captures is
-	// available to a projection rebase in the same call.
-	var errs []error
-	if dependencyErr != nil {
-		deltaErr = dependencyErr
-		errs = append(errs, dependencyErr)
-	}
-	replayErr := l.replayDeltas(ctx, store, token, s, item.File)
-	if replayErr != nil {
-		deltaErr = replayErr
-		errs = append(errs, replayErr)
-	}
-	if replayErr == nil && l.deltaDB.Due(now, tr.deltaChanged, tr.deltaDirty) {
-		// Held-back canonical bodies go out on the same budgeted schedule as deltas.
-		err := l.flushCanonical(ctx, token, s.Lease.Runtime, s, c, item)
-		if err == nil {
-			err = l.sendDelta(ctx, token, store, s, c, item)
-		}
-		if err != nil {
-			deltaErr = err
-			errs = append(errs, err)
-		} else {
-			tr.deltaDirty = time.Time{}
-			// Nothing left to send clears the change time too. Otherwise Due stays true on
-			// every idle tick and each tick re-enters the pass. A pass that left work keeps
-			// its change time, so the next tick continues it.
-			if !tr.deltaMore {
-				tr.deltaChanged = time.Time{}
-			}
-		}
-	}
-	if l.projDB.Due(now, tr.projChanged, tr.projDirty) {
-		tr.projMore = false
-		if err := l.sendProjection(ctx, store, token, s, c, item, info.Size()); err != nil {
-			projectionErr = err
-			errs = append(errs, err)
-		} else {
-			tr.projDirty = time.Time{}
-			if !tr.projMore {
-				tr.projChanged = time.Time{}
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // currentLease reads this lineage from the Hub now. A live request carries the
 // canonical head and the lease the Hub compares it with. A snapshot from earlier
 // in the tick is stale once a canonical flush has moved the head, so the request
@@ -338,6 +240,7 @@ func (l *liveSync) currentLease(ctx context.Context, token string, s lineage.Sta
 	if err != nil {
 		return lineage.State{}, err
 	}
+	l.learnLiveCapabilities(snap)
 	for _, cur := range snap.States {
 		if cur.ID != s.ID {
 			continue
@@ -439,31 +342,71 @@ func (l *liveSync) baselineCheckpoint(sourceKey string) (string, error) {
 // batch is charged to the persisted hourly budget before it leaves. The plan
 // (lease, epoch, runtime generation, heads and batch ID) is written before each
 // send, so a replay can be checked against the authority it belongs to.
-func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s lineage.State, c lineage.Copy, item sessions.Session) error {
+func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s lineage.State, c lineage.Copy, item sessions.Session, maxBatches int) error {
 	// The budget and the persisted request both live here, so the directory must exist.
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return err
 	}
-	scan, err := l.readCanonicalScan(ctx, item, s.HistoryHead)
+	// A prior scheduled unit may already have advanced the Hub head. Refresh
+	// both head and authority before planning, while replay keeps its exact request.
+	st, err := l.currentLease(ctx, token, s, c)
 	if err != nil {
 		return err
 	}
-	charge := l.chargeLive
-	st := s
+	spentBeforeReplay := l.unitSpent
 	if err := l.replayCanonical(ctx, token, runtime, &st); err != nil {
 		return err
 	}
-	hooks := &runner.CanonicalHooks{
-		MaxRequestBytes: min(l.budgetMax, maxLiveRequestBytes),
-		Plan:            func(q lineage.Request) error { return l.saveCanonicalTask(s.ID, q) },
-		Acked:           func(lineage.Request) error { return os.Remove(l.canonicalTaskPath(s.ID)) },
+	if l.unitSpent > spentBeforeReplay {
+		// The saved immutable batch needs no new source read to replay. A
+		// bounded turn ends here; the next fresh read determines the tail.
+		l.trackOf(s.ID).canonMore = true
+		if maxBatches > 0 {
+			maxBatches--
+			if maxBatches == 0 {
+				return nil
+			}
+		}
+		// A receipt may describe an older committed head than today's tip.
+		st, err = l.currentLease(ctx, token, s, c)
+		if err != nil {
+			return err
+		}
 	}
-	err = l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, charge, hooks)
-	var limit *runner.CanonicalRequestLimitError
-	if errors.As(err, &limit) && limit.Limit == l.budgetMax {
-		return &livesync.BudgetCapacityError{Requested: limit.Size, Limit: limit.Limit}
+	for {
+		scan, err := l.readCanonicalScan(ctx, item, st.HistoryHead)
+		if err != nil {
+			return err
+		}
+		var target int64
+		if l.unitLimit > 0 {
+			target = max(int64(1), l.unitLimit-l.unitSpent)
+		}
+		hooks := &runner.CanonicalHooks{
+			MaxRequestBytes: min(l.budgetMax, maxLiveRequestBytes), TargetRequestBytes: target, MaxBatches: maxBatches,
+			Plan:  func(q lineage.Request) error { return l.saveCanonicalTask(s.ID, q) },
+			Acked: func(lineage.Request) error { return os.Remove(l.canonicalTaskPath(s.ID)) },
+		}
+		before := st.HistoryHead
+		err = l.protocol.FlushCanonical(ctx, token, runtime, &st, c, scan, l.chargeLive, hooks)
+		var limit *runner.CanonicalRequestLimitError
+		if errors.As(err, &limit) && limit.Limit == l.budgetMax {
+			return &livesync.BudgetCapacityError{Requested: limit.Size, Limit: limit.Limit}
+		}
+		if err != nil {
+			return err
+		}
+		more := l.scanCache[item.File].more || st.HistoryHead.Records < scan.Heads[len(scan.Heads)-1].Records
+		l.trackOf(s.ID).canonMore = more
+		if maxBatches > 0 || !more {
+			return nil
+		}
+		if st.HistoryHead == before {
+			return lineage.ErrCheckpointLag
+		}
+		// Unlimited compatibility/finalization callers drain every bounded
+		// window, without retaining the complete native transcript in memory.
 	}
-	return err
 }
 
 // replayCanonical resends the persisted request byte for byte, with its batch
@@ -498,9 +441,10 @@ func (l *liveSync) replayCanonical(ctx context.Context, token string, runtime li
 	if err != nil {
 		return err
 	}
-	if res.State != nil {
-		*s = *res.State
+	if res.State == nil || res.State.ID != s.ID || res.State.HistoryHead != q.ResultingHead {
+		return lineage.ErrConflict
 	}
+	*s = *res.State
 	return os.Remove(path)
 }
 
@@ -586,23 +530,26 @@ func (l *liveSync) fenceCheck(token, lineageID string, planned livesync.Fence) f
 // objectStore charges every upload attempt to the persisted hourly budget, so
 // retries and dependency objects count too.
 func (l *liveSync) objectStore(token string, c lineage.Copy, device, project, lineageID string) livesync.ObjectStore {
-	charge := func(n int64) error {
-		ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errLiveBudget
+	if l.store != nil {
+		// Test-only in-memory CAS: charge the whole file once per upload attempt.
+		return &budgetedStore{inner: l.store, charge: l.chargeLive, scheduled: func() bool { return l.sched.active }}
+	}
+	// Real uploads charge every request attempt. Dedupe still pays for init.
+	client := &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project, OnSend: l.chargeBlob}
+	client.OnUploadPlan = func(_, _ int64) error {
+		// An unusually large init may itself cross the soft turn allowance.
+		// Always permit one following part (or complete) to attempt progress,
+		// otherwise every retry would spend only init bytes forever. The hard
+		// window reservation and liveBlobStore's actual-part capacity check
+		// still apply. Any overshoot remains charged to this flow's debt.
+		if l.unitLimit > 0 && l.unitSpent >= l.unitLimit {
+			l.unitLimit = l.unitSpent + 1
 		}
 		return nil
 	}
-	if l.store != nil {
-		// Test-only in-memory CAS: charge the whole file once per upload attempt.
-		return &budgetedStore{inner: l.store, charge: charge}
-	}
-	// Real uploads charge the bytes the BlobClient actually sends, including each
-	// retry. A dedupe hit sends no parts and costs nothing.
-	return &liveBlobStore{client: &hubclient.BlobClient{HubURL: l.hubURL, Token: token, LineageID: lineageID, CopyID: c.ID, Project: project, OnSend: charge}, sessionKey: "device:" + device + ":" + c.NativeKey, capacity: l.budgetMax}
+	return &liveBlobStore{client: client, sessionKey: "device:" + device + ":" + c.NativeKey, capacity: l.budgetMax,
+		cursorDir: filepath.Join(l.dir, "blob-cursors"), scheduled: func() bool { return l.sched.active }, prepareFile: l.prepareFrozenBlob,
+		clock: l.now}
 }
 
 func (l *liveSync) budget() livesync.BudgetStore {
@@ -610,8 +557,9 @@ func (l *liveSync) budget() livesync.BudgetStore {
 }
 
 type budgetedStore struct {
-	inner  livesync.ObjectStore
-	charge func(int64) error
+	inner     livesync.ObjectStore
+	charge    func(int64) error
+	scheduled func() bool
 }
 
 func (b *budgetedStore) PutFile(ctx context.Context, kind, path string) (string, error) {
@@ -629,9 +577,19 @@ type liveBlobStore struct {
 	client     *hubclient.BlobClient
 	sessionKey string
 	capacity   int64
+	// Scheduled uploads persist one server-owned Blob step per worker unit.
+	// Direct compatibility callers retain the existing whole-object Upload.
+	cursorDir   string
+	scheduled   func() bool
+	prepareFile func(context.Context, string, string, int64) (*hubclient.FrozenBlobProof, error)
+	// clock is the worker's clock. It is read only on the scheduler's goroutine.
+	clock func() time.Time
 }
 
 func (b *liveBlobStore) PutFile(ctx context.Context, kind, path string) (string, error) {
+	if b.scheduled != nil && b.scheduled() {
+		return b.putFileStep(ctx, kind, path)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
@@ -712,20 +670,25 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 	if adapter == nil {
 		return fmt.Errorf("缺少 %s 适配器", item.Agent)
 	}
-	batch, err = l.planProjection(ctx, adapter, item, state, size)
-	if err != nil {
-		return err
-	}
-	if batch.Empty() {
-		return nil
-	}
 	cur, err := l.currentLease(ctx, token, s, c)
 	if err != nil {
 		return err
 	}
-	// Fit only NEW work, after the complete identity/prefix/fence stamp. The
-	// immutable pending branch above never reshapes a previously sent request.
-	batch, q, err := l.fitProjectionRequest(ctx, store, cur, c, item, state, batch, size)
+	prepared, err := l.projectionPreparation(ctx, adapter, item, state, size, cur.Lease.Claim)
+	if err != nil {
+		return err
+	}
+	batch = prepared.Batch
+	if batch.Empty() {
+		return nil
+	}
+	// Preparation may take longer than a canonical unit. Bind NEW unsent
+	// requests to the fresh head; old persisted outboxes above are untouched.
+	cur, err = l.currentLease(ctx, token, cur, c)
+	if err != nil {
+		return err
+	}
+	batch, q, err := l.fitProjectionRequestWithProofs(ctx, store, cur, c, item, state, batch, size, prepared.Proofs)
 	if err != nil {
 		return err
 	}
@@ -749,63 +712,8 @@ func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStor
 // planProjection reads complete records from the acknowledged position. When the
 // source was rewritten, it restarts from offset 0 as the planner requires.
 func (l *liveSync) planProjection(ctx context.Context, adapter sessions.TranscriptAdapter, item sessions.Session, state livesync.ProjectionState, size int64) (livesync.ProjectionBatch, error) {
-	lim := livesync.ReadLimits{MaxRecords: livesync.MaxProjectionRecords, MaxBytes: livesync.MaxProjectionBytes, HeadBytes: 1 << 20}
-	decode := func(head []byte) []sessions.Message {
-		msgs, _ := adapter.Decode(head)
-		return msgs
-	}
-	head, err := sessionfs.ReadIncrementalLines(item.File, size)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
-	// Identity is checked before anything is read. A position that no longer
-	// matches the file (replaced, truncated, or shorter than the acknowledged
-	// offset) restarts at offset 0 in a new generation. It is never read at the old
-	// offset, because the file may be shorter than that offset now.
-	identityOK, err := projectionSourceOK(ctx, item.File, state)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
-	fileHead := head.FileHeadHash
-	if identityOK && state.Generation > 0 && state.Offset > 0 {
-		// The whole acknowledged prefix and file identity were verified above.
-		// Keep this generation's original sample: a short file's sampled first
-		// 512 bytes grow on append, which is not a rewrite. New generations still
-		// use the current sample when identity/prefix verification fails.
-		fileHead = state.FileHeadHash
-	}
-	from := state.Offset
-	if !identityOK {
-		from = 0
-	}
-	l.transcriptReads.Add(1)
-	recs, err := livesync.ReadRawRecords(ctx, item.File, from, lim, decode)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
-	batch, err := planBoundedProjection(state, fileHead, identityOK, size, recs)
-	if errors.Is(err, livesync.ErrNeedFullRead) {
-		recs, err = livesync.ReadRawRecords(ctx, item.File, 0, lim, decode)
-		if err != nil {
-			return livesync.ProjectionBatch{}, err
-		}
-		batch, err = planBoundedProjection(state, fileHead, identityOK, size, recs)
-	}
-	if err != nil || batch.Empty() {
-		return batch, err
-	}
-	// Stamp the envelope with the source identity and the prefix it ends on. ACK
-	// stores both, so the next plan can prove the acknowledged bytes are intact.
-	id, err := fileidentity.ID(item.File)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
-	prefix, _, err := livesync.PrefixDigest(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
-	if err != nil {
-		return livesync.ProjectionBatch{}, err
-	}
-	batch.Identity, batch.PrefixSHA256 = id, prefix
-	return batch, nil
+	prepared, err := l.planProjectionData(ctx, adapter, item, state, size)
+	return prepared.Batch, err
 }
 
 // maxProjectionManifestBytes bounds one projection manifest by its serialized size.
@@ -939,6 +847,13 @@ type depCandidate struct {
 // adapter and compares native bytes with the committed closure. Missing
 // companions are reported so the planner can refuse the delta.
 func (l *liveSync) closureChanges(item sessions.Session, ledger livesync.Ledger) ([]depCandidate, []string, error) {
+	return l.closureChangesContext(context.Background(), item, ledger)
+}
+
+func (l *liveSync) closureChangesContext(ctx context.Context, item sessions.Session, ledger livesync.Ledger) ([]depCandidate, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	adapter, ok := l.engine.For(item.Agent)
 	if !ok {
 		return nil, nil, fmt.Errorf("缺少 %s 适配器", item.Agent)
@@ -949,6 +864,9 @@ func (l *liveSync) closureChanges(item sessions.Session, ledger livesync.Ledger)
 	}
 	files, _, err := adapter.Collect(layout)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	have := map[string]livesync.DependencyRef{}
@@ -962,19 +880,33 @@ func (l *liveSync) closureChanges(item sessions.Session, ledger livesync.Ledger)
 			continue
 		}
 		seen[f.Logical] = true
-		raw, err := livesync.FileDigest(f.NativePath)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		info, err := os.Lstat(f.NativePath)
 		if err != nil {
 			return nil, nil, err
 		}
-		if prev, ok := have[f.Logical]; ok && prev.RawSHA256 == raw {
-			continue
-		}
-		info, err := os.Stat(f.NativePath)
-		if err != nil {
-			return nil, nil, err
+		if !info.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("依赖文件类型不支持")
 		}
 		if info.Size() > maxCompanionBytes {
 			return nil, nil, fmt.Errorf("依赖文件超过上限：%s", f.Logical)
+		}
+		proofs, err := livesync.PrefixDigestsForFile(ctx, f.NativePath, []int64{info.Size()}, maxCompanionBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		after, err := os.Stat(f.NativePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !os.SameFile(info, after) || info.Size() != after.Size() || info.ModTime() != after.ModTime() {
+			return nil, nil, errSourceChanged
+		}
+		raw := proofs[info.Size()].SHA256
+		if prev, ok := have[f.Logical]; ok && prev.RawSHA256 == raw {
+			continue
 		}
 		updates = append(updates, depCandidate{ref: livesync.DependencyRef{Logical: f.Logical, RawSHA256: raw, Size: info.Size()}, path: f.NativePath})
 	}
@@ -1029,6 +961,11 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 		return err
 	}
 	s = cur
+	// A durable baseline task owns the lineage until it commits or is retired. Planning
+	// a delta now would start from the old cursor.
+	if l.pendingBaselineTask(s.ID) {
+		return l.resumeBaseline(ctx, token, s.ID, item)
+	}
 	planned := fenceOf(s)
 	tr := l.trackOf(s.ID)
 	tr.deltaMore = false
@@ -1067,16 +1004,11 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 			return errors.Join(err, errors.New("已采纳检查点但基线记录缺失"))
 		}
 	}
-	in, err := l.deltaInput(ctx, item, ledger)
+	preparedSource, err := l.prepareDeltaSource(ctx, s.ID, item, ledger, s.Lease.Claim, tr.dependencyFingerprint)
 	if err != nil {
 		return err
 	}
-	updates, missing, err := l.closureChanges(item, ledger)
-	if err != nil {
-		return err
-	}
-	in.MissingDependencies = missing
-	dec := livesync.PlanDelta(ledger, in)
+	dec := preparedSource.Decision
 	if dec.Kind == livesync.DecisionBaseline {
 		// A user-saved checkpoint can repair an existing ledger after rotation,
 		// truncation or a closure change. Bootstrap authorizes new captures, not
@@ -1091,16 +1023,11 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 			}
 			// Re-evaluate once against the new cut. A concurrent rewrite must fail
 			// closed rather than recursively cycling through old checkpoints.
-			in, err = l.deltaInput(ctx, item, ledger)
+			preparedSource, err = l.prepareDeltaSource(ctx, s.ID, item, ledger, s.Lease.Claim, tr.dependencyFingerprint)
 			if err != nil {
 				return err
 			}
-			updates, missing, err = l.closureChanges(item, ledger)
-			if err != nil {
-				return err
-			}
-			in.MissingDependencies = missing
-			dec = livesync.PlanDelta(ledger, in)
+			dec = preparedSource.Decision
 		}
 	}
 	switch dec.Kind {
@@ -1113,45 +1040,19 @@ func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.O
 		log.Printf("实时增量转为新基线（%s）：%s", dec.Reason, s.ID)
 		return l.captureBaseline(ctx, token, s, c, item)
 	}
-	// Preparation below selects a stable bounded dependency prefix. Any tail
-	// keeps deltaMore set so a quiet main transcript cannot strand companions.
-	var raw []byte
-	if dec.Kind == livesync.DecisionDelta {
-		raw, dec.To, err = livesync.ReadScope(ctx, item.File, dec.From, livesync.MaxScopeBytes)
-		if err != nil {
-			return err
-		}
-		// A scope cut at the cap leaves the rest of the file for the next tick.
-		if info, statErr := os.Stat(item.File); statErr == nil && dec.To < info.Size() {
-			tr.deltaMore = true
-		}
-	} else {
-		dec.To = dec.From
-	}
-	if len(raw) == 0 && len(updates) == 0 {
+	// The I/O owner returned only frozen payload data. Channel tracks, the
+	// final fresh fence, task persistence and all sends remain on this worker.
+	raw, prepared := preparedSource.Raw, preparedSource.Dependencies
+	tr.deltaMore = preparedSource.More
+	if len(raw) == 0 && len(prepared) == 0 {
 		return nil
 	}
-	if len(raw) == 0 {
-		dec.Kind = livesync.DecisionNone
-	}
-	// Freeze a bounded local snapshot before fitting or uploading dependencies.
-	// If one companion needs the full raw allowance, give it a dependency-only
-	// task rather than exceeding the combined per-task preparation limit.
-	prepared, more, err := l.prepareDeltaDependencies(ctx, updates,
-		livesync.MaxPreparedRawBytes-int64(len(raw)),
-		livesync.MaxPreparedSanitizedBytes-int64(len(livesync.SanitizeScope(raw))))
-	if errors.Is(err, errDeltaNeedsDependencyOnly) && len(raw) > 0 {
-		raw = nil
-		dec = livesync.DeltaDecision{Kind: livesync.DecisionNone, From: ledger.Offset, To: ledger.Offset}
-		tr.deltaMore = true
-		prepared, more, err = l.prepareDeltaDependencies(ctx, updates, livesync.MaxPreparedRawBytes, livesync.MaxPreparedSanitizedBytes)
-	}
+	cur, err = l.currentLease(ctx, token, s, c)
 	if err != nil {
 		return err
 	}
-	if more {
-		tr.deltaMore = true
-	}
+	s = cur
+	planned = fenceOf(s)
 	checkpoint, err := l.baselineCheckpoint(s.ID)
 	if err != nil {
 		return err
@@ -1205,14 +1106,13 @@ func (l *liveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 	if !info.Mode().IsRegular() {
 		return livesync.DeltaInput{}, fmt.Errorf("原生会话文件类型已变化")
 	}
+	if info.Size() > liveNativeSourceMaxBytes {
+		return livesync.DeltaInput{}, livesync.ErrPrefixTooLarge
+	}
 	// Match the sample frozen at the baseline cut. Hashing the current first
 	// 512 bytes would falsely call ordinary appends a rewrite while a small
 	// baseline is still growing toward 512 bytes.
 	headBytes := min(int64(512), ledger.Baseline.Offset, info.Size())
-	head, _, err := livesync.PrefixDigest(ctx, item.File, headBytes, 512)
-	if err != nil {
-		return livesync.DeltaInput{}, err
-	}
 	identity, err := fileidentity.ID(item.File)
 	if err != nil {
 		return livesync.DeltaInput{}, err
@@ -1225,12 +1125,18 @@ func (l *liveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 	if err != nil {
 		return livesync.DeltaInput{}, err
 	}
+	cuts := []int64{headBytes}
+	if ledger.Offset <= info.Size() {
+		cuts = append(cuts, ledger.Offset)
+	}
+	proofs, err := livesync.PrefixDigestsForFile(ctx, item.File, cuts, maxPrefixVerifyBytes)
+	if err != nil {
+		return livesync.DeltaInput{}, fmt.Errorf("已确认前缀无法校验：%w", err)
+	}
+	head := proofs[headBytes].SHA256
 	prefix := ""
 	if ledger.Offset <= info.Size() {
-		prefix, _, err = livesync.PrefixDigest(ctx, item.File, ledger.Offset, maxPrefixVerifyBytes)
-		if err != nil {
-			return livesync.DeltaInput{}, fmt.Errorf("已确认前缀无法校验：%w", err)
-		}
+		prefix = proofs[ledger.Offset].SHA256
 	}
 	return livesync.DeltaInput{
 		FileHeadHash: head, Identity: identity, Size: info.Size(),
@@ -1256,81 +1162,7 @@ func isCompressed(path string) (bool, error) {
 // ledger at its cut. It runs only when bootstrap is allowed or on an explicit
 // manual save. The publish is charged to the budget first.
 func (l *liveSync) captureBaseline(ctx context.Context, token string, s lineage.State, c lineage.Copy, item sessions.Session) error {
-	r := runner.ProtocolReceipt{LineageID: s.ID, Copy: c, Claim: s.Lease.Claim, Run: lineage.Run{ID: s.Lease.RunID, Runtime: s.Lease.Runtime, CopyID: c.ID}}
-	cp, err := l.protocol.Capture(ctx, r, "live")
-	if err != nil {
-		return err
-	}
-	// A capture owns its snapshot identity. Never collapse different frozen
-	// native/code packages merely because their canonical history heads match.
-	if cp.ID == "" {
-		cp.ID, err = runner.NewCheckpointID()
-		if err != nil {
-			return err
-		}
-	}
-	r.Checkpoint = &cp
-	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
-	if err != nil {
-		return err
-	}
-	manifest, err := l.engine.ReadManifest(raw)
-	if err != nil {
-		return err
-	}
-	adapter, ok := l.engine.For(manifest.Agent)
-	if !ok {
-		return fmt.Errorf("缺少 %s 适配器", manifest.Agent)
-	}
-	var frozen string
-	var deps []livesync.DependencyRef
-	var total = int64(len(raw))
-	for _, f := range manifest.Files {
-		var size int64
-		if info, err := os.Stat(filepath.Join(l.objectDir, f.SHA256)); err == nil {
-			size = info.Size()
-		}
-		total += size
-		if f.Kind == adapter.MainKind() {
-			frozen = filepath.Join(l.objectDir, f.SHA256)
-			continue
-		}
-		deps = append(deps, livesync.DependencyRef{Logical: f.Path, RawSHA256: f.SHA256, SHA256: f.SHA256, Size: size})
-	}
-	if frozen == "" {
-		return fmt.Errorf("基线缺少主会话文件")
-	}
-	ok, err = l.budget().Reserve(time.Now(), total, l.budgetMax, liveBudgetWindow)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errLiveBudget
-	}
-	if err := l.protocol.Publish(ctx, token, r); err != nil {
-		return err
-	}
-	// The Hub learns a checkpoint only from checkpoint.put. Until it has this one,
-	// it refuses every rebase that names it, so the ledger is saved after the put.
-	put := lineage.Request{
-		Version: lineage.Version, Action: "checkpoint.put", RequestID: newRequestID(), LineageID: s.ID,
-		Runtime: s.Lease.Runtime, Copy: c, Claim: r.Claim, Checkpoint: &cp,
-	}
-	result, err := l.protocol.Transport.ProtocolAction(ctx, token, put)
-	if err != nil {
-		return err
-	}
-	cp, err = l.confirmedBaselineCheckpoint(ctx, token, s.ID, cp, result)
-	if err != nil {
-		return err
-	}
-	// Build the ledger only from the authoritative stored package. The content
-	// comparison above includes its manifest, native cut, history and code binding.
-	ledger, err := l.baselineLedger(ctx, s.ID, cp, manifest, item)
-	if err != nil {
-		return err
-	}
-	return livesync.LedgerStore{Dir: l.dir}.Save(s.ID, ledger)
+	return l.captureBaselineTask(ctx, token, s, c, item)
 }
 
 // baselineLedger builds the live ledger of a checkpoint. The frozen main session
@@ -1362,7 +1194,7 @@ func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 	if err != nil {
 		return livesync.Ledger{}, err
 	}
-	info, err := os.Stat(frozen)
+	info, err := os.Lstat(frozen)
 	if err != nil {
 		return livesync.Ledger{}, err
 	}
@@ -1399,57 +1231,7 @@ func (l *liveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 // current native file must start with the same bytes up to the cut. The cut must
 // re-derive to the same native cut. It returns false when no checkpoint verifies.
 func (l *liveSync) adoptCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, item sessions.Session, excluded ...string) (bool, error) {
-	var candidates []lineage.Checkpoint
-	for _, cp := range s.Checkpoints {
-		skip := false
-		for _, id := range excluded {
-			skip = skip || cp.ID == id
-		}
-		if !skip && !cp.Archived && cp.Claim.CopyID == c.ID && cp.Claim.Runtime.DeviceID == c.DeviceID && cp.NativeCut.Offset > 0 {
-			candidates = append(candidates, cp)
-		}
-	}
-	// The furthest verified cut wins. Ties break by ID, so the choice is stable.
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].NativeCut.Offset != candidates[j].NativeCut.Offset {
-			return candidates[i].NativeCut.Offset > candidates[j].NativeCut.Offset
-		}
-		return candidates[i].ID < candidates[j].ID
-	})
-	for _, cp := range candidates {
-		manifest, ok, err := l.verifyCheckpoint(ctx, cp, item)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			continue
-		}
-		ledger, err := l.baselineLedger(ctx, s.ID, cp, manifest, item)
-		if err != nil {
-			return false, err
-		}
-		// Matching the main prefix is necessary but not sufficient. A checkpoint
-		// whose history_base or companion closure is no longer usable would leave
-		// the sender stuck again; try the next candidate without changing disk.
-		in, err := l.deltaInput(ctx, item, ledger)
-		if err != nil {
-			return false, err
-		}
-		_, missing, err := l.closureChanges(item, ledger)
-		if err != nil {
-			return false, err
-		}
-		in.MissingDependencies = missing
-		if dec := livesync.PlanDelta(ledger, in); dec.Kind == livesync.DecisionBaseline || dec.Kind == livesync.DecisionBlocked {
-			continue
-		}
-		if err := (livesync.LedgerStore{Dir: l.dir}).Save(s.ID, ledger); err != nil {
-			return false, err
-		}
-		log.Printf("实时增量从已验证的检查点建立基线：%s（%s）", s.ID, cp.ID)
-		return true, nil
-	}
-	return false, nil
+	return l.adoptCheckpointPrepared(ctx, s, c, item, excluded)
 }
 
 // verifyCheckpoint checks one checkpoint against this Runner's own bytes. It returns
@@ -1459,8 +1241,11 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 	if !lineage.ValidHash(cp.Manifest) || cp.NativeCut.Offset < 0 {
 		return agentstate.Manifest{}, false, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(l.objectDir, cp.Manifest))
-	if errors.Is(err, os.ErrNotExist) {
+	if cp.NativeCut.Offset > liveNativeSourceMaxBytes {
+		return agentstate.Manifest{}, false, nil
+	}
+	raw, err := readCheckpointMetadataFile(ctx, filepath.Join(l.objectDir, cp.Manifest), maxCheckpointMetadataBytes)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCheckpointObjectTooLarge) {
 		return agentstate.Manifest{}, false, nil
 	}
 	if err != nil {
@@ -1489,7 +1274,7 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 	}
 	// A baseline describes the entire frozen main object, not a hidden suffix.
 	// Reject mismatched sizes/types before hashing or decoding the object.
-	info, err := os.Stat(frozen)
+	info, err := os.Lstat(frozen)
 	if errors.Is(err, os.ErrNotExist) {
 		return agentstate.Manifest{}, false, nil
 	}
@@ -1499,43 +1284,41 @@ func (l *liveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 	if !info.Mode().IsRegular() || info.Size() != cp.NativeCut.Offset {
 		return agentstate.Manifest{}, false, nil
 	}
-	// The frozen file must still be the object the manifest names.
-	frozenDigest, err := livesync.FileDigest(frozen)
-	if errors.Is(err, os.ErrNotExist) {
-		return agentstate.Manifest{}, false, nil
-	}
+	// Hash and re-derive the frozen cut on the SAME streamed bytes. No full
+	// native []byte, Lines or Heads arrays are retained, and no redundant
+	// second full-prefix hash of this exact-size object is needed.
+	f, err := os.Open(frozen)
 	if err != nil {
 		return agentstate.Manifest{}, false, err
 	}
-	if frozenDigest != filepath.Base(frozen) {
+	defer f.Close()
+	decode := l.adapters[item.Agent]
+	if decode == nil {
 		return agentstate.Manifest{}, false, nil
 	}
-	// The native bytes before the cut must equal the frozen bytes before the cut.
-	nativePrefix, _, err := livesync.PrefixDigest(ctx, item.File, cp.NativeCut.Offset, maxPrefixVerifyBytes)
+	h := sha256.New()
+	stats, err := lineage.ReadTranscriptStats(ctx, io.TeeReader(canonicalContextReader{ctx: ctx, src: f}, h), decode)
+	if err != nil {
+		if ctx.Err() != nil {
+			return agentstate.Manifest{}, false, ctx.Err()
+		}
+		return agentstate.Manifest{}, false, nil
+	}
+	frozenDigest := hex.EncodeToString(h.Sum(nil))
+	if frozenDigest != filepath.Base(frozen) || !stats.Complete || stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
+		return agentstate.Manifest{}, false, nil
+	}
+	if err := checkpointObjectUnchanged(f, frozen, info); err != nil {
+		return agentstate.Manifest{}, false, err
+	}
+	proofs, err := livesync.PrefixDigestsForFile(ctx, item.File, []int64{cp.NativeCut.Offset}, maxPrefixVerifyBytes)
 	if errors.Is(err, livesync.ErrPrefixShort) {
 		return agentstate.Manifest{}, false, nil
 	}
 	if err != nil {
 		return agentstate.Manifest{}, false, err
 	}
-	frozenPrefix, _, err := livesync.PrefixDigest(ctx, frozen, cp.NativeCut.Offset, maxPrefixVerifyBytes)
-	if err != nil {
-		return agentstate.Manifest{}, false, err
-	}
-	if nativePrefix != frozenPrefix {
-		return agentstate.Manifest{}, false, nil
-	}
-	// The cut itself must re-derive from those bytes, so the offset and records agree.
-	f, err := os.Open(frozen)
-	if err != nil {
-		return agentstate.Manifest{}, false, err
-	}
-	defer f.Close()
-	tr, err := lineage.ReadTranscript(ctx, f, l.adapters[item.Agent])
-	if err != nil {
-		return agentstate.Manifest{}, false, nil
-	}
-	if !tr.Complete || tr.Cut != cp.NativeCut || tr.Heads[len(tr.Heads)-1] != cp.CoversThrough {
+	if proofs[cp.NativeCut.Offset].SHA256 != frozenDigest {
 		return agentstate.Manifest{}, false, nil
 	}
 	return manifest, true, nil
@@ -1583,13 +1366,52 @@ func historyBaseOf(path, agent string) (string, error) {
 // chargeLive reserves n bytes of the persisted hourly budget. The budget lives in the
 // data directory, so a restart cannot reset it. A refused reservation returns
 // errLiveBudget and nothing is sent.
-func (l *liveSync) chargeLive(n int64) error {
-	ok, err := l.budget().Reserve(time.Now(), n, l.budgetMax, liveBudgetWindow)
+func (l *liveSync) chargeLive(n int64) error { return l.reserve(n) }
+
+// errUnitYield means a scheduled unit used its byte allowance between two upload
+// requests. It is not a failure: stored parts stay with the Hub, the task keeps its
+// state, and the flow continues on its next turn.
+var errUnitYield = errors.New("live unit allowance reached")
+
+// now is the clock of budget windows and of the scheduler.
+func (l *liveSync) now() time.Time {
+	if l.clock != nil {
+		return l.clock()
+	}
+	return time.Now()
+}
+
+// reserve charges n bytes to the persisted window and to the current unit.
+func (l *liveSync) reserve(n int64) error {
+	if l.sched.active && l.sched.requests > 0 {
+		return errUnitYield
+	}
+	flow := livesync.FlowID{}
+	if l.sched.active {
+		flow = l.sched.cur.core()
+	}
+	// One atomic record commits both hard usage and hierarchical service.
+	// Failure never permits a send; no second scheduler-file write follows.
+	ok, err := l.egress().Reserve(l.now(), n, l.budgetMax, liveBudgetWindow, flow)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errLiveBudget
 	}
+	if l.sched.active {
+		l.sched.requests++
+	}
+	l.unitSpent += n
 	return nil
+}
+
+// chargeBlob meters one request of a divisible upload. Once the unit has spent its
+// allowance it yields before the next request, so a large object cannot hold the
+// worker while other flows wait. Indivisible requests use chargeLive.
+func (l *liveSync) chargeBlob(n int64) error {
+	if l.unitLimit > 0 && l.unitSpent >= l.unitLimit {
+		return errUnitYield
+	}
+	return l.reserve(n)
 }

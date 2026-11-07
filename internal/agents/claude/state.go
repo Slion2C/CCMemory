@@ -151,6 +151,9 @@ func (State) RecordInfo(payload []byte) (agentstate.RecordInfo, error) {
 }
 
 func (State) SourceCWD(scans map[string]agentstate.Scan, layout agentstate.Layout, sourceOS string) (string, error) {
+	if err := auditSessionAttachments(layout); err != nil {
+		return "", err
+	}
 	return chooseSourceCWD(scans, layout.ProjectDir, sourceOS)
 }
 

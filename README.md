@@ -38,6 +38,8 @@
 
 跨设备 Runner 的用户级安装、自启与安全停止说明见 [Runner 安装与生命周期](docs/runner-installation.md)。三平台配套工具尚待实机验收，不会自动修改本机自启或 Tailscale 设置。
 
+使用过 PR #72 候选版本的 Hub 数据库，升级前请执行 [PR #72 候选库离线迁移](docs/m1.1/pr72-offline-migration.md)。
+
 ## 快速开始
 
 需安装 Go、Node.js/npm 和 GNU Make；Windows 下 Makefile 还需 Bash 环境（如 Git Bash）。首次构建先安装依赖：

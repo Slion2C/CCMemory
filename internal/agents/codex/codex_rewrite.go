@@ -126,6 +126,23 @@ func processCodexRolloutObserved(ctx context.Context, dst io.Writer, src io.Read
 		if !haveMeta && record.Type != "session_meta" {
 			return meta, stats, fmt.Errorf("%w：Codex 首条记录不是 session_meta", agentstate.ErrIncompleteTranscript)
 		}
+		// Structured local attachment references are audited on every allowed
+		// record type. The default (v1) policy blocks all of them; a v2 restore
+		// allows only the exact references the manifest declared.
+		recordIndex := stats.Lines - 1
+		var declared []agentstate.AttachmentRewrite
+		auditAttachments := opts.AttachmentMode != agentstate.AttachmentEngineManaged
+		if opts.TargetCWD != "" {
+			// A restore always audits: EngineManaged is only valid for export
+			// scans, where the engine performs discovery separately.
+			auditAttachments = true
+		}
+		if auditAttachments {
+			declared = opts.AttachmentsForRecord(recordIndex)
+			if blocked := codexUndeclaredAttachment(data, declared); blocked {
+				return meta, stats, fmt.Errorf("%w：第 %d 行引用外部本地附件", ErrCodexDependency, stats.Lines)
+			}
+		}
 		out := line
 		recordCWD := ""
 		switch record.Type {
@@ -217,10 +234,20 @@ func processCodexRolloutObserved(ctx context.Context, dst io.Writer, src io.Read
 				out = append(out, rewritten...)
 				out = append(out, line[start+ps.End:]...)
 			}
-		case "response_item", "compacted":
-			if hasCodexLocalAttachment(record.Payload) {
-				return meta, stats, fmt.Errorf("%w：第 %d 行引用外部本地附件", ErrCodexDependency, stats.Lines)
+		}
+		// Apply the declared reference values after the cwd rewrite, so the JSON
+		// pointers are resolved against the exact bytes that will be written.
+		if opts.TargetCWD != "" && len(declared) > 0 {
+			payload, terminator := agentstate.SplitTerminator(out)
+			patched, err := agentstate.PatchJSONPointerStrings(payload[start:], declared)
+			if err != nil {
+				return meta, stats, fmt.Errorf("%w：第 %d 行附件引用无法重写", ErrCodexDependency, stats.Lines)
 			}
+			rebuilt := make([]byte, 0, start+len(patched)+len(terminator))
+			rebuilt = append(rebuilt, out[:start]...)
+			rebuilt = append(rebuilt, patched...)
+			rebuilt = append(rebuilt, terminator...)
+			out = rebuilt
 		}
 		var endOrdinal *uint64
 		if paginated {
@@ -276,6 +303,10 @@ func validCodexIdentity(id, expected string) bool {
 	return sessions.ValidSessionID(id) && (expected == "" || expected == id)
 }
 
+// hasCodexLocalAttachment reports whether a record contains a typed local
+// attachment reference at any depth. Only typed objects are inspected; ordinary
+// text is never parsed for paths. Malformed JSON counts as a reference because
+// its contents cannot be checked.
 func hasCodexLocalAttachment(data []byte) bool {
 	var value any
 	if json.Unmarshal(data, &value) != nil {
@@ -291,12 +322,11 @@ func hasCodexLocalAttachment(data []byte) bool {
 				}
 			}
 		case map[string]any:
-			if v["type"] == "local_image" || v["type"] == "local_audio" {
+			switch v["type"] {
+			case "local_image", "local_audio":
 				return true
-			}
-			if v["type"] == "input_image" {
-				url, _ := v["image_url"].(string)
-				if url != "" && !strings.HasPrefix(url, "data:") && !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+			case "input_image":
+				if !allowedCodexImageURL(v["image_url"]) {
 					return true
 				}
 			}
@@ -309,4 +339,12 @@ func hasCodexLocalAttachment(data []byte) bool {
 		return false
 	}
 	return visit(value)
+}
+
+// allowedCodexImageURL accepts inline data URLs and http(s) URLs. Those are
+// copied verbatim and never fetched. A missing, non-string or other URL could
+// name a local file, so it is treated as a reference.
+func allowedCodexImageURL(value any) bool {
+	url, ok := value.(string)
+	return ok && (strings.HasPrefix(url, "data:") || strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://"))
 }

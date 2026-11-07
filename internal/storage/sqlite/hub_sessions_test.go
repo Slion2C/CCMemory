@@ -433,7 +433,7 @@ func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
 	f := newProtocolFixture(t)
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
 	claim := f.managed()
-	cp := f.checkpoint(claim, f.state().HistoryHead)
+	cp := f.checkpointWithCode(claim, f.state().HistoryHead)
 	cp.Checkpoint.Recoverability = "verified"
 	q := f.q("stop.evidence", f.a)
 	zero := uint32(0)
@@ -445,8 +445,12 @@ func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
 		t.Fatal("ordinary stop required checkpoint or claimed recovery")
 	}
 	f.apply(cp)
-	if !f.state().Recoverable || f.state().Checkpoints[cp.Checkpoint.ID].Archived {
-		t.Fatal("late frozen final checkpoint did not become recoverable")
+	// The late final checkpoint is accepted, but readiness still needs its own accepted evidence.
+	seedGateAcceptance(t, f, *cp.Checkpoint, f.a, f.ca, "late-final-after-stop")
+	f.store.SetRecoveryVerificationEnabled(true)
+	state := f.state()
+	if !state.Recoverable || state.Checkpoints[cp.Checkpoint.ID].Archived {
+		t.Fatal("late frozen final checkpoint with accepted evidence did not become recoverable")
 	}
 }
 
@@ -454,7 +458,7 @@ func TestLateFinalCheckpointAfterStopAndObservedResumption(t *testing.T) {
 	f := newProtocolFixture(t)
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, VerifyCheckpoint: func(context.Context, lineage.Copy, lineage.Checkpoint) error { return nil }})
 	claim := f.managed()
-	cp := f.checkpoint(claim, f.state().HistoryHead)
+	cp := f.checkpointWithCode(claim, f.state().HistoryHead)
 	cp.Checkpoint.Recoverability = "verified"
 	q := f.q("stop.evidence", f.a)
 	zero := uint32(0)
@@ -474,7 +478,10 @@ func TestLateFinalCheckpointAfterStopAndObservedResumption(t *testing.T) {
 		t.Fatal("listener did not resume responsibility")
 	}
 	f.apply(cp)
-	if !f.state().Recoverable || f.state().Checkpoints[cp.Checkpoint.ID].Archived {
-		t.Fatal("late frozen final checkpoint did not become recoverable")
+	seedGateAcceptance(t, f, *cp.Checkpoint, f.a, f.ca, "late-final-after-resume")
+	f.store.SetRecoveryVerificationEnabled(true)
+	state := f.state()
+	if !state.Recoverable || state.Checkpoints[cp.Checkpoint.ID].Archived {
+		t.Fatal("late frozen final checkpoint with accepted evidence did not become recoverable")
 	}
 }

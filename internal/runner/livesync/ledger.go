@@ -79,42 +79,32 @@ func (s LedgerStore) Save(key string, l Ledger) error {
 }
 
 // PrefixDigest hashes the first n bytes of path and returns the hex digest and
-// the hash state at n. It refuses n above maxBytes and checks ctx between chunks.
+// the hash state at n, in the same format as Ledger.Hasher. A value of n above
+// maxBytes returns ErrPrefixTooLarge before the file is opened. The file is
+// then read by MultiPrefixDigest, so a negative n returns ErrPrefixInvalid, a
+// file shorter than n returns ErrPrefixShort, and ctx is checked before the
+// open and before each read. On error the digest and state are empty.
 func PrefixDigest(ctx context.Context, path string, n, maxBytes int64) (string, []byte, error) {
 	if n > maxBytes {
 		return "", nil, ErrPrefixTooLarge
+	}
+	if err := checkPrefixCut(n); err != nil {
+		return "", nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		return "", nil, err
 	}
 	defer file.Close()
-	h := sha256.New()
-	buf := make([]byte, 1<<20)
-	var done int64
-	for done < n {
-		if err := ctx.Err(); err != nil {
-			return "", nil, err
-		}
-		want := int64(len(buf))
-		if n-done < want {
-			want = n - done
-		}
-		read, err := file.Read(buf[:want])
-		h.Write(buf[:read])
-		done += int64(read)
-		if errors.Is(err, io.EOF) && done < n {
-			return "", nil, ErrPrefixShort
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return "", nil, err
-		}
-	}
-	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	proofs, err := MultiPrefixDigest(ctx, file, []int64{n})
 	if err != nil {
 		return "", nil, err
 	}
-	return sumHex(h), state, nil
+	proof := proofs[n]
+	return proof.SHA256, proof.Hasher, nil
 }
 
 func sumHex(h hash.Hash) string { return fmt.Sprintf("%x", h.Sum(nil)) }
@@ -262,6 +252,24 @@ func (b BudgetStore) Reserve(now time.Time, n, max int64, window time.Duration) 
 	raw, err := os.ReadFile(b.Path)
 	switch {
 	case err == nil:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return false, fmt.Errorf("流量预算记录损坏：expected object")
+		}
+		var header struct {
+			Version int `json:"version"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			return false, fmt.Errorf("流量预算记录损坏：%w", err)
+		}
+		if header.Version == 2 {
+			// Compatibility callers share usage without erasing the service
+			// hierarchy or its next-window reservation.
+			return (EgressStore{Path: b.Path}).Reserve(now, n, max, window, FlowID{})
+		}
+		if header.Version != 0 {
+			return false, fmt.Errorf("流量预算记录版本不受支持：%d", header.Version)
+		}
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return false, fmt.Errorf("流量预算记录损坏：%w", err)
 		}

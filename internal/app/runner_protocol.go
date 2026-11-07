@@ -1,7 +1,7 @@
 package app
 
 import (
-	"bytes"
+	"agentrepo/internal/agentstate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"agentrepo/internal/agents"
-	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
@@ -26,6 +25,7 @@ import (
 	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/terminal"
+	"agentrepo/internal/transport/httpapi"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -43,12 +43,68 @@ func checkpointRecoverability(report agentstate.RecoveryReport) (string, error) 
 	return "", fmt.Errorf("检查点不可用于恢复：%s", strings.Join(report.Blockers, "；"))
 }
 
-// recoveryEngine is the production engine unless a test injected one.
+// recoveryEngine is the validated engine built by Run. A test-injected engine
+// still wins, so protocol-flow tests keep their explicitly labelled fixtures.
+// A Config that never went through Run falls back to the v1 engine.
 func (c Config) recoveryEngine() *agentstate.Engine {
 	if c.stateEngine != nil {
 		return c.stateEngine
 	}
+	if c.engine != nil {
+		return c.engine
+	}
 	return agents.StateEngine()
+}
+
+// buildRecoveryEngine validates the configured attachment policy and constructs
+// the one engine every production path shares. Nil policy keeps the v1 engine.
+// Hub and verify are read-only readers: they apply v2 manifests and CAS objects
+// but never receive source roots, and Export is rejected before a source path is
+// read. An invalid policy is an error, never a v1 fallback.
+func (c Config) buildRecoveryEngine() (*agentstate.Engine, error) {
+	if c.stateEngine != nil {
+		return c.stateEngine, nil
+	}
+	if c.engine != nil {
+		return c.engine, nil
+	}
+	if c.AttachmentPolicy == nil {
+		return agents.StateEngine(), nil
+	}
+	switch c.Kind {
+	case Local, Hub, Runner, Verify:
+	default:
+		return nil, fmt.Errorf("附件策略不支持此运行模式：%s", c.Kind)
+	}
+	policy := *c.AttachmentPolicy
+	// Validate every declared root before a reader discards it, so an invalid
+	// configuration never passes silently merely because that mode does not
+	// export.
+	for _, root := range policy.AllowedRoots {
+		if root == "" || !filepath.IsAbs(root) {
+			return nil, fmt.Errorf("附件根目录必须是绝对路径：%q", root)
+		}
+	}
+	if c.Kind == Hub || c.Kind == Verify {
+		// The Hub and verify only read a package. They never receive a source
+		// root, implicit or explicit, so a source path can never be opened.
+		policy.ReadOnly = true
+		policy.AllowedRoots = nil
+	}
+	if policy.MaxFileBytes > 0 && policy.MaxTotalBytes > 0 && policy.MaxFileBytes > policy.MaxTotalBytes {
+		return nil, errors.New("单文件附件上限不能超过总量上限")
+	}
+	return agents.StateEngineWithAttachments(policy)
+}
+
+// nativeStateCapabilities names the native-state behavior this process actually
+// implements. Only a real opt-in v2 engine advertises the attachment closure; a
+// v1 engine advertises nothing.
+func nativeStateCapabilities(engine *agentstate.Engine) []string {
+	if engine != nil && engine.AttachmentsEnabled() {
+		return []string{httpapi.CapabilityNativeAttachmentsV2}
+	}
+	return nil
 }
 
 // recoveryRulesVersion changes whenever the recovery rules change, so probe
@@ -62,8 +118,10 @@ func captureBinding(manifestSHA, cutHash string, cutOffset int64) string {
 }
 
 func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
-	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters}
+	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters, NativeReadAsync: cfg.DeltaInterval > 0}
 	p.Active = x.MaintainManaged
+	p.StoppedHistoryStream = stoppedCheckpointStream(cfg, source, adapters)
+	p.CapturedHistoryStream = capturedCheckpointStream(cfg, adapters)
 	p.StoppedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
 		items, _, err := source.Snapshot(ctx, r.Run.Runtime.DeviceID)
 		if err != nil {
@@ -77,6 +135,13 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 					return lineage.Transcript{}, err
 				}
 				defer f.Close()
+				info, err := f.Stat()
+				if err != nil {
+					return lineage.Transcript{}, err
+				}
+				if info.Size() > maxLegacyTranscriptBytes {
+					return lineage.Transcript{}, livesync.ErrPrefixTooLarge
+				}
 				return lineage.ReadTranscript(ctx, f, adapters[item.Agent])
 			}
 		}
@@ -245,22 +310,16 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		}
 		engine := cfg.recoveryEngine()
 		result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return "", err
+			if kind == agentstate.KindManifest {
+				return stageCheckpointObjectLimited(ctx, filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"), path, maxCheckpointMetadataBytes)
 			}
-			sum := sha256.Sum256(raw)
-			digest := hex.EncodeToString(sum[:])
-			target := objectPath(digest)
-			if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-				return "", err
-			}
-			return digest, atomicfile.Write(target, raw)
+			return stageCheckpointObject(ctx, filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"), path)
 		})
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
 		adapter, _ := engine.For(item.Agent)
+		var scan lineage.TranscriptStats
 		// Guard the original freeze against source writes; redaction changes the
 		// uploaded bytes without changing the underlying native cut.
 		var originalMain string
@@ -307,22 +366,25 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		if err = atomicfile.Write(objectPath(result.ManifestSHA256), data); err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		var scan lineage.Transcript
 		objects := map[string]bool{}
 		for _, file := range result.Manifest.Files {
 			objects[file.SHA256] = true
 			if file.Kind == adapter.MainKind() {
-				raw, err := os.ReadFile(objectPath(file.SHA256))
+				frozen, err := os.Open(objectPath(file.SHA256))
 				if err != nil {
 					return lineage.Checkpoint{}, err
 				}
-				scan, err = lineage.ReadTranscript(ctx, bytes.NewReader(raw), adapters[item.Agent])
+				scan, err = lineage.ReadTranscriptStats(ctx, frozen, adapters[item.Agent])
+				closeErr := frozen.Close()
 				if err != nil {
 					return lineage.Checkpoint{}, err
+				}
+				if closeErr != nil {
+					return lineage.Checkpoint{}, closeErr
 				}
 			}
 		}
-		if len(scan.Heads) == 0 || !scan.Complete {
+		if !scan.Head.Valid() || !scan.Complete {
 			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 		}
 		if workspace != nil {
@@ -331,16 +393,16 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if err != nil {
 				return lineage.Checkpoint{}, err
 			}
-			sourceScan, err := lineage.ReadTranscript(ctx, file, adapters[item.Agent])
+			sourceScan, err := lineage.ReadTranscriptStats(ctx, file, adapters[item.Agent])
 			file.Close()
 			if err != nil {
 				return lineage.Checkpoint{}, err
 			}
-			if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Heads[len(sourceScan.Heads)-1] != scan.Heads[len(scan.Heads)-1] {
+			if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Head != scan.Head {
 				return lineage.Checkpoint{}, agentstate.ErrSourceChanged
 			}
 		}
-		cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Heads[len(scan.Heads)-1], CaptureMode: mode, Claim: r.Claim}
+		cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Head, CaptureMode: mode, Claim: r.Claim}
 		for hash := range objects {
 			cp.Objects = append(cp.Objects, hash)
 		}
@@ -403,24 +465,47 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return cp, nil
 	}
 	p.CapturedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
-		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+		// Deprecated bounded compatibility callback. Production prefers the
+		// stream callback above and never materializes the whole main file.
+		if r.Checkpoint == nil || !lineage.ValidHash(r.Checkpoint.Manifest) {
+			return lineage.Transcript{}, lineage.ErrConflict
+		}
+		raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 		if err != nil {
 			return lineage.Transcript{}, err
 		}
-		engine := agents.StateEngine()
+		if sha256Hex(raw) != r.Checkpoint.Manifest {
+			return lineage.Transcript{}, livesync.ErrObjectDigest
+		}
+		engine := cfg.recoveryEngine()
 		manifest, err := engine.ReadManifest(raw)
 		if err != nil {
 			return lineage.Transcript{}, err
 		}
-		adapter, _ := engine.For(manifest.Agent)
+		adapter, ok := engine.For(manifest.Agent)
+		if !ok {
+			return lineage.Transcript{}, lineage.ErrUnsupported
+		}
 		for _, file := range manifest.Files {
-			if file.Kind == adapter.MainKind() {
-				raw, err = os.ReadFile(objectPath(file.SHA256))
-				if err != nil {
-					return lineage.Transcript{}, err
-				}
-				return lineage.ReadTranscript(ctx, bytes.NewReader(raw), adapters[manifest.Agent])
+			if file.Kind != adapter.MainKind() {
+				continue
 			}
+			if !lineage.ValidHash(file.SHA256) {
+				return lineage.Transcript{}, lineage.ErrConflict
+			}
+			frozen, err := os.Open(objectPath(file.SHA256))
+			if err != nil {
+				return lineage.Transcript{}, err
+			}
+			defer frozen.Close()
+			info, err := frozen.Stat()
+			if err != nil {
+				return lineage.Transcript{}, err
+			}
+			if info.Size() > maxLegacyTranscriptBytes {
+				return lineage.Transcript{}, livesync.ErrPrefixTooLarge
+			}
+			return lineage.ReadTranscript(ctx, frozen, adapters[manifest.Agent])
 		}
 		return lineage.Transcript{}, lineage.ErrCheckpointLag
 	}
@@ -436,12 +521,30 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		return gitcheckpoint.ReleasePin(ctx, m.SourceCWD, r.Checkpoint.Manifest, r.Checkpoint.Workspace.Commit)
 	}
 	p.Publish = func(ctx context.Context, token string, r runner.ProtocolReceipt) error {
-		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+		if r.Checkpoint == nil || !lineage.ValidHash(r.Checkpoint.Manifest) {
+			return lineage.ErrConflict
+		}
+		raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 		if err != nil {
 			return err
 		}
-		manifest, err := agents.StateEngine().ReadManifest(raw)
+		if sha256Hex(raw) != r.Checkpoint.Manifest {
+			return livesync.ErrObjectDigest
+		}
+		manifest, err := cfg.recoveryEngine().ReadManifest(raw)
 		if err != nil {
+			return err
+		}
+		// The published bytes decide the format, never a stored label. A v2
+		// closure requires the authenticated Hub snapshot to advertise the
+		// capability before any object upload. v1 keeps its historical path.
+		// The transport is read at call time, and the explicit token argument is
+		// used, so a concurrent Step cannot swap the token under this request.
+		var snapshots snapshotSource
+		if p.Transport != nil {
+			snapshots = p.Transport
+		}
+		if err = requireNativeAttachmentsV2(ctx, snapshots, token, manifest.Format); err != nil {
 			return err
 		}
 		if w := manifest.Workspace; w != nil {
@@ -450,9 +553,11 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				return err
 			}
 		}
-
 		client := &hubclient.BlobClient{HubURL: cfg.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 		upload := func(hash, kind string) error {
+			if !lineage.ValidHash(hash) {
+				return lineage.ErrConflict
+			}
 			if manifest.Workspace != nil {
 				kind = lineage.WorkspaceBlobKind(r.Checkpoint.ID)
 			}

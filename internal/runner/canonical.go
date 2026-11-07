@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"agentrepo/internal/sessions/lineage"
@@ -45,8 +46,17 @@ type CanonicalHooks struct {
 	// Zero preserves the legacy batching behavior. The cap affects only new
 	// requests before Plan; callers must replay already persisted requests intact.
 	MaxRequestBytes int64
-	Plan            func(lineage.Request) error
-	Acked           func(lineage.Request) error
+	// TargetRequestBytes is a soft per-turn quantum for new batches. If one
+	// indivisible record exceeds it, that record may still use MaxRequestBytes.
+	// Persisted batches are replayed intact by the caller.
+	TargetRequestBytes int64
+	// MaxBatches limits how many NEW batches one call sends. Zero sends the whole
+	// tail. A scheduler uses 1 so one lineage's long tail cannot spend a whole
+	// budget window before other work gets its turn. The caller compares the
+	// returned state's head with the local tail to see whether more remains.
+	MaxBatches int
+	Plan       func(lineage.Request) error
+	Acked      func(lineage.Request) error
 }
 
 // CanonicalRequestLimitError means even a single complete canonical record and
@@ -85,11 +95,15 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		return lineage.ErrConflict
 	}
 	local := scan.Heads[len(scan.Heads)-1]
+	sent := 0
 	for s.HistoryHead.Records < local.Records {
+		if hooks != nil && hooks.MaxBatches > 0 && sent >= hooks.MaxBatches {
+			return nil
+		}
 		start := s.HistoryHead.Records
 		end := start
 		size := 0
-		for end < local.Records && end-start < 256 && size+len(scan.Lines[end-base]) <= 512*1024 {
+		for end < local.Records && end-start < 256 && (size+len(scan.Lines[end-base]) <= 512*1024 || (end == start && len(scan.Lines[end-base]) == 512*1024+1)) {
 			size += len(scan.Lines[end-base])
 			end++
 		}
@@ -104,11 +118,24 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
 		var wire []byte
 		if hooks != nil && hooks.MaxRequestBytes > 0 {
-			var err error
-			q, wire, err = fitCanonicalRequest(q, scan, start, end, base, hooks.MaxRequestBytes)
+			limit := hooks.MaxRequestBytes
+			if hooks.TargetRequestBytes > 0 {
+				limit = min(limit, hooks.TargetRequestBytes)
+			}
+			candidate, raw, err := fitCanonicalRequest(q, scan, start, end, base, limit)
+			var tooLarge *CanonicalRequestLimitError
+			if errors.As(err, &tooLarge) && limit < hooks.MaxRequestBytes {
+				// One complete record may borrow against later quanta. Do not
+				// refill the rest of this batch up to the whole hourly capacity.
+				q.ResultingHead = scan.Heads[start+1-base]
+				q.Lines = scan.Lines[start-base : start+1-base]
+				q.BatchID = digestID(q.Claim.LeaseID, q.ExpectedHead.Hash, q.ResultingHead.Hash)
+				candidate, raw, err = fitCanonicalRequest(q, scan, start, start+1, base, hooks.MaxRequestBytes)
+			}
 			if err != nil {
 				return err
 			}
+			q, wire = candidate, raw
 		}
 		// Charge the exact bytes the Hub receives: the JSON request body, not just the
 		// record lines. JSON escaping and the envelope both count.
@@ -133,7 +160,9 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 		if err != nil {
 			return err
 		}
-		if res.State == nil {
+		if res.State == nil || res.State.ID != s.ID || res.State.HistoryHead != q.ResultingHead {
+			// A malformed or unrelated ACK must not move the local head, clear
+			// an outbox, or feed unchecked indexes into the next batch.
 			return lineage.ErrConflict
 		}
 		*s = *res.State
@@ -142,6 +171,7 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 				return err
 			}
 		}
+		sent++
 	}
 	return nil
 }

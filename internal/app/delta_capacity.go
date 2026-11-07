@@ -18,7 +18,8 @@ type preparedDeltaTask struct {
 // fitDeltaTask only chooses new work. Payload objects may span budget windows;
 // the final immutable publish body cannot. No CAS call or task Save happens here.
 func (l *liveSync) fitDeltaTask(ledger livesync.Ledger, dec livesync.DeltaDecision, raw []byte, dependencies []preparedDeltaDependency, s lineage.State, c lineage.Copy, rebase bool, checkpoint string) (preparedDeltaTask, error) {
-	request := liveRequest(s, c, lineage.KindDelta, "", nil, rebase, checkpoint)
+	request := l.liveRequest(s, c, lineage.KindDelta, "", nil, rebase, checkpoint)
+	fenceMode := request.Live.FenceMode
 	n := len(dependencies)
 	for {
 		if n == 0 && len(raw) == 0 {
@@ -31,6 +32,7 @@ func (l *liveSync) fitDeltaTask(ledger livesync.Ledger, dec livesync.DeltaDecisi
 				var bytes []byte
 				if bytes, err = json.Marshal(minimum); err == nil {
 					probe.Live = lineage.NewLivePublish(lineage.KindDelta, minimum.BatchID, bytes, rebase, checkpoint)
+					probe.Live.FenceMode = fenceMode
 					var probeWire []byte
 					if probeWire, err = json.Marshal(probe); err == nil {
 						return preparedDeltaTask{}, &livesync.BudgetCapacityError{Requested: int64(len(probeWire)), Limit: l.budgetMax}
@@ -53,6 +55,7 @@ func (l *liveSync) fitDeltaTask(ledger livesync.Ledger, dec livesync.DeltaDecisi
 			return preparedDeltaTask{}, err
 		}
 		request.Live = lineage.NewLivePublish(lineage.KindDelta, manifest.BatchID, bytes, rebase, checkpoint)
+		request.Live.FenceMode = fenceMode
 		wire, err := json.Marshal(request)
 		if err != nil {
 			return preparedDeltaTask{}, err

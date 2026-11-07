@@ -9,6 +9,12 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
+// CapabilityNativeAttachmentsV2 is advertised in the protocol snapshot only
+// when the Hub's native state engine can read the v2 attachment closure. A
+// client that does not see it must expect an explicit rejection of a v2
+// manifest, never a silent downgrade.
+const CapabilityNativeAttachmentsV2 = "native-attachments/v2"
+
 func protocolCaller(r *http.Request) lineage.Caller {
 	p, _ := auth.PrincipalFrom(r.Context())
 	if !p.Authenticated {
@@ -27,7 +33,28 @@ func (s *Server) protocolSnapshot(w http.ResponseWriter, r *http.Request) {
 		protocolError(w, err)
 		return
 	}
+	// These come from this process's actual native state engine, not from the
+	// core lineage service, which cannot know what app wired. A v1 engine adds
+	// nothing.
+	capabilities := s.NativeStateCapabilities
+	if len(capabilities) == 0 && s.StateEngine != nil && s.StateEngine.AttachmentsEnabled() {
+		capabilities = []string{CapabilityNativeAttachmentsV2}
+	}
+	for _, capability := range capabilities {
+		if !snapshotHasCapability(out.Capabilities, capability) {
+			out.Capabilities = append(out.Capabilities, capability)
+		}
+	}
 	response(w, out)
+}
+
+func snapshotHasCapability(capabilities []string, want string) bool {
+	for _, capability := range capabilities {
+		if capability == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {

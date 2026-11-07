@@ -451,12 +451,12 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			}
 			workspaceID = prior.WorkspaceID
 		}
-		if selection.Mode == "worktree" && state.Checkpoints[state.RecoverableCheckpoint].Workspace == nil {
+		if selection.Mode == "worktree" && state.Checkpoints[state.RestorableCheckpoint].Workspace == nil {
 			return ErrCheckpointUnverified
 		}
 		out = Run{RequestedWorkspacePath: requestedPath, WorkspaceID: workspaceID, WorkspaceMode: selection.Mode, SourceRunID: selection.SourceRunID, CreateWorkspace: createWorkspace, WorkspacePath: workspacePath, ID: runID, Runtime: rt, State: "pending", Origin: "hub", SessionAcquired: "unknown", RecoveryConfirmed: recovery}
-		if state.Checkpoints[state.RecoverableCheckpoint].Workspace != nil {
-			out.RestoreCheckpointID = state.RecoverableCheckpoint
+		if state.Checkpoints[state.RestorableCheckpoint].Workspace != nil {
+			out.RestoreCheckpointID = state.RestorableCheckpoint
 		}
 		if selection.SourceRunID != "" {
 			prior := state.Runs[selection.SourceRunID]
@@ -464,7 +464,7 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			if prior.CodeCheckpointID != "" {
 				out.CodeCheckpointID = prior.CodeCheckpointID
 			}
-			if cp := state.Checkpoints[out.CodeCheckpointID]; cp.Workspace == nil || !RecoveryAuthorized(cp) {
+			if cp := state.Checkpoints[out.CodeCheckpointID]; cp.Workspace == nil || !CanAttemptRestore(cp) {
 				return ErrCheckpointUnverified
 			}
 		}
@@ -660,7 +660,9 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		}
 		var cp Checkpoint
 		for _, v := range state.Checkpoints {
-			if (checkpointID != "" && v.ID != checkpointID) || !RecoveryAuthorized(v) {
+			// A fork starts from an attempt-level checkpoint. The parent's accepted proof is never copied
+			// to the child, and the child's restore re-verifies the package and target.
+			if (checkpointID != "" && v.ID != checkpointID) || !CanAttemptRestore(v) {
 				continue
 			}
 			if cp.ID == "" || betterBranchCheckpoint(v, cp) {
@@ -674,7 +676,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 				}
 			}
 		}
-		if cp.ID == "" || !RecoveryAuthorized(cp) {
+		if cp.ID == "" || !CanAttemptRestore(cp) {
 			return ErrCheckpointLag
 		}
 		copy, err := tx.Copy(cp.Claim.CopyID)
@@ -683,7 +685,10 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		}
 		title, agent := sessionMetadata(state)
 		now := s.now().UTC()
-		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead, Recoverable: true, RecoverableCheckpoint: cp.ID}
+		// The child starts with no proof context and no derived recovery hint. Its Recoverable
+		// stays false until a fresh challenge authorizes this lineage. Copying the parent's
+		// acceptance would turn an artifact copy into execution authority.
+		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead}
 		if err = tx.PutState(child); err != nil {
 			return err
 		}

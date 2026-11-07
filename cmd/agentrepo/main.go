@@ -33,6 +33,19 @@ func runApplication(args []string) int {
 		return 0
 	}
 
+	// Offline PR #72 candidate conversion. It must not reach parseArgs, which
+	// would otherwise treat `migrate` as an unknown startup argument.
+	if len(args) >= 1 && args[0] == "migrate" {
+		if err := runMigrate(args[1:], os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			log.Print(err)
+			return 1
+		}
+		return 0
+	}
+
 	cfg, err := parseArgs(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {

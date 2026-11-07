@@ -8,8 +8,9 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// All read paths recompute eligibility for attempts while preserving stored evidence.
-func TestLegacyVerifiedNormalizedOnSnapshot(t *testing.T) {
+// A legacy verified label is immutable stored data. Reads never demote it or write provenance;
+// they show the effective partial tier through the derived summary and authorize nothing.
+func TestLegacyVerifiedStaysRawAndDisplaysPartial(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
 	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
@@ -18,8 +19,6 @@ func TestLegacyVerifiedNormalizedOnSnapshot(t *testing.T) {
 			return err
 		}
 		state.Checkpoints["legacy-snap"] = lineage.Checkpoint{ID: "legacy-snap", Recoverability: "verified", CoversThrough: state.HistoryHead}
-		state.Recoverable = true
-		state.RecoverableCheckpoint = "legacy-snap"
 		return tx.PutState(state)
 	}); err != nil {
 		t.Fatal(err)
@@ -37,18 +36,24 @@ func TestLegacyVerifiedNormalizedOnSnapshot(t *testing.T) {
 	if state == nil {
 		t.Fatal("snapshot lost the lineage")
 	}
-	if !state.Recoverable || state.RecoverableCheckpoint != "legacy-snap" {
-		t.Fatalf("snapshot lost the legacy checkpoint for recovery attempts: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
+	if !state.Restorable || state.RestorableCheckpoint != "legacy-snap" {
+		t.Fatalf("snapshot lost the legacy checkpoint for recovery attempts: restorable=%v checkpoint=%q", state.Restorable, state.RestorableCheckpoint)
+	}
+	if state.Recoverable || state.RecoverableCheckpoint != "" {
+		t.Fatalf("legacy label without evidence was displayed as proven: recoverable=%v checkpoint=%q", state.Recoverable, state.RecoverableCheckpoint)
 	}
 	cp := state.Checkpoints["legacy-snap"]
 	if cp.Recoverability != "verified" || cp.StoredRecoverability != "" {
-		t.Fatalf("snapshot checkpoint = %q stored %q; want stored verified label", cp.Recoverability, cp.StoredRecoverability)
+		t.Fatalf("read changed the stored label: %q provenance %q", cp.Recoverability, cp.StoredRecoverability)
+	}
+	if hint := state.Recovery["legacy-snap"]; hint.EffectiveRecoverability != "partial" {
+		t.Fatalf("derived display = %q, want partial", hint.EffectiveRecoverability)
 	}
 }
 
-// Normalization is persisted only as part of a transaction that already stores state. The original
-// label is kept as provenance in the same row.
-func TestLegacyNormalizationDoesNotRewriteStoredRow(t *testing.T) {
+// Reading a lineage never rewrites the stored checkpoint. The raw row still names the legacy
+// label, without a demotion or a derived recovery map.
+func TestLegacyVerifiedNeverRewritesStoredRow(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
 	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
@@ -69,16 +74,19 @@ func TestLegacyNormalizationDoesNotRewriteStoredRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(raw, `"recoverability":"verified"`) {
-		t.Fatal("stored checkpoint label changed")
+		t.Fatal("the stored row no longer names the raw legacy label")
 	}
 	if strings.Contains(raw, `"storedRecoverability"`) {
-		t.Fatal("reading the checkpoint introduced a new provenance label")
+		t.Fatal("a read wrote provenance into the stored checkpoint")
+	}
+	if strings.Contains(raw, `"recovery":`) {
+		t.Fatal("a read persisted the derived recovery map")
 	}
 }
 
-// The session directory and the single-session view render the same normalized state as a
-// snapshot. Legacy packages remain available for a recovery attempt.
-func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
+// The session directory and single-session view render the same derived display as a snapshot,
+// while the raw labels stay untouched.
+func TestLegacyVerifiedDerivedInSessionsAndSessionViews(t *testing.T) {
 	f := newProtocolFixture(t)
 	ctx := context.Background()
 	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
@@ -87,8 +95,6 @@ func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 			return err
 		}
 		state.Checkpoints["legacy-dir"] = lineage.Checkpoint{ID: "legacy-dir", Recoverability: "verified", CoversThrough: state.HistoryHead}
-		state.Recoverable = true
-		state.RecoverableCheckpoint = "legacy-dir"
 		return tx.PutState(state)
 	}); err != nil {
 		t.Fatal(err)
@@ -103,8 +109,11 @@ func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 			continue
 		}
 		found = true
-		if !v.State.Recoverable || v.State.RecoverableCheckpoint != "legacy-dir" {
+		if !v.State.Restorable || v.State.RestorableCheckpoint != "legacy-dir" {
 			t.Fatalf("directory lost the legacy checkpoint for recovery attempts: %+v", v.State)
+		}
+		if hint := v.State.Recovery["legacy-dir"]; hint.EffectiveRecoverability != "partial" {
+			t.Fatalf("directory effective label = %q", hint.EffectiveRecoverability)
 		}
 	}
 	if !found {
@@ -114,10 +123,14 @@ func TestLegacyVerifiedNormalizedInSessionsAndSessionViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !single.State.Recoverable || single.State.RecoverableCheckpoint != "legacy-dir" {
+	if !single.State.Restorable || single.State.RestorableCheckpoint != "legacy-dir" {
 		t.Fatalf("session view lost the legacy checkpoint for recovery attempts: %+v", single.State)
 	}
-	if got := single.State.Checkpoints["legacy-dir"].Recoverability; got != "verified" {
-		t.Fatalf("session view altered the stored evidence label: %q", got)
+	cp := single.State.Checkpoints["legacy-dir"]
+	if cp.Recoverability != "verified" {
+		t.Fatalf("session view rewrote the stored tier: %q", cp.Recoverability)
+	}
+	if hint := single.State.Recovery["legacy-dir"]; hint.EffectiveRecoverability != "partial" {
+		t.Fatalf("session view effective label = %q", hint.EffectiveRecoverability)
 	}
 }

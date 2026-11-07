@@ -92,10 +92,13 @@ func TestProtocolShutdownFailedStopDoesNotWriteRuntimeProof(t *testing.T) {
 }
 
 func TestProtocolShutdownBlockedWorkerDoesNotReleaseRuntime(t *testing.T) {
-	p := &ProtocolRunner{Dir: t.TempDir(), Transport: shutdownTransport{}, ShutdownBlocked: true}
+	p := &ProtocolRunner{Dir: t.TempDir(), Transport: shutdownTransport{}}
 	if err := p.Bind("fixture", "runtime"); err != nil {
 		t.Fatal(err)
 	}
+	// Bind refuses a runner whose shutdown is already unconfirmed, so the flag is set
+	// after Bind, as client.Run does when its worker fails.
+	p.ShutdownBlocked = true
 	p.runtime = lineage.Runtime{DeviceID: "fixture", ID: "runtime", Generation: 1}
 	_ = p.Close()
 	if p.LocalStopped {

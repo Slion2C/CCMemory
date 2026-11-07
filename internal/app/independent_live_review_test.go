@@ -46,7 +46,7 @@ func TestIndependentCanonicalReplayHonorsBudget(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
 	f.hub.loseAck = true
-	if err := live.flushCanonical(context.Background(), "tok", f.rt, f.hub.state, f.copy, f.item); err == nil {
+	if err := live.flushCanonical(context.Background(), "tok", f.rt, f.hub.state, f.copy, f.item, 0); err == nil {
 		t.Fatal("fixture must leave a durable lost-ACK request")
 	}
 	sends := len(f.hub.batchIDs)

@@ -241,7 +241,9 @@ func (f *liveHTTPFixture) worker() *liveSync {
 	protocol := runnerProtocol(f.cfg, source, f.client, nil, adapters)
 	protocol.DeferBodies = true
 	// No test overrides of store, Publish, Capture, resumeProbe or stateEngine.
-	return newLiveSync(f.cfg, protocol, source, f.client, adapters)
+	worker := newLiveSync(f.cfg, protocol, source, f.client, adapters)
+	f.t.Cleanup(func() { closeTestPreparations(f.t, worker) })
+	return worker
 }
 
 func (f *liveHTTPFixture) snapshot() (lineage.Snapshot, lineage.State) {
@@ -331,7 +333,7 @@ func (f *liveHTTPFixture) bootstrap(worker *liveSync, now time.Time) lineage.Che
 	_, state := f.snapshot()
 	// Complete native packages may be attempted even without a trusted resume
 	// proof; that policy must not upgrade their actual partial evidence label.
-	if len(state.Checkpoints) != 1 || !state.Recoverable {
+	if len(state.Checkpoints) != 1 || !state.Restorable {
 		f.t.Fatalf("bootstrap must store one checkpoint eligible for a restore attempt: %+v", state)
 	}
 	for _, cp := range state.Checkpoints {
@@ -397,7 +399,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 		t.Fatalf("explicit bootstrap after baseline-required: %v", err)
 	}
 	_, state = f.snapshot()
-	if len(state.Checkpoints) != 1 || !state.Recoverable {
+	if len(state.Checkpoints) != 1 || !state.Restorable {
 		t.Fatalf("production partial baseline = %+v", state)
 	}
 	base := f.ledger(worker)
