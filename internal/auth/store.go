@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	KindLegacy = "legacy"
-	KindAccess = "access"
+	KindLegacy  = "legacy"
+	KindAccess  = "access"
 	KindBrowser = "browser"
 )
 

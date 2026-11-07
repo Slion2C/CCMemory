@@ -321,9 +321,11 @@ func (*streamEventsFixture) LatestEventSeq(context.Context) (int64, error) { ret
 func (*streamEventsFixture) EventsAfter(context.Context, []string, int64) ([]sessions.HubEvent, error) {
 	return nil, nil
 }
-func (*streamEventsFixture) AuthorizeEvent([]string, sessions.HubEvent) (bool, error) { return true, nil }
+func (*streamEventsFixture) AuthorizeEvent([]string, sessions.HubEvent) (bool, error) {
+	return true, nil
+}
 func (f *streamEventsFixture) PublishEvent(event sessions.HubEvent) { f.events <- event }
-func (*streamEventsFixture) EventRepoKey(string, string) string { return "git:host/repo" }
+func (*streamEventsFixture) EventRepoKey(string, string) string     { return "git:host/repo" }
 
 type streamSignalWriter struct {
 	*httptest.ResponseRecorder

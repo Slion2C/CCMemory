@@ -284,7 +284,7 @@ func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
 	data := t.TempDir()
 	proc := start(t, ctx, Config{
 		Kind: Hub, Port: 0, DataDir: data, Assets: testAssets(), AdminPassword: hubPassword,
-		PublicOrigins:      []string{"https://hub.example.com"},
+		PublicOrigins:       []string{"https://hub.example.com"},
 		TrustTailscaleServe: true,
 	})
 	status := requestAs(t, proc.info.Addr, http.MethodGet, "/api/auth/status", "hub.example.com", "https://hub.example.com", "")
@@ -304,7 +304,7 @@ func TestHubPublicOriginAndLocalLoopback(t *testing.T) {
 
 	err := Run(context.Background(), Config{
 		Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(),
-		PublicOrigins:      []string{"https://hub.example.com/app"},
+		PublicOrigins:       []string{"https://hub.example.com/app"},
 		TrustTailscaleServe: true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "公开来源") {

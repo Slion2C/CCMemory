@@ -209,9 +209,9 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Label        string   `json:"label"`
-		AllowedRepos []string `json:"allowedRepos"`
-		ConfirmAllRepos bool `json:"confirmAllRepos"`
+		Label           string   `json:"label"`
+		AllowedRepos    []string `json:"allowedRepos"`
+		ConfirmAllRepos bool     `json:"confirmAllRepos"`
 	}
 	if !readAuthJSON(w, r, &body) {
 		return
@@ -233,13 +233,13 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	}
 	metadata := issued.Metadata
 	response(w, map[string]any{
-		"token": issued.Token,
-		"id": metadata.ID,
-		"label": metadata.Label,
+		"token":        issued.Token,
+		"id":           metadata.ID,
+		"label":        metadata.Label,
 		"allowedRepos": metadata.AllowedRepos,
-		"createdAt": metadata.CreatedAt,
-		"expiresAt": metadata.ExpiresAt,
-		"status": metadata.Status,
+		"createdAt":    metadata.CreatedAt,
+		"expiresAt":    metadata.ExpiresAt,
+		"status":       metadata.Status,
 	})
 }
 

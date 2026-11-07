@@ -10,35 +10,35 @@ import (
 )
 
 const (
-	loginFailures = 5
-	loginWindow = 5 * time.Minute
-	loginCooldown = 5 * time.Minute
-	loginIdleTTL = 10 * time.Minute
-	loginMaxClients = 4096
-	loginGlobalRate = 10.0
+	loginFailures    = 5
+	loginWindow      = 5 * time.Minute
+	loginCooldown    = 5 * time.Minute
+	loginIdleTTL     = 10 * time.Minute
+	loginMaxClients  = 4096
+	loginGlobalRate  = 10.0
 	loginGlobalBurst = 20.0
 )
 
 type loginFailure struct {
-	at time.Time
+	at     time.Time
 	factor string
 }
 
 type loginBucket struct {
-	failures []loginFailure
-	inFlight int
+	failures     []loginFailure
+	inFlight     int
 	blockedUntil time.Time
-	lastSeen time.Time
+	lastSeen     time.Time
 }
 
 type loginLimiter struct {
-	mu sync.Mutex
-	salt [32]byte
-	now func() time.Time
-	clients map[string]*loginBucket
-	tokens float64
+	mu         sync.Mutex
+	salt       [32]byte
+	now        func() time.Time
+	clients    map[string]*loginBucket
+	tokens     float64
 	lastRefill time.Time
-	lastSweep time.Time
+	lastSweep  time.Time
 }
 
 func newLoginLimiter(now func() time.Time) (*loginLimiter, error) {
@@ -104,7 +104,7 @@ func (l *loginLimiter) reserve(identity string, selectedFactor ...func() string)
 		bucket.failures = nil
 	}
 	bucket.failures = recentLoginFailures(bucket.failures, now)
-	if len(bucket.failures) + bucket.inFlight >= loginFailures {
+	if len(bucket.failures)+bucket.inFlight >= loginFailures {
 		l.mu.Unlock()
 		return nil, time.Second
 	}

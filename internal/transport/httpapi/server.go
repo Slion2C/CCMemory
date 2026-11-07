@@ -49,12 +49,12 @@ type Server struct {
 	// TrustTailscaleServe explicitly trusts a same-host loopback Serve proxy.
 	// It never enables identity-based login or forwarded-header inference.
 	TrustTailscaleServe bool
-	loginLimitOnce sync.Once
-	loginLimits *loginLimiter
-	loginLimitErr error
-	Auth          AuthService
-	Devices       DeviceService
-	Events        EventService
+	loginLimitOnce      sync.Once
+	loginLimits         *loginLimiter
+	loginLimitErr       error
+	Auth                AuthService
+	Devices             DeviceService
+	Events              EventService
 	// runners counts control-channel handlers that passed the closing check.
 	// Shutdown waits for them after the sockets are closed; http.Server.Shutdown
 	// does not track hijacked connections, and their request context is not

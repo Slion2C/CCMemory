@@ -24,9 +24,9 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DeviceName   string   `json:"deviceName"`
-		AllowedRepos []string `json:"allowedRepos"`
-		ConfirmAllRepos bool `json:"confirmAllRepos"`
+		DeviceName      string   `json:"deviceName"`
+		AllowedRepos    []string `json:"allowedRepos"`
+		ConfirmAllRepos bool     `json:"confirmAllRepos"`
 	}
 	if !readAuthJSON(w, r, &body) {
 		return
