@@ -257,10 +257,29 @@ func FirstUserMessage(lines []string) (string, bool) {
 			continue
 		}
 		for _, message := range record.Messages {
-			if message.Role == "user" {
+			if message.Role == "user" && !platformPreamble(message.Text) {
 				return message.Text, true
 			}
 		}
 	}
 	return "", false
+}
+
+// platformPreamble reports whether text is platform metadata injected before
+// the first genuine user message. Codex app-server writes an
+// <environment_context> user record before the handoff injection; that record
+// is not the visible first user message the handoff contract names. Keep this
+// list aligned with internal/agents/internal/transcript.GenuinePrompt.
+func platformPreamble(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{
+		"<environment_context>", "<permissions", "<user_instructions>", "<system",
+		"<local-command", "<command-name>", "<command-message>", "<command-args>",
+		"<task-notification>", "<ide_selection>", "<ide_opened_file>",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }

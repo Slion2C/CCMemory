@@ -97,6 +97,17 @@ func TestRecordJSONExposesDerivedState(t *testing.T) {
 	}
 }
 
+func TestFirstUserMessageSkipsPlatformPreamble(t *testing.T) {
+	lines := []string{
+		"{\"messages\":[{\"role\":\"user\",\"text\":\"<environment_context><cwd>E:\\\\repo</cwd></environment_context>\"}]}\n",
+		"{\"messages\":[{\"role\":\"user\",\"text\":\"注入消息\"}]}\n",
+	}
+	got, ok := handoff.FirstUserMessage(lines)
+	if !ok || got != "注入消息" {
+		t.Fatalf("first genuine user message = %q, %v", got, ok)
+	}
+}
+
 func TestFirstUserMessageSkipsMetadataRecords(t *testing.T) {
 	lines := []string{
 		"{\"messages\":[]}\n",
