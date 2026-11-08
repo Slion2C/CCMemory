@@ -94,7 +94,7 @@ type State = {
   recoverableCheckpoint?: string;
   recovery?: RecoveryMap;
   historyGap?: boolean;
-  parent?: { lineageId: string };
+  parent?: { lineageId: string; kind?: string };
   checkpoints?: Record<string, Checkpoint>;
   checkpointRequest?: {
     stage?: string;
@@ -175,10 +175,16 @@ const states: Record<string, string> = {
 function repoGroupKey(key: string) {
   return key.startsWith("local:hub:") ? "hub:new" : key || "";
 }
+function isForkParent(parent?: { kind?: string }): boolean {
+  return !!parent && parent.kind !== "handoff";
+}
 function sessionTitle(v: View) {
-  return v.state.parent
+  return isForkParent(v.state.parent)
     ? `分支 · ${v.title.replace(/（分支）$/, "")}`
     : v.title;
+}
+function parentKindLabel(parent: { kind?: string }): string {
+  return parent.kind === "handoff" ? "交接" : "分支";
 }
 function orderSessionFamily(items: View[]) {
   const byId = new Map(items.map((v) => [v.id, v]));
@@ -189,10 +195,18 @@ function orderSessionFamily(items: View[]) {
     visited.add(v.id);
     ordered.push(v);
     for (const child of items)
-      if (child.state.parent?.lineageId === v.id) visit(child);
+      if (
+        isForkParent(child.state.parent) &&
+        child.state.parent?.lineageId === v.id
+      )
+        visit(child);
   };
   for (const v of items)
-    if (!byId.has(v.state.parent?.lineageId ?? "")) visit(v);
+    if (
+      !byId.has(v.state.parent?.lineageId ?? "") ||
+      !isForkParent(v.state.parent)
+    )
+      visit(v);
   for (const v of items) visit(v);
   return ordered;
 }
@@ -224,7 +238,7 @@ function repositoryGroups(views: View[]) {
     if (!key.startsWith("local:")) continue;
     // Prefer the source session's directory name over a restored fork's path.
     const source =
-      group.items.find((v) => !v.state.parent && v.workspace?.cwd) ??
+      group.items.find((v) => !isForkParent(v.state.parent) && v.workspace?.cwd) ??
       group.items.find((v) => v.workspace?.cwd);
     group.label =
       source?.workspace?.repoName ||
@@ -735,19 +749,23 @@ export default function HubWorkspace({
                                 )?.title ?? v.state.parent.lineageId
                               }
                             >
-                              分支自：
+                              {parentKindLabel(v.state.parent)}自：
                               {views.find(
                                 (p) => p.id === v.state.parent?.lineageId,
                               )?.title ?? v.state.parent.lineageId}
                             </small>
                           ) : views.some(
-                              (c) => c.state.parent?.lineageId === v.id,
+                              (c) =>
+                                isForkParent(c.state.parent) &&
+                                c.state.parent?.lineageId === v.id,
                             ) ? (
                             <small>
                               原会话 ·{" "}
                               {
                                 views.filter(
-                                  (c) => c.state.parent?.lineageId === v.id,
+                                  (c) =>
+                                    isForkParent(c.state.parent) &&
+                                    c.state.parent?.lineageId === v.id,
                                 ).length
                               }{" "}
                               个分支
@@ -933,7 +951,7 @@ export default function HubWorkspace({
               <p className="hub-id">{v.id}</p>
               {v.state.parent && (
                 <p className="hub-parent">
-                  分支来源：
+                  {parentKindLabel(v.state.parent)}来源：
                   {views.find((p) => p.id === v.state.parent?.lineageId)
                     ?.title ?? v.state.parent.lineageId}
                   {views.some((p) => p.id === v.state.parent?.lineageId) && (

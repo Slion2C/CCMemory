@@ -38,7 +38,7 @@ export type ProjectSession = {
   id: string;
   title: string;
   state: {
-    parent?: { lineageId: string };
+    parent?: { lineageId: string; kind?: string };
     projectId?: string;
     workspaceBindings?: Record<string, string>;
     currentRun?: string;
@@ -55,7 +55,9 @@ export type ProjectSession = {
   };
 };
 const sessionLabel = (s: ProjectSession) =>
-  s.state.parent ? `分支 · ${s.title.replace(/（分支）$/, "")}` : s.title;
+  s.state.parent && s.state.parent.kind !== "handoff"
+    ? `分支 · ${s.title.replace(/（分支）$/, "")}`
+    : s.title;
 export function ProjectWorkspaces({
   project,
   catalog,
