@@ -29,7 +29,10 @@ type HandoffTargetBinding struct {
 
 // DecideHandoffTarget builds the empty target lineage at the administrator's
 // confirmation. It has no checkpoint, no run and no history yet; binding later
-// opens it. expectedSourceHead must equal the source's current chain hash.
+// opens it. expectedSourceHead identifies the frozen source cut: it may be the
+// source's current head, a stopped run's final head, or the active lease base.
+// The source is allowed to advance after the summary is produced; the target
+// still records the cut as its parent.
 func DecideHandoffTarget(source State, targetID, expectedSourceHead string, now time.Time) (State, error) {
 	if !productID(targetID) || targetID == source.ID {
 		return State{}, ErrConflict
@@ -37,8 +40,8 @@ func DecideHandoffTarget(source State, targetID, expectedSourceHead string, now 
 	if source.HiddenBranch() {
 		return State{}, ErrConflict
 	}
-	if !ValidHash(expectedSourceHead) || !source.HistoryHead.Valid() ||
-		source.HistoryHead.Hash != expectedSourceHead {
+	cut, ok := sourceCutHead(source, expectedSourceHead)
+	if !ValidHash(expectedSourceHead) || !ok {
 		return State{}, ErrConflict
 	}
 	title, _ := sessionMetadata(source)
@@ -53,12 +56,32 @@ func DecideHandoffTarget(source State, targetID, expectedSourceHead string, now 
 		Checkpoints:      map[string]Checkpoint{},
 		IssuedClaims:     map[string]Claim{},
 		ProjectID:        source.ProjectID,
-		Parent:           &Parent{Kind: ParentKindHandoff, LineageID: source.ID, CheckpointID: "", Head: source.HistoryHead},
+		Parent:           &Parent{Kind: ParentKindHandoff, LineageID: source.ID, CheckpointID: "", Head: cut},
 		Open:             false,
 		DeviceCopies:     map[string]string{},
 		DeviceWorkspaces: map[string]string{},
 	}
 	return target, nil
+}
+
+// sourceCutHead resolves a recorded handoff cut hash to the full history head.
+// A source may advance after the cut was frozen (the source session stays
+// resumable), so the current head is not the only acceptable answer. The
+// stopped run evidence and the active lease base both retain the cut head.
+func sourceCutHead(source State, expected string) (Head, bool) {
+	if source.HistoryHead.Valid() && source.HistoryHead.Hash == expected {
+		return source.HistoryHead, true
+	}
+	for _, run := range source.Runs {
+		if run.Evidence != nil && run.Evidence.FinalHistory.Valid() &&
+			run.Evidence.FinalHistory.Hash == expected {
+			return run.Evidence.FinalHistory, true
+		}
+	}
+	if source.Lease != nil && source.Lease.Base.Valid() && source.Lease.Base.Hash == expected {
+		return source.Lease.Base, true
+	}
+	return Head{}, false
 }
 
 // CreateHandoffTarget creates or returns the target lineage for a confirmed
@@ -104,12 +127,18 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 	return out, err
 }
 
-// validateHandoffParent proves an existing target still names the same source
-// cut. It is used by both create and bind idempotency.
+// validateHandoffParent proves an existing target still names a real source
+// cut. It is used by both create and bind idempotency. The source may have
+// advanced after the cut was frozen, so compare against the recorded cut head,
+// not the source's current head.
 func validateHandoffParent(source, target State) error {
 	if target.Parent == nil || target.Parent.Kind != ParentKindHandoff ||
 		target.Parent.LineageID != source.ID || target.Parent.CheckpointID != "" ||
-		target.Parent.Head != source.HistoryHead || !source.HistoryHead.Valid() {
+		!target.Parent.Head.Valid() {
+		return ErrConflict
+	}
+	cut, ok := sourceCutHead(source, target.Parent.Head.Hash)
+	if !ok || cut != target.Parent.Head {
 		return ErrConflict
 	}
 	if len(target.Checkpoints) != 0 || len(target.Runs) != 0 {

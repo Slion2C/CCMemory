@@ -57,6 +57,32 @@ func TestDecideHandoffTargetCreatesEmptyChildOfSourceHead(t *testing.T) {
 	}
 }
 
+func TestDecideHandoffTargetUsesStoppedRunCutAfterSourceAdvanced(t *testing.T) {
+	source := handoffSourceState()
+	cut := source.HistoryHead
+	source.HistoryHead = Head{
+		Offset:  135,
+		Records: 5,
+		Hash:    "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+	}
+	source.Runs["run-1"] = Run{
+		ID:       "run-1",
+		State:    "stopped",
+		Evidence: &Evidence{FinalHistory: cut},
+	}
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	target, err := DecideHandoffTarget(source, "lin-target", cut.Hash, now)
+	if err != nil {
+		t.Fatalf("decide after source advanced: %v", err)
+	}
+	if target.Parent == nil || target.Parent.Head != cut {
+		t.Fatalf("parent head = %+v, want frozen cut %+v", target.Parent, cut)
+	}
+	if err := validateHandoffParent(source, target); err != nil {
+		t.Fatalf("advanced source rejected by parent validation: %v", err)
+	}
+}
+
 func TestDecideHandoffTargetRejectsHeadThatDoesNotMatchSource(t *testing.T) {
 	source := handoffSourceState()
 	_, err := DecideHandoffTarget(source, "lin-target", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", time.Now())
