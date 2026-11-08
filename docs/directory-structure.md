@@ -83,7 +83,7 @@ internal/
     └── legacyjson/       旧版 metadata.json 格式，用于兼容性测试
 ```
 
-`internal/sessions` 的类型关系与职责边界见 [sessions-package.md](sessions-package.md)。
+`internal/sessions` 现在保留兼容别名与仓库身份规则；目标模块划分见 [module-architecture.md](module-architecture.md)。
 
 依赖规则要点：
 
@@ -125,7 +125,6 @@ docs/
 ├── architecture.md         总体目标架构（含尚未实现的部分）
 ├── technology-stack.md     技术栈选择与验证门槛
 ├── directory-structure.md  本文档
-├── sessions-package.md     internal/sessions 的类型关系与职责边界
 ├── execution-protocol.md   总体协议说明：结论、术语、不变量与状态模型
 ├── adr/                    架构决策记录
 │   ├── 0001-first-agent-combination.md
