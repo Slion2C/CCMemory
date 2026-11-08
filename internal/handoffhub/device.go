@@ -23,12 +23,13 @@ type DeviceRepository interface {
 // DeviceService handles Runner-scoped handoff work. It never accepts an
 // administrator caller and only acts for the device recorded on the handoff.
 type DeviceService struct {
-	repo  DeviceRepository
-	now   func() time.Time
-	newID func(prefix string) string
+	repo      DeviceRepository
+	summaries handoff.SummaryCAS
+	now       func() time.Time
+	newID     func(prefix string) string
 }
 
-// NewDevice binds the device service to its storage port.
+// NewDevice binds the device service to its storage and summary CAS ports.
 func NewDevice(repo DeviceRepository, opts Options) *DeviceService {
 	now := opts.Now
 	if now == nil {
@@ -38,7 +39,7 @@ func NewDevice(repo DeviceRepository, opts Options) *DeviceService {
 	if newID == nil {
 		newID = randomID
 	}
-	return &DeviceService{repo: repo, now: now, newID: newID}
+	return &DeviceService{repo: repo, summaries: opts.Summaries, now: now, newID: newID}
 }
 
 // Assigned returns the active handoffs this device has a role in.
@@ -78,7 +79,7 @@ func assignedRoles(record handoff.Record, deviceID string) []handoff.Role {
 		if record.TargetDeviceID == deviceID {
 			roles = append(roles, handoff.RoleTarget)
 		}
-	case handoff.StatusStopping:
+	case handoff.StatusStopping, handoff.StatusSummarizing:
 		if record.SourceDeviceID == deviceID {
 			roles = append(roles, handoff.RoleSource)
 		}
@@ -233,6 +234,158 @@ func (s *DeviceService) ReportStop(ctx context.Context, deviceID, id string, rep
 		}
 	}
 	return handoff.Record{}, handoff.ErrConflict
+}
+
+// UploadSummary stores one source device's summary body in the Hub CAS. The
+// device must be the source of a handoff that is currently summarizing, or the
+// upload must repeat the digest already recorded for a summary_ready handoff.
+func (s *DeviceService) UploadSummary(ctx context.Context, deviceID, id string, body []byte) (handoff.SummaryDigest, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return handoff.SummaryDigest{}, handoff.ErrForbidden
+	}
+	if s.summaries == nil {
+		return handoff.SummaryDigest{}, errors.New("Hub 未配置摘要内容存储")
+	}
+	if len(body) == 0 {
+		return handoff.SummaryDigest{}, fmt.Errorf("%w：摘要正文为空", handoff.ErrInvalidRequest)
+	}
+	if int64(len(body)) > handoff.MaxSummaryBytes {
+		return handoff.SummaryDigest{}, fmt.Errorf("%w：摘要正文超过 %d 字节", handoff.ErrInvalidRequest, handoff.MaxSummaryBytes)
+	}
+	if err := handoff.ValidateSummary(string(body)); err != nil {
+		return handoff.SummaryDigest{}, fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
+	}
+	record, err := s.repo.Handoff(ctx, id)
+	if err != nil {
+		return handoff.SummaryDigest{}, err
+	}
+	if record.SourceDeviceID != deviceID {
+		return handoff.SummaryDigest{}, handoff.ErrWrongDevice
+	}
+	switch record.Status {
+	case handoff.StatusSummarizing:
+	case handoff.StatusSummaryReady:
+		if record.SummarySHA256 == "" {
+			return handoff.SummaryDigest{}, handoff.ErrConflict
+		}
+	default:
+		return handoff.SummaryDigest{}, handoff.ErrConflict
+	}
+	digest, err := s.summaries.PutSummary(ctx, body)
+	if err != nil {
+		return handoff.SummaryDigest{}, err
+	}
+	if record.Status == handoff.StatusSummaryReady && record.SummarySHA256 != digest.SHA256 {
+		return handoff.SummaryDigest{}, handoff.ErrConflict
+	}
+	return digest, nil
+}
+
+// ReportSummary records the validated summary metadata or one of the two fixed
+// summary failures. A repeated report for the state it already produced is
+// idempotent and writes no second event.
+func (s *DeviceService) ReportSummary(ctx context.Context, deviceID, id string, report handoff.SummaryReport) (handoff.Record, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	if err := report.Validate(); err != nil {
+		return handoff.Record{}, err
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		record, err := s.repo.Handoff(ctx, id)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		if err := requireRoleDevice(record, deviceID, report.Role); err != nil {
+			return handoff.Record{}, err
+		}
+		next, changed, err := s.applySummary(ctx, record, report, s.now().UTC())
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		if !changed {
+			return next, nil
+		}
+		event := s.summaryEvent(next, record.Status, report, deviceID)
+		if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+			if errors.Is(err, handoff.ErrConflict) {
+				continue
+			}
+			return handoff.Record{}, err
+		}
+		return next, nil
+	}
+	return handoff.Record{}, handoff.ErrConflict
+}
+
+func (s *DeviceService) applySummary(ctx context.Context, record handoff.Record, report handoff.SummaryReport, now time.Time) (handoff.Record, bool, error) {
+	switch record.Status {
+	case handoff.StatusSummarizing:
+		if !report.Passed {
+			next, _, err := handoff.DecideFailed(record, report.FailureCode, report.Message, now)
+			return next, true, err
+		}
+		if err := s.requireStoredSummary(ctx, report.Summary); err != nil {
+			return handoff.Record{}, false, err
+		}
+		next, _, err := handoff.DecideSummarized(record, report.Summary, now)
+		return next, true, err
+	case handoff.StatusSummaryReady:
+		if report.Passed && summaryMatchesRecord(report.Summary, record) {
+			return record, false, nil
+		}
+		return handoff.Record{}, false, handoff.ErrConflict
+	case handoff.StatusFailed:
+		if !report.Passed && record.FailureCode == report.FailureCode {
+			return record, false, nil
+		}
+		return handoff.Record{}, false, handoff.ErrConflict
+	default:
+		if report.Passed && summaryMatchesRecord(report.Summary, record) {
+			return record, false, nil
+		}
+		return handoff.Record{}, false, handoff.ErrConflict
+	}
+}
+
+// requireStoredSummary proves the body named by the report is already in the
+// CAS with the recorded size and structure. The Hub never trusts source-side
+// validation alone.
+func (s *DeviceService) requireStoredSummary(ctx context.Context, summary handoff.Summary) error {
+	if s.summaries == nil {
+		return errors.New("Hub 未配置摘要内容存储")
+	}
+	body, err := s.summaries.GetSummary(ctx, summary.SHA256)
+	if err != nil {
+		return fmt.Errorf("%w：摘要正文未上传（%v）", handoff.ErrInvalidRequest, err)
+	}
+	if int64(len(body)) != summary.Bytes {
+		return fmt.Errorf("%w：摘要大小与正文不符", handoff.ErrInvalidRequest)
+	}
+	if err := handoff.ValidateSummary(string(body)); err != nil {
+		return fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
+	}
+	return nil
+}
+
+func summaryMatchesRecord(summary handoff.Summary, record handoff.Record) bool {
+	return record.SummarySHA256 == summary.SHA256 &&
+		record.SummaryBytes == summary.Bytes &&
+		record.SummaryTokensEstimated == summary.TokensEstimated &&
+		record.SkillVersion == summary.SkillVersion &&
+		record.RedactionRuleVersion == summary.RedactionRuleVersion &&
+		record.RedactionCount == summary.RedactionCount
+}
+
+func (s *DeviceService) summaryEvent(record handoff.Record, from handoff.Status, report handoff.SummaryReport, deviceID string) handoff.Event {
+	event := s.event(record, from, handoff.RoleSource, handoff.EventSummaryReport, deviceID)
+	event.SummarySHA256 = ""
+	if report.Passed {
+		event.SummarySHA256 = report.Summary.SHA256
+	}
+	return event
 }
 
 func requireRoleDevice(record handoff.Record, deviceID string, role handoff.Role) error {

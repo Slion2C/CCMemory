@@ -290,15 +290,74 @@ func HasRole(roles []Role, want Role) bool {
 	return false
 }
 
+// MaxSummaryBytes bounds one summary body. The source runner uses the same
+// limit while capturing the Agent's output, and the Hub re-checks it before
+// storing anything.
+const MaxSummaryBytes int64 = 8 << 20
+
 // Summary is the stored summary metadata. The body lives in a content-addressed
 // store keyed by SHA256.
 type Summary struct {
-	SHA256               string
-	Bytes                int64
-	TokensEstimated      int
-	SkillVersion         string
-	RedactionRuleVersion string
-	RedactionCount       int
+	SHA256               string `json:"sha256"`
+	Bytes                int64  `json:"bytes"`
+	TokensEstimated      int    `json:"tokensEstimated"`
+	SkillVersion         string `json:"skillVersion"`
+	RedactionRuleVersion string `json:"redactionRuleVersion"`
+	RedactionCount       int    `json:"redactionCount"`
+}
+
+// Valid reports whether every recorded metadata field is structurally usable.
+// It does not prove that the body exists; only the CAS can do that.
+func (s Summary) Valid() bool {
+	return ValidSHA256(s.SHA256) &&
+		s.Bytes > 0 && s.Bytes <= MaxSummaryBytes &&
+		s.TokensEstimated >= 0 &&
+		ValidSHA256(s.SkillVersion) &&
+		strings.TrimSpace(s.RedactionRuleVersion) != "" &&
+		s.RedactionCount >= 0
+}
+
+// SummaryReport is the source device's summary result. A passing report carries
+// the metadata of a body already uploaded to the summary CAS; a failing report
+// carries one of the two summary failure codes.
+type SummaryReport struct {
+	Role        Role        `json:"role"`
+	Passed      bool        `json:"passed"`
+	Message     string      `json:"message,omitempty"`
+	FailureCode FailureCode `json:"failureCode,omitempty"`
+	Summary     Summary     `json:"summary"`
+}
+
+// Validate rejects malformed summary reports before any record is written.
+func (r SummaryReport) Validate() error {
+	if r.Role != RoleSource {
+		return fmt.Errorf("%w：摘要结果必须来自源设备", ErrInvalidRequest)
+	}
+	if len(r.Message) > 1024 {
+		return fmt.Errorf("%w：摘要结果超出长度限制", ErrInvalidRequest)
+	}
+	if r.Passed {
+		if r.FailureCode != "" {
+			return fmt.Errorf("%w：成功的摘要结果不能携带失败码", ErrInvalidRequest)
+		}
+		if !r.Summary.Valid() {
+			return fmt.Errorf("%w：摘要元数据不完整", ErrInvalidRequest)
+		}
+		return nil
+	}
+	switch r.FailureCode {
+	case FailureSummarizeTimeout, FailureSummarizeInvalid:
+	default:
+		return fmt.Errorf("%w：摘要失败码必须是 summarize_timeout 或 summarize_invalid", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// SummaryContent is the administrator preview: metadata plus the exact body
+// read back from the CAS.
+type SummaryContent struct {
+	Summary Summary `json:"summary"`
+	Body    string  `json:"body"`
 }
 
 // Record is one cross-agent handoff. It carries the source cut, the target
@@ -407,6 +466,8 @@ const (
 	EventCancelled       EventAction = "cancelled"
 	EventPreflightReport EventAction = "preflight_report"
 	EventStopReport      EventAction = "stop_report"
+	EventSummaryReport   EventAction = "summary_report"
+	EventRegenerated     EventAction = "regenerated"
 )
 
 // Event is one append-only audit row for a handoff. Storage has no update or

@@ -5,10 +5,13 @@ import {
   cancelHandoff,
   createHandoff,
   fetchHandoff,
+  fetchHandoffSummary,
   listHandoffs,
+  regenerateHandoff,
   type DeviceInfo,
   type Handoff,
   type HandoffStatus,
+  type HandoffSummary,
 } from "./api";
 
 /** A native session location that can suggest an absolute target cwd. */
@@ -81,6 +84,7 @@ export default function HandoffPanel({
   candidates,
 }: Props) {
   const [current, setCurrent] = useState<Handoff | null>(null);
+  const [summary, setSummary] = useState<HandoffSummary | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [deviceId, setDeviceId] = useState("");
   const [cwd, setCwd] = useState("");
@@ -93,6 +97,7 @@ export default function HandoffPanel({
   useEffect(() => {
     let cancelled = false;
     setCurrent(null);
+    setSummary(null);
     setFormOpen(false);
     setDeviceId("");
     setCwd("");
@@ -134,6 +139,25 @@ export default function HandoffPanel({
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+    };
+  }, [current?.id, current?.status]);
+
+  useEffect(() => {
+    if (!current || current.status !== "summary_ready") {
+      setSummary(null);
+      return;
+    }
+    const id = current.id;
+    let cancelled = false;
+    fetchHandoffSummary(id)
+      .then((next) => {
+        if (!cancelled) setSummary(next);
+      })
+      .catch((cause) => {
+        if (!cancelled) setError(describe(cause));
+      });
+    return () => {
+      cancelled = true;
     };
   }, [current?.id, current?.status]);
 
@@ -194,8 +218,37 @@ export default function HandoffPanel({
     }
   };
 
+  const regenerate = async () => {
+    if (!current || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setCurrent(await regenerateHandoff(current.id));
+      setSummary(null);
+    } catch (cause) {
+      setError(describe(cause));
+      if (cause instanceof ApiError && cause.status === 409) {
+        try {
+          setCurrent(await fetchHandoff(current.id));
+        } catch {
+          /* keep the conflict message */
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const deviceName = (id: string) =>
     devices.find((device) => device.id === id)?.name || id;
+  const skillVersion = summary?.summary.skillVersion
+    ? summary.summary.skillVersion.slice(0, 12)
+    : "";
+  const tokens =
+    summary?.summary.tokensEstimated ?? current?.summaryTokensEstimated ?? 0;
+  const bytes = summary?.summary.bytes ?? current?.summaryBytes ?? 0;
+  const redactions =
+    summary?.summary.redactionCount ?? current?.redactionCount ?? 0;
   const suggestions = candidates
     .filter(
       (candidate) =>
@@ -228,7 +281,7 @@ export default function HandoffPanel({
       </div>
       <p className="panel-hint">
         在目标设备上创建一个属于其他 Agent
-        的新会话。摘要生成与确认将在交接流程中跟进；本阶段只创建和取消请求。
+        的新会话。摘要生成后可在此预览全文、重新生成，确认创建目标会话将在下一阶段开放。
       </p>
 
       {current && (
@@ -286,6 +339,50 @@ export default function HandoffPanel({
                 failureLabels[current.failureCode ?? ""] ||
                 "交接失败"}
             </p>
+          )}
+          {current.status === "summary_ready" && (
+            <div className="handoff-summary" data-testid="handoff-summary">
+              <dl>
+                <div>
+                  <dt>摘要大小</dt>
+                  <dd data-testid="handoff-summary-bytes">{bytes} 字节</dd>
+                </div>
+                <div>
+                  <dt>估算 tokens</dt>
+                  <dd data-testid="handoff-summary-tokens">{tokens}</dd>
+                </div>
+                <div>
+                  <dt>脱敏条目</dt>
+                  <dd data-testid="handoff-summary-redactions">{redactions}</dd>
+                </div>
+                <div>
+                  <dt>摘要技能</dt>
+                  <dd data-testid="handoff-summary-skill">
+                    <code>{skillVersion || "未知"}</code>
+                  </dd>
+                </div>
+              </dl>
+              {summary ? (
+                <pre
+                  className="handoff-summary-body"
+                  data-testid="handoff-summary-body"
+                >
+                  {summary.body}
+                </pre>
+              ) : (
+                <p className="panel-hint" role="status">
+                  正在读取摘要正文…
+                </p>
+              )}
+              <button
+                type="button"
+                data-testid="handoff-regenerate"
+                disabled={busy}
+                onClick={() => void regenerate()}
+              >
+                {busy ? "正在重新生成…" : "重新生成"}
+              </button>
+            </div>
           )}
           {cancellableStatuses.has(current.status) && (
             <button

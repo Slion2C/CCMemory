@@ -34,3 +34,23 @@ func (c *ControlClient) ReportHandoffStop(ctx context.Context, token, id string,
 	}{Action: "stop_report", Report: report}, &out)
 	return out, err
 }
+
+// UploadHandoffSummary stores one summary body in the Hub CAS and returns the
+// digest the later summary_report must name.
+func (c *ControlClient) UploadHandoffSummary(ctx context.Context, token, id string, body []byte) (handoff.SummaryDigest, error) {
+	var out handoff.SummaryDigest
+	err := c.executionRequest(ctx, token, "POST", "/api/hub/handoffs/"+url.PathEscape(id)+"/summary", struct {
+		Body string `json:"body"`
+	}{Body: string(body)}, &out)
+	return out, err
+}
+
+// ReportHandoffSummary submits the summary metadata or a fixed summary failure.
+func (c *ControlClient) ReportHandoffSummary(ctx context.Context, token, id string, report handoff.SummaryReport) (handoff.Record, error) {
+	var out handoff.Record
+	err := c.executionRequest(ctx, token, "POST", "/api/hub/handoffs/"+url.PathEscape(id), struct {
+		Action string                `json:"action"`
+		Report handoff.SummaryReport `json:"report"`
+	}{Action: "summary_report", Report: report}, &out)
+	return out, err
+}

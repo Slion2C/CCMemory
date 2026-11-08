@@ -96,6 +96,14 @@ func (h *handoffRunner) ReportStop(ctx context.Context, task handoffengine.Task,
 	return h.client.ReportHandoffStop(ctx, token, task.Handoff.ID, report)
 }
 
+func (h *handoffRunner) ReportSummary(ctx context.Context, task handoffengine.Task, report handoff.SummaryReport) (handoff.Record, error) {
+	token, ok := h.token()
+	if !ok {
+		return handoff.Record{}, errors.New("设备尚未配对，无法上报摘要结果")
+	}
+	return h.client.ReportHandoffSummary(ctx, token, task.Handoff.ID, report)
+}
+
 // PreflightSource verifies the source workspace, normalized repository, commit
 // and that no queued input is still unconfirmed.
 func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.Task) (handoffengine.PreflightOutcome, error) {

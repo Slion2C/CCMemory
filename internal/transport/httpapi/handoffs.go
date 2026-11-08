@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -18,6 +19,8 @@ type HandoffService interface {
 	Get(ctx context.Context, id string) (handoff.Record, error)
 	BySource(ctx context.Context, sourceLineageID string) ([]handoff.Record, error)
 	Cancel(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
+	Regenerate(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
+	Summary(ctx context.Context, caller handoff.Caller, id string) (handoff.SummaryContent, error)
 }
 
 // HandoffDeviceService is the Runner-scoped handoff capability. Every method
@@ -27,6 +30,8 @@ type HandoffDeviceService interface {
 	Assigned(ctx context.Context, deviceID string) ([]handoff.DeviceAssignment, error)
 	ReportPreflight(ctx context.Context, deviceID, id string, report handoff.PreflightReport) (handoff.Record, error)
 	ReportStop(ctx context.Context, deviceID, id string, report handoff.StopReport) (handoff.Record, error)
+	UploadSummary(ctx context.Context, deviceID, id string, body []byte) (handoff.SummaryDigest, error)
+	ReportSummary(ctx context.Context, deviceID, id string, report handoff.SummaryReport) (handoff.Record, error)
 }
 
 // isHandoffDevicePath admits Runner device tokens only on the device task feed
@@ -40,7 +45,15 @@ func isHandoffDevicePath(r *http.Request) bool {
 		return false
 	}
 	rest, ok := strings.CutPrefix(r.URL.Path, "/api/hub/handoffs/")
-	return ok && rest != "" && !strings.Contains(rest, "/")
+	if !ok || rest == "" {
+		return false
+	}
+	if strings.HasSuffix(rest, "/summary") && strings.Count(rest, "/") == 1 {
+		// Device-side summary body upload. The GET preview on the same path is
+		// administrator-only and stays outside this predicate.
+		return true
+	}
+	return !strings.Contains(rest, "/")
 }
 
 func handoffCaller(r *http.Request) handoff.Caller {
@@ -125,17 +138,89 @@ func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &q) {
 		return
 	}
-	if strings.TrimSpace(q.Action) != "cancel" {
+	var (
+		out handoff.Record
+		err error
+	)
+	switch strings.TrimSpace(q.Action) {
+	case "cancel":
+		out, err = s.Handoffs.Cancel(r.Context(), handoffCaller(r), id)
+	case "regenerate":
+		out, err = s.Handoffs.Regenerate(r.Context(), handoffCaller(r), id)
+	default:
 		fail(w, http.StatusNotImplemented, "该交接操作尚未实现")
 		return
 	}
-	out, err := s.Handoffs.Cancel(r.Context(), handoffCaller(r), id)
 	if err != nil {
 		handoffError(w, err)
 		return
 	}
 	s.notifyChange("directory")
 	response(w, out)
+}
+
+// hubHandoffSummary serves the administrator preview (GET) and the source
+// device's body upload (POST). The two directions share a path but never a
+// principal: a device token cannot read the preview, and an administrator
+// cannot upload a source summary.
+func (s *Server) hubHandoffSummary(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if r.Method == http.MethodGet {
+		if s.Handoffs == nil {
+			fail(w, http.StatusNotFound, "接口不存在")
+			return
+		}
+		if _, ok := s.requireAdmin(w, r); !ok {
+			return
+		}
+		out, err := s.Handoffs.Summary(r.Context(), handoffCaller(r), id)
+		if err != nil {
+			handoffError(w, err)
+			return
+		}
+		response(w, out)
+		return
+	}
+	if s.HandoffDevices == nil {
+		fail(w, http.StatusNotFound, "接口不存在")
+		return
+	}
+	principal, ok := auth.PrincipalFrom(r.Context())
+	if !ok || principal.DeviceID == "" {
+		fail(w, http.StatusForbidden, "该接口只接受设备令牌")
+		return
+	}
+	var upload struct {
+		Body string `json:"body"`
+	}
+	if !readSummaryBody(w, r, &upload) {
+		return
+	}
+	digest, err := s.HandoffDevices.UploadSummary(r.Context(), principal.DeviceID, id, []byte(upload.Body))
+	if err != nil {
+		handoffError(w, err)
+		return
+	}
+	s.notifyChange("directory")
+	response(w, digest)
+}
+
+// readSummaryBody accepts a JSON envelope that can be several megabytes
+// larger than a normal API request. The service still enforces the strict
+// 8 MiB body cap.
+func readSummaryBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, handoff.MaxSummaryBytes*2+1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		fail(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		fail(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
+		return false
+	}
+	return true
 }
 
 // hubHandoffAssigned returns the active handoffs this Runner device has a role
@@ -192,6 +277,13 @@ func (s *Server) hubHandoffDeviceAction(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		out, err = s.HandoffDevices.ReportStop(r.Context(), deviceID, id, report)
+	case "summary_report":
+		var report handoff.SummaryReport
+		if json.Unmarshal(body.Report, &report) != nil {
+			fail(w, http.StatusBadRequest, "摘要结果无效")
+			return
+		}
+		out, err = s.HandoffDevices.ReportSummary(r.Context(), deviceID, id, report)
 	default:
 		fail(w, http.StatusForbidden, "设备令牌只能上报交接结果")
 		return
@@ -213,7 +305,7 @@ func handoffError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, handoff.ErrForbidden), errors.Is(err, handoff.ErrWrongDevice):
 		fail(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, handoff.ErrNotFound):
+	case errors.Is(err, handoff.ErrNotFound), errors.Is(err, handoff.ErrSummaryNotFound):
 		fail(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, handoff.ErrSourceNotBound),
 		errors.Is(err, handoff.ErrActiveConflict),

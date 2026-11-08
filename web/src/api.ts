@@ -212,9 +212,25 @@ export type Handoff = {
   summarySha256?: string;
   summaryBytes?: number;
   summaryTokensEstimated?: number;
+  skillVersion?: string;
+  redactionRuleVersion?: string;
+  redactionCount?: number;
   createdAt: string;
   updatedAt: string;
   readyAt?: string;
+};
+
+/** Stored summary metadata and body returned by the administrator preview. */
+export type HandoffSummary = {
+  summary: {
+    sha256: string;
+    bytes: number;
+    tokensEstimated: number;
+    skillVersion: string;
+    redactionRuleVersion: string;
+    redactionCount: number;
+  };
+  body: string;
 };
 
 export type HandoffCreate = {
@@ -366,6 +382,20 @@ export function createHandoff(input: HandoffCreate): Promise<Handoff> {
 export function cancelHandoff(id: string): Promise<Handoff> {
   return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
     action: "cancel",
+  });
+}
+
+/** Read the stored summary body and metadata. Administrator only in this slice. */
+export function fetchHandoffSummary(id: string): Promise<HandoffSummary> {
+  return api<HandoffSummary>(
+    `/hub/handoffs/${encodeURIComponent(id)}/summary`,
+  );
+}
+
+/** Re-run the summary at the same source cut after summary_ready. */
+export function regenerateHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "regenerate",
   });
 }
 

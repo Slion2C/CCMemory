@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"agentrepo/internal/handoff"
@@ -164,6 +166,177 @@ func TestDeviceStopReportWithoutEvidenceIsRejected(t *testing.T) {
 	}), "", nil)
 	if res.Code != http.StatusBadRequest {
 		t.Fatalf("missing evidence = %d %s", res.Code, res.Body.String())
+	}
+}
+
+func advanceToSummarizing(t *testing.T, srv *Server, id string) (sourceToken, targetToken string) {
+	t.Helper()
+	sourceToken = pairBlobDevice(t, srv, "dev-source", []string{"*"})
+	targetToken = pairBlobDevice(t, srv, "dev-target", []string{"*"})
+	runPreflightReport(t, srv, sourceToken, id, "source", true, "")
+	runPreflightReport(t, srv, targetToken, id, "target", true, "")
+	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+id, sourceToken, mustJSON(t, map[string]any{
+		"action": "stop_report",
+		"report": map[string]any{
+			"role": "source", "passed": true,
+			"evidence": map[string]any{
+				"supervisor": "windows-job", "inputClosed": true, "activeProcesses": 0, "finalHistoryHead": testHead,
+			},
+			"cut": map[string]any{
+				"cutId": "cut-1", "sourceHead": testHead, "sourceAdapterVersion": "claude-v1", "sourceCopyId": "copy-1",
+			},
+		},
+	}), "", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", res.Code, res.Body.String())
+	}
+	return sourceToken, targetToken
+}
+
+const summaryBody = "## 主要请求和意图\n目标\n## 当前工作涉及的文件和代码片段\n文件\n## 所有用户消息\n原文\n## 待办任务\n任务\n## 正在的工作\n进行中\n## 下一步建议\n继续"
+
+func TestDeviceUploadsSummaryAndReportsReady(t *testing.T) {
+	srv, _ := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	sourceToken, _ := advanceToSummarizing(t, srv, created.ID)
+
+	upload := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID+"/summary", sourceToken,
+		mustJSON(t, map[string]any{"body": summaryBody}), "", nil)
+	if upload.Code != http.StatusOK {
+		t.Fatalf("upload = %d %s", upload.Code, upload.Body.String())
+	}
+	var digest handoff.SummaryDigest
+	if err := json.Unmarshal(upload.Body.Bytes(), &digest); err != nil {
+		t.Fatalf("decode digest: %v", err)
+	}
+	summary := handoff.Summary{
+		SHA256:               digest.SHA256,
+		Bytes:                digest.Bytes,
+		TokensEstimated:      handoff.EstimateTokens(digest.Bytes),
+		SkillVersion:         strings.Repeat("a", 64),
+		RedactionRuleVersion: "redact-v1",
+		RedactionCount:       2,
+	}
+	report := map[string]any{"action": "summary_report", "report": map[string]any{
+		"role": "source", "passed": true, "summary": summary,
+	}}
+	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, sourceToken, mustJSON(t, report), "", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("report = %d %s", res.Code, res.Body.String())
+	}
+	record := decodeHandoff(t, res.Body.Bytes())
+	if record.Status != handoff.StatusSummaryReady || record.SummarySHA256 != digest.SHA256 ||
+		record.RedactionCount != 2 || record.SkillVersion != summary.SkillVersion {
+		t.Fatalf("record = %+v", record)
+	}
+
+	preview := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/summary", "",
+		"", "http://127.0.0.1:7433", headerCookie(admin))
+	if preview.Code != http.StatusOK {
+		t.Fatalf("preview = %d %s", preview.Code, preview.Body.String())
+	}
+	var content handoff.SummaryContent
+	if err := json.Unmarshal(preview.Body.Bytes(), &content); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if content.Body != summaryBody || content.Summary.SHA256 != digest.SHA256 {
+		t.Fatalf("preview = %+v", content)
+	}
+
+	// The report is idempotent after summary_ready.
+	repeat := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, sourceToken, mustJSON(t, report), "", nil)
+	if repeat.Code != http.StatusOK {
+		t.Fatalf("repeat = %d %s", repeat.Code, repeat.Body.String())
+	}
+	if decodeHandoff(t, repeat.Body.Bytes()).Status != handoff.StatusSummaryReady {
+		t.Fatalf("repeat = %s", repeat.Body.String())
+	}
+}
+
+func TestDeviceSummaryReportRejectsWrongDigest(t *testing.T) {
+	srv, _ := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	sourceToken, _ := advanceToSummarizing(t, srv, created.ID)
+
+	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, sourceToken, mustJSON(t, map[string]any{
+		"action": "summary_report",
+		"report": map[string]any{
+			"role": "source", "passed": true,
+			"summary": handoff.Summary{
+				SHA256: strings.Repeat("f", 64), Bytes: 10, TokensEstimated: 3,
+				SkillVersion: strings.Repeat("a", 64), RedactionRuleVersion: "redact-v1",
+			},
+		},
+	}), "", nil)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("wrong digest = %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestDeviceSummaryUploadRejectsAdministratorAndOtherDevice(t *testing.T) {
+	srv, _ := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	_, targetToken := advanceToSummarizing(t, srv, created.ID)
+
+	body := mustJSON(t, map[string]any{"body": summaryBody})
+	if res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID+"/summary", "",
+		body, "http://127.0.0.1:7433", headerCookie(admin)); res.Code != http.StatusForbidden && res.Code != http.StatusUnauthorized {
+		t.Fatalf("admin upload = %d %s", res.Code, res.Body.String())
+	}
+	if res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID+"/summary", targetToken, body, "", nil); res.Code != http.StatusForbidden {
+		t.Fatalf("target upload = %d %s", res.Code, res.Body.String())
+	}
+	// A device token cannot read the administrator preview.
+	if res := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/summary", targetToken, "", "", nil); res.Code != http.StatusUnauthorized && res.Code != http.StatusForbidden {
+		t.Fatalf("device preview = %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdministratorRegeneratesSummaryAtSameCut(t *testing.T) {
+	srv, store := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	sourceToken, _ := advanceToSummarizing(t, srv, created.ID)
+
+	upload := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID+"/summary", sourceToken, mustJSON(t, map[string]any{"body": summaryBody}), "", nil)
+	if upload.Code != http.StatusOK {
+		t.Fatalf("upload = %d %s", upload.Code, upload.Body.String())
+	}
+	var digest handoff.SummaryDigest
+	if err := json.Unmarshal(upload.Body.Bytes(), &digest); err != nil {
+		t.Fatalf("decode digest: %v", err)
+	}
+	summary := handoff.Summary{
+		SHA256: digest.SHA256, Bytes: digest.Bytes, TokensEstimated: handoff.EstimateTokens(digest.Bytes),
+		SkillVersion: strings.Repeat("a", 64), RedactionRuleVersion: "redact-v1",
+	}
+	if res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, sourceToken, mustJSON(t, map[string]any{
+		"action": "summary_report", "report": map[string]any{"role": "source", "passed": true, "summary": summary},
+	}), "", nil); res.Code != http.StatusOK {
+		t.Fatalf("report = %d %s", res.Code, res.Body.String())
+	}
+
+	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, "",
+		`{"action":"regenerate"}`, "http://127.0.0.1:7433", headerCookie(admin))
+	if res.Code != http.StatusOK {
+		t.Fatalf("regenerate = %d %s", res.Code, res.Body.String())
+	}
+	record := decodeHandoff(t, res.Body.Bytes())
+	if record.Status != handoff.StatusSummarizing || record.Attempt != 1 ||
+		record.CutID != "cut-1" || record.SummarySHA256 != digest.SHA256 {
+		t.Fatalf("record = %+v", record)
+	}
+	events, err := store.HandoffEvents(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	last := events[len(events)-1]
+	if last.Action != handoff.EventRegenerated || last.FromStatus != handoff.StatusSummaryReady ||
+		last.ToStatus != handoff.StatusSummarizing || last.ActorID == "" {
+		t.Fatalf("last event = %+v", last)
 	}
 }
 
