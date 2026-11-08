@@ -52,10 +52,18 @@ func main() {
 	case "invalid":
 		fmt.Print("不是六段摘要")
 		return
+	case "omit_users":
+		fmt.Print("## 主要请求和意图\n完成交接摘要\n" +
+			"## 当前工作涉及的文件和代码片段\n源文件\n" +
+			"## 所有用户消息\n用户原文被概括\n" +
+			"## 待办任务\n继续工作\n" +
+			"## 正在的工作\n摘要\n" +
+			"## 下一步建议\n确认摘要\n")
+		return
 	}
 	fmt.Print("## 主要请求和意图\n完成交接摘要 sk-ant-12345678901234567890\n" +
 		"## 当前工作涉及的文件和代码片段\n源文件 " + os.Getenv("AGENTREPO_FAKE_SECRET") + "\n" +
-		"## 所有用户消息\n用户原文\n" +
+		"## 所有用户消息\n请实现摘要\n" +
 		"## 待办任务\n继续工作\n" +
 		"## 正在的工作\n摘要\n" +
 		"## 下一步建议\n确认摘要\n")
@@ -308,6 +316,7 @@ func TestSummarizerMapsTimeoutEmptyAndInvalid(t *testing.T) {
 	}{
 		{"empty", handoffengine.ErrSummarizeEmpty},
 		{"invalid", handoff.ErrSummaryInvalid},
+		{"omit_users", handoff.ErrSummaryInvalid},
 		{"sleep", handoffengine.ErrSummarizeTimeout},
 	}
 	for _, tc := range cases {

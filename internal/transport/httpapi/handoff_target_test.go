@@ -65,8 +65,10 @@ func TestAdministratorConfirmsAndTargetBindsHandoff(t *testing.T) {
 		t.Fatalf("content = %+v, %v", content, err)
 	}
 
+	injected := handoff.InjectionMessage(record, summaryBody)
+	injectedJSON, _ := json.Marshal(injected)
 	lines := []string{
-		"{\"messages\":[{\"role\":\"user\",\"text\":\"注入消息\"}]}\n",
+		"{\"messages\":[{\"role\":\"user\",\"text\":" + string(injectedJSON) + "}]}\n",
 		"{\"messages\":[{\"role\":\"assistant\",\"text\":\"已收到\"}]}\n",
 	}
 	head, err := handoff.HeadFromLines(lines)
@@ -74,18 +76,21 @@ func TestAdministratorConfirmsAndTargetBindsHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := handoff.TargetReport{
-		Role:            handoff.RoleTarget,
-		Passed:          true,
-		ThreadID:        "thread-1",
-		NativeKey:       "native-1",
-		NativePath:      "/home/codex/sessions/thread-1.jsonl",
-		HomeID:          "/home/codex",
-		FileInstanceID:  "instance-1",
-		CWD:             "/work/repo",
-		InjectedMessage: handoff.InjectionMessage(record, summaryBody),
+		Role:   handoff.RoleTarget,
+		Passed: true,
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:       "thread-1",
+			NativeKey:      "native-1",
+			NativePath:     "/home/codex/sessions/thread-1.jsonl",
+			HomeID:         "/home/codex",
+			FileInstanceID: "instance-1",
+			CWD:            "/work/repo",
+		},
+		InjectedMessage: injected,
 		Lines:           lines,
 		Head:            head,
 		Recovered:       true,
+		TurnStatus:      "completed",
 	}
 	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, targetToken, mustJSON(t, map[string]any{
 		"action": "target_report",
@@ -173,4 +178,25 @@ func TestConfirmAndTargetReportRejectUnauthorizedCallers(t *testing.T) {
 		t.Fatalf("source target report = %d %s", res.Code, res.Body.String())
 	}
 	_ = targetToken
+}
+
+func TestLockedTargetRetryAnswersConflict(t *testing.T) {
+	srv, store := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	created.Status = handoff.StatusFailed
+	created.FailureCode = handoff.FailureTargetCreateFailed
+	created.FailureMessage = "创建中断"
+	created.TargetCreateProof = handoff.TargetCreateProofUnknown
+	if err := store.UpdateHandoff(t.Context(), created); err != nil {
+		t.Fatal(err)
+	}
+	res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID, "",
+		`{"action":"retry"}`, "http://127.0.0.1:7433", headerCookie(admin))
+	if res.Code != http.StatusConflict {
+		t.Fatalf("locked retry = %d %s", res.Code, res.Body.String())
+	}
+	if !strings.Contains(res.Body.String(), "保持锁定") {
+		t.Fatalf("blocked reason missing: %s", res.Body.String())
+	}
 }

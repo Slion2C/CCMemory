@@ -1,6 +1,7 @@
 package handoff_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -79,14 +80,16 @@ func passedTargetReport(t *testing.T) handoff.TargetReport {
 		t.Fatal(err)
 	}
 	return handoff.TargetReport{
-		Role:            handoff.RoleTarget,
-		Passed:          true,
-		ThreadID:        "thread-1",
-		NativeKey:       "native-key-1",
-		NativePath:      "/home/codex/sessions/thread-1.jsonl",
-		HomeID:          "/home/codex",
-		FileInstanceID:  "instance-1",
-		CWD:             "/work/repo",
+		Role:   handoff.RoleTarget,
+		Passed: true,
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:       "thread-1",
+			NativeKey:      "native-key-1",
+			NativePath:     "/home/codex/sessions/thread-1.jsonl",
+			HomeID:         "/home/codex",
+			FileInstanceID: "instance-1",
+			CWD:            "/work/repo",
+		},
 		InjectedMessage: "injected",
 		Lines:           targetLines(),
 		Head:            head,
@@ -149,9 +152,11 @@ func TestTargetReportAcceptsCreateFailureProofAndIdentity(t *testing.T) {
 		Role:        handoff.RoleTarget,
 		FailureCode: handoff.FailureTargetCreateFailed,
 		CreateProof: handoff.TargetCreateProofThreadExists,
-		ThreadID:    "thread-1",
-		NativePath:  "/home/codex/sessions/thread-1.jsonl",
-		Message:     "可恢复性验证失败",
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:   "thread-1",
+			NativePath: "/home/codex/sessions/thread-1.jsonl",
+		},
+		Message: "可恢复性验证失败",
 	}
 	if err := withThread.Validate(); err != nil {
 		t.Fatalf("thread_exists failure rejected: %v", err)
@@ -182,16 +187,16 @@ func TestTargetReportRejectsContradictoryCreateProof(t *testing.T) {
 			CreateProof: handoff.TargetCreateProofThreadExists,
 		},
 		"not started with thread": {
-			Role:        handoff.RoleTarget,
-			FailureCode: handoff.FailureTargetCreateFailed,
-			CreateProof: handoff.TargetCreateProofNotStarted,
-			ThreadID:    "thread-1",
+			Role:           handoff.RoleTarget,
+			FailureCode:    handoff.FailureTargetCreateFailed,
+			CreateProof:    handoff.TargetCreateProofNotStarted,
+			TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
 		},
 		"unknown but names a thread": {
-			Role:        handoff.RoleTarget,
-			FailureCode: handoff.FailureTargetCreateFailed,
-			CreateProof: handoff.TargetCreateProofUnknown,
-			ThreadID:    "thread-1",
+			Role:           handoff.RoleTarget,
+			FailureCode:    handoff.FailureTargetCreateFailed,
+			CreateProof:    handoff.TargetCreateProofUnknown,
+			TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
 		},
 		"unknown proof value": {
 			Role:        handoff.RoleTarget,
@@ -227,5 +232,23 @@ func TestRecordValidateRequiresTargetFieldsOnlyWhenPassed(t *testing.T) {
 	record := injectionRecord()
 	if err := record.Validate(); err != nil {
 		t.Fatalf("target_creating record without target fields rejected: %v", err)
+	}
+}
+
+func TestTargetReportJSONInlinesIdentityFields(t *testing.T) {
+	report := passedTargetReport(t)
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["threadId"] != "thread-1" || fields["nativePath"] != "/home/codex/sessions/thread-1.jsonl" {
+		t.Fatalf("identity fields not inlined: %v", fields)
+	}
+	if _, ok := fields["TargetIdentity"]; ok {
+		t.Fatalf("embedded identity leaked as a nested object: %v", fields)
 	}
 }

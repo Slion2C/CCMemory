@@ -34,14 +34,9 @@ type TargetBinding struct {
 	TargetLineageID string
 	SourceLineageID string
 	DeviceID        string
-	HomeID          string
-	FileInstanceID  string
-	NativeKey       string
-	ThreadID        string
-	CWD             string
-	NativePath      string
-	Lines           []string
-	Head            handoff.HistoryHead
+	handoff.TargetIdentity
+	Lines []string
+	Head  handoff.HistoryHead
 }
 
 // Options supplies deterministic time and IDs in tests, the summary CAS the
@@ -95,6 +90,11 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 			return handoff.Record{}, handoff.ErrSourceNotBound
 		}
 		return handoff.Record{}, fmt.Errorf("无法确认源会话：%w", err)
+	}
+	// v1 is Claude → Codex. Reject an unsupported source before any record or
+	// source stop exists, instead of stopping it and failing during the summary.
+	if source.Agent != "claude" {
+		return handoff.Record{}, fmt.Errorf("%w：首版源 Agent 仅支持 Claude，当前 %q", handoff.ErrInvalidRequest, source.Agent)
 	}
 	if in.RequestID != "" {
 		existing, ok, lookupErr := s.repo.HandoffByRequest(ctx, in.RequestID)
@@ -193,7 +193,7 @@ func (s *Service) Cancel(ctx context.Context, caller handoff.Caller, id string) 
 	if record.Status == handoff.StatusFailed {
 		return handoff.Record{}, fmt.Errorf("%w：失败的交接不能取消", handoff.ErrConflict)
 	}
-	if !cancellable(record.Status) {
+	if !record.Status.Cancellable() {
 		return handoff.Record{}, fmt.Errorf("%w（当前 %s）", handoff.ErrCancelTooLate, record.Status)
 	}
 	now := s.now().UTC()
@@ -219,7 +219,7 @@ func (s *Service) Cancel(ctx context.Context, caller handoff.Caller, id string) 
 				if latest.Status == handoff.StatusCancelled {
 					return latest, nil
 				}
-				if !cancellable(latest.Status) {
+				if !latest.Status.Cancellable() {
 					return handoff.Record{}, fmt.Errorf("%w（当前 %s）", handoff.ErrCancelTooLate, latest.Status)
 				}
 			}
@@ -413,16 +413,6 @@ func summaryFromRecord(record handoff.Record) handoff.Summary {
 	}
 }
 
-func cancellable(status handoff.Status) bool {
-	switch status {
-	case handoff.StatusRequested, handoff.StatusPreflighting, handoff.StatusStopping,
-		handoff.StatusSummarizing, handoff.StatusSummaryReady:
-		return true
-	default:
-		return false
-	}
-}
-
 func normalizeCreate(in handoff.CreateRequest) (handoff.CreateRequest, error) {
 	in.SourceLineageID = strings.TrimSpace(in.SourceLineageID)
 	in.TargetDeviceID = strings.TrimSpace(in.TargetDeviceID)
@@ -430,37 +420,22 @@ func normalizeCreate(in handoff.CreateRequest) (handoff.CreateRequest, error) {
 	in.TargetAgent = strings.ToLower(strings.TrimSpace(in.TargetAgent))
 	in.RequestID = strings.TrimSpace(in.RequestID)
 
-	if !validText(in.SourceLineageID, 256) {
+	if !handoff.ValidText(in.SourceLineageID, 256) {
 		return in, fmt.Errorf("%w：源会话无效", handoff.ErrInvalidRequest)
 	}
-	if !validText(in.TargetDeviceID, 128) {
+	if !handoff.ValidText(in.TargetDeviceID, 128) {
 		return in, fmt.Errorf("%w：目标设备无效", handoff.ErrInvalidRequest)
 	}
 	if in.TargetAgent != "codex" {
 		return in, fmt.Errorf("%w：首版目标 Agent 仅支持 Codex", handoff.ErrInvalidRequest)
 	}
-	if in.TargetCwd == "" || len(in.TargetCwd) > 4096 || !absolutePath(in.TargetCwd) || hasControl(in.TargetCwd) {
+	if in.TargetCwd == "" || len(in.TargetCwd) > 4096 || !absolutePath(in.TargetCwd) || handoff.HasControl(in.TargetCwd) {
 		return in, fmt.Errorf("%w：目标工作目录必须是绝对路径", handoff.ErrInvalidRequest)
 	}
-	if in.RequestID != "" && !validText(in.RequestID, 128) {
+	if in.RequestID != "" && !handoff.ValidText(in.RequestID, 128) {
 		return in, fmt.Errorf("%w：请求编号无效", handoff.ErrInvalidRequest)
 	}
 	return in, nil
-}
-
-// validText accepts the same identity shape lineage uses: non-empty, bounded,
-// and free of control characters. It deliberately allows '/' inside legacy
-// native keys.
-func validText(value string, max int) bool {
-	if value == "" || len(value) > max {
-		return false
-	}
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
 }
 
 // absolutePath accepts an absolute path for the target Runner's platform, not
@@ -478,15 +453,6 @@ func absolutePath(value string) bool {
 	if len(value) >= 3 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) &&
 		value[1] == ':' && (value[2] == '\\' || value[2] == '/') {
 		return true
-	}
-	return false
-}
-
-func hasControl(value string) bool {
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
 	}
 	return false
 }

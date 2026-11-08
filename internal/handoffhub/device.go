@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"agentrepo/internal/handoff"
+	"agentrepo/internal/sessions/redact"
 )
 
 // DeviceRepository is the storage surface the device-facing service needs.
@@ -279,6 +280,12 @@ func (s *DeviceService) UploadSummary(ctx context.Context, deviceID, id string, 
 	if err := handoff.ValidateSummary(string(body)); err != nil {
 		return handoff.SummaryDigest{}, fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
 	}
+	// The Hub never trusts the source device's redaction alone. Applying the
+	// shared rules again must be a no-op; any change means sensitive content
+	// survived the source pass and must not be stored.
+	if _, _, err := verifySummaryRedaction(body); err != nil {
+		return handoff.SummaryDigest{}, err
+	}
 	record, err := s.repo.Handoff(ctx, id)
 	if err != nil {
 		return handoff.SummaryDigest{}, err
@@ -350,11 +357,17 @@ func (s *DeviceService) applySummary(ctx context.Context, record handoff.Record,
 			next, _, err := handoff.DecideFailed(record, report.FailureCode, report.Message, now)
 			return next, true, err
 		}
-		if err := s.requireStoredSummary(ctx, report.Summary); err != nil {
+		ruleVersion, count, err := s.requireStoredSummary(ctx, report.Summary)
+		if err != nil {
 			return handoff.Record{}, false, err
 		}
 		next, _, err := handoff.DecideSummarized(record, report.Summary, now)
-		return next, true, err
+		if err != nil {
+			return handoff.Record{}, false, err
+		}
+		next.HubRedactionRuleVersion = ruleVersion
+		next.HubRedactionCount = count
+		return next, true, nil
 	case handoff.StatusSummaryReady:
 		if report.Passed && summaryMatchesRecord(report.Summary, record) {
 			return record, false, nil
@@ -374,23 +387,36 @@ func (s *DeviceService) applySummary(ctx context.Context, record handoff.Record,
 }
 
 // requireStoredSummary proves the body named by the report is already in the
-// CAS with the recorded size and structure. The Hub never trusts source-side
-// validation alone.
-func (s *DeviceService) requireStoredSummary(ctx context.Context, summary handoff.Summary) error {
+// CAS with the recorded size and structure, and re-applies the Hub-side
+// redaction rules. The Hub never trusts source-side validation alone. It
+// returns the rule version and marker count to record as Hub-side provenance.
+func (s *DeviceService) requireStoredSummary(ctx context.Context, summary handoff.Summary) (string, int, error) {
 	if s.summaries == nil {
-		return errors.New("Hub 未配置摘要内容存储")
+		return "", 0, errors.New("Hub 未配置摘要内容存储")
 	}
 	body, err := s.summaries.GetSummary(ctx, summary.SHA256)
 	if err != nil {
-		return fmt.Errorf("%w：摘要正文未上传（%v）", handoff.ErrInvalidRequest, err)
+		return "", 0, fmt.Errorf("%w：摘要正文未上传（%v）", handoff.ErrInvalidRequest, err)
 	}
 	if int64(len(body)) != summary.Bytes {
-		return fmt.Errorf("%w：摘要大小与正文不符", handoff.ErrInvalidRequest)
+		return "", 0, fmt.Errorf("%w：摘要大小与正文不符", handoff.ErrInvalidRequest)
 	}
 	if err := handoff.ValidateSummary(string(body)); err != nil {
-		return fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
+		return "", 0, fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
 	}
-	return nil
+	return verifySummaryRedaction(body)
+}
+
+// verifySummaryRedaction replays the shared text rules on a stored body. A
+// change means the source pass missed sensitive content, so the Hub rejects the
+// body instead of storing it. The count records the redaction markers the Hub
+// independently observed.
+func verifySummaryRedaction(body []byte) (string, int, error) {
+	text := string(body)
+	if redacted := redact.Text(text); redacted != text {
+		return "", 0, fmt.Errorf("%w：摘要仍含未脱敏的敏感内容", handoff.ErrInvalidRequest)
+	}
+	return redact.RuleVersion, strings.Count(text, "[REDACTED:"), nil
 }
 
 func summaryMatchesRecord(summary handoff.Summary, record handoff.Record) bool {
@@ -509,12 +535,7 @@ func (s *DeviceService) ReportTarget(ctx context.Context, deviceID, id string, r
 			TargetLineageID: record.TargetLineageID,
 			SourceLineageID: record.SourceLineageID,
 			DeviceID:        deviceID,
-			HomeID:          report.HomeID,
-			FileInstanceID:  report.FileInstanceID,
-			NativeKey:       report.NativeKey,
-			ThreadID:        report.ThreadID,
-			CWD:             report.CWD,
-			NativePath:      report.NativePath,
+			TargetIdentity:  report.TargetIdentity,
 			Lines:           report.Lines,
 			Head:            report.Head,
 		})
@@ -526,7 +547,7 @@ func (s *DeviceService) ReportTarget(ctx context.Context, deviceID, id string, r
 			next.TargetHomeID = report.HomeID
 			next.TargetFileInstanceID = report.FileInstanceID
 			next.TargetNativePath = report.NativePath
-			next, _, err = handoff.DecideFailed(next, handoff.FailureTargetBindFailed, truncateMessage(bindErr.Error()), now)
+			next, _, err = handoff.DecideFailed(next, handoff.FailureTargetBindFailed, handoff.TruncateMessage(bindErr.Error(), 1024), now)
 			if err != nil {
 				return handoff.Record{}, err
 			}
@@ -546,6 +567,11 @@ func (s *DeviceService) ReportTarget(ctx context.Context, deviceID, id string, r
 		next.TargetHomeID = report.HomeID
 		next.TargetFileInstanceID = report.FileInstanceID
 		next.TargetNativePath = report.NativePath
+		// Persist the read-only first turn evidence. Recovered is already
+		// required for a passed report; TurnStatus distinguishes a completed
+		// acknowledgement from a timeout that recovered through resume.
+		next.TargetTurnStatus = report.TurnStatus
+		next.TargetRecovered = report.Recovered
 		next, _, err = handoff.DecideTargetReady(next, now)
 		if err != nil {
 			return handoff.Record{}, err
@@ -588,8 +614,14 @@ func targetFailure(record handoff.Record, report handoff.TargetReport, now time.
 		if report.CWD != "" {
 			next.TargetCwd = report.CWD
 		}
+		if report.TurnStatus != "" {
+			next.TargetTurnStatus = report.TurnStatus
+		}
+		if report.Recovered {
+			next.TargetRecovered = true
+		}
 		next.TargetCreateProof = targetCreateProof(report)
-		next, _, err := handoff.DecideFailed(next, report.FailureCode, truncateMessage(report.Message), now)
+		next, _, err := handoff.DecideFailed(next, report.FailureCode, handoff.TruncateMessage(report.Message, 1024), now)
 		return next, true, err
 	case handoff.StatusFailed:
 		if record.FailureCode == report.FailureCode {
@@ -636,6 +668,14 @@ func (s *DeviceService) requireInjection(ctx context.Context, record handoff.Rec
 	if report.InjectedMessage != want {
 		return fmt.Errorf("%w：目标会话注入消息与摘要不一致", handoff.ErrConflict)
 	}
+	// Verify the first user message in the history the Hub is about to import,
+	// not just the text the device claims to have sent. History lines are
+	// platform records redacted by the lineage reader, so compare against the
+	// same redaction of the derived message.
+	first, ok := handoff.FirstUserMessage(report.Lines)
+	if !ok || first != redact.Text(want) {
+		return fmt.Errorf("%w：目标会话首条用户消息不是注入消息", handoff.ErrConflict)
+	}
 	return nil
 }
 
@@ -652,14 +692,6 @@ func (s *DeviceService) targetEvent(record handoff.Record, from handoff.Status, 
 		SummarySHA256: record.SummarySHA256,
 		CreatedAt:     record.UpdatedAt,
 	}
-}
-
-func truncateMessage(message string) string {
-	message = strings.TrimSpace(message)
-	if len(message) > 1024 {
-		return message[:1024]
-	}
-	return message
 }
 
 func requireRoleDevice(record handoff.Record, deviceID string, role handoff.Role) error {

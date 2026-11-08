@@ -377,7 +377,10 @@ func handoffError(w http.ResponseWriter, err error) {
 		errors.Is(err, handoff.ErrConflict),
 		errors.Is(err, handoff.ErrRequestConflict),
 		errors.Is(err, handoff.ErrCancelTooLate),
+		errors.Is(err, handoff.ErrNotRetryable),
 		errors.Is(err, handoff.ErrInvalidTransition):
+		// A locked retry is a conflict with the recorded evidence, not a server
+		// failure; the message carries the blocked reason.
 		fail(w, http.StatusConflict, err.Error())
 	default:
 		fail(w, http.StatusInternalServerError, "无法处理交接请求")

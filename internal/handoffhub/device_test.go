@@ -225,6 +225,9 @@ func TestSummaryReportMovesToSummaryReady(t *testing.T) {
 		got.RedactionCount != summary.RedactionCount {
 		t.Fatalf("record = %+v", got)
 	}
+	if got.HubRedactionRuleVersion == "" || got.HubRedactionCount != 0 {
+		t.Fatalf("hub redaction provenance = %+v", got)
+	}
 	if len(repo.events) != 1 || repo.events[0].Action != handoff.EventSummaryReport ||
 		repo.events[0].FromStatus != handoff.StatusSummarizing || repo.events[0].ToStatus != handoff.StatusSummaryReady ||
 		repo.events[0].SummarySHA256 != summary.SHA256 {
@@ -550,5 +553,14 @@ func TestReportOnTerminalRecordIsConflict(t *testing.T) {
 	})
 	if !errors.Is(err, handoff.ErrConflict) {
 		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+}
+
+func TestSummaryUploadRejectsContentThatStillNeedsRedaction(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	service := newDeviceServiceWithCAS(newFakeDeviceRepo(record), newFakeSummaryCAS())
+	body := strings.Replace(validSummaryBody, "原文", "sk-ant-12345678901234567890", 1)
+	if _, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", []byte(body)); !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("unredacted summary err = %v", err)
 	}
 }

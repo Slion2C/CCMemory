@@ -47,7 +47,8 @@ func TestValidateSummaryRejectsStructureViolations(t *testing.T) {
 		{name: "missing middle section", body: strings.Replace(validSummary, "## 待办任务\n- 无（用户明确要求已完成）\n\n", "", 1)},
 		{name: "wrong order", body: strings.Replace(validSummary, "## 待办任务\n- 无（用户明确要求已完成）\n\n## 正在的工作", "## 正在的工作\n切点时刻内核已实现。\n\n## 待办任务", 1)},
 		{name: "preamble", body: "这是摘要：\n" + validSummary},
-		{name: "extra level two heading", body: validSummary + "\n## 额外段落\n不应接受。\n"},
+		{name: "unknown heading preamble", body: "## 额外段落\n" + validSummary},
+		{name: "duplicate known heading", body: validSummary + "\n## 主要请求和意图\n重复。\n"},
 		{name: "similar but wrong title", body: strings.Replace(validSummary, "## 所有用户消息", "## 所有用户的消息", 1)},
 	}
 	for _, tt := range tests {
@@ -57,6 +58,43 @@ func TestValidateSummaryRejectsStructureViolations(t *testing.T) {
 				t.Fatalf("err = %v, want ErrSummaryInvalid", err)
 			}
 		})
+	}
+}
+
+func TestValidateSummaryIgnoresUnknownLevelTwoHeadingsInContent(t *testing.T) {
+	// A user message or code snippet may itself contain a "## " heading. It is
+	// section content, not a structural heading.
+	body := strings.Replace(validSummary,
+		"用户：实现 #75",
+		"用户：实现 #75\n\n## 代码片段\n```\n## 不是标题\n```", 1)
+	if err := handoff.ValidateSummary(body); err != nil {
+		t.Fatalf("unknown level-two heading in content rejected: %v", err)
+	}
+}
+
+func TestValidateSummaryUserMessagesRequiresVerbatimText(t *testing.T) {
+	body := strings.Replace(validSummary, "用户：实现 #75", "用户：实现 #75\n用户：第二条第\n多行内容", 1)
+	messages := []string{"实现 #75", "第二条第\r\n多行内容"}
+	if err := handoff.ValidateSummaryUserMessages(body, messages); err != nil {
+		t.Fatalf("verbatim messages rejected: %v", err)
+	}
+	missing := []string{"实现 #75", "被概括过的第二条"}
+	if err := handoff.ValidateSummaryUserMessages(body, missing); !errors.Is(err, handoff.ErrSummaryInvalid) {
+		t.Fatalf("condensed message err = %v, want ErrSummaryInvalid", err)
+	}
+	truncated := strings.Replace(validSummary, "用户：实现 #75", "用户：实现 #7", 1)
+	if err := handoff.ValidateSummaryUserMessages(truncated, []string{"实现 #75"}); !errors.Is(err, handoff.ErrSummaryInvalid) {
+		t.Fatalf("truncated message err = %v, want ErrSummaryInvalid", err)
+	}
+	if err := handoff.ValidateSummaryUserMessages(validSummary, nil); err != nil {
+		t.Fatalf("no messages rejected: %v", err)
+	}
+}
+
+func TestValidateSummaryUserMessagesRequiresSection(t *testing.T) {
+	body := strings.Replace(validSummary, "## 所有用户消息\n用户：实现 #75\n\n", "", 1)
+	if err := handoff.ValidateSummaryUserMessages(body, []string{"实现 #75"}); !errors.Is(err, handoff.ErrSummaryInvalid) {
+		t.Fatalf("missing section err = %v, want ErrSummaryInvalid", err)
 	}
 }
 

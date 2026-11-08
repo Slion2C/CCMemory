@@ -182,3 +182,66 @@ func TestDeleteLineageWithoutSummariesCallsNoCleanup(t *testing.T) {
 		t.Fatal("cleanup called without summary digests")
 	}
 }
+
+func putLifecycleStateWithParent(t *testing.T, s *Store, state lineage.State) {
+	t.Helper()
+	if err := s.ProtocolTransaction(context.Background(), func(tx lineage.Transaction) error {
+		return tx.PutState(state)
+	}); err != nil {
+		t.Fatalf("put state %s: %v", state.ID, err)
+	}
+}
+
+func TestDeleteSourceLineageAllowsRealHandoffChild(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	putLifecycleState(t, s, "lin-source")
+	// The real target Parent.Kind is handoff, not a fake child without Parent.
+	putLifecycleStateWithParent(t, s, lineage.State{
+		ID: "lin-target", Title: "lin-target", Agent: "codex",
+		Parent: &lineage.Parent{Kind: lineage.ParentKindHandoff, LineageID: "lin-source"},
+	})
+	record := lifecycleHandoff("lin-source", "lin-target")
+	event := handoffEvent("ev-handoff-child", record.ID, handoff.EventConfirmed, handoff.StatusSummaryReady, handoff.StatusTargetCreating)
+	if err := s.CreateHandoffWithEvent(ctx, record, event); err != nil {
+		t.Fatalf("create handoff: %v", err)
+	}
+	var cleaned []string
+	if err := deleteLineageWithCleanup(t, s, "lin-source", &cleaned); err != nil {
+		t.Fatalf("delete source with handoff child: %v", err)
+	}
+	if _, err := s.Handoff(ctx, record.ID); !errors.Is(err, handoff.ErrNotFound) {
+		t.Fatalf("handoff survived cascade: %v", err)
+	}
+	var target lineage.State
+	if err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		var readErr error
+		target, readErr = tx.State("lin-target")
+		return readErr
+	}); err != nil {
+		t.Fatalf("target lineage removed: %v", err)
+	}
+	if target.Parent == nil || target.Parent.Kind != lineage.ParentKindHandoff {
+		t.Fatalf("target parent = %+v", target.Parent)
+	}
+}
+
+func TestDeleteSourceLineageStillBlocksForkChild(t *testing.T) {
+	s := openTestStore(t)
+	putLifecycleState(t, s, "lin-source")
+	putLifecycleStateWithParent(t, s, lineage.State{
+		ID: "lin-fork", Title: "lin-fork", Agent: "claude",
+		Parent: &lineage.Parent{Kind: lineage.ParentKindFork, LineageID: "lin-source"},
+	})
+	var cleaned []string
+	err := deleteLineageWithCleanup(t, s, "lin-source", &cleaned)
+	if !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if err := s.ProtocolTransaction(context.Background(), func(tx lineage.Transaction) error {
+		_, readErr := tx.State("lin-source")
+		return readErr
+	}); err != nil {
+		t.Fatalf("blocked source was removed: %v", err)
+	}
+}

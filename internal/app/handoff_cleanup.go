@@ -26,11 +26,7 @@ func cleanupHandoffCuts(ctx context.Context, dataDir string, lookup func(context
 	if err != nil {
 		return fmt.Errorf("无法读取本地交接切点：%w", err)
 	}
-	type state struct {
-		terminal bool
-		known    bool
-	}
-	states := map[string]state{}
+	states := map[string]cutDisposition{}
 	var errs []error
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -58,10 +54,10 @@ func cleanupHandoffCuts(ctx context.Context, dataDir string, lookup func(context
 		}
 		cached, ok := states[cut.HandoffID]
 		if !ok {
-			cached.terminal, cached.known = cutIsTerminal(ctx, cut.HandoffID, lookup)
+			cached = cutDispositionFor(ctx, cut.HandoffID, lookup)
 			states[cut.HandoffID] = cached
 		}
-		if !cached.known || !cached.terminal {
+		if cached != cutRemove {
 			continue
 		}
 		if err := os.RemoveAll(dir); err != nil {
@@ -71,24 +67,38 @@ func cleanupHandoffCuts(ctx context.Context, dataDir string, lookup func(context
 	return errors.Join(errs...)
 }
 
-// cutIsTerminal reports whether a handoff no longer needs its local cut. A
-// lookup error other than not-found is transient: keep the cut and try again on
-// the next poll.
-func cutIsTerminal(ctx context.Context, id string, lookup func(context.Context, string) (handoff.Record, error)) (bool, bool) {
+// cutDisposition is the explicit cleanup decision for one local cut.
+type cutDisposition uint8
+
+const (
+	// cutUnknown means the lookup failed transiently: keep the cut and retry on
+	// the next poll.
+	cutUnknown cutDisposition = iota
+	// cutKeep means the handoff can still use this cut (active, summary_ready,
+	// or a retryable failure).
+	cutKeep
+	// cutRemove means the handoff reached a terminal state or no longer exists.
+	cutRemove
+)
+
+// cutDispositionFor decides whether a handoff still needs its local cut.
+func cutDispositionFor(ctx context.Context, id string, lookup func(context.Context, string) (handoff.Record, error)) cutDisposition {
 	record, err := lookup(ctx, id)
 	if errors.Is(err, handoff.ErrNotFound) {
-		return true, true
+		return cutRemove
 	}
 	if err != nil {
-		return false, false
+		return cutUnknown
 	}
 	switch record.Status {
 	case handoff.StatusReady, handoff.StatusCancelled:
-		return true, true
+		return cutRemove
 	case handoff.StatusFailed:
-		_, _, planErr := handoff.RetryPlan(record)
-		return errors.Is(planErr, handoff.ErrNotRetryable), true
+		if _, _, planErr := handoff.RetryPlan(record); errors.Is(planErr, handoff.ErrNotRetryable) {
+			return cutRemove
+		}
+		return cutKeep
 	default:
-		return false, true
+		return cutKeep
 	}
 }

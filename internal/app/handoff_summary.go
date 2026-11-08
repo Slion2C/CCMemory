@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/command"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
@@ -109,6 +113,12 @@ func (s *handoffSummarizer) Summarize(ctx context.Context, task handoffengine.Ta
 	if err := s.restoreCut(ctx, cutDir, manifest, home, sourceCWD); err != nil {
 		return handoff.Summary{}, err
 	}
+	// Validate the platform guarantee the skill alone cannot enforce: every
+	// source user message must appear verbatim in the summary.
+	userMessages, err := sourceUserMessages(home, manifest.NativeSessionID)
+	if err != nil {
+		return handoff.Summary{}, fmt.Errorf("%w：无法读取源会话用户消息：%v", handoff.ErrSummaryInvalid, err)
+	}
 
 	skill := s.skillDocument()
 	body, err := s.runClaude(ctx, home, sourceCWD, manifest.NativeSessionID, skill)
@@ -116,6 +126,9 @@ func (s *handoffSummarizer) Summarize(ctx context.Context, task handoffengine.Ta
 		return handoff.Summary{}, err
 	}
 	if err := handoff.ValidateSummary(body); err != nil {
+		return handoff.Summary{}, err
+	}
+	if err := handoff.ValidateSummaryUserMessages(body, userMessages); err != nil {
 		return handoff.Summary{}, err
 	}
 	redacted, count := redactSummary(body, s.environment())
@@ -311,6 +324,61 @@ func redactSummary(body string, environment []string) (string, int) {
 		count += n
 	}
 	return cleaned, count
+}
+
+// sourceUserMessages extracts every genuine user message from the native
+// transcript restored into the isolated home. It reads only the isolated copy,
+// never the source home, and skips sub-agent transcripts.
+func sourceUserMessages(home, sessionID string) ([]string, error) {
+	var transcriptPath string
+	root := filepath.Join(home, "projects")
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if entry.Name() == "subagents" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(entry.Name(), ".jsonl") && strings.TrimSuffix(entry.Name(), ".jsonl") == sessionID {
+			transcriptPath = path
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if transcriptPath == "" {
+		return nil, errors.New("找不到源原生会话文件")
+	}
+	file, err := os.Open(transcriptPath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	adapter := claude.Transcript{}
+	reader := bufio.NewReaderSize(file, 64<<10)
+	messages := make([]string, 0, 16)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			decoded, _ := adapter.Decode(line)
+			for _, message := range decoded {
+				if message.Role == "user" && strings.TrimSpace(message.Text) != "" {
+					messages = append(messages, message.Text)
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
+	return messages, nil
 }
 
 // findHandoffCut locates the snapshot directory by cut id, never by attempt.

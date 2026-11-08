@@ -35,12 +35,14 @@ func validTargetCreation(t *testing.T) handoffengine.TargetCreation {
 		t.Fatal(err)
 	}
 	return handoffengine.TargetCreation{
-		ThreadID:           "thread-1",
-		NativeKey:          "native-1",
-		NativePath:         "/home/codex/sessions/thread-1.jsonl",
-		HomeID:             "/home/codex",
-		FileInstanceID:     "instance-1",
-		CWD:                "/work/repo",
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:       "thread-1",
+			NativeKey:      "native-1",
+			NativePath:     "/home/codex/sessions/thread-1.jsonl",
+			HomeID:         "/home/codex",
+			FileInstanceID: "instance-1",
+			CWD:            "/work/repo",
+		},
 		InjectedMessage:    "注入消息",
 		Lines:              lines,
 		Head:               head,
@@ -101,8 +103,9 @@ func TestTargetCreationFailureMapsToFixedCodes(t *testing.T) {
 		{"create", errors.New("app-server 创建失败"), handoff.FailureTargetCreateFailed},
 		{"unavailable", handoffengine.ErrTargetUnavailable, handoff.FailureTargetUnavailable},
 		{"bind", &handoffengine.TargetCreateError{
-			Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
-			Err: fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
+			Proof:          handoff.TargetCreateProofThreadExists,
+			TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
+			Err:            fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
 		}, handoff.FailureTargetBindFailed},
 	}
 	for _, tc := range cases {
@@ -133,8 +136,9 @@ func TestTargetCreationFailureReportsProofAndIdentity(t *testing.T) {
 		{
 			name: "thread exists",
 			err: &handoffengine.TargetCreateError{
-				Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
-				NativePath: "/home/codex/sessions/thread-1.jsonl", Err: errors.New("恢复验证失败"),
+				Proof:          handoff.TargetCreateProofThreadExists,
+				TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1", NativePath: "/home/codex/sessions/thread-1.jsonl"},
+				Err:            errors.New("恢复验证失败"),
 			},
 			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofThreadExists,
 			wantID: "thread-1",
@@ -156,9 +160,9 @@ func TestTargetCreationFailureReportsProofAndIdentity(t *testing.T) {
 		{
 			name: "bind failed with identity",
 			err: &handoffengine.TargetCreateError{
-				Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
-				NativePath: "/home/codex/sessions/thread-1.jsonl",
-				Err:        fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
+				Proof:          handoff.TargetCreateProofThreadExists,
+				TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1", NativePath: "/home/codex/sessions/thread-1.jsonl"},
+				Err:            fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
 			},
 			wantCode: handoff.FailureTargetBindFailed, wantProof: handoff.TargetCreateProofThreadExists,
 			wantID: "thread-1",

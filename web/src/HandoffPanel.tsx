@@ -40,23 +40,6 @@ const statusLabels: Record<HandoffStatus, string> = {
   cancelled: "已取消",
 };
 
-const activeStatuses = new Set<HandoffStatus>([
-  "requested",
-  "preflighting",
-  "stopping",
-  "summarizing",
-  "summary_ready",
-  "target_creating",
-]);
-
-const cancellableStatuses = new Set<HandoffStatus>([
-  "requested",
-  "preflighting",
-  "stopping",
-  "summarizing",
-  "summary_ready",
-]);
-
 const failureLabels: Record<string, string> = {
   preflight_failed: "预检未通过",
   stop_failed: "停止源会话失败",
@@ -65,41 +48,6 @@ const failureLabels: Record<string, string> = {
   target_unavailable: "目标设备或 Agent 不可用",
   target_create_failed: "目标会话创建失败",
   target_bind_failed: "目标会话绑定失败",
-};
-
-/** Retry copy must match the server's RetryPlan: not every failed record can
- * be retried, and a target creation failure can only be retried when the
- * device proved whether a native thread exists. */
-type RetryAction = { label: string; blocked?: string };
-
-const retryActionFor = (record: Handoff): RetryAction | null => {
-  switch (record.failureCode) {
-    case "preflight_failed":
-      return { label: "重新预检" };
-    case "stop_failed":
-      return { label: "重试停止源会话" };
-    case "summarize_timeout":
-    case "summarize_invalid":
-      return { label: "用同一源码切点重试摘要" };
-    case "target_unavailable":
-      return { label: "重新预检后重试" };
-    case "target_bind_failed":
-      return { label: "用同一原生会话重试绑定" };
-    case "target_create_failed":
-      switch (record.targetCreateProof) {
-        case "thread_exists":
-          return { label: "用同一原生会话重试绑定" };
-        case "not_started":
-          return { label: "重试创建目标会话" };
-        default:
-          return {
-            label: "重试创建目标会话",
-            blocked: "无法证明目标会话未启动，交接保持锁定",
-          };
-      }
-    default:
-      return null;
-  }
 };
 
 const preflightLabel = (value?: "passed" | "failed"): string => {
@@ -147,7 +95,7 @@ export default function HandoffPanel({
       .then((records) => {
         if (cancelled) return;
         setCurrent(
-          records.find((item) => activeStatuses.has(item.status)) ??
+          records.find((item) => item.active) ??
             records[0] ??
             null,
         );
@@ -161,10 +109,10 @@ export default function HandoffPanel({
   }, [sessionId]);
 
   const status = current?.status;
-  const polling = !!status && activeStatuses.has(status);
+  const polling = !!current?.active;
 
   useEffect(() => {
-    if (!current || !activeStatuses.has(current.status)) return;
+    if (!current || !current.active) return;
     const id = current.id;
     let cancelled = false;
     const timer = window.setInterval(() => {
@@ -322,7 +270,6 @@ export default function HandoffPanel({
   const bytes = summary?.summary.bytes ?? current?.summaryBytes ?? 0;
   const redactions =
     summary?.summary.redactionCount ?? current?.redactionCount ?? 0;
-  const retryAction = current ? retryActionFor(current) : null;
   const suggestions = candidates
     .filter(
       (candidate) =>
@@ -418,22 +365,22 @@ export default function HandoffPanel({
               {current.failureMessage ||
                 failureLabels[current.failureCode ?? ""] ||
                 "交接失败"}
-              {retryAction && !retryAction.blocked && (
+              {current.retryLabel && !current.retryBlocked && (
                 <button
                   type="button"
                   data-testid="handoff-retry"
                   disabled={busy}
                   onClick={() => void retry()}
                 >
-                  {retryAction.label}
+                  {current.retryLabel}
                 </button>
               )}
-              {retryAction?.blocked && (
+              {current.retryBlocked && (
                 <span
                   className="handoff-retry-blocked"
                   data-testid="handoff-retry-blocked"
                 >
-                  {retryAction.blocked}
+                  {current.retryBlocked}
                 </span>
               )}
             </p>
@@ -515,7 +462,7 @@ export default function HandoffPanel({
               )}
             </p>
           )}
-          {cancellableStatuses.has(current.status) && (
+          {current.cancellable && (
             <button
               type="button"
               data-testid="handoff-cancel"

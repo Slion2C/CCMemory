@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/agents/codex/appserver"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/runner"
@@ -16,12 +17,22 @@ import (
 )
 
 type fakeTargetCodex struct {
-	req    appserver.CreateRequest
-	result appserver.CreateResult
-	err    error
-	write  string
-	lines  []string
-	calls  int
+	req        appserver.CreateRequest
+	result     appserver.CreateResult
+	err        error
+	write      string
+	lines      []string
+	calls      int
+	probeCaps  appserver.Capabilities
+	probeErr   error
+	probeCalls int
+	probeCWD   string
+}
+
+func (f *fakeTargetCodex) Probe(_ context.Context, cwd string) (appserver.Capabilities, error) {
+	f.probeCalls++
+	f.probeCWD = cwd
+	return f.probeCaps, f.probeErr
 }
 
 func (f *fakeTargetCodex) Create(_ context.Context, req appserver.CreateRequest) (appserver.CreateResult, error) {
@@ -119,7 +130,8 @@ func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
 	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
 	record := targetRecordForApp(t, dataDir)
 	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
-	lines := codexTranscriptLinesFor("thread-1", "注入消息")
+	wantMessage := handoff.InjectionMessage(record, body)
+	lines := codexTranscriptLinesFor("thread-1", wantMessage)
 	codex := &fakeTargetCodex{
 		result: appserver.CreateResult{ThreadID: "app-thread-1", NativePath: native, Recovered: true, FirstTurnCompleted: true, TurnStatus: "completed"},
 		write:  native,
@@ -131,7 +143,6 @@ func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create target: %v", err)
 	}
-	wantMessage := handoff.InjectionMessage(record, body)
 	if codex.req.Message != wantMessage || codex.req.CWD != record.TargetCwd {
 		t.Fatalf("app-server request = %+v", codex.req)
 	}
@@ -149,6 +160,9 @@ func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
 	if creation.Head != wantHead || creation.Head.Records != int64(len(lines)) {
 		t.Fatalf("head = %+v, want %+v (%d records)", creation.Head, wantHead, len(lines))
 	}
+	if creation.TurnStatus != "completed" || !creation.FirstTurnCompleted || !creation.Recovered {
+		t.Fatalf("turn evidence = %+v", creation)
+	}
 }
 
 func TestCreateTargetReusesRecordedThreadWithoutCreating(t *testing.T) {
@@ -159,7 +173,7 @@ func TestCreateTargetReusesRecordedThreadWithoutCreating(t *testing.T) {
 	record.TargetThreadID = "thread-1"
 	record.TargetNativePath = native
 	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
-	lines := codexTranscriptLines("注入消息")
+	lines := codexTranscriptLines(handoff.InjectionMessage(record, body))
 	if err := os.MkdirAll(filepath.Dir(native), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -243,5 +257,50 @@ func TestCreateTargetMapsMissingNativeFileToBindFailure(t *testing.T) {
 	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if !errors.Is(err, handoffengine.ErrTargetBindFailed) {
 		t.Fatalf("err = %v, want ErrTargetBindFailed", err)
+	}
+}
+
+func TestCreateTargetRejectsThreadWithoutInjection(t *testing.T) {
+	dataDir := t.TempDir()
+	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
+	record := targetRecordForApp(t, dataDir)
+	record.TargetThreadID = "thread-1"
+	record.TargetNativePath = native
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	lines := codexTranscriptLines("另一条用户消息")
+	if err := os.MkdirAll(filepath.Dir(native), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(native, []byte(strings.Join(lines, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	device := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, body)
+	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	var typed *handoffengine.TargetCreateError
+	if !errors.As(err, &typed) {
+		t.Fatalf("err = %v, want TargetCreateError", err)
+	}
+	if typed.Proof != handoff.TargetCreateProofThreadExists || typed.ThreadID != "thread-1" {
+		t.Fatalf("proof = %+v", typed)
+	}
+}
+
+func TestPreflightTargetProbesAppServerBeforeStopping(t *testing.T) {
+	dataDir := t.TempDir()
+	record := targetRecordForApp(t, dataDir)
+	codex := &fakeTargetCodex{probeErr: errors.New("版本不在支持范围")}
+	device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+	device.probeTarget = func(context.Context, string, string, string) (agentstate.Target, error) {
+		return agentstate.Target{AgentVersion: "0.166.0", AuthReady: true}, nil
+	}
+	outcome, err := device.PreflightTarget(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("preflight: %v", err)
+	}
+	if outcome.Passed || !strings.Contains(outcome.Message, "app-server") {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	if codex.probeCalls != 1 || codex.probeCWD != record.TargetCwd {
+		t.Fatalf("probe calls = %d, cwd = %q", codex.probeCalls, codex.probeCWD)
 	}
 }

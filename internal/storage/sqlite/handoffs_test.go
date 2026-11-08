@@ -61,6 +61,10 @@ func TestHandoffRoundTrip(t *testing.T) {
 	want.SkillVersion = "skill-hash"
 	want.RedactionRuleVersion = "redact-v3"
 	want.RedactionCount = 7
+	want.TargetTurnStatus = "timeout"
+	want.TargetRecovered = true
+	want.HubRedactionRuleVersion = "redact-v3"
+	want.HubRedactionCount = 3
 	want.UpdatedAt = want.CreatedAt.Add(time.Minute)
 
 	if err := s.CreateHandoff(ctx, want); err != nil {

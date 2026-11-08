@@ -70,32 +70,98 @@ func EstimateTokens(bytes int64) int {
 
 // ValidateSummary accepts exactly the six fixed level-two headings in order.
 // Content before the first heading is rejected because the skill contract
-// forbids preambles; deeper headings are ordinary section content.
+// forbids preambles. Unknown "## " lines inside a section are ordinary content:
+// user messages and code snippets may legitimately contain Markdown headings.
 func ValidateSummary(body string) error {
-	headings := make([]string, 0, len(SummarySections))
-	seenHeading := false
+	next := 0
 	preamble := false
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") {
-			seenHeading = true
-			headings = append(headings, trimmed)
+		if next < len(SummarySections) && trimmed == SummarySections[next] {
+			next++
 			continue
 		}
-		if !seenHeading && trimmed != "" {
+		if isKnownSummaryHeading(trimmed) {
+			// A known heading in the wrong place is a real structural error;
+			// only unknown headings are content.
+			return fmt.Errorf("%w：标题顺序错误或重复：%q", ErrSummaryInvalid, trimmed)
+		}
+		if strings.HasPrefix(trimmed, "## ") {
+			// Unknown level-two heading: content when it follows a section,
+			// preamble when it appears before the first one.
+			if next == 0 {
+				preamble = true
+			}
+			continue
+		}
+		if next == 0 && trimmed != "" {
 			preamble = true
 		}
 	}
 	if preamble {
 		return fmt.Errorf("%w：摘要正文前存在前言", ErrSummaryInvalid)
 	}
-	if len(headings) != len(SummarySections) {
-		return fmt.Errorf("%w：需要 %d 个固定二级标题，实际 %d 个", ErrSummaryInvalid, len(SummarySections), len(headings))
+	if next != len(SummarySections) {
+		return fmt.Errorf("%w：需要 %d 个固定二级标题，实际 %d 个", ErrSummaryInvalid, len(SummarySections), next)
 	}
-	for i, want := range SummarySections {
-		if headings[i] != want {
-			return fmt.Errorf("%w：第 %d 个标题为 %q，应为 %q", ErrSummaryInvalid, i+1, headings[i], want)
+	return nil
+}
+
+func isKnownSummaryHeading(line string) bool {
+	for _, section := range SummarySections {
+		if line == section {
+			return true
+		}
+	}
+	return false
+}
+
+// summarySection returns the body between heading and the next known heading.
+func summarySection(body, heading string) (string, bool) {
+	lines := strings.Split(body, "\n")
+	start := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if start < 0 {
+			if trimmed == heading {
+				start = i + 1
+			}
+			continue
+		}
+		if isKnownSummaryHeading(trimmed) {
+			return strings.Join(lines[start:i], "\n"), true
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	return strings.Join(lines[start:], "\n"), true
+}
+
+// ValidateSummaryUserMessages requires every source user message to appear
+// verbatim in the "所有用户消息" section. It complements the skill instruction
+// with a platform check, so a summary that condenses or omits a user message is
+// rejected instead of stored. Line endings are normalized and surrounding
+// whitespace is ignored, but the message text itself is never truncated.
+func ValidateSummaryUserMessages(body string, messages []string) error {
+	section, ok := summarySection(body, SummarySections[2])
+	if !ok {
+		return fmt.Errorf("%w：摘要缺少「所有用户消息」段", ErrSummaryInvalid)
+	}
+	section = normalizeNewlines(section)
+	for _, message := range messages {
+		want := strings.TrimSpace(normalizeNewlines(message))
+		if want == "" {
+			continue
+		}
+		if !strings.Contains(section, want) {
+			return fmt.Errorf("%w：所有用户消息段缺少用户原文", ErrSummaryInvalid)
 		}
 	}
 	return nil
+}
+
+func normalizeNewlines(value string) string {
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	return strings.ReplaceAll(value, "\r", "\n")
 }

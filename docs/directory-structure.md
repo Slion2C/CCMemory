@@ -150,7 +150,10 @@ docs/
 ├── hub/
 │   ├── agentrepo.db        SQLite 元数据（local 模式也使用）
 │   ├── objects/<sha256 前两位>/<sha256>   内容寻址对象
+│   ├── handoff-summaries/<sha256 前两位>/<sha256>  跨 Agent 交接摘要正文 CAS（与 blob CAS 分离）
 │   └── uploads/            进行中的分片上传
+├── handoff-cuts/<handoffId>-<attempt>/   源设备本地原生快照：cut.json、manifest.json 与 objects/；不上传 Hub
+├── handoff-summary/home-*/               隔离摘要运行的临时 Claude home，每次运行结束删除
 ├── launches/
 │   ├── <id>.json           启动登记与 Worker 启动参数
 │   ├── <id>.state          Worker 写入的运行状态

@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -47,12 +48,38 @@ func (s Status) Valid() bool {
 // Active reports whether s is an in-progress state. Active handoffs are unique
 // per source lineage; failed, cancelled and ready are not active.
 func (s Status) Active() bool {
-	switch s {
-	case StatusRequested, StatusPreflighting, StatusStopping, StatusSummarizing,
-		StatusSummaryReady, StatusTargetCreating:
-		return true
-	default:
-		return false
+	return containsStatus(ActiveStatuses(), s)
+}
+
+// cancellableStatuses is the set DecideCancelled and the Hub service use.
+// Cancellation is impossible once target creation starts because the native
+// session may already exist.
+var cancellableStatuses = []Status{
+	StatusRequested, StatusPreflighting, StatusStopping, StatusSummarizing,
+	StatusSummaryReady,
+}
+
+// Cancellable reports whether an administrator may cancel s.
+func (s Status) Cancellable() bool {
+	return containsStatus(cancellableStatuses, s)
+}
+
+func containsStatus(statuses []Status, want Status) bool {
+	for _, status := range statuses {
+		if status == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveStatuses is the single source of truth for the in-progress state set.
+// Storage derives its SQL filter from it, and the HTTP projection exposes
+// Record.Active so the panel never re-declares the set.
+func ActiveStatuses() []Status {
+	return []Status{
+		StatusRequested, StatusPreflighting, StatusStopping, StatusSummarizing,
+		StatusSummaryReady, StatusTargetCreating,
 	}
 }
 
@@ -182,10 +209,60 @@ const (
 	EffectBindTarget        EffectKind = "bind_target"
 )
 
-// Effect is one piece of work produced by a decision. The core never performs
-// it; an engine schedules it after committing the new record.
+// Effect is one piece of work produced by a decision. It belongs to the
+// established Decide* pattern: every transition returns the new record plus the
+// work that must follow, and the caller commits the record before scheduling
+// the effect. The core never performs it; handoffengine (or a test) schedules
+// it after committing the new record. Keeping the kind explicit makes the
+// ordering rule visible even where a caller currently advances one stage per
+// poll and therefore discards the value.
 type Effect struct {
 	Kind EffectKind
+}
+
+// HasControl reports whether value contains a C0 or DEL control character.
+func HasControl(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidText accepts an identity-shaped value: non-empty, bounded, and free of
+// control characters. Slashes are allowed because legacy native keys carry
+// them.
+func ValidText(value string, max int) bool {
+	return value != "" && len(value) <= max && !HasControl(value)
+}
+
+// ValidReportText accepts report text: a non-empty bounded value that may
+// contain tabs and line breaks but no other control character.
+func ValidReportText(value string, max int) bool {
+	if value == "" || len(value) > max {
+		return false
+	}
+	for _, r := range value {
+		if r == '\t' || r == '\n' || r == '\r' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// TruncateMessage trims surrounding space and caps a human-readable failure or
+// preflight message at max bytes. Every persisted message uses this helper so
+// the record, audit event and UI agree on the same length bound.
+func TruncateMessage(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if max <= 0 || len(value) <= max {
+		return value
+	}
+	return value[:max]
 }
 
 // SourceCut is the immutable source cut a summary describes. It is metadata
@@ -433,15 +510,22 @@ type Record struct {
 	TargetHomeID           string            `json:"targetHomeId,omitempty"`
 	TargetFileInstanceID   string            `json:"targetFileInstanceId,omitempty"`
 	TargetNativePath       string            `json:"targetNativePath,omitempty"`
+	TargetTurnStatus       string            `json:"targetTurnStatus,omitempty"`
+	TargetRecovered        bool              `json:"targetRecovered,omitempty"`
 	SummarySHA256          string            `json:"summarySha256,omitempty"`
 	SummaryBytes           int64             `json:"summaryBytes,omitempty"`
 	SummaryTokensEstimated int               `json:"summaryTokensEstimated,omitempty"`
 	SkillVersion           string            `json:"skillVersion,omitempty"`
 	RedactionRuleVersion   string            `json:"redactionRuleVersion,omitempty"`
 	RedactionCount         int               `json:"redactionCount,omitempty"`
-	CreatedAt              time.Time         `json:"createdAt"`
-	UpdatedAt              time.Time         `json:"updatedAt"`
-	ReadyAt                time.Time         `json:"readyAt,omitempty"`
+	// HubRedactionRuleVersion and HubRedactionCount record the Hub's independent
+	// re-redaction check of the stored body. They are not the source device's
+	// own provenance fields above.
+	HubRedactionRuleVersion string    `json:"hubRedactionRuleVersion,omitempty"`
+	HubRedactionCount       int       `json:"hubRedactionCount,omitempty"`
+	CreatedAt               time.Time `json:"createdAt"`
+	UpdatedAt               time.Time `json:"updatedAt"`
+	ReadyAt                 time.Time `json:"readyAt,omitempty"`
 }
 
 var (
@@ -536,6 +620,28 @@ type Event struct {
 	CreatedAt     time.Time
 }
 
+// MarshalJSON projects the stored record plus the three state-derived values
+// the administrator panel needs. Keeping them here means Status.Active,
+// Status.Cancellable and RetryPlan stay the only definitions of those rules:
+// SQL, the Hub service and the panel never re-declare a status set.
+func (r Record) MarshalJSON() ([]byte, error) {
+	type recordJSON Record
+	label, blocked := RetryHint(r)
+	return json.Marshal(struct {
+		recordJSON
+		Active       bool   `json:"active"`
+		Cancellable  bool   `json:"cancellable"`
+		RetryLabel   string `json:"retryLabel,omitempty"`
+		RetryBlocked string `json:"retryBlocked,omitempty"`
+	}{
+		recordJSON:   recordJSON(r),
+		Active:       r.Status.Active(),
+		Cancellable:  r.Status.Cancellable(),
+		RetryLabel:   label,
+		RetryBlocked: blocked,
+	})
+}
+
 // Validate checks the fields every persisted handoff must carry.
 func (r Record) Validate() error {
 	if r.ID == "" {
@@ -571,10 +677,7 @@ func (r Record) Validate() error {
 // or DecideFailed for every status transition.
 func RecordPreflight(r Record, report PreflightReport, now time.Time) Record {
 	next := r
-	message := strings.TrimSpace(report.Message)
-	if len(message) > 1024 {
-		message = message[:1024]
-	}
+	message := TruncateMessage(report.Message, 1024)
 	switch report.Role {
 	case RoleSource:
 		if report.Passed {
@@ -744,11 +847,20 @@ func RetryHint(r Record) (label, blocked string) {
 	if !ok {
 		return "", ""
 	}
+	// RetryPlan remains the authority for whether the action exists. The proof
+	// branches render the same decision as operator-facing copy, including the
+	// contradictory records RetryPlan refuses to trust.
 	if r.FailureCode == FailureTargetCreateFailed {
 		switch r.TargetCreateProof {
 		case TargetCreateProofThreadExists:
+			if r.TargetThreadID == "" {
+				return "", "已证明线程存在但缺少线程 ID，交接保持锁定"
+			}
 			return "用同一原生会话重试绑定", ""
 		case TargetCreateProofNotStarted:
+			if r.TargetThreadID != "" || r.TargetNativePath != "" {
+				return "", "已证明未启动却携带线程身份，保持锁定"
+			}
 			return "重试创建目标会话", ""
 		default:
 			return "", "无法证明目标会话未启动，交接保持锁定"
@@ -829,9 +941,7 @@ func DecideRetry(r Record, now time.Time) (Record, []Effect, error) {
 // DecideCancelled cancels an administrator-visible handoff. Cancellation is
 // allowed through summary_ready and impossible once target creation starts.
 func DecideCancelled(r Record, now time.Time) (Record, []Effect, error) {
-	switch r.Status {
-	case StatusRequested, StatusPreflighting, StatusStopping, StatusSummarizing, StatusSummaryReady:
-	default:
+	if !r.Status.Cancellable() {
 		return Record{}, nil, fmt.Errorf("%w：状态 %q 不可取消", ErrInvalidTransition, r.Status)
 	}
 	next := r

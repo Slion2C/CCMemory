@@ -110,17 +110,20 @@ func TestEveryStageTransitionWritesOneAuditEvent(t *testing.T) {
 		t.Fatalf("confirm: %v", err)
 	}
 
-	lines := targetHistory()
+	injected := handoff.InjectionMessage(confirmed, validSummaryBody)
+	lines := targetHistory(injected)
 	head, err := handoff.HeadFromLines(lines)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := deviceService.ReportTarget(ctx, "dev-target", id, handoff.TargetReport{
 		Role: handoff.RoleTarget, Passed: true,
-		ThreadID: "thread-1", NativeKey: "native-1",
-		NativePath: "/home/codex/sessions/thread-1.jsonl",
-		HomeID:     "/home/codex", FileInstanceID: "instance-1", CWD: "/work/repo",
-		InjectedMessage: handoff.InjectionMessage(confirmed, validSummaryBody),
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID: "thread-1", NativeKey: "native-1",
+			NativePath: "/home/codex/sessions/thread-1.jsonl",
+			HomeID:     "/home/codex", FileInstanceID: "instance-1", CWD: "/work/repo",
+		},
+		InjectedMessage: injected,
 		Lines:           lines, Head: head, Recovered: true,
 	}); err != nil {
 		t.Fatalf("target: %v", err)

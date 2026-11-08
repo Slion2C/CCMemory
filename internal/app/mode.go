@@ -641,8 +641,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	device := &handoffRunner{
 		dataDir: cfg.DataDir, client: transport,
 		engine: cfg.recoveryEngine(), codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
-		claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome, stop: handoffStop,
-		ready: runnerReady,
+		stop: handoffStop, ready: runnerReady,
 	}
 	summarizer := &handoffSummarizer{
 		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin,
