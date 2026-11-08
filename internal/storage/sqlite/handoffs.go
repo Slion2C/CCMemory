@@ -20,7 +20,7 @@ const handoffColumns = `
 	target_preflight, target_preflight_message, source_copy_id,
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
-	target_copy_id, target_native_key, target_thread_id, target_home_id,
+	target_copy_id, target_native_key, target_thread_id, target_create_proof, target_home_id,
 	target_file_instance_id, target_native_path,
 	summary_sha256, summary_bytes, summary_tokens_estimated,
 	skill_version, redaction_rule_version, redaction_count,
@@ -36,7 +36,7 @@ const handoffUpdateSQL = `
 		target_preflight = ?, target_preflight_message = ?, source_copy_id = ?,
 		cut_id = ?, source_head = ?, source_adapter_version = ?,
 		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
-		target_copy_id = ?, target_native_key = ?, target_thread_id = ?, target_home_id = ?,
+		target_copy_id = ?, target_native_key = ?, target_thread_id = ?, target_create_proof = ?, target_home_id = ?,
 		target_file_instance_id = ?, target_native_path = ?,
 		summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
 		skill_version = ?, redaction_rule_version = ?, redaction_count = ?,
@@ -45,7 +45,7 @@ const handoffUpdateSQL = `
 
 func handoffInsertSQL() string {
 	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` +
-		strings.Repeat("?, ", 39) + "?)"
+		strings.Repeat("?, ", 40) + "?)"
 }
 
 // CreateHandoff persists a new record. The partial unique index rejects a
@@ -160,6 +160,46 @@ func (s *Store) AssignedHandoffs(ctx context.Context, deviceID string) ([]handof
 	return out, rows.Err()
 }
 
+// HandoffSummaryDigests lists the summary bodies a lineage delete is about to
+// orphan. It runs inside the protocol transaction, before the cascade removes
+// the handoff rows, so a concurrent create cannot leak a body.
+func (t *protocolTx) HandoffSummaryDigests(lineageID string) ([]string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `
+		SELECT DISTINCT summary_sha256 FROM handoffs
+		WHERE (source_lineage_id = ? OR target_lineage_id = ?)
+			AND summary_sha256 <> ''
+		ORDER BY summary_sha256
+	`, lineageID, lineageID)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取交接摘要引用：%w", err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var digest string
+		if err := rows.Scan(&digest); err != nil {
+			return nil, err
+		}
+		out = append(out, digest)
+	}
+	return out, rows.Err()
+}
+
+// HandoffSummaryReferenced reports whether any remaining handoff still uses a
+// summary body. Cleanup checks it after the cascade so deduplicated bodies
+// shared by another handoff are kept.
+func (s *Store) HandoffSummaryReferenced(ctx context.Context, digest string) (bool, error) {
+	if digest == "" {
+		return false, nil
+	}
+	var count int
+	if err := s.read.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM handoffs WHERE summary_sha256 = ?`, digest).Scan(&count); err != nil {
+		return false, fmt.Errorf("无法检查摘要引用：%w", err)
+	}
+	return count > 0, nil
+}
+
 func handoffArgs(record handoff.Record) []any {
 	var target any
 	if record.TargetLineageID != "" {
@@ -172,7 +212,7 @@ func handoffArgs(record handoff.Record) []any {
 		string(record.TargetPreflight), record.TargetPreflightMessage, record.SourceCopyID,
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
-		record.TargetCopyID, record.TargetNativeKey, record.TargetThreadID, record.TargetHomeID,
+		record.TargetCopyID, record.TargetNativeKey, record.TargetThreadID, string(record.TargetCreateProof), record.TargetHomeID,
 		record.TargetFileInstanceID, record.TargetNativePath,
 		record.SummarySHA256, record.SummaryBytes, record.SummaryTokensEstimated,
 		record.SkillVersion, record.RedactionRuleVersion, record.RedactionCount,
@@ -188,6 +228,7 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 	var (
 		record                           handoff.Record
 		status, failureCode              string
+		createProof                      string
 		sourcePreflight, targetPreflight string
 		targetLineage                    sql.NullString
 		createdAt, updatedAt             string
@@ -200,7 +241,7 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 		&targetPreflight, &record.TargetPreflightMessage, &record.SourceCopyID,
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,
-		&record.TargetCopyID, &record.TargetNativeKey, &record.TargetThreadID, &record.TargetHomeID,
+		&record.TargetCopyID, &record.TargetNativeKey, &record.TargetThreadID, &createProof, &record.TargetHomeID,
 		&record.TargetFileInstanceID, &record.TargetNativePath,
 		&record.SummarySHA256, &record.SummaryBytes, &record.SummaryTokensEstimated,
 		&record.SkillVersion, &record.RedactionRuleVersion, &record.RedactionCount,
@@ -212,6 +253,7 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 	record.FailureCode = handoff.FailureCode(failureCode)
 	record.SourcePreflight = handoff.PreflightStatus(sourcePreflight)
 	record.TargetPreflight = handoff.PreflightStatus(targetPreflight)
+	record.TargetCreateProof = handoff.TargetCreateProof(createProof)
 	record.TargetLineageID = targetLineage.String
 	var err error
 	if record.CreatedAt, err = parseStamp(createdAt); err != nil {

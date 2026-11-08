@@ -81,6 +81,21 @@ func (s *SummaryStore) GetSummary(ctx context.Context, digestHex string) ([]byte
 	return body, nil
 }
 
+// DeleteSummary removes the body named by sha256. It is idempotent: an absent
+// file means cleanup already happened.
+func (s *SummaryStore) DeleteSummary(ctx context.Context, digestHex string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !handoff.ValidSHA256(digestHex) {
+		return handoff.ErrSummaryInvalidDigest
+	}
+	if err := os.Remove(s.path(digestHex)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("无法删除摘要：%w", err)
+	}
+	return nil
+}
+
 func (s *SummaryStore) path(digestHex string) string {
 	return filepath.Join(s.root, digestHex[:2], digestHex)
 }

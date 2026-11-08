@@ -37,6 +37,26 @@ var (
 	ErrSummarizeInvalid = handoff.ErrSummaryInvalid
 )
 
+// TargetCreateError is a target creation failure that carries the native
+// identity and proof the Hub needs to choose a safe retry path. Proof
+// thread_exists reuses this thread; not_started permits a new creation;
+// unknown keeps the handoff locked. It never imports an Agent package.
+type TargetCreateError struct {
+	Proof      handoff.TargetCreateProof
+	ThreadID   string
+	NativePath string
+	Err        error
+}
+
+func (e *TargetCreateError) Error() string {
+	if e.ThreadID != "" {
+		return fmt.Sprintf("目标会话创建失败（线程 %s）：%v", e.ThreadID, e.Err)
+	}
+	return fmt.Sprintf("目标会话创建失败：%v", e.Err)
+}
+
+func (e *TargetCreateError) Unwrap() error { return e.Err }
+
 // Task is one handoff this device must advance.
 type Task struct {
 	Handoff handoff.Record
@@ -316,12 +336,36 @@ func (e *Engine) reportTargetFailure(ctx context.Context, task Task, code handof
 	if len(message) > 1024 {
 		message = message[:1024]
 	}
-	_, reportErr := e.report.ReportTarget(ctx, task, handoff.TargetReport{
+	report := handoff.TargetReport{
 		Role:        handoff.RoleTarget,
 		Passed:      false,
 		FailureCode: code,
 		Message:     message,
-	})
+	}
+	var createErr *TargetCreateError
+	if errors.As(cause, &createErr) {
+		report.ThreadID = createErr.ThreadID
+		report.NativePath = createErr.NativePath
+		report.CreateProof = createErr.Proof
+	}
+	if code == handoff.FailureTargetBindFailed && report.ThreadID == "" {
+		report.ThreadID = task.Handoff.TargetThreadID
+	}
+	// A failure without device evidence must never look like a safe retry.
+	switch {
+	case code == handoff.FailureTargetBindFailed && report.ThreadID != "":
+		report.CreateProof = handoff.TargetCreateProofThreadExists
+	case code == handoff.FailureTargetBindFailed:
+		// No native identity means the session cannot be reused; record the
+		// locked creation state instead of pretending a thread exists.
+		report.FailureCode = handoff.FailureTargetCreateFailed
+		report.CreateProof = handoff.TargetCreateProofUnknown
+	case report.CreateProof == "" && code == handoff.FailureTargetUnavailable:
+		report.CreateProof = handoff.TargetCreateProofNotStarted
+	case report.CreateProof == "":
+		report.CreateProof = handoff.TargetCreateProofUnknown
+	}
+	_, reportErr := e.report.ReportTarget(ctx, task, report)
 	if reportErr != nil {
 		return errors.Join(cause, reportErr)
 	}

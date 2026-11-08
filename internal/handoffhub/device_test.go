@@ -101,6 +101,28 @@ func (f *fakeSummaryCAS) GetSummary(_ context.Context, digest string) ([]byte, e
 	return body, nil
 }
 
+func TestDeviceReadsOwnHandoffOnly(t *testing.T) {
+	record := deviceRecord(handoff.StatusReady)
+	repo := newFakeDeviceRepo(record)
+	service := newDeviceService(repo)
+
+	for _, deviceID := range []string{"dev-source", "dev-target"} {
+		got, err := service.Get(context.Background(), deviceID, record.ID)
+		if err != nil || got.ID != record.ID {
+			t.Fatalf("get as %s = %+v, %v", deviceID, got, err)
+		}
+	}
+	if _, err := service.Get(context.Background(), "dev-other", record.ID); !errors.Is(err, handoff.ErrWrongDevice) {
+		t.Fatalf("other device err = %v", err)
+	}
+	if _, err := service.Get(context.Background(), "", record.ID); !errors.Is(err, handoff.ErrForbidden) {
+		t.Fatalf("empty device err = %v", err)
+	}
+	if _, err := service.Get(context.Background(), "dev-source", "missing"); !errors.Is(err, handoff.ErrNotFound) {
+		t.Fatalf("missing err = %v", err)
+	}
+}
+
 func newDeviceService(repo *fakeDeviceRepo) *handoffhub.DeviceService {
 	return handoffhub.NewDevice(repo, handoffhub.Options{Now: func() time.Time { return testNow }})
 }

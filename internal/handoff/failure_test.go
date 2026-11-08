@@ -116,6 +116,9 @@ func TestDecideRetryRoutes(t *testing.T) {
 			r.FailureCode = tt.code
 			r.FailureMessage = "原因"
 			r.Attempt = 2
+			if tt.code == handoff.FailureTargetCreateFailed {
+				r.TargetCreateProof = handoff.TargetCreateProofNotStarted
+			}
 
 			got, effects, err := handoff.DecideRetry(r, now)
 			if err != nil {
@@ -141,6 +144,153 @@ func TestDecideRetryRoutes(t *testing.T) {
 	r.FailureCode = handoff.FailureCode("nope")
 	if _, _, err := handoff.DecideRetry(r, now); !errors.Is(err, handoff.ErrNotRetryable) {
 		t.Fatalf("retry unknown code err = %v", err)
+	}
+}
+
+func TestDecideRetryTargetCreateRequiresProof(t *testing.T) {
+	now := time.Date(2026, 11, 8, 13, 45, 0, 0, time.UTC)
+
+	t.Run("thread exists binds the same native session", func(t *testing.T) {
+		r := recordAt(handoff.StatusFailed)
+		r.FailureCode = handoff.FailureTargetCreateFailed
+		r.TargetCreateProof = handoff.TargetCreateProofThreadExists
+		r.TargetThreadID = "thread-1"
+		r.TargetNativePath = "/home/codex/sessions/thread-1.jsonl"
+
+		got, effects, err := handoff.DecideRetry(r, now)
+		if err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if got.Status != handoff.StatusTargetCreating || got.TargetThreadID != "thread-1" ||
+			got.TargetCreateProof != handoff.TargetCreateProofThreadExists {
+			t.Fatalf("record = %+v", got)
+		}
+		mustEffects(t, effects, handoff.EffectBindTarget)
+	})
+
+	t.Run("proven not started creates again", func(t *testing.T) {
+		r := recordAt(handoff.StatusFailed)
+		r.FailureCode = handoff.FailureTargetCreateFailed
+		r.TargetCreateProof = handoff.TargetCreateProofNotStarted
+
+		got, effects, err := handoff.DecideRetry(r, now)
+		if err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if got.Status != handoff.StatusTargetCreating || got.TargetThreadID != "" {
+			t.Fatalf("record = %+v", got)
+		}
+		mustEffects(t, effects, handoff.EffectCreateTarget)
+	})
+
+	for _, proof := range []handoff.TargetCreateProof{handoff.TargetCreateProofUnknown, ""} {
+		t.Run("no evidence locks "+string(proof), func(t *testing.T) {
+			r := recordAt(handoff.StatusFailed)
+			r.FailureCode = handoff.FailureTargetCreateFailed
+			r.TargetCreateProof = proof
+			got, effects, err := handoff.DecideRetry(r, now)
+			if !errors.Is(err, handoff.ErrNotRetryable) {
+				t.Fatalf("retry err = %v", err)
+			}
+			if got != (handoff.Record{}) || len(effects) != 0 {
+				t.Fatalf("locked retry produced %+v / %v", got, effects)
+			}
+		})
+	}
+
+	t.Run("thread proof without identity locks", func(t *testing.T) {
+		r := recordAt(handoff.StatusFailed)
+		r.FailureCode = handoff.FailureTargetCreateFailed
+		r.TargetCreateProof = handoff.TargetCreateProofThreadExists
+		if _, _, err := handoff.DecideRetry(r, now); !errors.Is(err, handoff.ErrNotRetryable) {
+			t.Fatalf("retry err = %v", err)
+		}
+	})
+	t.Run("not started proof with identity locks", func(t *testing.T) {
+		r := recordAt(handoff.StatusFailed)
+		r.FailureCode = handoff.FailureTargetCreateFailed
+		r.TargetCreateProof = handoff.TargetCreateProofNotStarted
+		r.TargetThreadID = "thread-1"
+		if _, _, err := handoff.DecideRetry(r, now); !errors.Is(err, handoff.ErrNotRetryable) {
+			t.Fatalf("retry err = %v", err)
+		}
+	})
+}
+
+func TestRetryPlanningMatchesFailureInfo(t *testing.T) {
+	cases := []struct {
+		code  handoff.FailureCode
+		label string
+	}{
+		{handoff.FailurePreflightFailed, "重新预检"},
+		{handoff.FailureStopFailed, "重试停止源会话"},
+		{handoff.FailureSummarizeTimeout, "用同一源码切点重试摘要"},
+		{handoff.FailureSummarizeInvalid, "用同一源码切点重试摘要"},
+		{handoff.FailureTargetUnavailable, "重新预检后重试"},
+		{handoff.FailureTargetBindFailed, "用同一原生会话重试绑定"},
+		{handoff.FailureTargetCreateFailed, "重试创建目标会话"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.code), func(t *testing.T) {
+			info, ok := tc.code.Describe()
+			if !ok {
+				t.Fatalf("code %q has no description", tc.code)
+			}
+			if !info.Retryable {
+				t.Fatalf("code %q is not retryable", tc.code)
+			}
+			if info.RetryLabel != tc.label {
+				t.Fatalf("retry label = %q, want %q", info.RetryLabel, tc.label)
+			}
+		})
+	}
+}
+
+func TestRetryHintMatchesRetryPlan(t *testing.T) {
+	base := recordAt(handoff.StatusFailed)
+	cases := []struct {
+		name    string
+		mutate  func(*handoff.Record)
+		label   string
+		blocked string
+	}{
+		{"preflight", func(r *handoff.Record) { r.FailureCode = handoff.FailurePreflightFailed }, "重新预检", ""},
+		{"stop", func(r *handoff.Record) { r.FailureCode = handoff.FailureStopFailed }, "重试停止源会话", ""},
+		{"summarize", func(r *handoff.Record) { r.FailureCode = handoff.FailureSummarizeInvalid }, "用同一源码切点重试摘要", ""},
+		{"unavailable", func(r *handoff.Record) { r.FailureCode = handoff.FailureTargetUnavailable }, "重新预检后重试", ""},
+		{"bind", func(r *handoff.Record) { r.FailureCode = handoff.FailureTargetBindFailed }, "用同一原生会话重试绑定", ""},
+		{"create thread", func(r *handoff.Record) {
+			r.FailureCode = handoff.FailureTargetCreateFailed
+			r.TargetCreateProof = handoff.TargetCreateProofThreadExists
+			r.TargetThreadID = "thread-1"
+		}, "用同一原生会话重试绑定", ""},
+		{"create safe", func(r *handoff.Record) {
+			r.FailureCode = handoff.FailureTargetCreateFailed
+			r.TargetCreateProof = handoff.TargetCreateProofNotStarted
+		}, "重试创建目标会话", ""},
+		{"create locked", func(r *handoff.Record) {
+			r.FailureCode = handoff.FailureTargetCreateFailed
+			r.TargetCreateProof = handoff.TargetCreateProofUnknown
+		}, "", "无法证明目标会话未启动，交接保持锁定"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record := base
+			tc.mutate(&record)
+			label, blocked := handoff.RetryHint(record)
+			if label != tc.label || blocked != tc.blocked {
+				t.Fatalf("hint = %q / %q, want %q / %q", label, blocked, tc.label, tc.blocked)
+			}
+			_, _, err := handoff.RetryPlan(record)
+			switch {
+			case tc.blocked != "":
+				if !errors.Is(err, handoff.ErrNotRetryable) {
+					t.Fatalf("blocked hint plans a retry: %v", err)
+				}
+			case err != nil:
+				t.Fatalf("retryable hint failed: %v", err)
+			}
+		})
 	}
 }
 

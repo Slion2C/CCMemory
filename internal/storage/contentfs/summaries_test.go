@@ -54,6 +54,29 @@ func TestSummaryCASStoresByContentHash(t *testing.T) {
 	}
 }
 
+func TestSummaryCASDeletesByDigest(t *testing.T) {
+	ctx := context.Background()
+	store := contentfs.NewSummaryStore(t.TempDir())
+	body := []byte("## 主要请求和意图\n目标")
+	digest, err := store.PutSummary(ctx, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteSummary(ctx, digest.SHA256); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := store.GetSummary(ctx, digest.SHA256); !errors.Is(err, handoff.ErrSummaryNotFound) {
+		t.Fatalf("get after delete = %v", err)
+	}
+	// Cleanup must be idempotent.
+	if err := store.DeleteSummary(ctx, digest.SHA256); err != nil {
+		t.Fatalf("repeat delete: %v", err)
+	}
+	if err := store.DeleteSummary(ctx, "../escape"); !errors.Is(err, handoff.ErrSummaryInvalidDigest) {
+		t.Fatalf("invalid digest err = %v", err)
+	}
+}
+
 func TestSummaryCASRejectsMissingAndInvalidDigests(t *testing.T) {
 	ctx := context.Background()
 	store := contentfs.NewSummaryStore(t.TempDir())

@@ -50,6 +50,9 @@ internal/
 │
 ├── runnerengine/         设备侧编排：Source、Process、ProtocolRunner、Hub start、live sync、恢复与 runner-stop
 ├── checkpointengine/     设备端 Checkpoint 生命周期：采集、发布、恢复、退役、回收
+├── handoff/              跨 Agent 交接纯状态机、失败码/重试计划、摘要结构与注入消息；不接触存储与 Agent
+├── handoffhub/           Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 与目标谱系/绑定端口
+├── handoffengine/        设备侧交接编排：预检、停止、本地切点、摘要运行与目标创建；能力全部由 app 注入
 │
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写

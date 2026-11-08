@@ -69,48 +69,86 @@ const (
 	FailureTargetBindFailed   FailureCode = "target_bind_failed"
 )
 
+// TargetCreateProof records what a target device could prove about native
+// session creation when target_create_failed occurred. Only not_started may be
+// recreated; thread_exists must reuse the same thread; unknown or empty keeps
+// the handoff locked.
+type TargetCreateProof string
+
+const (
+	// TargetCreateProofNotStarted proves no process or thread was started, so a
+	// retry may create the target session again.
+	TargetCreateProofNotStarted TargetCreateProof = "not_started"
+	// TargetCreateProofThreadExists proves a native thread exists, so a retry
+	// must read and bind that thread instead of creating a second one.
+	TargetCreateProofThreadExists TargetCreateProof = "thread_exists"
+	// TargetCreateProofUnknown means the device cannot prove either outcome. A
+	// retry must be refused.
+	TargetCreateProofUnknown TargetCreateProof = "unknown"
+)
+
+// Valid reports whether p is one of the fixed proof values. The empty value is
+// accepted only because older reports predate the field; it is treated as
+// unknown by retry planning.
+func (p TargetCreateProof) Valid() bool {
+	switch p {
+	case "", TargetCreateProofNotStarted, TargetCreateProofThreadExists, TargetCreateProofUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // FailureInfo is the operator-facing meaning of one failure code.
 type FailureInfo struct {
-	Code      FailureCode
-	Message   string
-	Retryable bool
+	Code       FailureCode
+	Message    string
+	Retryable  bool
+	RetryLabel string
 }
 
 var failureInfo = map[FailureCode]FailureInfo{
 	FailurePreflightFailed: {
-		Code:      FailurePreflightFailed,
-		Message:   "预检未通过：源或目标设备、工作区或目标 Agent 不满足交接条件",
-		Retryable: true,
+		Code:       FailurePreflightFailed,
+		Message:    "预检未通过：源或目标设备、工作区或目标 Agent 不满足交接条件",
+		Retryable:  true,
+		RetryLabel: "重新预检",
 	},
 	FailureStopFailed: {
-		Code:      FailureStopFailed,
-		Message:   "停止证明不完整或源设备异常，源会话可能仍处于锁定状态",
-		Retryable: true,
+		Code:       FailureStopFailed,
+		Message:    "停止证明不完整或源设备异常，源会话可能仍处于锁定状态",
+		Retryable:  true,
+		RetryLabel: "重试停止源会话",
 	},
 	FailureSummarizeTimeout: {
-		Code:      FailureSummarizeTimeout,
-		Message:   "摘要运行超时",
-		Retryable: true,
+		Code:       FailureSummarizeTimeout,
+		Message:    "摘要运行超时",
+		Retryable:  true,
+		RetryLabel: "用同一源码切点重试摘要",
 	},
 	FailureSummarizeInvalid: {
-		Code:      FailureSummarizeInvalid,
-		Message:   "摘要无输出或不符合六段结构",
-		Retryable: true,
+		Code:       FailureSummarizeInvalid,
+		Message:    "摘要无输出或不符合六段结构",
+		Retryable:  true,
+		RetryLabel: "用同一源码切点重试摘要",
 	},
 	FailureTargetUnavailable: {
-		Code:      FailureTargetUnavailable,
-		Message:   "创建目标会话时目标设备或目标 Agent 不可用",
-		Retryable: true,
+		Code:       FailureTargetUnavailable,
+		Message:    "创建目标会话时目标设备或目标 Agent 不可用",
+		Retryable:  true,
+		RetryLabel: "重新预检后重试",
 	},
 	FailureTargetCreateFailed: {
-		Code:      FailureTargetCreateFailed,
-		Message:   "目标会话创建或可恢复性验证失败；仅在证明未启动进程时可重试",
-		Retryable: true,
+		Code:       FailureTargetCreateFailed,
+		Message:    "目标会话创建或可恢复性验证失败；仅在证明未启动进程时可重试",
+		Retryable:  true,
+		RetryLabel: "重试创建目标会话",
 	},
 	FailureTargetBindFailed: {
-		Code:      FailureTargetBindFailed,
-		Message:   "目标原生会话已创建，但副本绑定或历史导入失败",
-		Retryable: true,
+		Code:       FailureTargetBindFailed,
+		Message:    "目标原生会话已创建，但副本绑定或历史导入失败",
+		Retryable:  true,
+		RetryLabel: "用同一原生会话重试绑定",
 	},
 }
 
@@ -363,46 +401,47 @@ type SummaryContent struct {
 // Record is one cross-agent handoff. It carries the source cut, the target
 // placement, summary provenance, attempts and failure state.
 type Record struct {
-	ID                     string          `json:"id"`
-	RequestID              string          `json:"requestId,omitempty"`
-	Status                 Status          `json:"status"`
-	FailureCode            FailureCode     `json:"failureCode,omitempty"`
-	FailureMessage         string          `json:"failureMessage,omitempty"`
-	Attempt                int             `json:"attempt"`
-	SourceLineageID        string          `json:"sourceLineageId"`
-	SourceTitle            string          `json:"sourceTitle,omitempty"`
-	SourceAgent            string          `json:"sourceAgent"`
-	SourceDeviceID         string          `json:"sourceDeviceId"`
-	SourceCWD              string          `json:"sourceCwd,omitempty"`
-	SourceRepoKey          string          `json:"sourceRepoKey,omitempty"`
-	SourceCommit           string          `json:"sourceCommit,omitempty"`
-	SourcePreflight        PreflightStatus `json:"sourcePreflight,omitempty"`
-	SourcePreflightMessage string          `json:"sourcePreflightMessage,omitempty"`
-	TargetPreflight        PreflightStatus `json:"targetPreflight,omitempty"`
-	TargetPreflightMessage string          `json:"targetPreflightMessage,omitempty"`
-	SourceCopyID           string          `json:"sourceCopyId,omitempty"`
-	CutID                  string          `json:"cutId,omitempty"`
-	SourceHead             string          `json:"sourceHead,omitempty"`
-	SourceAdapterVersion   string          `json:"sourceAdapterVersion,omitempty"`
-	TargetLineageID        string          `json:"targetLineageId,omitempty"`
-	TargetAgent            string          `json:"targetAgent"`
-	TargetDeviceID         string          `json:"targetDeviceId"`
-	TargetCwd              string          `json:"targetCwd"`
-	TargetCopyID           string          `json:"targetCopyId,omitempty"`
-	TargetNativeKey        string          `json:"targetNativeKey,omitempty"`
-	TargetThreadID         string          `json:"targetThreadId,omitempty"`
-	TargetHomeID           string          `json:"targetHomeId,omitempty"`
-	TargetFileInstanceID   string          `json:"targetFileInstanceId,omitempty"`
-	TargetNativePath       string          `json:"targetNativePath,omitempty"`
-	SummarySHA256          string          `json:"summarySha256,omitempty"`
-	SummaryBytes           int64           `json:"summaryBytes,omitempty"`
-	SummaryTokensEstimated int             `json:"summaryTokensEstimated,omitempty"`
-	SkillVersion           string          `json:"skillVersion,omitempty"`
-	RedactionRuleVersion   string          `json:"redactionRuleVersion,omitempty"`
-	RedactionCount         int             `json:"redactionCount,omitempty"`
-	CreatedAt              time.Time       `json:"createdAt"`
-	UpdatedAt              time.Time       `json:"updatedAt"`
-	ReadyAt                time.Time       `json:"readyAt,omitempty"`
+	ID                     string            `json:"id"`
+	RequestID              string            `json:"requestId,omitempty"`
+	Status                 Status            `json:"status"`
+	FailureCode            FailureCode       `json:"failureCode,omitempty"`
+	FailureMessage         string            `json:"failureMessage,omitempty"`
+	Attempt                int               `json:"attempt"`
+	SourceLineageID        string            `json:"sourceLineageId"`
+	SourceTitle            string            `json:"sourceTitle,omitempty"`
+	SourceAgent            string            `json:"sourceAgent"`
+	SourceDeviceID         string            `json:"sourceDeviceId"`
+	SourceCWD              string            `json:"sourceCwd,omitempty"`
+	SourceRepoKey          string            `json:"sourceRepoKey,omitempty"`
+	SourceCommit           string            `json:"sourceCommit,omitempty"`
+	SourcePreflight        PreflightStatus   `json:"sourcePreflight,omitempty"`
+	SourcePreflightMessage string            `json:"sourcePreflightMessage,omitempty"`
+	TargetPreflight        PreflightStatus   `json:"targetPreflight,omitempty"`
+	TargetPreflightMessage string            `json:"targetPreflightMessage,omitempty"`
+	SourceCopyID           string            `json:"sourceCopyId,omitempty"`
+	CutID                  string            `json:"cutId,omitempty"`
+	SourceHead             string            `json:"sourceHead,omitempty"`
+	SourceAdapterVersion   string            `json:"sourceAdapterVersion,omitempty"`
+	TargetLineageID        string            `json:"targetLineageId,omitempty"`
+	TargetAgent            string            `json:"targetAgent"`
+	TargetDeviceID         string            `json:"targetDeviceId"`
+	TargetCwd              string            `json:"targetCwd"`
+	TargetCopyID           string            `json:"targetCopyId,omitempty"`
+	TargetNativeKey        string            `json:"targetNativeKey,omitempty"`
+	TargetThreadID         string            `json:"targetThreadId,omitempty"`
+	TargetCreateProof      TargetCreateProof `json:"targetCreateProof,omitempty"`
+	TargetHomeID           string            `json:"targetHomeId,omitempty"`
+	TargetFileInstanceID   string            `json:"targetFileInstanceId,omitempty"`
+	TargetNativePath       string            `json:"targetNativePath,omitempty"`
+	SummarySHA256          string            `json:"summarySha256,omitempty"`
+	SummaryBytes           int64             `json:"summaryBytes,omitempty"`
+	SummaryTokensEstimated int               `json:"summaryTokensEstimated,omitempty"`
+	SkillVersion           string            `json:"skillVersion,omitempty"`
+	RedactionRuleVersion   string            `json:"redactionRuleVersion,omitempty"`
+	RedactionCount         int               `json:"redactionCount,omitempty"`
+	CreatedAt              time.Time         `json:"createdAt"`
+	UpdatedAt              time.Time         `json:"updatedAt"`
+	ReadyAt                time.Time         `json:"readyAt,omitempty"`
 }
 
 var (
@@ -520,6 +559,9 @@ func (r Record) Validate() error {
 	}
 	if !r.SourcePreflight.Valid() || !r.TargetPreflight.Valid() {
 		return errors.New("交接携带未知预检状态")
+	}
+	if !r.TargetCreateProof.Valid() {
+		return fmt.Errorf("交接携带未知目标创建证据 %q", r.TargetCreateProof)
 	}
 	return nil
 }
@@ -691,6 +733,68 @@ var retryRoutes = map[FailureCode]retryRoute{
 	FailureTargetBindFailed:   {status: StatusTargetCreating, effect: EffectBindTarget},
 }
 
+// RetryHint is the operator-facing retry label and, when retry is unsafe, the
+// reason it is blocked. It mirrors RetryPlan so the panel and the Hub cannot
+// disagree about which action a failure offers.
+func RetryHint(r Record) (label, blocked string) {
+	if r.Status != StatusFailed {
+		return "", ""
+	}
+	info, ok := r.FailureCode.Describe()
+	if !ok {
+		return "", ""
+	}
+	if r.FailureCode == FailureTargetCreateFailed {
+		switch r.TargetCreateProof {
+		case TargetCreateProofThreadExists:
+			return "用同一原生会话重试绑定", ""
+		case TargetCreateProofNotStarted:
+			return "重试创建目标会话", ""
+		default:
+			return "", "无法证明目标会话未启动，交接保持锁定"
+		}
+	}
+	if _, _, err := RetryPlan(r); err != nil {
+		return "", err.Error()
+	}
+	return info.RetryLabel, ""
+}
+
+// RetryPlan returns the status and effect a retry would use, or
+// ErrNotRetryable when the failure has no safe retry path. It is the single
+// source of truth shared by DecideRetry, the Hub and the panel: a
+// target_create_failed retry binds an existing thread, creates again only when
+// the device proved nothing started, and stays locked when it cannot prove
+// either.
+func RetryPlan(r Record) (Status, EffectKind, error) {
+	if r.Status != StatusFailed {
+		return "", "", fmt.Errorf("%w：只有 failed 可重试，当前 %q", ErrInvalidTransition, r.Status)
+	}
+	if r.FailureCode == FailureTargetCreateFailed {
+		switch r.TargetCreateProof {
+		case TargetCreateProofThreadExists:
+			// Without a thread id the target Runner would create a second
+			// session, so a contradictory record is locked rather than trusted.
+			if r.TargetThreadID == "" {
+				return "", "", fmt.Errorf("%w：已证明线程存在但缺少线程 ID，保持锁定", ErrNotRetryable)
+			}
+			return StatusTargetCreating, EffectBindTarget, nil
+		case TargetCreateProofNotStarted:
+			if r.TargetThreadID != "" || r.TargetNativePath != "" {
+				return "", "", fmt.Errorf("%w：已证明未启动却携带线程身份，保持锁定", ErrNotRetryable)
+			}
+			return StatusTargetCreating, EffectCreateTarget, nil
+		default:
+			return "", "", fmt.Errorf("%w：无法证明目标会话未启动，保持锁定", ErrNotRetryable)
+		}
+	}
+	route, ok := retryRoutes[r.FailureCode]
+	if !ok {
+		return "", "", fmt.Errorf("%w：%q", ErrNotRetryable, r.FailureCode)
+	}
+	return route.status, route.effect, nil
+}
+
 // DecideRetry resumes a failed handoff at the stage its failure code permits.
 // The attempt counter increments so repeated runs against the same cut are
 // visible; the old summary stays in the CAS until a new one replaces it.
@@ -698,10 +802,11 @@ func DecideRetry(r Record, now time.Time) (Record, []Effect, error) {
 	if r.Status != StatusFailed {
 		return Record{}, nil, fmt.Errorf("%w：只有 failed 可重试，当前 %q", ErrInvalidTransition, r.Status)
 	}
-	route, ok := retryRoutes[r.FailureCode]
-	if !ok {
-		return Record{}, nil, fmt.Errorf("%w：%q", ErrNotRetryable, r.FailureCode)
+	status, effect, err := RetryPlan(r)
+	if err != nil {
+		return Record{}, nil, err
 	}
+	route := retryRoute{status: status, effect: effect}
 	next := r
 	next.Status = route.status
 	next.FailureCode = ""

@@ -735,8 +735,12 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// explicitly even when false so a future default cannot turn it on.
 		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
 		engine := cfg.recoveryEngine()
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
 		summaries := contentfs.NewSummaryStore(cfg.DataDir)
+		app.Protocol = lineage.New(svc.db, lineage.Options{
+			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
+			ExtraCapabilities: nativeStateCapabilities(engine),
+			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
+		})
 		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},

@@ -67,6 +67,41 @@ const failureLabels: Record<string, string> = {
   target_bind_failed: "目标会话绑定失败",
 };
 
+/** Retry copy must match the server's RetryPlan: not every failed record can
+ * be retried, and a target creation failure can only be retried when the
+ * device proved whether a native thread exists. */
+type RetryAction = { label: string; blocked?: string };
+
+const retryActionFor = (record: Handoff): RetryAction | null => {
+  switch (record.failureCode) {
+    case "preflight_failed":
+      return { label: "重新预检" };
+    case "stop_failed":
+      return { label: "重试停止源会话" };
+    case "summarize_timeout":
+    case "summarize_invalid":
+      return { label: "用同一源码切点重试摘要" };
+    case "target_unavailable":
+      return { label: "重新预检后重试" };
+    case "target_bind_failed":
+      return { label: "用同一原生会话重试绑定" };
+    case "target_create_failed":
+      switch (record.targetCreateProof) {
+        case "thread_exists":
+          return { label: "用同一原生会话重试绑定" };
+        case "not_started":
+          return { label: "重试创建目标会话" };
+        default:
+          return {
+            label: "重试创建目标会话",
+            blocked: "无法证明目标会话未启动，交接保持锁定",
+          };
+      }
+    default:
+      return null;
+  }
+};
+
 const preflightLabel = (value?: "passed" | "failed"): string => {
   if (value === "passed") return "已通过";
   if (value === "failed") return "未通过";
@@ -287,6 +322,7 @@ export default function HandoffPanel({
   const bytes = summary?.summary.bytes ?? current?.summaryBytes ?? 0;
   const redactions =
     summary?.summary.redactionCount ?? current?.redactionCount ?? 0;
+  const retryAction = current ? retryActionFor(current) : null;
   const suggestions = candidates
     .filter(
       (candidate) =>
@@ -382,18 +418,23 @@ export default function HandoffPanel({
               {current.failureMessage ||
                 failureLabels[current.failureCode ?? ""] ||
                 "交接失败"}
-              {(current.failureCode === "target_bind_failed" ||
-                current.failureCode === "target_create_failed") && (
+              {retryAction && !retryAction.blocked && (
                 <button
                   type="button"
                   data-testid="handoff-retry"
                   disabled={busy}
                   onClick={() => void retry()}
                 >
-                  {current.failureCode === "target_bind_failed"
-                    ? "用同一原生会话重试绑定"
-                    : "重试创建目标会话"}
+                  {retryAction.label}
                 </button>
+              )}
+              {retryAction?.blocked && (
+                <span
+                  className="handoff-retry-blocked"
+                  data-testid="handoff-retry-blocked"
+                >
+                  {retryAction.blocked}
+                </span>
               )}
             </p>
           )}

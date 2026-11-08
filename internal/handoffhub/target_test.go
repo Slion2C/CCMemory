@@ -274,6 +274,105 @@ func TestTargetBindFailureRetriesWithSameNativeKey(t *testing.T) {
 	}
 }
 
+func TestTargetCreateFailureStoresProofAndNativeIdentity(t *testing.T) {
+	record, _ := targetRecord(t)
+	repo := newFakeRepo()
+	repo.records[record.ID] = record
+	service := handoffhub.NewDevice(repo, handoffhub.Options{
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+	})
+	report := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		Passed:      false,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofThreadExists,
+		ThreadID:    "thread-1",
+		NativePath:  "/home/codex/sessions/thread-1.jsonl",
+		Message:     "thread/resume 无法验证注入消息",
+	}
+	got, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if got.Status != handoff.StatusFailed || got.FailureCode != handoff.FailureTargetCreateFailed ||
+		got.TargetCreateProof != handoff.TargetCreateProofThreadExists ||
+		got.TargetThreadID != "thread-1" || got.TargetNativePath != "/home/codex/sessions/thread-1.jsonl" {
+		t.Fatalf("record = %+v", got)
+	}
+	if len(repo.events) != 1 || repo.events[0].ToStatus != handoff.StatusFailed ||
+		repo.events[0].FailureCode != handoff.FailureTargetCreateFailed {
+		t.Fatalf("events = %+v", repo.events)
+	}
+
+	// Retry must keep the same thread and route to bind, not create again.
+	adminService := handoffhub.New(repo, nil, handoffhub.Options{
+		Now: func() time.Time { return testNow },
+	})
+	retried, err := adminService.Retry(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if retried.Status != handoff.StatusTargetCreating || retried.TargetThreadID != "thread-1" ||
+		retried.TargetCreateProof != handoff.TargetCreateProofThreadExists {
+		t.Fatalf("retried = %+v", retried)
+	}
+}
+
+func TestTargetCreateFailureWithoutEvidenceStaysLocked(t *testing.T) {
+	record, _ := targetRecord(t)
+	repo := newFakeRepo()
+	repo.records[record.ID] = record
+	service := handoffhub.NewDevice(repo, handoffhub.Options{
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+	})
+	report := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		Passed:      false,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofUnknown,
+		Message:     "app-server 在未返回线程 ID 时断开",
+	}
+	got, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if got.TargetCreateProof != handoff.TargetCreateProofUnknown || got.TargetThreadID != "" {
+		t.Fatalf("record = %+v", got)
+	}
+	adminService := handoffhub.New(repo, nil, handoffhub.Options{Now: func() time.Time { return testNow }})
+	if _, err := adminService.Retry(context.Background(), admin, record.ID); !errors.Is(err, handoff.ErrNotRetryable) {
+		t.Fatalf("locked retry err = %v", err)
+	}
+}
+
+func TestTargetCreateFailureProvenNotStartedRetriesCreation(t *testing.T) {
+	record, _ := targetRecord(t)
+	repo := newFakeRepo()
+	repo.records[record.ID] = record
+	service := handoffhub.NewDevice(repo, handoffhub.Options{
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+	})
+	report := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		Passed:      false,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofNotStarted,
+		Message:     "app-server 启动失败",
+	}
+	if _, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report); err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	adminService := handoffhub.New(repo, nil, handoffhub.Options{Now: func() time.Time { return testNow }})
+	retried, err := adminService.Retry(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if retried.Status != handoff.StatusTargetCreating || retried.TargetThreadID != "" ||
+		retried.TargetCreateProof != handoff.TargetCreateProofNotStarted {
+		t.Fatalf("retried = %+v", retried)
+	}
+}
+
 func TestTargetCreateFailureMovesToFailed(t *testing.T) {
 	record, _ := targetRecord(t)
 	service, repo, _, _ := newTargetDeviceService(t, record, &fakeBinder{})

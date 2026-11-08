@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -82,6 +83,16 @@ func (h *handoffRunner) Assigned(ctx context.Context) ([]handoffengine.Task, err
 	if !ok {
 		return nil, nil
 	}
+	// Terminal handoffs disappear from the assignment feed, so the source
+	// device proactively removes their local cut snapshots. Failures are
+	// transient and must never block the assignment poll.
+	if h.client != nil {
+		if err := cleanupHandoffCuts(ctx, h.dataDir, func(ctx context.Context, id string) (handoff.Record, error) {
+			return h.client.Handoff(ctx, token, id)
+		}); err != nil {
+			log.Printf("清理交接本地切点失败：%v", err)
+		}
+	}
 	assignments, err := h.client.HandoffAssignments(ctx, token)
 	if err != nil {
 		return nil, err
@@ -148,7 +159,11 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 	}
 	message := handoff.InjectionMessage(record, content.Body)
 	if record.TargetThreadID != "" {
-		return h.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
+		creation, err := h.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
+		if err != nil {
+			return handoffengine.TargetCreation{}, targetBindError(record.TargetThreadID, record.TargetNativePath, err)
+		}
+		return creation, nil
 	}
 	client, err := h.codexClient()
 	if err != nil {
@@ -156,15 +171,70 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 	}
 	result, err := client.Create(ctx, appserver.CreateRequest{CWD: record.TargetCwd, Message: message})
 	if err != nil {
-		if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
-			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
-		}
-		return handoffengine.TargetCreation{}, err
+		return handoffengine.TargetCreation{}, mapTargetCreateError(result, err)
 	}
 	if result.ThreadID == "" || result.NativePath == "" || !result.Recovered {
-		return handoffengine.TargetCreation{}, errors.New("目标会话未证明可恢复，拒绝上报绑定")
+		if result.ThreadID != "" {
+			return handoffengine.TargetCreation{}, targetBindError(result.ThreadID, result.NativePath,
+				fmt.Errorf("%w：目标会话未证明可恢复，拒绝上报绑定", handoffengine.ErrTargetBindFailed))
+		}
+		return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
+			Proof: handoff.TargetCreateProofUnknown,
+			Err:   errors.New("目标会话未证明可恢复，且没有可复用的线程身份"),
+		}
 	}
-	return h.readTargetTranscript(ctx, result.ThreadID, result.NativePath, record.TargetCwd, message, home)
+	creation, err := h.readTargetTranscript(ctx, result.ThreadID, result.NativePath, record.TargetCwd, message, home)
+	if err != nil {
+		return handoffengine.TargetCreation{}, targetBindError(result.ThreadID, result.NativePath, err)
+	}
+	return creation, nil
+}
+
+// mapTargetCreateError turns an app-server creation error into the proof the
+// Hub needs. A returned thread identity always means the thread exists; only a
+// failure before thread/start is telemetry-free enough to prove nothing
+// started, and a thread/start error without an identity is unknown because the
+// server may have created the thread before the response was lost.
+func mapTargetCreateError(result appserver.CreateResult, err error) error {
+	threadID := result.ThreadID
+	nativePath := result.NativePath
+	var createErr *appserver.CreateError
+	if errors.As(err, &createErr) {
+		if createErr.ThreadID != "" {
+			threadID = createErr.ThreadID
+		}
+		if threadID != "" {
+			return targetBindError(threadID, nativePath, err)
+		}
+		proof := handoff.TargetCreateProofUnknown
+		switch createErr.Phase {
+		case "validate", "start", "initialize":
+			proof = handoff.TargetCreateProofNotStarted
+		}
+		if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
+			return &handoffengine.TargetCreateError{
+				Proof: proof,
+				Err:   fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err),
+			}
+		}
+		return &handoffengine.TargetCreateError{Proof: proof, Err: err}
+	}
+	if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
+		return &handoffengine.TargetCreateError{
+			Proof: handoff.TargetCreateProofNotStarted,
+			Err:   fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err),
+		}
+	}
+	return &handoffengine.TargetCreateError{Proof: handoff.TargetCreateProofUnknown, Err: err}
+}
+
+func targetBindError(threadID, nativePath string, err error) error {
+	return &handoffengine.TargetCreateError{
+		Proof:      handoff.TargetCreateProofThreadExists,
+		ThreadID:   threadID,
+		NativePath: nativePath,
+		Err:        err,
+	}
 }
 
 // readTargetTranscript parses the new native session with the Codex adapter and

@@ -68,6 +68,26 @@ func TestDevicePullsAssignedHandoffAndReportsPreflight(t *testing.T) {
 	}
 }
 
+func TestDeviceReadsOwnHandoffForLocalCleanup(t *testing.T) {
+	srv, _ := newHandoffServer(t)
+	admin := loginAdmin(t, srv)
+	created := createHandoffForDeviceTest(t, srv, admin)
+	sourceToken := pairBlobDevice(t, srv, "dev-source", []string{"*"})
+	otherToken := pairBlobDevice(t, srv, "dev-other", []string{"*"})
+
+	res := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/status", sourceToken, "", "", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("device status = %d %s", res.Code, res.Body.String())
+	}
+	if got := decodeHandoff(t, res.Body.Bytes()); got.ID != created.ID {
+		t.Fatalf("record = %+v", got)
+	}
+	res = hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/status", otherToken, "", "", nil)
+	if res.Code != http.StatusForbidden {
+		t.Fatalf("other device status = %d %s", res.Code, res.Body.String())
+	}
+}
+
 func TestDevicePreflightFailureKeepsSourceRunning(t *testing.T) {
 	srv, _ := newHandoffServer(t)
 	admin := loginAdmin(t, srv)
