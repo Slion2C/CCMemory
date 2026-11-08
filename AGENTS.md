@@ -1,6 +1,6 @@
 # AgentRepo
 
-Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/adr/`.
+Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/cross-agent-handoff.md` (design only), `docs/adr/`.
 
 ## Architecture
 
