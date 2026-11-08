@@ -54,6 +54,7 @@ internal/
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
 │   ├── codex/            Codex rollout 解析、history_base 链、状态导出与偏移重写
+│   │   └── appserver/    app-server 客户端：能力探测、目标 thread 创建与 resume 可恢复性验证
 │   ├── command/          定位 Agent 真实可执行入口（处理 Windows 上的 npm 包装器）
 │   └── internal/transcript/ 两个适配器共用的 JSONL 扫描与文本提取
 │
