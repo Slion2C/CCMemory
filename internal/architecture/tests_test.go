@@ -18,7 +18,7 @@ func TestProductionDependencies(t *testing.T) {
 	_, here, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
 	graph := map[string]map[string]bool{}
-	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true}
+	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true, "handoff": true}
 	legacy := map[string]bool{"service": true, "repository": true, "handler": true, "mode": true, "model": true, "atomicfile": true, "adapters": true}
 	// Orchestration engines may see core, agents, storage and transport, but only
 	// the composition root may import them, and they never import each other.
