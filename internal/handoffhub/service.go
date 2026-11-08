@@ -16,12 +16,43 @@ import (
 	"agentrepo/internal/handoff"
 )
 
-// Options supplies deterministic time and IDs in tests, and the summary CAS the
-// Hub stores bodies in. Production leaves Now and NewID nil.
+// TargetLineageCreator creates the empty target lineage for a confirmed
+// handoff. app implements it through the lineage authority; the Hub service
+// never writes protocol_lineages itself.
+type TargetLineageCreator interface {
+	CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error
+}
+
+// TargetBinder binds a target device's native copy to the target lineage and
+// imports its first history window. app implements it through lineage.
+type TargetBinder interface {
+	BindHandoffTarget(ctx context.Context, in TargetBinding) (copyID string, err error)
+}
+
+// TargetBinding is the Hub's request to bind one created target session.
+type TargetBinding struct {
+	TargetLineageID string
+	SourceLineageID string
+	DeviceID        string
+	HomeID          string
+	FileInstanceID  string
+	NativeKey       string
+	ThreadID        string
+	CWD             string
+	NativePath      string
+	Lines           []string
+	Head            handoff.HistoryHead
+}
+
+// Options supplies deterministic time and IDs in tests, the summary CAS the
+// Hub stores bodies in, and the target lineage creator/binder. Production
+// leaves Now and NewID nil.
 type Options struct {
 	Now       func() time.Time
 	NewID     func(prefix string) string
 	Summaries handoff.SummaryCAS
+	Targets   TargetLineageCreator
+	Binder    TargetBinder
 }
 
 // Service is the Hub-side handoff administrator resource.
@@ -29,6 +60,7 @@ type Service struct {
 	repo      handoff.AdminRepository
 	sources   handoff.SourceResolver
 	summaries handoff.SummaryCAS
+	targets   TargetLineageCreator
 	now       func() time.Time
 	newID     func(prefix string) string
 }
@@ -43,7 +75,7 @@ func New(repo handoff.AdminRepository, sources handoff.SourceResolver, opts Opti
 	if newID == nil {
 		newID = randomID
 	}
-	return &Service{repo: repo, sources: sources, summaries: opts.Summaries, now: now, newID: newID}
+	return &Service{repo: repo, sources: sources, summaries: opts.Summaries, targets: opts.Targets, now: now, newID: newID}
 }
 
 // Create persists a requested handoff. A repeated request id, or a repeated
@@ -90,6 +122,7 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 		RequestID:       in.RequestID,
 		Status:          handoff.StatusRequested,
 		SourceLineageID: source.LineageID,
+		SourceTitle:     source.Title,
 		SourceAgent:     source.Agent,
 		SourceDeviceID:  source.DeviceID,
 		SourceCWD:       source.CWD,
@@ -197,7 +230,7 @@ func (s *Service) Cancel(ctx context.Context, caller handoff.Caller, id string) 
 }
 
 // Summary returns the stored body and metadata for an administrator preview.
-// The target Runner gets its own scoped read in a later slice.
+// DeviceService.Summary is the target Runner's separate scoped read.
 func (s *Service) Summary(ctx context.Context, caller handoff.Caller, id string) (handoff.SummaryContent, error) {
 	if !caller.Admin {
 		return handoff.SummaryContent{}, handoff.ErrForbidden
@@ -262,6 +295,111 @@ func (s *Service) Regenerate(ctx context.Context, caller handoff.Caller, id stri
 		return next, nil
 	}
 	return handoff.Record{}, handoff.ErrConflict
+}
+
+// Confirm creates the target lineage and moves summary_ready to target_creating.
+// The target lineage id is derived from the handoff id, so a repeated or
+// racing confirm converges on one lineage instead of creating a second one.
+// The record update is guarded by the status it read.
+func (s *Service) Confirm(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error) {
+	if !caller.Admin {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		record, err := s.repo.Handoff(ctx, id)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		switch record.Status {
+		case handoff.StatusTargetCreating, handoff.StatusReady:
+			return record, nil
+		case handoff.StatusSummaryReady:
+		default:
+			return handoff.Record{}, fmt.Errorf("%w：只有 summary_ready 可确认，当前 %q", handoff.ErrInvalidTransition, record.Status)
+		}
+		if record.TargetLineageID == "" {
+			record.TargetLineageID = targetLineageID(record)
+		}
+		if s.targets == nil {
+			return handoff.Record{}, errors.New("Hub 未配置目标谱系创建能力")
+		}
+		if err := s.targets.CreateHandoffTarget(ctx, caller, record.SourceLineageID, record.TargetLineageID, record.SourceHead); err != nil {
+			return handoff.Record{}, err
+		}
+		now := s.now().UTC()
+		next, _, err := handoff.DecideConfirmed(record, record.TargetLineageID, now)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		event := handoff.Event{
+			ID:            s.newID("hev-"),
+			HandoffID:     next.ID,
+			Action:        handoff.EventConfirmed,
+			ActorID:       caller.Principal,
+			DeviceID:      caller.DeviceID,
+			FromStatus:    record.Status,
+			ToStatus:      next.Status,
+			SummarySHA256: record.SummarySHA256,
+			CreatedAt:     now,
+		}
+		if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+			if errors.Is(err, handoff.ErrConflict) {
+				continue
+			}
+			return handoff.Record{}, err
+		}
+		return next, nil
+	}
+	return handoff.Record{}, handoff.ErrConflict
+}
+
+// Retry resumes a failed handoff at the stage its failure code permits. It is
+// what lets a target_bind_failed handoff bind the same native session again
+// instead of creating a second one.
+func (s *Service) Retry(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error) {
+	if !caller.Admin {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		record, err := s.repo.Handoff(ctx, id)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		if record.Status != handoff.StatusFailed {
+			return handoff.Record{}, fmt.Errorf("%w：只有 failed 可重试，当前 %q", handoff.ErrInvalidTransition, record.Status)
+		}
+		now := s.now().UTC()
+		next, _, err := handoff.DecideRetry(record, now)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		event := handoff.Event{
+			ID:            s.newID("hev-"),
+			HandoffID:     next.ID,
+			Action:        handoff.EventRetried,
+			ActorID:       caller.Principal,
+			DeviceID:      caller.DeviceID,
+			FromStatus:    record.Status,
+			ToStatus:      next.Status,
+			FailureCode:   record.FailureCode,
+			SummarySHA256: record.SummarySHA256,
+			CreatedAt:     now,
+		}
+		if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+			if errors.Is(err, handoff.ErrConflict) {
+				continue
+			}
+			return handoff.Record{}, err
+		}
+		return next, nil
+	}
+	return handoff.Record{}, handoff.ErrConflict
+}
+
+// targetLineageID is stable for one handoff, so a retried confirmation cannot
+// create a second target lineage.
+func targetLineageID(record handoff.Record) string {
+	return "lin-" + record.ID
 }
 
 func summaryFromRecord(record handoff.Record) handoff.Summary {

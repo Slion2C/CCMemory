@@ -654,6 +654,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		Stop:      device,
 		Snapshot:  &handoffSnapshotter{dataDir: cfg.DataDir, engine: cfg.recoveryEngine()},
 		Summarize: summarizer,
+		Target:    device,
 		Report:    device,
 	})
 	handoffCtx, cancelHandoff := context.WithCancel(ctx)
@@ -736,8 +737,14 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		engine := cfg.recoveryEngine()
 		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
 		summaries := contentfs.NewSummaryStore(cfg.DataDir)
-		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{Summaries: summaries})
-		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{Summaries: summaries})
+		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
+			Summaries: summaries,
+			Targets:   handoffTargetLineage{protocol: app.Protocol},
+		})
+		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
+			Summaries: summaries,
+			Binder:    handoffTargetBinder{protocol: app.Protocol},
+		})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and

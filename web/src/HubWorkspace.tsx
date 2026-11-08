@@ -1257,6 +1257,10 @@ export default function HubWorkspace({
                   sessionId={v.id}
                   devices={devices}
                   candidates={candidates}
+                  onOpenSession={(id) => {
+                    setSelected(id);
+                    setCreating(false);
+                  }}
                 />
               )}
               {admin &&

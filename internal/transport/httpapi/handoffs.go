@@ -19,6 +19,8 @@ type HandoffService interface {
 	Get(ctx context.Context, id string) (handoff.Record, error)
 	BySource(ctx context.Context, sourceLineageID string) ([]handoff.Record, error)
 	Cancel(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
+	Confirm(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
+	Retry(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
 	Regenerate(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
 	Summary(ctx context.Context, caller handoff.Caller, id string) (handoff.SummaryContent, error)
 }
@@ -32,14 +34,23 @@ type HandoffDeviceService interface {
 	ReportStop(ctx context.Context, deviceID, id string, report handoff.StopReport) (handoff.Record, error)
 	UploadSummary(ctx context.Context, deviceID, id string, body []byte) (handoff.SummaryDigest, error)
 	ReportSummary(ctx context.Context, deviceID, id string, report handoff.SummaryReport) (handoff.Record, error)
+	ReportTarget(ctx context.Context, deviceID, id string, report handoff.TargetReport) (handoff.Record, error)
+	// Summary returns the body to the target device only.
+	Summary(ctx context.Context, deviceID, id string) (handoff.SummaryContent, error)
 }
 
 // isHandoffDevicePath admits Runner device tokens only on the device task feed
 // and the per-record device action path. The administrator routes stay outside
 // this predicate.
 func isHandoffDevicePath(r *http.Request) bool {
-	if r.Method == http.MethodGet && r.URL.Path == "/api/hub/handoffs/assigned" {
-		return true
+	if r.Method == http.MethodGet {
+		if r.URL.Path == "/api/hub/handoffs/assigned" {
+			return true
+		}
+		rest, ok := strings.CutPrefix(r.URL.Path, "/api/hub/handoffs/")
+		// The target device downloads the summary body. The service still
+		// checks the device against the handoff target.
+		return ok && strings.HasSuffix(rest, "/summary") && strings.Count(rest, "/") == 1
 	}
 	if r.Method != http.MethodPost {
 		return false
@@ -49,8 +60,8 @@ func isHandoffDevicePath(r *http.Request) bool {
 		return false
 	}
 	if strings.HasSuffix(rest, "/summary") && strings.Count(rest, "/") == 1 {
-		// Device-side summary body upload. The GET preview on the same path is
-		// administrator-only and stays outside this predicate.
+		// Device-side summary body upload. The GET on the same path is the
+		// target device's scoped read or the administrator preview.
 		return true
 	}
 	return !strings.Contains(rest, "/")
@@ -101,10 +112,9 @@ func (s *Server) hubHandoffs(w http.ResponseWriter, r *http.Request) {
 	response(w, out)
 }
 
-// hubHandoff reads one handoff or applies the single implemented administrator
-// action, cancel. Device tokens are routed to their own actions and never
-// reach the administrator branch. Confirm, retry and regenerate belong to the
-// later slices.
+// hubHandoff reads one handoff or applies one administrator action: cancel,
+// confirm, retry or regenerate. Device tokens are routed to their own actions
+// and never reach the administrator branch.
 func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 	if s.Handoffs == nil {
 		fail(w, http.StatusNotFound, "接口不存在")
@@ -145,6 +155,10 @@ func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 	switch strings.TrimSpace(q.Action) {
 	case "cancel":
 		out, err = s.Handoffs.Cancel(r.Context(), handoffCaller(r), id)
+	case "confirm":
+		out, err = s.Handoffs.Confirm(r.Context(), handoffCaller(r), id)
+	case "retry":
+		out, err = s.Handoffs.Retry(r.Context(), handoffCaller(r), id)
 	case "regenerate":
 		out, err = s.Handoffs.Regenerate(r.Context(), handoffCaller(r), id)
 	default:
@@ -166,6 +180,20 @@ func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 func (s *Server) hubHandoffSummary(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if r.Method == http.MethodGet {
+		principal, _ := auth.PrincipalFrom(r.Context())
+		if principal.DeviceID != "" {
+			if s.HandoffDevices == nil {
+				fail(w, http.StatusNotFound, "接口不存在")
+				return
+			}
+			out, err := s.HandoffDevices.Summary(r.Context(), principal.DeviceID, id)
+			if err != nil {
+				handoffError(w, err)
+				return
+			}
+			response(w, out)
+			return
+		}
 		if s.Handoffs == nil {
 			fail(w, http.StatusNotFound, "接口不存在")
 			return
@@ -209,7 +237,12 @@ func (s *Server) hubHandoffSummary(w http.ResponseWriter, r *http.Request) {
 // larger than a normal API request. The service still enforces the strict
 // 8 MiB body cap.
 func readSummaryBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, handoff.MaxSummaryBytes*2+1<<20))
+	return readJSONLimit(w, r, dst, handoff.MaxSummaryBytes*2+1<<20)
+}
+
+// readJSONLimit is the shared bounded decoder for the larger handoff bodies.
+func readJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
 		fail(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
@@ -254,7 +287,10 @@ func (s *Server) hubHandoffDeviceAction(w http.ResponseWriter, r *http.Request, 
 		Action string          `json:"action"`
 		Report json.RawMessage `json:"report"`
 	}
-	if !readJSON(w, r, &body) {
+	// A target report repeats the injected message and the first history
+	// window, so it can be much larger than an ordinary device report. The
+	// service still enforces the summary and history caps.
+	if !readJSONLimit(w, r, &body, handoff.MaxSummaryBytes*3+1<<20) {
 		return
 	}
 	id := r.PathValue("id")
@@ -284,6 +320,13 @@ func (s *Server) hubHandoffDeviceAction(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		out, err = s.HandoffDevices.ReportSummary(r.Context(), deviceID, id, report)
+	case "target_report":
+		var report handoff.TargetReport
+		if json.Unmarshal(body.Report, &report) != nil {
+			fail(w, http.StatusBadRequest, "目标会话结果无效")
+			return
+		}
+		out, err = s.HandoffDevices.ReportTarget(r.Context(), deviceID, id, report)
 	default:
 		fail(w, http.StatusForbidden, "设备令牌只能上报交接结果")
 		return

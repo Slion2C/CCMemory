@@ -64,6 +64,19 @@ func (f *fakeRepo) ActiveHandoff(_ context.Context, source string) (handoff.Reco
 	return f.records[id], true, nil
 }
 
+func (f *fakeRepo) AssignedHandoffs(_ context.Context, deviceID string) ([]handoff.Record, error) {
+	out := []handoff.Record{}
+	for _, record := range f.records {
+		if !record.Status.Active() {
+			continue
+		}
+		if record.SourceDeviceID == deviceID || record.TargetDeviceID == deviceID {
+			out = append(out, record)
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeRepo) HandoffByRequest(_ context.Context, requestID string) (handoff.Record, bool, error) {
 	if requestID == "" {
 		return handoff.Record{}, false, nil

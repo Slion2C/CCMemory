@@ -1,0 +1,69 @@
+package lineage
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+const handoffSourceHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func handoffSourceState() State {
+	return State{
+		ID:      "lin-source",
+		RepoKey: "git:example/repo",
+		Title:   "实现交接",
+		Agent:   "claude",
+		HistoryHead: Head{
+			Offset:  120,
+			Records: 4,
+			Hash:    handoffSourceHash,
+		},
+		Runs:        map[string]Run{"run-1": {ID: "run-1", State: "stopped"}},
+		Checkpoints: map[string]Checkpoint{"cp-1": {ID: "cp-1"}},
+		Open:        true,
+	}
+}
+
+func TestDecideHandoffTargetCreatesEmptyChildOfSourceHead(t *testing.T) {
+	source := handoffSourceState()
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+
+	target, err := DecideHandoffTarget(source, "lin-target", handoffSourceHash, now)
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	if target.ID != "lin-target" || target.RepoKey != source.RepoKey ||
+		target.Title != "实现交接（Claude → Codex）" || target.Agent != "codex" {
+		t.Fatalf("target = %+v", target)
+	}
+	if target.Parent == nil || target.Parent.Kind != ParentKindHandoff ||
+		target.Parent.LineageID != source.ID || target.Parent.CheckpointID != "" ||
+		target.Parent.Head != source.HistoryHead {
+		t.Fatalf("parent = %+v", target.Parent)
+	}
+	if len(target.Checkpoints) != 0 || len(target.Runs) != 0 {
+		t.Fatalf("target carried checkpoints or runs: %+v %+v", target.Checkpoints, target.Runs)
+	}
+	if target.HistoryHead != EmptyHead() || target.Open {
+		t.Fatalf("target should start closed with an empty head: %+v", target)
+	}
+	if target.UpdatedAt != now {
+		t.Fatalf("updatedAt = %v", target.UpdatedAt)
+	}
+	// The target must never appear as a checkpoint branch of the source.
+	if views := branchViews([]State{source, target}, source.ID, now); len(views) != 0 {
+		t.Fatalf("handoff target appeared as branch: %+v", views)
+	}
+}
+
+func TestDecideHandoffTargetRejectsHeadThatDoesNotMatchSource(t *testing.T) {
+	source := handoffSourceState()
+	_, err := DecideHandoffTarget(source, "lin-target", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", time.Now())
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if _, err := DecideHandoffTarget(source, "lin-source", handoffSourceHash, time.Now()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same id err = %v", err)
+	}
+}

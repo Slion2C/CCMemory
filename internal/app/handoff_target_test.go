@@ -1,0 +1,192 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agentrepo/internal/agents/codex/appserver"
+	"agentrepo/internal/handoff"
+	"agentrepo/internal/handoffengine"
+	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions"
+)
+
+type fakeTargetCodex struct {
+	req    appserver.CreateRequest
+	result appserver.CreateResult
+	err    error
+	write  string
+	lines  []string
+	calls  int
+}
+
+func (f *fakeTargetCodex) Create(_ context.Context, req appserver.CreateRequest) (appserver.CreateResult, error) {
+	f.calls++
+	f.req = req
+	if f.err != nil {
+		return appserver.CreateResult{}, f.err
+	}
+	if f.write != "" {
+		body := strings.Join(f.lines, "")
+		if err := os.MkdirAll(filepath.Dir(f.write), 0o700); err != nil {
+			return appserver.CreateResult{}, err
+		}
+		if err := os.WriteFile(f.write, []byte(body), 0o600); err != nil {
+			return appserver.CreateResult{}, err
+		}
+	}
+	return f.result, nil
+}
+
+func codexTranscriptLinesFor(id, message string) []string {
+	return []string{
+		"{\"timestamp\":\"2026-11-08T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":" + quoteJSON(id) + ",\"cwd\":\"/work/repo\"}}\n",
+		"{\"timestamp\":\"2026-11-08T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":" + quoteJSON(message) + "}]}}\n",
+	}
+}
+
+func codexTranscriptLines(message string) []string {
+	return codexTranscriptLinesFor("thread-1", message)
+}
+
+func quoteJSON(value string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range value {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func targetRecordForApp(t *testing.T, dataDir string) handoff.Record {
+	t.Helper()
+	return handoff.Record{
+		ID:                   "ho-1",
+		Status:               handoff.StatusTargetCreating,
+		SourceLineageID:      "lin-source",
+		SourceTitle:          "实现交接绑定",
+		SourceAgent:          "claude",
+		SourceDeviceID:       "dev-source",
+		SourceHead:           strings.Repeat("a", 64),
+		CutID:                "cut-1",
+		TargetAgent:          "codex",
+		TargetDeviceID:       "dev-target",
+		TargetCwd:            filepath.Join(dataDir, "work"),
+		TargetLineageID:      "lin-target",
+		SkillVersion:         strings.Repeat("b", 64),
+		RedactionRuleVersion: "redact-v1",
+		RedactionCount:       4,
+	}
+}
+
+func newTargetRunner(t *testing.T, dataDir, home string, codex *fakeTargetCodex, body string) *handoffRunner {
+	t.Helper()
+	if err := runner.Save(dataDir, runner.Identity{DeviceID: "device-target", Token: "token-1"}); err != nil {
+		t.Fatal(err)
+	}
+	return &handoffRunner{
+		dataDir: dataDir, codexHome: home,
+		summary: func(context.Context, string, string) (handoff.SummaryContent, error) {
+			return handoff.SummaryContent{Body: body}, nil
+		},
+		newCodex: func() (handoffTargetCodex, error) { return codex, nil },
+	}
+}
+
+func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
+	record := targetRecordForApp(t, dataDir)
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	lines := codexTranscriptLinesFor("thread-1", "注入消息")
+	codex := &fakeTargetCodex{
+		result: appserver.CreateResult{ThreadID: "app-thread-1", NativePath: native, Recovered: true, FirstTurnCompleted: true, TurnStatus: "completed"},
+		write:  native,
+		lines:  lines,
+	}
+	device := newTargetRunner(t, dataDir, home, codex, body)
+
+	creation, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	wantMessage := handoff.InjectionMessage(record, body)
+	if codex.req.Message != wantMessage || codex.req.CWD != record.TargetCwd {
+		t.Fatalf("app-server request = %+v", codex.req)
+	}
+	for _, want := range []string{"实现交接绑定", "lin-source", "claude", "dev-source", "cut-1", "ho-1", "脱敏：4 处", handoff.InjectionInstruction} {
+		if !strings.Contains(codex.req.Message, want) {
+			t.Fatalf("注入消息缺少 %q", want)
+		}
+	}
+	if creation.ThreadID != "app-thread-1" || creation.NativeKey != sessions.Key("codex", "thread-1") ||
+		creation.HomeID != home || creation.FileInstanceID == "" ||
+		creation.InjectedMessage != wantMessage || len(creation.Lines) != len(lines) {
+		t.Fatalf("creation = %+v", creation)
+	}
+	wantHead, _ := handoff.HeadFromLines(creation.Lines)
+	if creation.Head != wantHead || creation.Head.Records != int64(len(lines)) {
+		t.Fatalf("head = %+v, want %+v (%d records)", creation.Head, wantHead, len(lines))
+	}
+}
+
+func TestCreateTargetReusesRecordedThreadWithoutCreating(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
+	record := targetRecordForApp(t, dataDir)
+	record.TargetThreadID = "thread-1"
+	record.TargetNativePath = native
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	lines := codexTranscriptLines("注入消息")
+	if err := os.MkdirAll(filepath.Dir(native), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(native, []byte(strings.Join(lines, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codex := &fakeTargetCodex{result: appserver.CreateResult{ThreadID: "wrong", NativePath: "wrong"}}
+	device := newTargetRunner(t, dataDir, home, codex, body)
+
+	creation, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	if codex.calls != 0 {
+		t.Fatalf("reused thread still created a second session: %d", codex.calls)
+	}
+	if creation.ThreadID != "thread-1" || creation.InjectedMessage != handoff.InjectionMessage(record, body) {
+		t.Fatalf("creation = %+v", creation)
+	}
+}
+
+func TestCreateTargetMapsMissingNativeFileToBindFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	record := targetRecordForApp(t, dataDir)
+	record.TargetThreadID = "thread-1"
+	record.TargetNativePath = filepath.Join(dataDir, "missing.jsonl")
+	device := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, "body")
+	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	if !errors.Is(err, handoffengine.ErrTargetBindFailed) {
+		t.Fatalf("err = %v, want ErrTargetBindFailed", err)
+	}
+}

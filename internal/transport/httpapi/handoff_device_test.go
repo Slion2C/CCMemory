@@ -289,9 +289,14 @@ func TestDeviceSummaryUploadRejectsAdministratorAndOtherDevice(t *testing.T) {
 	if res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/"+created.ID+"/summary", targetToken, body, "", nil); res.Code != http.StatusForbidden {
 		t.Fatalf("target upload = %d %s", res.Code, res.Body.String())
 	}
-	// A device token cannot read the administrator preview.
-	if res := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/summary", targetToken, "", "", nil); res.Code != http.StatusUnauthorized && res.Code != http.StatusForbidden {
-		t.Fatalf("device preview = %d %s", res.Code, res.Body.String())
+	// The target device may read the summary once it exists; at this stage it
+	// is a scoped 404, never an administrator preview.
+	if res := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/summary", targetToken, "", "", nil); res.Code != http.StatusNotFound {
+		t.Fatalf("target preview before summary = %d %s", res.Code, res.Body.String())
+	}
+	otherToken := pairBlobDevice(t, srv, "dev-other", []string{"*"})
+	if res := hubCall(t, srv, http.MethodGet, "/api/hub/handoffs/"+created.ID+"/summary", otherToken, "", "", nil); res.Code != http.StatusForbidden {
+		t.Fatalf("other device preview = %d %s", res.Code, res.Body.String())
 	}
 }
 

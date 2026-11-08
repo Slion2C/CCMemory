@@ -11,13 +11,17 @@ import (
 	"strconv"
 	"strings"
 
+	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/execution"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
+	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -37,6 +41,15 @@ type handoffRunner struct {
 	// ready closes after the Runner completed its first protocol step and
 	// bound the stop capability. Before that, assignments are not actionable.
 	ready <-chan struct{}
+	// summary and newCodex are test seams. Production leaves them nil and uses
+	// the Hub client and the real app-server client.
+	summary  func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
+	newCodex func() (handoffTargetCodex, error)
+}
+
+// handoffTargetCodex is the one app-server operation target creation needs.
+type handoffTargetCodex interface {
+	Create(ctx context.Context, req appserver.CreateRequest) (appserver.CreateResult, error)
 }
 
 func (h *handoffRunner) isReady() bool {
@@ -102,6 +115,128 @@ func (h *handoffRunner) ReportSummary(ctx context.Context, task handoffengine.Ta
 		return handoff.Record{}, errors.New("设备尚未配对，无法上报摘要结果")
 	}
 	return h.client.ReportHandoffSummary(ctx, token, task.Handoff.ID, report)
+}
+
+func (h *handoffRunner) ReportTarget(ctx context.Context, task handoffengine.Task, report handoff.TargetReport) (handoff.Record, error) {
+	token, ok := h.token()
+	if !ok {
+		return handoff.Record{}, errors.New("设备尚未配对，无法上报目标会话")
+	}
+	return h.client.ReportHandoffTarget(ctx, token, task.Handoff.ID, report)
+}
+
+// CreateTarget creates the Codex target session through the app-server and
+// reads its native transcript. When the handoff already recorded a thread (a
+// previous bind failed), it reads that same thread instead of creating a
+// second session.
+func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Task) (handoffengine.TargetCreation, error) {
+	record := task.Handoff
+	if record.TargetAgent != "codex" {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：首版仅支持 Codex 目标", handoffengine.ErrTargetUnavailable)
+	}
+	token, ok := h.token()
+	if !ok {
+		return handoffengine.TargetCreation{}, handoffengine.ErrNotReady
+	}
+	home, err := canonicalCodexHome(h.codexHome)
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法确定 Codex home：%v", handoffengine.ErrTargetUnavailable, err)
+	}
+	content, err := h.summaryContent(ctx, token, record.ID)
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法下载摘要：%v", handoffengine.ErrTargetUnavailable, err)
+	}
+	message := handoff.InjectionMessage(record, content.Body)
+	if record.TargetThreadID != "" {
+		return h.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
+	}
+	client, err := h.codexClient()
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
+	}
+	result, err := client.Create(ctx, appserver.CreateRequest{CWD: record.TargetCwd, Message: message})
+	if err != nil {
+		if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
+			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
+		}
+		return handoffengine.TargetCreation{}, err
+	}
+	if result.ThreadID == "" || result.NativePath == "" || !result.Recovered {
+		return handoffengine.TargetCreation{}, errors.New("目标会话未证明可恢复，拒绝上报绑定")
+	}
+	return h.readTargetTranscript(ctx, result.ThreadID, result.NativePath, record.TargetCwd, message, home)
+}
+
+// readTargetTranscript parses the new native session with the Codex adapter and
+// returns the redacted platform lines the Hub imports.
+func (h *handoffRunner) readTargetTranscript(ctx context.Context, threadID, nativePath, cwd, message, home string) (handoffengine.TargetCreation, error) {
+	path, err := filepath.Abs(nativePath)
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：原生会话路径无效：%v", handoffengine.ErrTargetBindFailed, err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法读取目标原生会话：%v", handoffengine.ErrTargetBindFailed, err)
+	}
+	defer file.Close()
+	transcript, err := lineage.ReadTranscript(ctx, file, codex.Transcript{})
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标会话历史无法解析：%v", handoffengine.ErrTargetBindFailed, err)
+	}
+	if len(transcript.Lines) == 0 || len(transcript.Heads) == 0 {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标会话没有历史", handoffengine.ErrTargetBindFailed)
+	}
+	instance, err := fileidentity.ID(path)
+	if err != nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法读取目标文件实例：%v", handoffengine.ErrTargetBindFailed, err)
+	}
+	// Discovery keys the copy by the native session id in session_meta. Use
+	// that id when it is readable so the bound copy is matched rather than
+	// imported a second time.
+	nativeID := threadID
+	if stat, statErr := file.Stat(); statErr == nil {
+		if info, _, inspectErr := (codex.Transcript{}).Inspect(path, stat.Size()); inspectErr == nil && info.ID != "" {
+			nativeID = info.ID
+		}
+	}
+	return handoffengine.TargetCreation{
+		ThreadID:        threadID,
+		NativeKey:       sessions.Key("codex", nativeID),
+		NativePath:      path,
+		HomeID:          home,
+		FileInstanceID:  instance,
+		CWD:             cwd,
+		InjectedMessage: message,
+		Lines:           transcript.Lines,
+		Head:            transcript.Heads[len(transcript.Heads)-1],
+		Recovered:       true,
+	}, nil
+}
+
+func (h *handoffRunner) summaryContent(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
+	if h.summary != nil {
+		return h.summary(ctx, token, id)
+	}
+	return h.client.HandoffSummary(ctx, token, id)
+}
+
+func (h *handoffRunner) codexClient() (handoffTargetCodex, error) {
+	if h.newCodex != nil {
+		return h.newCodex()
+	}
+	return appserver.New(appserver.Config{Binary: h.codexBin, Home: h.codexHome, Env: os.Environ()})
+}
+
+func canonicalCodexHome(explicit string) (string, error) {
+	home, err := codex.State{}.ResolveHome(explicit)
+	if err != nil {
+		return "", err
+	}
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(home)
 }
 
 // PreflightSource verifies the source workspace, normalized repository, commit

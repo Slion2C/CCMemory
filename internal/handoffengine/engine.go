@@ -20,6 +20,12 @@ import (
 var ErrNotReady = errors.New("交接停止能力尚未就绪")
 
 var (
+	// ErrTargetUnavailable means the target Agent or device cannot be used at
+	// creation time. It maps to target_unavailable.
+	ErrTargetUnavailable = errors.New("目标设备或 Agent 在创建时不可用")
+	// ErrTargetBindFailed means a native session exists but could not be read
+	// or bound. It must never cause a second native session to be created.
+	ErrTargetBindFailed = errors.New("目标原生会话已创建但无法绑定")
 	// ErrSummarizeTimeout marks a summary run that hit its deadline.
 	ErrSummarizeTimeout = errors.New("摘要运行超时")
 	// ErrSummarizeEmpty marks a summary run that produced no output.
@@ -94,6 +100,32 @@ type Summarizer interface {
 	Summarize(ctx context.Context, task Task) (handoff.Summary, error)
 }
 
+// TargetCreation is one created or resumed target session. Lines and Head are
+// the redacted platform history the Hub imports into the target lineage.
+type TargetCreation struct {
+	ThreadID           string
+	NativeKey          string
+	NativePath         string
+	HomeID             string
+	FileInstanceID     string
+	CWD                string
+	InjectedMessage    string
+	Lines              []string
+	Head               handoff.HistoryHead
+	FirstTurnCompleted bool
+	TurnStatus         string
+	Recovered          bool
+}
+
+// TargetCreator creates the Codex session for a confirmed handoff. It is
+// implemented by app with the Codex app-server and transcript adapter; the
+// engine owns no Agent or lineage code. When the handoff already recorded a
+// thread, the implementation must read that native session instead of creating
+// a second one.
+type TargetCreator interface {
+	CreateTarget(ctx context.Context, task Task) (TargetCreation, error)
+}
+
 // Reporter sends stage results to the Hub and returns the resulting record.
 // The returned record lets the engine see whether both preflights passed
 // without a second read.
@@ -101,6 +133,7 @@ type Reporter interface {
 	ReportPreflight(ctx context.Context, task Task, report handoff.PreflightReport) (handoff.Record, error)
 	ReportStop(ctx context.Context, task Task, report handoff.StopReport) (handoff.Record, error)
 	ReportSummary(ctx context.Context, task Task, report handoff.SummaryReport) (handoff.Record, error)
+	ReportTarget(ctx context.Context, task Task, report handoff.TargetReport) (handoff.Record, error)
 }
 
 // Options are the injected capabilities and polling settings.
@@ -110,6 +143,7 @@ type Options struct {
 	Stop      Stopper
 	Snapshot  Snapshotter
 	Summarize Summarizer
+	Target    TargetCreator
 	Report    Reporter
 	Interval  time.Duration
 	Logf      func(format string, args ...any)
@@ -123,6 +157,7 @@ type Engine struct {
 	stop      Stopper
 	snapshot  Snapshotter
 	summarize Summarizer
+	target    TargetCreator
 	report    Reporter
 	interval  time.Duration
 	logf      func(format string, args ...any)
@@ -144,6 +179,7 @@ func New(opts Options) *Engine {
 		stop:      opts.Stop,
 		snapshot:  opts.Snapshot,
 		summarize: opts.Summarize,
+		target:    opts.Target,
 		report:    opts.Report,
 		interval:  interval,
 		logf:      logf,
@@ -231,7 +267,78 @@ func (e *Engine) Process(ctx context.Context, task Task) error {
 	if sourceRole && record.Status == handoff.StatusSummarizing {
 		return e.summarizeSource(ctx, task)
 	}
+	if targetRole && record.Status == handoff.StatusTargetCreating {
+		return e.createTarget(ctx, task)
+	}
 	return nil
+}
+
+// createTarget creates or resumes the target native session and reports its
+// identity and first history. A creation failure is durable on the Hub; a
+// report transport error stays transient so the next poll retries the same
+// already-created thread.
+func (e *Engine) createTarget(ctx context.Context, task Task) error {
+	if e.target == nil {
+		return errors.New("交接引擎缺少目标创建端口")
+	}
+	creation, err := e.target.CreateTarget(ctx, task)
+	if err != nil {
+		if errors.Is(err, ErrNotReady) {
+			return nil
+		}
+		return e.reportTargetFailure(ctx, task, targetFailureCode(err), err)
+	}
+	report := handoff.TargetReport{
+		Role:               handoff.RoleTarget,
+		Passed:             true,
+		ThreadID:           creation.ThreadID,
+		NativeKey:          creation.NativeKey,
+		NativePath:         creation.NativePath,
+		HomeID:             creation.HomeID,
+		FileInstanceID:     creation.FileInstanceID,
+		CWD:                creation.CWD,
+		InjectedMessage:    creation.InjectedMessage,
+		Lines:              creation.Lines,
+		Head:               creation.Head,
+		FirstTurnCompleted: creation.FirstTurnCompleted,
+		TurnStatus:         creation.TurnStatus,
+		Recovered:          creation.Recovered,
+	}
+	if err := report.Validate(); err != nil {
+		return e.reportTargetFailure(ctx, task, handoff.FailureTargetCreateFailed, err)
+	}
+	_, err = e.report.ReportTarget(ctx, task, report)
+	return err
+}
+
+func (e *Engine) reportTargetFailure(ctx context.Context, task Task, code handoff.FailureCode, cause error) error {
+	message := strings.TrimSpace(cause.Error())
+	if len(message) > 1024 {
+		message = message[:1024]
+	}
+	_, reportErr := e.report.ReportTarget(ctx, task, handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		Passed:      false,
+		FailureCode: code,
+		Message:     message,
+	})
+	if reportErr != nil {
+		return errors.Join(cause, reportErr)
+	}
+	return nil
+}
+
+// targetFailureCode maps target-side sentinels onto the fixed failure codes.
+// Any other creation error is target_create_failed.
+func targetFailureCode(err error) handoff.FailureCode {
+	switch {
+	case errors.Is(err, ErrTargetUnavailable):
+		return handoff.FailureTargetUnavailable
+	case errors.Is(err, ErrTargetBindFailed):
+		return handoff.FailureTargetBindFailed
+	default:
+		return handoff.FailureTargetCreateFailed
+	}
 }
 
 func (e *Engine) reportSourcePreflight(ctx context.Context, task Task) (handoff.Record, error) {
