@@ -26,6 +26,7 @@ import (
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
+	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/handoffhub"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
@@ -603,6 +604,15 @@ func runRunner(ctx context.Context, cfg Config) error {
 		PublishWorkspace: gitcheckpoint.Publish,
 		TestUpload:       testCheckpointUploadHook,
 	})
+	handoffStop := &runnerengine.HandoffBridge{}
+	runnerReady := make(chan struct{})
+	var runnerReadyOnce sync.Once
+	markReady := func() {
+		runnerReadyOnce.Do(func() { close(runnerReady) })
+		if cfg.Ready != nil {
+			cfg.Ready(Info{Kind: Runner})
+		}
+	}
 	engine := runnerengine.New(runnerengine.Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
 		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
@@ -610,11 +620,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
-		Ready: func() {
-			if cfg.Ready != nil {
-				cfg.Ready(Info{Kind: Runner})
-			}
-		},
+		Ready:              markReady,
 		Checkpoints:        checkpointService{engine: checkpoints},
 		CheckpointRestorer: checkpointRestorer{},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
@@ -629,8 +635,35 @@ func runRunner(ctx context.Context, cfg Config) error {
 		DeltaInterval:      cfg.DeltaInterval,
 		DeltaBytesPerHour:  cfg.DeltaBytesPerHour,
 		LiveBootstrap:      cfg.LiveBootstrap,
+		Handoff:            handoffStop,
 	})
-	return engine.Run(ctx)
+
+	device := &handoffRunner{
+		dataDir: cfg.DataDir, client: transport,
+		engine: cfg.recoveryEngine(), codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
+		claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome, stop: handoffStop,
+		ready: runnerReady,
+	}
+	handoffEngine := handoffengine.New(handoffengine.Options{
+		Tasks:     device,
+		Preflight: device,
+		Stop:      device,
+		Snapshot:  &handoffSnapshotter{dataDir: cfg.DataDir, engine: cfg.recoveryEngine()},
+		Report:    device,
+	})
+	handoffCtx, cancelHandoff := context.WithCancel(ctx)
+	defer cancelHandoff()
+	handoffDone := make(chan struct{})
+	go func() {
+		defer close(handoffDone)
+		if err := handoffEngine.Run(handoffCtx); err != nil {
+			log.Printf("交接引擎停止：%v", err)
+		}
+	}()
+	runErr := engine.Run(ctx)
+	cancelHandoff()
+	<-handoffDone
+	return runErr
 }
 
 func refreshLoop(ctx context.Context, svc *catalog.Service, every time.Duration) {
@@ -698,6 +731,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		engine := cfg.recoveryEngine()
 		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
 		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{})
+		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and

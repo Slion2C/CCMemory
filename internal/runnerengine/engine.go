@@ -78,6 +78,10 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		Quiescence:         cfg.Quiescence,
 	}, protocolSource, cfg.Transport, cfg.Executor, cfg.Adapters)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	if cfg.Handoff != nil {
+		cfg.Handoff.bind(client.Protocol.StopForHandoff)
+		defer cfg.Handoff.unbind()
+	}
 	schedule, closeJobs := ConfigureCheckpointJobs(ctx, client.Protocol)
 	defer closeJobs()
 	ConfigureHubRunner(Options{

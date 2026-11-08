@@ -65,4 +65,9 @@ type Options struct {
 	DeltaInterval     time.Duration
 	DeltaBytesPerHour int64
 	LiveBootstrap     bool
+
+	// Handoff is populated by app and bound to this runner's ProtocolRunner
+	// for the duration of Run. The handoff engine calls it to stop a managed
+	// source session; it never imports runnerengine.
+	Handoff *HandoffBridge
 }

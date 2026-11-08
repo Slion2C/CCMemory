@@ -144,6 +144,45 @@ func TestDecideRetryRoutes(t *testing.T) {
 	}
 }
 
+func TestPreflightRetryClearsBothResults(t *testing.T) {
+	now := time.Date(2026, 11, 8, 13, 30, 0, 0, time.UTC)
+	r := recordAt(handoff.StatusFailed)
+	r.FailureCode = handoff.FailurePreflightFailed
+	r.SourcePreflight = handoff.PreflightPassed
+	r.SourcePreflightMessage = "旧结果"
+	r.SourceRepoKey = "git:repo"
+	r.SourceCommit = "abc123"
+	r.TargetPreflight = handoff.PreflightFailed
+	r.TargetPreflightMessage = "目标工作区脏"
+
+	got, effects, err := handoff.DecideRetry(r, now)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got.SourcePreflight != handoff.PreflightPending || got.TargetPreflight != handoff.PreflightPending ||
+		got.SourcePreflightMessage != "" || got.SourceRepoKey != "" || got.SourceCommit != "" ||
+		got.TargetPreflightMessage != "" {
+		t.Fatalf("preflight results not cleared: %+v", got)
+	}
+	mustEffects(t, effects, handoff.EffectPreflight)
+}
+
+func TestStopRetryKeepsPreflightResults(t *testing.T) {
+	now := time.Date(2026, 11, 8, 13, 30, 0, 0, time.UTC)
+	r := recordAt(handoff.StatusFailed)
+	r.FailureCode = handoff.FailureStopFailed
+	r.SourcePreflight = handoff.PreflightPassed
+	r.TargetPreflight = handoff.PreflightPassed
+
+	got, _, err := handoff.DecideRetry(r, now)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got.SourcePreflight != handoff.PreflightPassed || got.TargetPreflight != handoff.PreflightPassed {
+		t.Fatalf("stop retry dropped preflight results: %+v", got)
+	}
+}
+
 func TestDecideCancelBoundary(t *testing.T) {
 	now := time.Date(2026, 11, 8, 14, 0, 0, 0, time.UTC)
 	for _, status := range []handoff.Status{

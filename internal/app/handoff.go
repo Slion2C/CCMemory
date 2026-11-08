@@ -38,17 +38,35 @@ func (h handoffSource) HandoffSource(ctx context.Context, caller handoff.Caller,
 	if agent == "" {
 		agent = view.State.Agent
 	}
+	deviceID := handoffSourceDevice(view)
+	sourceCWD := view.State.DeviceWorkspaces[deviceID]
+	if sourceCWD == "" && view.Workspace != nil && view.Workspace.DeviceID == deviceID {
+		sourceCWD = view.Workspace.CWD
+	}
+	if sourceCWD == "" && view.Workspace != nil {
+		sourceCWD = view.Workspace.CWD
+	}
 	return handoff.Source{
 		LineageID: view.ID,
 		Agent:     agent,
-		DeviceID:  handoffSourceDevice(view),
+		DeviceID:  deviceID,
+		CWD:       sourceCWD,
+		CopyID:    view.State.DeviceCopies[deviceID],
 	}, nil
 }
 
-// handoffSourceDevice picks a deterministic source device for audit and later
-// preflight. It prefers an explicitly bound device copy, then any registered
-// copy. An empty value is allowed at creation: the source may not have run yet.
+// handoffSourceDevice picks the device that owns the current run. Falling back
+// to bound copies keeps a never-started lineage usable. An empty value is
+// allowed at creation: the source may not have run yet.
 func handoffSourceDevice(view lineage.SessionView) string {
+	if view.State.CurrentRun != "" {
+		if run, ok := view.State.Runs[view.State.CurrentRun]; ok && run.Runtime.DeviceID != "" {
+			return run.Runtime.DeviceID
+		}
+	}
+	if view.State.Lease != nil && view.State.Lease.Runtime.DeviceID != "" {
+		return view.State.Lease.Runtime.DeviceID
+	}
 	devices := make([]string, 0, len(view.State.DeviceCopies)+len(view.Copies))
 	for device := range view.State.DeviceCopies {
 		devices = append(devices, device)

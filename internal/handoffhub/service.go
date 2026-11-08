@@ -90,6 +90,8 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 		SourceLineageID: source.LineageID,
 		SourceAgent:     source.Agent,
 		SourceDeviceID:  source.DeviceID,
+		SourceCWD:       source.CWD,
+		SourceCopyID:    source.CopyID,
 		TargetAgent:     in.TargetAgent,
 		TargetDeviceID:  in.TargetDeviceID,
 		TargetCwd:       in.TargetCwd,

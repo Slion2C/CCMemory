@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -17,6 +18,29 @@ type HandoffService interface {
 	Get(ctx context.Context, id string) (handoff.Record, error)
 	BySource(ctx context.Context, sourceLineageID string) ([]handoff.Record, error)
 	Cancel(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error)
+}
+
+// HandoffDeviceService is the Runner-scoped handoff capability. Every method
+// takes the authenticated device id; the implementation validates it against
+// the source or target device recorded on the handoff.
+type HandoffDeviceService interface {
+	Assigned(ctx context.Context, deviceID string) ([]handoff.DeviceAssignment, error)
+	ReportPreflight(ctx context.Context, deviceID, id string, report handoff.PreflightReport) (handoff.Record, error)
+	ReportStop(ctx context.Context, deviceID, id string, report handoff.StopReport) (handoff.Record, error)
+}
+
+// isHandoffDevicePath admits Runner device tokens only on the device task feed
+// and the per-record device action path. The administrator routes stay outside
+// this predicate.
+func isHandoffDevicePath(r *http.Request) bool {
+	if r.Method == http.MethodGet && r.URL.Path == "/api/hub/handoffs/assigned" {
+		return true
+	}
+	if r.Method != http.MethodPost {
+		return false
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/hub/handoffs/")
+	return ok && rest != "" && !strings.Contains(rest, "/")
 }
 
 func handoffCaller(r *http.Request) handoff.Caller {
@@ -64,11 +88,22 @@ func (s *Server) hubHandoffs(w http.ResponseWriter, r *http.Request) {
 	response(w, out)
 }
 
-// hubHandoff reads one handoff or applies the single implemented action,
-// cancel. Confirm, retry and regenerate belong to the later slices.
+// hubHandoff reads one handoff or applies the single implemented administrator
+// action, cancel. Device tokens are routed to their own actions and never
+// reach the administrator branch. Confirm, retry and regenerate belong to the
+// later slices.
 func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 	if s.Handoffs == nil {
 		fail(w, http.StatusNotFound, "接口不存在")
+		return
+	}
+	principal, _ := auth.PrincipalFrom(r.Context())
+	if principal.DeviceID != "" {
+		if r.Method != http.MethodPost {
+			fail(w, http.StatusForbidden, "设备令牌只能上报交接结果")
+			return
+		}
+		s.hubHandoffDeviceAction(w, r, principal.DeviceID)
 		return
 	}
 	if _, ok := s.requireAdmin(w, r); !ok {
@@ -103,6 +138,72 @@ func (s *Server) hubHandoff(w http.ResponseWriter, r *http.Request) {
 	response(w, out)
 }
 
+// hubHandoffAssigned returns the active handoffs this Runner device has a role
+// in. A browser session is refused: this feed is device-only.
+func (s *Server) hubHandoffAssigned(w http.ResponseWriter, r *http.Request) {
+	if s.HandoffDevices == nil {
+		fail(w, http.StatusNotFound, "接口不存在")
+		return
+	}
+	principal, ok := auth.PrincipalFrom(r.Context())
+	if !ok || principal.DeviceID == "" {
+		fail(w, http.StatusForbidden, "该接口只接受设备令牌")
+		return
+	}
+	out, err := s.HandoffDevices.Assigned(r.Context(), principal.DeviceID)
+	if err != nil {
+		handoffError(w, err)
+		return
+	}
+	response(w, out)
+}
+
+// hubHandoffDeviceAction dispatches one Runner report. The device id always
+// comes from the authenticated principal, never from the JSON body.
+func (s *Server) hubHandoffDeviceAction(w http.ResponseWriter, r *http.Request, deviceID string) {
+	if s.HandoffDevices == nil {
+		fail(w, http.StatusNotFound, "接口不存在")
+		return
+	}
+	var body struct {
+		Action string          `json:"action"`
+		Report json.RawMessage `json:"report"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	var (
+		out handoff.Record
+		err error
+	)
+	switch strings.TrimSpace(body.Action) {
+	case "preflight_report":
+		var report handoff.PreflightReport
+		if json.Unmarshal(body.Report, &report) != nil {
+			fail(w, http.StatusBadRequest, "预检结果无效")
+			return
+		}
+		out, err = s.HandoffDevices.ReportPreflight(r.Context(), deviceID, id, report)
+	case "stop_report":
+		var report handoff.StopReport
+		if json.Unmarshal(body.Report, &report) != nil {
+			fail(w, http.StatusBadRequest, "停止结果无效")
+			return
+		}
+		out, err = s.HandoffDevices.ReportStop(r.Context(), deviceID, id, report)
+	default:
+		fail(w, http.StatusForbidden, "设备令牌只能上报交接结果")
+		return
+	}
+	if err != nil {
+		handoffError(w, err)
+		return
+	}
+	s.notifyChange("directory")
+	response(w, out)
+}
+
 // handoffError maps domain errors onto stable HTTP outcomes. Invalid input is
 // 400, an unbound source or an active/advanced record is 409, and a missing
 // record is 404.
@@ -110,7 +211,7 @@ func handoffError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, handoff.ErrInvalidRequest):
 		fail(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, handoff.ErrForbidden):
+	case errors.Is(err, handoff.ErrForbidden), errors.Is(err, handoff.ErrWrongDevice):
 		fail(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, handoff.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
