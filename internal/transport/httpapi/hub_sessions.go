@@ -1,8 +1,8 @@
 package httpapi
 
 import (
-	"io"
 	"net/http"
+	"time"
 
 	"agentrepo/internal/sessions/lineage"
 )
@@ -350,7 +350,7 @@ func (s *Server) hubSessionPackage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	_, _ = io.Copy(w, f)
+	s.serveAuthenticatedContent(w, r, sha, time.Time{}, f, func() { _ = f.Close() })
 }
 
 func (s *Server) wakeHubRunners() {

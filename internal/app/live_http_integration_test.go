@@ -162,7 +162,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	if cookie == "" {
 		t.Fatal("temporary administrator login did not issue a session")
 	}
-	status, raw, _ := liveHTTPAdminJSON(t, ctx, hub.info.Addr, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"synthetic-live-http","allowedRepos":["*"]}`)
+	status, raw, _ := liveHTTPAdminJSON(t, ctx, hub.info.Addr, "/api/hub/devices/pairing-tokens", cookie, `{"deviceName":"synthetic-live-http","allowedRepos":["*"],"confirmAllRepos":true}`)
 	var pair devices.PairingToken
 	if err := json.Unmarshal(raw, &pair); err != nil || status != http.StatusOK || pair.Token == "" {
 		t.Fatalf("temporary pairing: HTTP %d, %v, %s", status, err, raw)
@@ -247,11 +247,20 @@ func (f *liveHTTPFixture) workerWithBootstrap(bootstrap bool) *runnerengine.Live
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
 	protocol := runnerProtocol(f.cfg, source, f.client, nil, adapters)
 	protocol.DeferBodies = true
-	return runnerengine.NewLiveSync(runnerengine.Options{
+	// No test overrides of store, Publish, Capture, resumeProbe or stateEngine.
+	worker := runnerengine.NewLiveSync(runnerengine.Options{
 		DataDir: f.cfg.DataDir, HubURL: f.cfg.HubURL, State: f.cfg.recoveryEngine(),
 		DeltaInterval: f.cfg.DeltaInterval, DeltaBytesPerHour: f.cfg.DeltaBytesPerHour,
 		LiveBootstrap: bootstrap,
 	}, protocol, source, f.client, adapters)
+	f.t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := worker.ClosePreparations(ctx); err != nil {
+			f.t.Errorf("close live preparations: %v", err)
+		}
+	})
+	return worker
 }
 
 func (f *liveHTTPFixture) snapshot() (lineage.Snapshot, lineage.State) {
@@ -341,7 +350,7 @@ func (f *liveHTTPFixture) bootstrap(worker *runnerengine.LiveSync, now time.Time
 	_, state := f.snapshot()
 	// Complete native packages may be attempted even without a trusted resume
 	// proof; that policy must not upgrade their actual partial evidence label.
-	if len(state.Checkpoints) != 1 || !state.Recoverable {
+	if len(state.Checkpoints) != 1 || !state.Restorable {
 		f.t.Fatalf("bootstrap must store one checkpoint eligible for a restore attempt: %+v", state)
 	}
 	for _, cp := range state.Checkpoints {
@@ -404,7 +413,7 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 	// production Hub verification. No test verifier upgrades partial to verified.
 	f.bootstrap(worker, now.Add(62*time.Second))
 	_, state = f.snapshot()
-	if len(state.Checkpoints) != 1 || !state.Recoverable {
+	if len(state.Checkpoints) != 1 || !state.Restorable {
 		t.Fatalf("production partial baseline = %+v", state)
 	}
 	base := f.ledger(worker)
@@ -512,4 +521,26 @@ func newRequestID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// claudeLine is one Claude-shaped record with the given message content.
+func claudeLine(t *testing.T, cwd, role string, content any) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"type": role, "sessionId": captureSessionID, "cwd": cwd, "version": "2.1.316",
+		"message": map[string]any{"role": role, "content": content},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func mustSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
 }

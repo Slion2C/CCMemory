@@ -249,14 +249,20 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 	if !validID(q.RunID) || !validID(q.ReservationID) || state.Reservation != nil || q.ExpectedHead != state.HistoryHead {
 		return Decision{}, true, ErrConflict
 	}
+	// The caller supplies the registered copy descriptor when it has one. The
+	// request body must never name an unregistered target.
+	copyID := q.Copy.ID
+	if in.BoundOK {
+		copyID = in.Bound.ID
+	}
 	run, exists := state.Runs[q.RunID]
 	if exists {
-		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || (run.CopyID != "" && run.CopyID != q.Copy.ID) || run.Epoch != 0 || run.Evidence != nil {
+		if run.State != "pending" || state.CurrentRun != run.ID || run.Runtime != q.Runtime || (run.CopyID != "" && run.CopyID != copyID) || run.Epoch != 0 || run.Evidence != nil {
 			return Decision{}, true, ErrConflict
 		}
 	}
 	next := cloneRunState(state)
-	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: in.Now.Add(reservationDuration)}
+	p := &Reservation{ID: q.ReservationID, RunID: q.RunID, Runtime: q.Runtime, CopyID: copyID, ExpectedHead: state.HistoryHead, CheckpointID: q.CheckpointID, ExpiresAt: in.Now.Add(reservationDuration)}
 	if state.Lease != nil {
 		if err := owns(&next, q); err != nil {
 			return Decision{}, true, err
@@ -267,7 +273,7 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		claim := next.Lease.Claim
 		p.Observed = &claim
 	} else if state.HistoryHead != EmptyHead() {
-		if err := CheckRecoveryCheckpoint(&next, q.CheckpointID); err != nil {
+		if err := CheckRestoreCheckpoint(&next, q.CheckpointID); err != nil {
 			return Decision{}, true, err
 		}
 	}
@@ -278,7 +284,7 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		if hasWorkspaceCheckpoint(state) {
 			return Decision{}, true, ErrConflict
 		}
-		if r.Runtime == q.Runtime && r.CopyID == q.Copy.ID && p.Observed != nil {
+		if r.Runtime == q.Runtime && r.CopyID == copyID && p.Observed != nil {
 			continue
 		}
 		if !in.AllowRecovery(state.RepoKey) {
@@ -290,9 +296,9 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 	}
 	next.Reservation = p
 	if exists {
-		run.State, run.CopyID, run.SessionAcquired = "starting", q.Copy.ID, "unknown"
+		run.State, run.CopyID, run.SessionAcquired = "starting", copyID, "unknown"
 	} else {
-		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: q.Copy.ID, State: "starting", SessionAcquired: "unknown"}
+		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: copyID, State: "starting", SessionAcquired: "unknown"}
 	}
 	next.Runs[q.RunID] = run
 	next.CurrentRun = q.RunID
@@ -329,12 +335,12 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 // DecideLivePublish validates one live batch. existing is the durable receipt
 // for the same batch ID; head is the current live head, and owned checks CAS
 // ownership inside the caller's transaction.
-func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, head LiveHead, headExists bool, owned func(sha string, size int64, kind string) (bool, error), now time.Time) (Decision, bool, error) {
+func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, head LiveHead, headExists bool, owned func(sha string, size int64, kind string) (bool, error), headAt func(int64) (Head, error), now time.Time) (Decision, bool, error) {
 	if q.Action != "live.publish" {
 		return Decision{}, false, nil
 	}
 	l := q.Live
-	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) {
+	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) || !validFenceMode(l.FenceMode) {
 		return Decision{}, true, ErrConflict
 	}
 	if l.Object.Size != int64(len(l.Manifest)) || l.Object.Size <= 0 || l.Object.Size > maxLiveManifest || !ValidHash(l.Object.SHA256) {
@@ -369,7 +375,21 @@ func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, hea
 	} else if state.Lease.Mode != "observed" || state.Lease.RunID != "" {
 		return Decision{}, true, ErrFenced
 	}
-	if q.ExpectedHead != state.HistoryHead {
+	// The anchor is the canonical head that the manifest fence must name. Exact
+	// mode requires ExpectedHead to be the current tip. Prefix mode accepts any
+	// canonical record of this lineage, so canonical history may advance between
+	// planning and publishing. Neither mode moves the canonical head.
+	anchor := state.HistoryHead
+	if l.FenceMode == LiveFenceModePrefix {
+		member, err := prefixAt(headAt, state.ID, q.ExpectedHead)
+		if err != nil {
+			return Decision{}, true, err
+		}
+		if !member {
+			return Decision{}, true, ErrConflict
+		}
+		anchor = q.ExpectedHead
+	} else if q.ExpectedHead != state.HistoryHead {
 		return Decision{}, true, ErrConflict
 	}
 	if !headExists {
@@ -380,9 +400,9 @@ func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, hea
 	var needs []objectRef
 	var err error
 	if l.Kind == KindProjection {
-		next, items, needs, err = projectionPublish(&state, copy, l, head, headExists)
+		next, items, needs, err = projectionPublish(&state, copy, l, head, headExists, anchor)
 	} else {
-		next, items, needs, err = deltaPublish(&state, copy, l, head, headExists)
+		next, items, needs, err = deltaPublish(&state, copy, l, head, headExists, anchor)
 	}
 	if err != nil {
 		return Decision{}, true, err
@@ -441,7 +461,7 @@ func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time,
 			return Decision{}, true, ErrConflict
 		}
 	}
-	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !RecoveryAuthorized(cp)) || cp.CoversThrough != q.Base) {
+	if q.CheckpointID != "" && (!ok || cp.Archived || (cp.Workspace != nil && !CanAttemptRestore(cp)) || cp.CoversThrough != q.Base) {
 		return Decision{}, true, ErrConflict
 	}
 	if q.CheckpointID == "" {
@@ -525,7 +545,7 @@ func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time,
 	}
 	q.Copy.ID = childCopy.ID
 	grant(&child, q, "observed", now)
-	refreshRecoverable(&child)
+	refreshRestorable(&child)
 	effects = append(effects, Effect{PutState: &PutStateEffect{State: child}})
 	if q.CheckpointID != "" {
 		effects = append(effects, Effect{Pin: &PinEffect{State: child, Copy: Copy{DeviceID: cp.Claim.Runtime.DeviceID, NativeKey: copy.NativeKey}, Checkpoint: cp}})
@@ -599,7 +619,7 @@ func DecideCheckpointPut(state State, q Request, bound Copy, headAt func(int64) 
 			next.CheckpointSync = nil
 		}
 		linkStoppedCheckpoint(&next, bound, existing)
-		refreshRecoverable(&next)
+		refreshRestorable(&next)
 		return Decision{State: next, Result: Result{Archived: existing.Archived}}, true, nil
 	}
 	cp.Archived = owns(&next, q) != nil
@@ -634,7 +654,7 @@ func DecideCheckpointPut(state State, q Request, bound Copy, headAt func(int64) 
 		next.CheckpointRequest = nil
 	}
 	linkStoppedCheckpoint(&next, bound, cp)
-	refreshRecoverable(&next)
+	refreshRestorable(&next)
 	effects := []Effect{
 		{Verify: &VerifyEffect{Copy: bound, Checkpoint: cp, Required: cp.Recoverability == "verified"}},
 		{Pin: &PinEffect{State: state, Copy: bound, Checkpoint: cp}},
@@ -723,7 +743,9 @@ func DecideHistoryBatch(state State, q Request, bound Copy, existing *Receipt, n
 	next := cloneRunState(state)
 	next.HistoryHead = head
 	next.UpdatedAt = now
-	refreshRecoverable(&next)
+	// Readiness is backed by accepted evidence, so advancing the canonical head
+	// must re-derive it instead of inheriting the previous head's hint.
+	ApplyRecoveryProofs(&next, next.recoveryProofs)
 	return Decision{
 		State: next,
 		Effects: []Effect{
@@ -1090,7 +1112,7 @@ func DecideCheckpoint(state State, q Request) (Decision, bool, error) {
 			next.Checkpoints[k] = v
 		}
 		next.Checkpoints[cp.ID] = cp
-		refreshRecoverable(&next)
+		refreshRestorable(&next)
 		return Decision{State: next, Effects: effects}, true, nil
 	case "checkpoint.discarded":
 		cp, ok := state.Checkpoints[q.CheckpointID]
@@ -1103,7 +1125,7 @@ func DecideCheckpoint(state State, q Request) (Decision, bool, error) {
 			next.Checkpoints[k] = v
 		}
 		delete(next.Checkpoints, cp.ID)
-		refreshRecoverable(&next)
+		refreshRestorable(&next)
 		return Decision{
 			State:   next,
 			Effects: []Effect{{Unpin: &UnpinEffect{State: state, Checkpoint: cp}}},

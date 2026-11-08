@@ -4,15 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"time"
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/transport/httpapi"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -20,6 +21,12 @@ import (
 // never opens the Hub connection itself.
 type ProtocolTransport interface {
 	ProtocolAction(context.Context, string, lineage.Request) (lineage.Result, error)
+}
+
+// SnapshotSource is the authenticated Hub read the publish path uses to check
+// that a v2 attachment closure is supported before any object is uploaded.
+type SnapshotSource interface {
+	ProtocolSnapshot(context.Context, string) (lineage.Snapshot, error)
 }
 
 // Options are the explicit capabilities the checkpoint engine needs. DataDir is
@@ -34,6 +41,7 @@ type Options struct {
 	Bundles          CodeBundle
 	ResumeProbe      agentstate.ResumeProbe
 	Transport        ProtocolTransport
+	Snapshots        SnapshotSource
 	WorkspaceRef     func(lineageID, checkpointID string) string
 	PublishWorkspace func(ctx context.Context, cwd, remote, ref, commit string) error
 	// TestUpload replaces the blob uploader. handled=true means the callback
@@ -54,15 +62,18 @@ func New(opts Options) *Engine { return &Engine{opts: opts} }
 // upload failure downgrades the checkpoint instead of losing the native
 // package.
 func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolReceipt) error {
-	if r.Checkpoint == nil {
-		return fmt.Errorf("检查点缺少待发布内容")
+	if r.Checkpoint == nil || !lineage.ValidHash(r.Checkpoint.Manifest) {
+		return lineage.ErrConflict
 	}
 	objectPath := func(digest string) string {
 		return filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects", digest)
 	}
-	raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+	raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 	if err != nil {
 		return err
+	}
+	if sha256Hex(raw) != r.Checkpoint.Manifest {
+		return livesync.ErrObjectDigest
 	}
 	engine := e.opts.State
 	if engine == nil {
@@ -70,6 +81,12 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 	}
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
+		return err
+	}
+	// The published bytes decide the format, never a stored label. A v2
+	// closure requires the authenticated Hub snapshot to advertise the
+	// capability before any object upload. v1 keeps its historical path.
+	if err = requireNativeAttachmentsV2(ctx, e.opts.Snapshots, token, manifest.Format); err != nil {
 		return err
 	}
 	if w := manifest.Workspace; w != nil {
@@ -84,6 +101,9 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 
 	client := &hubclient.BlobClient{HubURL: e.opts.HubURL, Token: token, LineageID: r.LineageID, CopyID: r.Copy.ID, Project: manifest.SourceCWD}
 	upload := func(hash, kind string) error {
+		if !lineage.ValidHash(hash) {
+			return lineage.ErrConflict
+		}
 		if manifest.Workspace != nil {
 			kind = lineage.WorkspaceBlobKind(r.Checkpoint.ID)
 		}
@@ -127,4 +147,36 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 		}
 	}
 	return upload(r.Checkpoint.Manifest, agentstate.KindManifest)
+}
+
+// nativeAttachmentsV2Capability is the wire name of the native-state v2
+// attachment closure. It aliases the HTTP constant instead of defining a second
+// spelling, so the Hub handler, the Runner and the baseline gate agree.
+const nativeAttachmentsV2Capability = httpapi.CapabilityNativeAttachmentsV2
+
+// requireNativeAttachmentsV2 checks the authenticated Hub snapshot before a v2
+// package may cross the network. A v1 package keeps its historical behavior and
+// needs no extra capability. A missing capability is the typed
+// lineage.ErrUnsupported, so a caller can distinguish an old Hub from a storage
+// or transport failure; it is never a reason to strip the attachment closure or
+// to treat stored metadata as proof.
+func requireNativeAttachmentsV2(ctx context.Context, source SnapshotSource, token, format string) error {
+	if format != agentstate.ManifestFormatV2 {
+		return nil
+	}
+	if source == nil {
+		return fmt.Errorf("%w：没有可用的 Hub 认证快照，无法确认 %s", lineage.ErrUnsupported, nativeAttachmentsV2Capability)
+	}
+	snap, err := source.ProtocolSnapshot(ctx, token)
+	if err != nil {
+		return err
+	}
+	for _, capability := range snap.Capabilities {
+		if capability == nativeAttachmentsV2Capability {
+			return nil
+		}
+	}
+	// No source path, manifest digest or object list is echoed here: the value
+	// may be logged by the Runner and must stay free of private locations.
+	return fmt.Errorf("%w：Hub 未声明 %s", lineage.ErrUnsupported, nativeAttachmentsV2Capability)
 }

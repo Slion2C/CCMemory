@@ -109,6 +109,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 			if live != nil {
 				select {
 				case <-live.Done():
+					joinErr = live.preparationShutdownError()
 				case <-time.After(5 * time.Second):
 					joinErr = errors.New("live worker did not join before shutdown")
 				}

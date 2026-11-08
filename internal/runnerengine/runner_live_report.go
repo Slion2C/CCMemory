@@ -12,6 +12,7 @@ import (
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/transport/hubclient"
 )
 
 type diagnosticSender interface {
@@ -40,7 +41,28 @@ func diagnosticChannel(c liveChannelStatus) lineage.LiveChannelDiagnostic {
 	if c.Error == livesync.ErrBudgetRequestTooLarge.Error() {
 		code = "budget_capacity"
 	}
+	// Only the static throttle text maps to quota. A wrapped or augmented copy stays unknown.
+	if c.Error == hubclient.ErrBlobThrottled.Error() {
+		code = "quota"
+	}
 	return lineage.LiveChannelDiagnostic{Pending: c.Pending, SourceOffset: c.SourceOffset, AckOffset: c.AckOffset, Generation: c.Generation, GenerationKnown: c.GenerationKnown, BaselineID: c.BaselineID, LastAckObservedAt: c.LastAck, ErrorCode: code}
+}
+
+// quotaStatusAdvertised reads the capability learned from the latest snapshot.
+// Before any snapshot, the answer is no, so the safe fixed code is used.
+func (l *LiveSync) quotaStatusAdvertised() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.liveQuotaStatus
+}
+
+// downgradeQuotaCode turns the quota code into the generic fixed code for a Hub
+// that did not advertise it. Every other field is kept as it was.
+func downgradeQuotaCode(c lineage.LiveChannelDiagnostic) lineage.LiveChannelDiagnostic {
+	if c.ErrorCode == "quota" {
+		c.ErrorCode = "unknown"
+	}
+	return c
 }
 
 // One durable pending request per lineage/fence, rate-limited even when state
@@ -72,7 +94,13 @@ func (l *LiveSync) reportDiagnostic(ctx context.Context, now time.Time, token st
 	}
 	if out.Pending == nil {
 		out.Sequence++
-		out.Pending = &lineage.Request{Version: lineage.Version, Action: "live.status.report", RequestID: newRequestID(), LineageID: s.ID, Runtime: s.Lease.Runtime, Copy: lineage.Copy{ID: s.Lease.CopyID}, Claim: s.Lease.Claim, Diagnostic: &lineage.LiveStatusReport{Schema: "live-status/v1", Sequence: out.Sequence, ObservedAt: now.UTC(), Projection: diagnosticChannel(status.Projection), Delta: diagnosticChannel(status.Delta)}}
+		projection, delta := diagnosticChannel(status.Projection), diagnosticChannel(status.Delta)
+		// Only a NEW report is downgraded. A pending outbox is replayed byte for
+		// byte, even when it was created before the Hub advertised the code.
+		if !l.quotaStatusAdvertised() {
+			projection, delta = downgradeQuotaCode(projection), downgradeQuotaCode(delta)
+		}
+		out.Pending = &lineage.Request{Version: lineage.Version, Action: "live.status.report", RequestID: newRequestID(), LineageID: s.ID, Runtime: s.Lease.Runtime, Copy: lineage.Copy{ID: s.Lease.CopyID}, Claim: s.Lease.Claim, Diagnostic: &lineage.LiveStatusReport{Schema: "live-status/v1", Sequence: out.Sequence, ObservedAt: now.UTC(), Projection: projection, Delta: delta}}
 	}
 	wire, err := json.Marshal(out.Pending)
 	if err != nil || len(wire) > lineage.MaxLiveStatusBytes {

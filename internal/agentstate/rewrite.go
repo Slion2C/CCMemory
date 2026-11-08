@@ -10,6 +10,22 @@ import (
 	"strings"
 )
 
+// AttachmentMode tells an adapter's rewrite pass how to treat structured local
+// attachment references. The zero value is the v1 default-deny audit.
+type AttachmentMode uint8
+
+const (
+	// AttachmentDenyUndeclared blocks every structured local reference.
+	AttachmentDenyUndeclared AttachmentMode = iota
+	// AttachmentAllowDeclared rewrites exactly the declared references and
+	// blocks every other local reference. It behaves like the default when no
+	// references are declared.
+	AttachmentAllowDeclared
+	// AttachmentEngineManaged defers local-reference validation to the engine's
+	// discovery pass. Export-time adapter scans use it; a restore never does.
+	AttachmentEngineManaged
+)
+
 // RewriteOptions describes the one path relocation a restore performs.
 type RewriteOptions struct {
 	SessionID  string // expected native identity, when supplied by a restore plan
@@ -18,6 +34,27 @@ type RewriteOptions struct {
 	SourceOS   string // "windows" compares cwd case-insensitively and across separators
 	TargetCWD  string
 	AgentData  json.RawMessage // adapter-specific, verified rewrite parameters
+
+	// Attachments is the declared reference-rewrite table for this transcript.
+	// Only these values (and the cwd fields) may change.
+	Attachments []AttachmentRewrite
+	// AttachmentMode selects the audit policy for structured local references.
+	AttachmentMode AttachmentMode
+}
+
+// AttachmentsForRecord returns the declared rewrites for one record index. The
+// slice is a view of opts.Attachments; callers must not modify it.
+func (o RewriteOptions) AttachmentsForRecord(record int) []AttachmentRewrite {
+	if len(o.Attachments) == 0 {
+		return nil
+	}
+	var out []AttachmentRewrite
+	for _, rewrite := range o.Attachments {
+		if rewrite.Record == record {
+			out = append(out, rewrite)
+		}
+	}
+	return out
 }
 
 // RewriteStats reports what one transcript pass changed.

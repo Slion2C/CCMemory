@@ -28,6 +28,11 @@ type Layout struct {
 	SessionID  string
 	ProjectDir string // Claude: encoded cwd; agents without projects leave it empty
 	SessionDir string // companions root, empty when the agent has none
+	// AttachmentsEnabled is set by the engine before Collect when the engine
+	// owns the v2 attachment closure. An adapter must then defer structured
+	// local-reference blocking to the engine's discovery pass instead of
+	// blocking inside Collect. The zero value keeps the v1 default-deny audit.
+	AttachmentsEnabled bool
 }
 
 // RecordInfo is the Agent-neutral identity carried by one native record.
@@ -121,17 +126,79 @@ type PackageRestorer interface {
 	PrepareRestore(m Manifest, staged Staged, target Target) (RestorePreparation, error)
 }
 
+// AttachmentDiscoverer is optional. An adapter implements it to recognise the
+// known structured local image/audio reference shapes of its native format.
+// Discovery must fail closed on any local reference shape it does not fully
+// support; returning no error means every structured local reference in the
+// collected transcripts is declared in the returned list.
+type AttachmentDiscoverer interface {
+	DiscoverAttachments(ctx context.Context, layout Layout, files []SourceFile) ([]AttachmentRefSource, error)
+}
+
+// AttachmentSourceCWD is optional. The engine calls it instead of SourceCWD
+// when the v2 attachment closure was discovered for this export. The adapter
+// must resolve the source cwd without applying its default-deny attachment
+// audit; the declared references are supplied for verification.
+type AttachmentSourceCWD interface {
+	SourceCWDWithAttachments(scans map[string]Scan, layout Layout, sourceOS string, refs []AttachmentRefSource) (string, error)
+}
+
+// AttachmentRefSource is one discovered, not yet validated native reference.
+// Value is the exact source string the rewrite must later match. Transcript is
+// the logical path of the record's file and Record is its zero-based physical
+// line index.
+type AttachmentRefSource struct {
+	Transcript string
+	Record     int
+	Pointer    string
+	Value      string
+	Kind       string // image or audio
+}
+
+// AttachmentRewrite is one declared reference rewrite for a single transcript.
+// TargetValue is the absolute native path of the attachment on the target; it
+// is empty during export-time verification where no rewrite happens.
+type AttachmentRewrite struct {
+	Record      int
+	Pointer     string
+	SourceValue string
+	TargetValue string
+}
+
+// RestorePreparation is what an adapter supplies before PlanRestore computes
+// target hashes.
 type RestorePreparation struct {
 	Options     map[string]RewriteOptions
 	Order       []string // dependencies first, main transcript last
 	TargetRoots []string // additional adapter-owned namespaces below the home
 }
 
-// Engine binds the explicitly selected native state implementations.
-type Engine struct{ adapters map[string]Adapter }
+// Engine binds the explicitly selected native state implementations. The
+// attachment policy is fixed at construction: an engine built with New only
+// reads and writes v1 manifests and keeps the default-deny audit.
+type Engine struct {
+	adapters    map[string]Adapter
+	attachments attachmentPolicy
+}
 
 func New(adapters ...Adapter) *Engine {
-	e := &Engine{adapters: make(map[string]Adapter, len(adapters))}
+	engine, err := NewWithAttachmentPolicy(AttachmentPolicy{Disabled: true}, adapters...)
+	if err != nil {
+		// A disabled policy cannot fail validation.
+		panic("agentstate: " + err.Error())
+	}
+	return engine
+}
+
+// NewWithAttachmentPolicy constructs a v2-capable engine. A zero AttachmentPolicy
+// is invalid unless Disabled is set; AllowedRoots must be explicit. The returned
+// engine still writes a v1 manifest whenever a package declares no attachments.
+func NewWithAttachmentPolicy(policy AttachmentPolicy, adapters ...Adapter) (*Engine, error) {
+	resolved, err := resolveAttachmentPolicy(policy)
+	if err != nil {
+		return nil, err
+	}
+	e := &Engine{adapters: make(map[string]Adapter, len(adapters)), attachments: resolved}
 	for _, a := range adapters {
 		if a == nil {
 			panic("nil state adapter")
@@ -141,7 +208,28 @@ func New(adapters ...Adapter) *Engine {
 		}
 		e.adapters[a.Name()] = a
 	}
-	return e
+	return e, nil
 }
 
 func (e *Engine) For(agent string) (Adapter, bool) { a, ok := e.adapters[agent]; return a, ok }
+
+// AttachmentsEnabled reports whether this engine may read and write v2
+// manifests. A disabled engine rejects them explicitly instead of ignoring
+// their fields.
+func (e *Engine) AttachmentsEnabled() bool { return e.attachments.enabled }
+
+// AttachmentsReadOnly reports whether the engine may only read, stage, plan and
+// apply v2 packages. Export is rejected before it touches a source path.
+func (e *Engine) AttachmentsReadOnly() bool { return e.attachments.readOnly }
+
+// AttachmentPolicySnapshot returns the resolved limits. Roots are canonical
+// absolute paths; no implicit home root ever appears here.
+func (e *Engine) AttachmentPolicySnapshot() AttachmentPolicy {
+	policy := AttachmentPolicy{Disabled: !e.attachments.enabled, ReadOnly: e.attachments.readOnly}
+	policy.AllowedRoots = append([]string(nil), e.attachments.roots...)
+	policy.MaxCount = e.attachments.maxCount
+	policy.MaxTotalBytes = e.attachments.maxTotalBytes
+	policy.MaxFileBytes = e.attachments.maxFileBytes
+	policy.MaxDepth = e.attachments.maxDepth
+	return policy
+}

@@ -14,21 +14,12 @@ import (
 func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "migration.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Schema 9 is the layout before the execution entity change. Migration 10 and later then run
+	// on it, as they would on an upgraded legacy database. Nothing is dropped by hand.
+	s := openSchemaAt(t, path, 9)
 	ctx := context.Background()
-	for _, table := range []string{"project_workspace_catalog", "protocol_listening", "execution_operation_journal", "protocol_entity_ids", "protocol_live_items", "protocol_live_batches", "protocol_live_heads", "protocol_live_pins", "protocol_runtime_replacements", "protocol_live_status"} {
-		if _, err = s.write.ExecContext(ctx, `DROP TABLE `+table); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err = s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=10`); err != nil {
-		t.Fatal(err)
-	}
-	migrations, _ := EmbeddedMigrations()
-	if _, err = s.write.ExecContext(ctx, migrations[7].SQL); err != nil {
+	var err error
+	if err = s.ensureLocalDevice(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.write.ExecContext(ctx, `INSERT INTO executions VALUES('old',?)`, raw); err != nil {
@@ -38,9 +29,13 @@ func legacyExecutionDB(t *testing.T, raw string, collision bool) string {
 		t.Fatal(err)
 	}
 	if collision {
-		if err = s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-			return tx.PutState(lineage.State{ID: "old", RepoKey: "git:existing"})
-		}); err != nil {
+		// Seed only the v9 row needed for the collision. Newer transaction
+		// helpers may depend on tables that this legacy fixture must not have.
+		state, err := json.Marshal(lineage.State{ID: "old", RepoKey: "git:existing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.write.ExecContext(ctx, `INSERT INTO protocol_lineages(lineage_id,state_json) VALUES('old',?)`, string(state)); err != nil {
 			t.Fatal(err)
 		}
 	}

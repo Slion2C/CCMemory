@@ -14,11 +14,14 @@ import (
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/sqlite"
 )
 
-// TEST-ONLY evidence. The two helpers below exist so protocol-flow tests can
-// reach a verified checkpoint without a real Agent. They are never set in
-// production: Config.resumeProbe and Config.stateEngine stay nil there.
+// TEST-ONLY evidence. The two helpers below let protocol-flow tests produce a
+// checkpoint with the structural "verified" label without a real Agent. They are
+// never set in production: Config.resumeProbe and Config.stateEngine stay nil
+// there. The label is not native resume evidence and never authorizes recovery;
+// TestCaptureVerifiedLabelGrantsNoStoreRecoveryAuthority pins that boundary.
 
 // testVerifier claims a passed native resume for whatever package it is asked
 // about. It runs nothing and proves nothing about a real Agent.
@@ -161,7 +164,10 @@ func TestObservedManualCheckpointSavesNativeFilesInGitRepo(t *testing.T) {
 }
 
 // Protocol-flow check only: with the labelled test fixtures, the same real
-// Capture reaches verified, so the mapping is not stuck at partial.
+// Capture reaches the structural "verified" label, so the mapping is not stuck
+// at partial. This label is not native resume evidence and authorizes nothing;
+// TestCaptureVerifiedLabelGrantsNoStoreRecoveryAuthority shows the Hub keeps the
+// package closed unless accepted evidence exists.
 func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
 	// verified needs a code binding. The session's working tree is a Git repository, so
 	// the capture produces one. Without it the checkpoint would be downgraded.
@@ -169,9 +175,75 @@ func TestRealCaptureWithTestFixturesReachesVerified(t *testing.T) {
 	if cp.Recoverability != "verified" {
 		t.Fatalf("recoverability = %q, want verified with injected fixtures and a code binding", cp.Recoverability)
 	}
-	if cp.Code == nil {
-		t.Fatal("a verified checkpoint must carry its code binding")
+	if cp.Code == nil || cp.Code.CheckpointID != cp.ID {
+		t.Fatal("a structurally verified checkpoint must carry its own code binding")
 	}
+	if !lineage.ValidHash(cp.Manifest) || len(cp.Objects) == 0 {
+		t.Fatalf("checkpoint must carry the frozen manifest and objects: %+v", cp)
+	}
+	if !cp.CoversThrough.Valid() || cp.CaptureMode != "live" ||
+		cp.NativeCut.Offset <= 0 || !lineage.ValidHash(cp.NativeCut.Hash) || cp.NativeCut.AdapterVersion == "" {
+		t.Fatalf("checkpoint must freeze an exact live native tail: %+v", cp)
+	}
+}
+
+// A capture can carry the structural "verified" label and a sound code binding,
+// and still prove nothing about a native resume. Storing that exact package in a
+// real SQL lineage must not advertise recovery: the checked-in default is closed,
+// and enabling the resolver changes nothing without a signed acceptance. The
+// immutable checkpoint keeps its label, cut and covered head throughout.
+func TestCaptureVerifiedLabelGrantsNoStoreRecoveryAuthority(t *testing.T) {
+	ctx := context.Background()
+	cp, dataDir := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, makeGitRepo(t))
+	if cp.Recoverability != "verified" || cp.Code == nil {
+		t.Fatalf("fixture must capture a structurally verified package: %q code=%v", cp.Recoverability, cp.Code)
+	}
+	store, err := sqlite.Open(filepath.Join(dataDir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const lineageID = "lineage-capture-label"
+	state := lineage.State{
+		ID: lineageID, RepoKey: "git:repo", Agent: claude.Agent, Epoch: 1,
+		HistoryHead: cp.CoversThrough,
+		Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp},
+	}
+	if err := store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error { return tx.PutState(state) }); err != nil {
+		t.Fatal(err)
+	}
+	read := func() lineage.State {
+		t.Helper()
+		var got lineage.State
+		if err := store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+			var err error
+			got, err = tx.State(lineageID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	assertNoStoreAuthority := func(s lineage.State) {
+		t.Helper()
+		if s.Recoverable || s.RecoverableCheckpoint != "" {
+			t.Fatalf("a capture label advertised recovery: recoverable=%v checkpoint=%q",
+				s.Recoverable, s.RecoverableCheckpoint)
+		}
+		if got := s.Checkpoints[cp.ID]; !lineage.SameCheckpointContent(got, cp) {
+			t.Fatalf("resolved read changed the immutable checkpoint:\n got %+v\nwant %+v", got, cp)
+		}
+		hint, ok := s.Recovery[cp.ID]
+		if !ok || hint.EffectiveRecoverability != "partial" ||
+			len(hint.EvidenceIDs) != 0 || len(hint.Targets) != 0 {
+			t.Fatalf("capture label must resolve to partial without evidence: %+v", hint)
+		}
+	}
+
+	assertNoStoreAuthority(read())
+	store.SetRecoveryVerificationEnabled(true)
+	assertNoStoreAuthority(read())
 }
 
 func TestTestProbeWithoutVerifiedDependenciesStaysPartial(t *testing.T) {
@@ -181,10 +253,12 @@ func TestTestProbeWithoutVerifiedDependenciesStaysPartial(t *testing.T) {
 	}
 }
 
-// installSyntheticVerifier is TEST-ONLY and SYNTHETIC. It accepts a checkpoint labelled
-// verified with synthetic package objects, so protocol scheduling can be exercised.
-// Partial checkpoints still go through the production verifier. Production
-// never installs this, and the previous value is restored when the test ends.
+// installSyntheticVerifier is TEST-ONLY and SYNTHETIC. It lets a checkpoint
+// labelled verified pass the Hub's structural verifier, so real-runner protocol
+// flows can exercise capture and stop paths. It proves no native resume and grants
+// no SQL recovery authority: the store's resolver still requires a signed
+// acceptance. Production never installs this, and the previous value is restored
+// when the test ends.
 func installSyntheticVerifier(t *testing.T) {
 	t.Helper()
 	prev := testVerifierFactory
@@ -192,7 +266,7 @@ func installSyntheticVerifier(t *testing.T) {
 		production := protocolCheckpointVerifier(dataDir)
 		return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
 			if cp.Recoverability == "verified" {
-				return nil // SYNTHETIC: not proof of native resume.
+				return nil // SYNTHETIC: structural acceptance, not native resume proof.
 			}
 			return production(ctx, copy, cp)
 		}

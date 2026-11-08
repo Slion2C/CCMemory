@@ -236,7 +236,7 @@ func (s ProjectionStore) LoadPublish(sourceKey string) (lineage.Request, bool, e
 // ACK is durable, or when the envelope is discarded.
 func (s ProjectionStore) ClearPending(sourceKey string) error {
 	var errs []error
-	for _, path := range []string{s.stem(sourceKey) + ".pending.json", s.stem(sourceKey) + ".publish.json"} {
+	for _, path := range []string{s.stem(sourceKey) + ".pending.json", s.stem(sourceKey) + ".publish.json", s.stem(sourceKey) + ".upload-ack.json"} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
@@ -267,12 +267,27 @@ func SendProjection(ctx context.Context, store ObjectStore, fence func(context.C
 	if q.Live.Object.SHA256 != want {
 		return state, ErrPublishMismatch
 	}
-	got, err := store.PutFile(ctx, ProjectionKind, pendingPath)
+	uploaded, err := ps.objectAcked(b.SourceKey, b.BatchID, want)
 	if err != nil {
 		return state, err
 	}
-	if got != want {
-		return state, ErrObjectDigest
+	if !uploaded {
+		got, err := store.PutFile(ctx, ProjectionKind, pendingPath)
+		if err != nil {
+			return state, err
+		}
+		if got != want {
+			return state, ErrObjectDigest
+		}
+		// A request-level scheduler may yield before publish. Save this ACK
+		// first, or generic stores would upload the object on every retry and
+		// never reach the following request.
+		if err := ps.saveObjectAck(b.SourceKey, b.BatchID, want); err != nil {
+			return state, err
+		}
+	}
+	if err := fence(ctx); err != nil {
+		return state, err
 	}
 	if err := publish(ctx, q); err != nil {
 		return state, err

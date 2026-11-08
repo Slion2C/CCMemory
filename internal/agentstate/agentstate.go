@@ -6,8 +6,15 @@ import (
 	"time"
 )
 
-// ManifestFormat versions the canonical package manifest.
+// ManifestFormat versions the canonical package manifest. It stays v1 for
+// every package without a declared attachment closure: the JSON, its digests
+// and its replay are unchanged.
 const ManifestFormat = "agentrepo.native-state/1"
+
+// ManifestFormatV2 adds the declared attachment closure and the explicit
+// reference-rewrite table. Only an engine constructed with
+// NewWithAttachmentPolicy may read or write it.
+const ManifestFormatV2 = "agentrepo.native-state/2"
 
 const (
 	MaxLineBytes  = 16 << 20
@@ -40,6 +47,18 @@ var (
 	ErrCLIUnavailable         = errors.New("找不到 Agent CLI 可执行文件")
 	ErrProbeFailed            = errors.New("无法读取 Agent CLI 状态")
 	ErrOversizedRecord        = errors.New("单条原生记录过大，已拒绝")
+
+	// Attachment closure v2 errors. They are intentionally path-free: a
+	// referenced local attachment may name a private file, and these values
+	// can cross a wire boundary, so the message never echoes a source path.
+	ErrUnsupportedManifestFormat = errors.New("暂不支持该原生状态包清单格式")
+	ErrAttachmentReadOnly        = errors.New("只读附件能力不能导出原生状态包")
+	ErrAttachmentPolicy          = errors.New("附件策略拒绝该引用")
+	ErrAttachmentUnsupported     = errors.New("附件引用形式尚未支持")
+	ErrAttachmentMissing         = errors.New("附件缺失或不可读取")
+	ErrAttachmentChanged         = errors.New("导出期间附件发生变化")
+	ErrAttachmentTooLarge        = errors.New("附件超过策略上限")
+	ErrAttachmentRefMismatch     = errors.New("附件引用与清单不一致")
 )
 
 // Version is a numeric Agent CLI semantic version.

@@ -105,7 +105,7 @@ func TestScopedTokenHidesUnauthorizedAndMissingRepos(t *testing.T) {
 	srv, projectA, projectB, keyA, keyB := newHubServer(t)
 	admin := loginAdmin(t, srv)
 	issued := hubCall(t, srv, http.MethodPost, "/api/auth/tokens", "", mustJSON(t, map[string]any{
-		"label": "受限", "allowedRepos": []string{projectA},
+		"label": "受限", "allowedRepos": []string{authFixtureRepoKey(t, srv, keyA)},
 	}), "http://127.0.0.1:7433", headerCookie(admin))
 	if issued.Code != http.StatusOK {
 		t.Fatalf("issue = %d %s", issued.Code, issued.Body.String())
@@ -113,7 +113,7 @@ func TestScopedTokenHidesUnauthorizedAndMissingRepos(t *testing.T) {
 	var tokenBody struct {
 		Token string `json:"token"`
 	}
-	if err := json.Unmarshal(issued.Body.Bytes(), &tokenBody); err != nil || !strings.HasPrefix(tokenBody.Token, "ars_") {
+	if err := json.Unmarshal(issued.Body.Bytes(), &tokenBody); err != nil || !strings.HasPrefix(tokenBody.Token, "art_") {
 		t.Fatalf("token body = %s %v", issued.Body.String(), err)
 	}
 
@@ -230,7 +230,7 @@ func TestScopedStatusHidesRootsAndForeignLaunches(t *testing.T) {
 	}
 
 	issued := hubCall(t, srv, http.MethodPost, "/api/auth/tokens", "", mustJSON(t, map[string]any{
-		"label": "受限", "allowedRepos": []string{projectA},
+		"label": "受限", "allowedRepos": []string{authFixtureRepoKey(t, srv, keyA)},
 	}), "http://127.0.0.1:7433", headerCookie(admin))
 	if issued.Code != http.StatusOK {
 		t.Fatalf("issue = %d %s", issued.Code, issued.Body.String())
@@ -273,6 +273,17 @@ func TestLocalModeReportsNoLogin(t *testing.T) {
 	if sessions.Code != http.StatusOK {
 		t.Fatalf("local sessions = %d %s", sessions.Code, sessions.Body.String())
 	}
+}
+
+// authFixtureRepoKey obtains the stable identity already in this fixture's
+// directory. HTTP token issuance deliberately does not accept a project-path alias.
+func authFixtureRepoKey(t *testing.T, srv *Server, key string) string {
+	t.Helper()
+	item, ok, err := srv.Sessions.Get(key)
+	if err != nil || !ok || item.RepoKey == "" {
+		t.Fatalf("fixture session has no stable repository identity: found=%v err=%v", ok, err)
+	}
+	return item.RepoKey
 }
 
 func newHubServer(t *testing.T) (*Server, string, string, string, string) {

@@ -68,6 +68,10 @@ type SourceRecord struct {
 	// even when Raw holds only a prefix for decoding. Empty means hash Raw.
 	RawHash string
 	Raw     []byte
+	// EndProof is local-only SHA state for the exact parsed prefix ending at
+	// EndOffset. Binary hash state may contain a trailing raw block: never
+	// serialize it into any publish manifest or public response.
+	EndProof *PrefixProof `json:"-"`
 	// Omitted marks a record longer than the decode head. It keeps its offset and
 	// hash, and it carries no text.
 	Omitted bool

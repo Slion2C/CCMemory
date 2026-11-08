@@ -21,9 +21,19 @@ import {
 } from "./api";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
+import TokenDrawer from "./TokenDrawer";
 import HubLiveView from "./HubLiveView";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
+import {
+  checkpointStatus,
+  emptyHistoryPosition,
+  recoverySummary,
+  type Checkpoint,
+  type HistoryPosition,
+  type RecoveryMap,
+  type RecoveryTarget,
+} from "./recoveryCheckpoint";
 import CheckpointBranches from "./CheckpointBranches";
 import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
@@ -61,29 +71,7 @@ type Lease = {
   runtime: Runtime;
   expiresAt: string;
 };
-// A history position is the full triple. Record count alone does not identify a head.
-type HistoryPosition = {
-  historyOffset: number;
-  recordCount: number;
-  chainHash: string;
-};
-type Checkpoint = {
-  savedAt?: string;
-  claim?: { runtime: Runtime };
-  workspace?: {
-    repoKey?: string;
-    codeBytes: number;
-    redactions?: number;
-    commit: string;
-    remote: string;
-    included?: string[];
-    excluded?: string[];
-  };
-  coversThrough: HistoryPosition;
-  recoverability: string;
-  captureMode: string;
-  archived: boolean;
-};
+
 type State = {
   projectId?: string;
   workspaceBindings?: Record<string, string>;
@@ -100,8 +88,11 @@ type State = {
   runs: Record<string, Run>;
   lease?: Lease;
   historyHead: HistoryPosition;
+  restorable?: boolean;
+  restorableCheckpoint?: string;
   recoverable: boolean;
   recoverableCheckpoint?: string;
+  recovery?: RecoveryMap;
   historyGap?: boolean;
   parent?: { lineageId: string };
   checkpoints?: Record<string, Checkpoint>;
@@ -113,33 +104,7 @@ type State = {
     createdAt: string;
   };
 };
-// The four statuses mirror the server's derived states. "history-only" is a snapshot
-// without a native package. Both partial and verified packages may be attempted. A current checkpoint needs an
-// exact head match on offset, record count and chain hash, all three at once.
-type CheckpointStatus =
-  "recoverable" | "behind" | "partial" | "history-only" | "archived";
-function checkpointStatus(
-  cp: Checkpoint,
-  head: HistoryPosition,
-): { key: CheckpointStatus; label: string } {
-  if (cp.recoverability === "deleting")
-    return { key: "partial", label: "等待源 Runner 清理" };
-  if (cp.recoverability === "cas_unavailable")
-    return { key: "partial", label: "会话备份对象缺失或损坏" };
-  if (cp.archived) return { key: "archived", label: "已归档" };
-  if (cp.recoverability === "git_pending")
-    return { key: "partial", label: "Git 待核验" };
-  if (cp.recoverability === "git_unavailable")
-    return { key: "partial", label: "Git 引用暂不可用" };
-  if (cp.recoverability !== "verified" && cp.recoverability !== "partial")
-    return { key: "history-only", label: "仅历史快照" };
-  const exact =
-    cp.coversThrough.historyOffset === head.historyOffset &&
-    cp.coversThrough.recordCount === head.recordCount &&
-    cp.coversThrough.chainHash === head.chainHash;
-  if (exact) return { key: "recoverable", label: "可尝试恢复" };
-  return { key: "behind", label: "落后历史头" };
-}
+
 type View = {
   branches?: {
     id: string;
@@ -330,6 +295,7 @@ export default function HubWorkspace({
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
     [drawer, setDrawer] = useState(false),
+    [tokensOpen, setTokensOpen] = useState(false),
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
@@ -554,17 +520,39 @@ export default function HubWorkspace({
   const observedNative = lease?.mode === "observed" && !stoppedOnSource;
   const workspaceCheckpoint = !observedNative && v?.repoKey.startsWith("git:");
   const checkpointList = Object.entries(v?.state.checkpoints ?? {})
-    .map(([id, cp]) => ({ id, ...cp }))
+    .map(([id, cp]) => ({
+      id,
+      ...cp,
+      status: checkpointStatus(
+        cp,
+        id,
+        v?.state.recovery,
+        v?.state.historyHead ?? emptyHistoryPosition,
+      ),
+    }))
     .sort(
       (a, b) =>
         b.coversThrough.recordCount - a.coversThrough.recordCount ||
         (b.savedAt ?? "").localeCompare(a.savedAt ?? ""),
     );
+  // Selection and summaries use the derived status, never the immutable raw label.
+  // A restore attempt names the attempt hint; only the proof hint earns the verified badge.
+  const restorableId = v?.state.restorable
+    ? v.state.restorableCheckpoint
+    : undefined;
   const latestCheckpoint = checkpointList.find(
     (cp) =>
       !cp.archived &&
       (cp.recoverability === "verified" || cp.recoverability === "partial"),
   );
+  const readyCheckpoint =
+    v && v.state.recoverable && v.state.recoverableCheckpoint
+      ? checkpointList.find(
+          (cp) =>
+            cp.id === v.state.recoverableCheckpoint &&
+            cp.status.key === "recoverable",
+        )
+      : undefined;
   const checkpointSourceOffline =
     latestCheckpoint?.workspace &&
     devices.some(
@@ -576,7 +564,7 @@ export default function HubWorkspace({
   const pending = run?.state === "pending";
   // A persisted failure may refer to the former native-proof requirement or an older head.
   const startFailure =
-    run?.failure?.message?.includes("checkpoint_lag") && v?.state.recoverable
+    run?.failure?.message?.includes("checkpoint_lag") && v?.state.restorable
       ? "检查点已覆盖最新历史，可以重新尝试恢复。"
       : run?.failure?.message;
   const failureText = startFailure
@@ -586,6 +574,17 @@ export default function HubWorkspace({
       : "";
   const deviceName = (id?: string) =>
     devices.find((d) => d.id === id)?.name || id || "未选择";
+  // Target detail stays summary-only: device and runtime generation, no paths,
+  // copy native keys, evidence IDs, nonces or raw verifier output.
+  const targetDetail = (targets?: RecoveryTarget[]) =>
+    targets?.length
+      ? targets
+          .map(
+            (target) =>
+              `${deviceName(target.runtime.deviceId)} · 第 ${target.runtime.generation} 代`,
+          )
+          .join("、")
+      : "";
   const candidateText = candidateQuery.trim().toLowerCase();
   const filteredCandidates = candidates.filter((c) => {
     if (device && c.deviceId !== device) return false;
@@ -779,7 +778,8 @@ export default function HubWorkspace({
       <main className="hub-main">
         <header className="hub-toolbar">
           <span>Hub</span>
-          {admin && <button onClick={() => setDrawer(true)}>设备</button>}
+          {admin && <button onClick={() => { setTokensOpen(false); setDrawer(true); }}>设备</button>}
+          {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
           <button onClick={onLogout}>退出</button>
           <button
             aria-label="刷新会话"
@@ -1142,7 +1142,7 @@ export default function HubWorkspace({
                                 ))}
                               {project &&
                                 v.state.checkpoints?.[
-                                  v.state.recoverableCheckpoint ?? ""
+                                  v.state.restorableCheckpoint ?? ""
                                 ]?.workspace && (
                                   <option value="worktree">
                                     创建独立 worktree
@@ -1234,6 +1234,7 @@ export default function HubWorkspace({
               </section>
               {admin &&
                 startFailure?.includes("checkpoint_lag") &&
+                !restorableId &&
                 latestCheckpoint && (
                   <p className="panel-hint">
                     原会话及其最新历史会保留。
@@ -1277,8 +1278,8 @@ export default function HubWorkspace({
                   {v.state.historyHead.recordCount === 0 &&
                   v.copies.length === 0
                     ? "首次执行无需恢复包"
-                    : v.state.recoverable
-                      ? "有覆盖当前历史头的可恢复检查点"
+                    : readyCheckpoint
+                      ? "有覆盖当前历史头的已验证快照；启动或交接仍由服务端按目标 Runner 授权"
                       : "恢复材料未齐备；不能用旧包强行续写"}
                 </p>
                 {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
@@ -1291,7 +1292,7 @@ export default function HubWorkspace({
                   records: branch.head.recordCount,
                   baseRecords: branch.base.recordCount,
                   checkpointLabel: branch.checkpoint
-                    ? checkpointStatus(branch.checkpoint, branch.head).label
+                    ? checkpointStatus(branch.checkpoint, "", undefined, branch.head).label
                     : "恢复检查点尚未保存",
                   savedRecords: branch.checkpoint?.coversThrough.recordCount,
                   hasCode: !!branch.checkpoint?.workspace,
@@ -1349,15 +1350,15 @@ export default function HubWorkspace({
                       )}
                     </>
                   )}
-                  <p>
-                    {latestCheckpoint
-                      ? `最近检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
+                  <p className="checkpoint-summary">
+                    {restorableId && latestCheckpoint
+                      ? `可尝试恢复的检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
                           latestCheckpoint.captureMode === "live"
                             ? "运行中保存"
                             : "停止后保存"
                         }）。`
                       : checkpointList.length > 0
-                        ? "已上传检查点，尚无可恢复版本。"
+                        ? "没有覆盖当前历史头的可恢复检查点；启动或交接仍由服务端校验。"
                         : "还没有已上传的原生检查点。"}
                   </p>
                   {checkpointSourceOffline && (
@@ -1380,14 +1381,17 @@ export default function HubWorkspace({
                       <summary>查看检查点（{checkpointList.length}）</summary>
                       <ul>
                         {checkpointList.map((cp) => {
-                          const status = checkpointStatus(
-                            cp,
-                            v.state.historyHead,
-                          );
+                          const hint = v.state.recovery?.[cp.id];
+                          const evidence = recoverySummary(cp.status);
+                          const targets = targetDetail(hint?.targets);
                           return (
                             <li
                               key={cp.id}
-                              className={`checkpoint-${status.key}`}
+                              className={`checkpoint-${cp.status.key}`}
+                              data-checkpoint-id={cp.id}
+                              data-checkpoint-status={cp.status.key}
+                              data-evidence-count={cp.status.evidenceCount}
+                              data-target-count={cp.status.targetCount}
                             >
                               <span>
                                 第 {cp.coversThrough.recordCount} 条记录
@@ -1398,10 +1402,25 @@ export default function HubWorkspace({
                                   : "停止后保存"}
                               </span>
                               <span
-                                className={`checkpoint-badge checkpoint-${status.key}`}
+                                className={`checkpoint-badge checkpoint-${cp.status.key}`}
                               >
-                                {status.label}
+                                {cp.status.label}
                               </span>
+                              {evidence && (
+                                <span
+                                  className="checkpoint-evidence"
+                                  title={
+                                    targets ? `验证目标：${targets}` : undefined
+                                  }
+                                >
+                                  {evidence}
+                                </span>
+                              )}
+                              {readyCheckpoint?.id === cp.id && (
+                                <span className="checkpoint-current">
+                                  当前已验证快照
+                                </span>
+                              )}
                               {cp.workspace && (
                                 <details>
                                   <summary>
@@ -1425,11 +1444,9 @@ export default function HubWorkspace({
                                   </p>
                                   <p>
                                     {cp.savedAt &&
-                                      new Date(
-                                        cp.savedAt,
-                                      ).toLocaleString()}{" "}
+                                      new Date(cp.savedAt).toLocaleString()}{" "}
                                     ·{" "}
-                                    {cp.id === v.state.recoverableCheckpoint
+                                    {cp.id === restorableId
                                       ? "当前恢复点受保护"
                                       : "历史版本"}
                                   </p>
@@ -1457,6 +1474,7 @@ export default function HubWorkspace({
                                   {admin &&
                                     (cp.recoverability === "verified" ||
                                       cp.recoverability === "partial") &&
+                                    cp.id !== restorableId &&
                                     cp.id !== v.state.recoverableCheckpoint && (
                                       <button
                                         disabled={busy}
@@ -1478,16 +1496,19 @@ export default function HubWorkspace({
                                     )}
                                 </details>
                               )}
-                              {cp.id === v.state.recoverableCheckpoint &&
-                                v.state.recoverable && (
-                                  <span className="checkpoint-current">
-                                    当前恢复点
-                                  </span>
-                                )}
+                              {cp.id === restorableId && (
+                                <span className="checkpoint-current">
+                                  当前恢复点
+                                </span>
+                              )}
                             </li>
                           );
                         })}
                       </ul>
+                      <p className="panel-hint">
+                        “已验证快照”表示服务端有覆盖该位置的证据，不等于最终启动或交接就绪；实际执行仍由服务端按目标
+                        Runner 校验。
+                      </p>
                     </details>
                   )}
                 </section>
@@ -1659,7 +1680,8 @@ export default function HubWorkspace({
           )}
         </div>
       </main>
-      {drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+      {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+      {admin && tokensOpen && <TokenDrawer onClose={() => setTokensOpen(false)} />}
     </div>
   );
 }

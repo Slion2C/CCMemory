@@ -77,8 +77,9 @@ func (t checkpointAckTransport) ProtocolAction(ctx context.Context, token string
 func TestCaptureBaselineDoesNotWriteLedgerForMismatchedACK(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
+	live.store = newRecordingStore()
 	ctx := context.Background()
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatal(err)
 	}
 	live.protocol.Transport = checkpointAckTransport{ProtocolTransport: f.hub, change: func(result lineage.Result) lineage.Result {
@@ -110,8 +111,9 @@ func TestCaptureBaselineDoesNotWriteLedgerForMismatchedACK(t *testing.T) {
 func TestCaptureBaselinePreservesDistinctCaptureIdentityAtSameHead(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
+	live.store = newRecordingStore()
 	ctx := context.Background()
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatal(err)
 	}
 	capture := live.protocol.Capture
@@ -141,8 +143,9 @@ func TestCaptureBaselinePreservesDistinctCaptureIdentityAtSameHead(t *testing.T)
 func TestCaptureBaselineAcceptsExactSnapshotFallback(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
+	live.store = newRecordingStore()
 	ctx := context.Background()
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatal(err)
 	}
 	live.protocol.Transport = checkpointAckTransport{ProtocolTransport: f.hub, change: func(result lineage.Result) lineage.Result {

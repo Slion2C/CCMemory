@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,20 +29,8 @@ type Snapshot struct {
 type repository struct{ dir, index string }
 
 func (r repository) run(ctx context.Context, input []byte, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = r.dir
-	for _, env := range os.Environ() {
-		key, _, _ := strings.Cut(strings.ToUpper(env), "=")
-		switch key {
-		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
-			continue
-		}
-		cmd.Env = append(cmd.Env, env)
-	}
-	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
-	if r.index != "" {
-		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+r.index)
-	}
+	cmd := r.command(ctx, args...)
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -51,9 +40,101 @@ func (r repository) run(ctx context.Context, input []byte, args ...string) (stri
 		if strings.Contains(strings.ToLower(stderr.String()), "git-lfs") {
 			return "", fmt.Errorf("检查点暂不支持 Git LFS: %w", err)
 		}
-		return "", fmt.Errorf("git %s: %w", args[0], err)
+		return "", gitFailure(args, stderr.String(), err)
 	}
 	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+// command enables long paths for every local operation, including child merge
+// processes, without writing configuration or overriding other Git policies.
+func (r repository) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", longPathsOption}, args...)...)
+	cmd.Dir = r.dir
+	for _, env := range os.Environ() {
+		key, _, _ := strings.Cut(strings.ToUpper(env), "=")
+		switch key {
+		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
+	if r.index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+r.index)
+	}
+	return cmd
+}
+
+// gitFailure names the git subcommand (not the "-c" option) and appends the
+// stderr that git printed, so a rejected push is visible in the Runner log.
+func gitFailure(args []string, stderr string, err error) error {
+	return fmt.Errorf("git %s: %w%s", subcommand(args), err, diagnostic(stderr))
+}
+
+// subcommand returns the first argument that is not a global option such as
+// "-c name=value" or "--no-pager".
+func subcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+			continue
+		}
+		if !strings.HasPrefix(args[i], "-") {
+			return args[i]
+		}
+	}
+	return "?"
+}
+
+var (
+	// Order matters: query strings are removed before userinfo so an "@" inside a token cannot leak.
+	urlQuery = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"?#]*)\?[^\s'"#]*`)
+	// Userinfo may contain "@" or "/" inside a password, so the match runs to the last "@" in the token.
+	urlUserinfo  = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s'"]*@`)
+	authHeader   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-access-token)\s*[:=][^\r\n]*`)
+	secretParam  = regexp.MustCompile(`(?i)\b(password|passwd|pwd|token|secret|access_token|api[_-]?key|sig)=[^\s&'"]*`)
+	tokenLiteral = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}`)
+)
+
+// redactDiagnostic removes credentials that git may echo: URL query strings,
+// userinfo, auth headers, secret-named key=value pairs, and well-known token formats.
+func redactDiagnostic(stderr string) string {
+	text := urlQuery.ReplaceAllString(stderr, "${1}?REDACTED")
+	text = urlUserinfo.ReplaceAllString(text, "${1}REDACTED@")
+	text = authHeader.ReplaceAllString(text, "${1}: REDACTED")
+	text = secretParam.ReplaceAllString(text, "${1}=REDACTED")
+	return tokenLiteral.ReplaceAllString(text, "REDACTED")
+}
+
+// diagnostic returns a bounded, single-line stderr excerpt with credentials removed.
+func diagnostic(stderr string) string {
+	const maxLines = 8
+	var lines []string
+	for _, line := range strings.Split(redactDiagnostic(stderr), "\n") {
+		line = strings.Join(strings.Fields(line), " ")
+		if line == "" {
+			continue
+		}
+		if len(lines) == maxLines {
+			lines = append(lines, "...")
+			break
+		}
+		lines = append(lines, boundLine(line))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return ": " + strings.Join(lines, "; ")
+}
+
+// boundLine keeps a line's start for context and its end for the cause. Git puts
+// the reason ("Filename too long") after long ref and path names.
+func boundLine(line string) string {
+	const head, tail = 120, 240
+	if runes := []rune(line); len(runes) > head+tail {
+		return string(runes[:head]) + " ... " + string(runes[len(runes)-tail:])
+	}
+	return line
 }
 
 func Capture(ctx context.Context, dir string) (Snapshot, error) {
@@ -251,11 +332,75 @@ func Publish(ctx context.Context, dir, remote, ref, commit string) error {
 		return err
 	}
 	// An empty expected value permits creation and an already-identical retry.
-	_, err := r.run(ctx, nil, "-c", "remote."+remote+".mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":", remote, commit+":"+ref)
+	args := remoteCommand(ctx, r, remote, "receive-pack", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":", remote, commit+":"+ref)
+	_, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return err
 	}
 	return fetch(ctx, r, remote, ref, commit)
+}
+
+// longPathsOption lets git open ref paths longer than the Windows MAX_PATH limit.
+// Git ignores it elsewhere. It applies only to the commands that receive it, so no
+// repository config is written.
+const longPathsOption = "core.longpaths=true"
+
+// remoteCommand builds the arguments for sub (push, fetch, or ls-remote) against remote.
+// The ref lock on a bare remote is created by its helper process (receive-pack or
+// upload-pack), so for a local path the option is repeated on that helper's command
+// line, after the subcommand. A client "-c" alone does not reach the helper.
+// Network remotes keep Git's default helper, because a remote host may restrict
+// its commands. File URLs keep their transport, including Git's protocol policy.
+func remoteCommand(ctx context.Context, r repository, remote, helper, sub string, args ...string) []string {
+	out := []string{"-c", longPathsOption}
+	if sub == "push" {
+		out = append(out, "-c", "remote."+remote+".mirror=false")
+	}
+	out = append(out, sub)
+	if localRemote(ctx, r, remote, sub == "push") {
+		out = append(out, "--"+helper+"=git -c "+longPathsOption+" "+helper)
+	}
+	return append(out, args...)
+}
+
+// localRemote checks the effective URLs for this direction. In particular a
+// local fetch URL must never replace the helper used by a network push URL.
+func localRemote(ctx context.Context, r repository, remote string, push bool) bool {
+	args := []string{"remote", "get-url"}
+	if push {
+		// Push uses every configured push URL; fetch uses only its first URL.
+		args = append(args, "--push", "--all")
+	}
+	raw, err := r.run(ctx, nil, append(args, remote)...)
+	if err != nil || raw == "" {
+		return false
+	}
+	for _, address := range strings.Split(raw, "\n") {
+		if !localAddress(r.dir, address) {
+			return false
+		}
+	}
+	return true
+}
+
+func localAddress(dir, address string) bool {
+	path := address
+	if strings.Contains(address, "://") {
+		u, err := url.Parse(address)
+		if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		path = filepath.FromSlash(u.Path)
+		// Windows file URLs spell drive letters as /C:/path.
+		if len(path) >= 3 && (path[0] == '/' || path[0] == '\\') && filepath.VolumeName(path[1:]) != "" {
+			path = path[1:]
+		}
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func fetch(ctx context.Context, r repository, remote, ref, commit string) error {
@@ -264,7 +409,8 @@ func fetch(ctx context.Context, r repository, remote, ref, commit string) error 
 		return err
 	}
 	tempRef := "refs/agentrepo/verify/" + hex.EncodeToString(nonce[:])
-	_, err := r.run(ctx, nil, "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", remote, ref+":"+tempRef)
+	args := remoteCommand(ctx, r, remote, "upload-pack", "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", remote, ref+":"+tempRef)
+	_, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return err
 	}
@@ -292,7 +438,7 @@ func Discard(ctx context.Context, dir, remote, ref, commit string) error {
 	if err != nil || push != fetch {
 		return errors.New("清理要求唯一且一致的推送和拉取地址")
 	}
-	out, err := r.run(ctx, nil, "ls-remote", "--refs", remote, ref)
+	out, err := r.run(ctx, nil, remoteCommand(ctx, r, remote, "upload-pack", "ls-remote", "--refs", remote, ref)...)
 	if err != nil {
 		return err
 	}
@@ -302,7 +448,8 @@ func Discard(ctx context.Context, dir, remote, ref, commit string) error {
 	if out != commit+"\t"+ref {
 		return errors.New("检查点引用已改变，拒绝删除")
 	}
-	_, err = r.run(ctx, nil, "-c", "remote."+remote+".mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+commit, remote, ":"+ref)
+	args := remoteCommand(ctx, r, remote, "receive-pack", "push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease="+ref+":"+commit, remote, ":"+ref)
+	_, err = r.run(ctx, nil, args...)
 	return err
 }
 func Verify(ctx context.Context, dir, remote, ref, commit string) error {

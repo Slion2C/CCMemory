@@ -26,6 +26,7 @@ type Source struct {
 func (s *Source) ProtocolView() *Source {
 	return &Source{Roots: s.Roots, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
 }
+
 type discovery struct {
 	mu         sync.RWMutex
 	catalogs   map[string]*sessionfs.Catalog

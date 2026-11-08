@@ -71,7 +71,7 @@ func (h repoHub) runner(t *testing.T, name, cwd string, interval time.Duration) 
 	t.Helper()
 	home := t.TempDir()
 	writeCodex(t, home, cwd)
-	body, _ := json.Marshal(map[string]string{"deviceName": name})
+	body, _ := json.Marshal(map[string]any{"deviceName": name, "allowedRepos": []string{"*"}, "confirmAllRepos": true})
 	code, raw := hubJSON(t, h.addr, http.MethodPost, "/api/hub/devices/pairing-tokens", h.cookie, string(body))
 	var pairing devices.PairingToken
 	if code != 200 || json.Unmarshal(raw, &pairing) != nil {

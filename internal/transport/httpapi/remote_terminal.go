@@ -25,6 +25,7 @@ type remoteWatcher struct {
 	id    string
 	conn  *websocket.Conn
 	queue chan remoteFrame
+	ctx   context.Context
 }
 type remoteRun struct {
 	claim   sessions.RunClaim
@@ -39,7 +40,7 @@ func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocke
 	c := http.NewResponseController(w)
 	_ = c.SetReadDeadline(time.Time{})
 	_ = c.SetWriteDeadline(time.Time{})
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, s.browserSocketOptions(r))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -63,11 +64,17 @@ func (s *Server) closeRemoteSockets() {
 	}
 }
 func remoteWrite(ctx context.Context, c *websocket.Conn, f remoteFrame) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, wire.WriteTimeout)
 	defer cancel()
 	return c.Write(ctx, f.kind, f.data)
 }
 func remoteEnqueue(c *remoteWatcher, f remoteFrame) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return
+	}
 	select {
 	case c.queue <- f:
 	default:
@@ -123,8 +130,9 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer detach()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(originalStreamContext(r.Context()))
 	defer cancel()
+	queryCtx := context.WithoutCancel(r.Context())
 	firstCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	_, raw, err := conn.Read(firstCtx)
 	stop()
@@ -135,7 +143,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &claim) != nil || claim != run.Claim(e.Key) {
 		return
 	}
-	current, err := s.Executions.Get(ctx, e.Key)
+	current, err := s.Executions.Get(queryCtx, e.Key)
 	if err != nil || current.Fence(claim, false) != nil {
 		return
 	}
@@ -176,7 +184,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				e, err := s.Executions.Get(ctx, claim.SessionKey)
+				e, err := s.Executions.Get(queryCtx, claim.SessionKey)
 				if err != nil || e.Fence(claim, false) != nil {
 					conn.CloseNow()
 					return
@@ -189,7 +197,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		latest, err := s.Executions.Get(ctx, claim.SessionKey)
+		latest, err := s.Executions.Get(queryCtx, claim.SessionKey)
 		if err != nil || latest.Fence(claim, false) != nil {
 			return
 		}
@@ -235,19 +243,27 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		executionError(w, sessions.ErrExecutionFenced)
 		return
 	}
+	guard, err := s.startStreamAuthorization(r, nil)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, "登录状态已失效")
+		return
+	}
+	defer guard.Stop()
 	conn, closeConn, err := s.acceptRemote(w, r)
 	if err != nil {
 		return
 	}
 	defer closeConn()
+	guard.OnRevoke(func() { conn.CloseNow() })
 	conn.SetReadLimit(wire.MaxClientFrame)
 	random := make([]byte, 16)
 	if _, err = rand.Read(random); err != nil {
 		return
 	}
-	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32)}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(guard.Context())
 	defer cancel()
+	queryCtx := context.WithoutCancel(r.Context())
+	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32), ctx: ctx}
 	s.relayMu.Lock()
 	if s.relays[e.Key] != rr {
 		s.relayMu.Unlock()
@@ -274,7 +290,6 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	defer func() { cancel(); conn.CloseNow(); wg.Wait() }()
-	rawToken, _ := tokenFrom(r)
 	go func() {
 		defer wg.Done()
 		ticker := time.NewTicker(time.Second)
@@ -284,18 +299,16 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case f := <-watcher.queue:
+				if ctx.Err() != nil {
+					return
+				}
 				if remoteWrite(ctx, conn, f) != nil {
 					conn.CloseNow()
 					return
 				}
 			case <-ticker.C:
-				current, err := s.Executions.Get(ctx, rr.claim.SessionKey)
-				if err != nil || current.Fence(rr.claim, false) != nil {
-					conn.CloseNow()
-					return
-				}
-				principal, err := s.Auth.Authenticate(ctx, rawToken)
-				if err != nil || !s.remoteAllowed(current, principal) {
+				current, err := s.Executions.Get(queryCtx, rr.claim.SessionKey)
+				if err != nil || current.Fence(rr.claim, false) != nil || !s.remoteAllowed(current, p) {
 					conn.CloseNow()
 					return
 				}
@@ -307,8 +320,11 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		current, err := s.Executions.Get(ctx, e.Key)
-		if err != nil || current.Fence(rr.claim, false) != nil {
+		if !guard.Check() || ctx.Err() != nil {
+			return
+		}
+		current, err := s.Executions.Get(queryCtx, e.Key)
+		if err != nil || current.Fence(rr.claim, false) != nil || !s.remoteAllowed(current, p) {
 			return
 		}
 		if kind == websocket.MessageText && wire.ControlType(data) == wire.FrameMode {
@@ -319,7 +335,10 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 				}
 				holder = ""
 			}
-			_, err = s.Executions.Apply(ctx, e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputHolder: holder, InputVersion: current.InputVersion})
+			if !guard.Check() || ctx.Err() != nil {
+				return
+			}
+			_, err = s.Executions.Apply(queryCtx, e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputHolder: holder, InputVersion: current.InputVersion})
 			if err != nil {
 				return
 			}
@@ -346,7 +365,14 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		err = s.Executions.Control(ctx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: watcher.id, InputVersion: current.InputVersion}, func() error { return remoteWrite(ctx, rr.up, remoteFrame{kind, data}) })
+		if !guard.Check() || ctx.Err() != nil {
+			return
+		}
+		err = s.Executions.Control(queryCtx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: watcher.id, InputVersion: current.InputVersion}, func() error {
+			// Control holds the execution store transaction. Do not query Auth
+			// here (same SQLite writer); cancellation rejects any queued write.
+			return remoteWrite(ctx, rr.up, remoteFrame{kind, data})
+		})
 		if err != nil {
 			return
 		}

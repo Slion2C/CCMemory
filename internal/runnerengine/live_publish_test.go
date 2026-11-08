@@ -432,6 +432,8 @@ func TestRefusedClassification(t *testing.T) {
 		lineage.ErrLiveReceipt,
 		fmt.Errorf("%w：权限不符", lineage.ErrLiveReceipt),
 		ErrLiveBudget,
+		errUnitYield,
+		fmt.Errorf("upload paused: %w", errUnitYield),
 		errors.New("connection reset"),
 	}
 	for _, err := range keep {

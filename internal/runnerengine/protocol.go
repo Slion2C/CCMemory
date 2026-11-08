@@ -1,7 +1,6 @@
 package runnerengine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
@@ -22,9 +22,18 @@ import (
 )
 
 // recoveryEngine is the production engine unless a test injected one.
+func (c Options) recoveryEngine() *agentstate.Engine {
+	if c.State != nil {
+		return c.State
+	}
+	return agents.StateEngine()
+}
+
 func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
-	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters}
+	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters, NativeReadAsync: cfg.DeltaInterval > 0}
 	p.Active = x.MaintainManaged
+	p.StoppedHistoryStream = stoppedCheckpointStream(cfg, source, adapters)
+	p.CapturedHistoryStream = capturedCheckpointStream(cfg, adapters)
 	p.StoppedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
 		items, _, err := source.Snapshot(ctx, r.Run.Runtime.DeviceID)
 		if err != nil {
@@ -38,6 +47,13 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 					return lineage.Transcript{}, err
 				}
 				defer f.Close()
+				info, err := f.Stat()
+				if err != nil {
+					return lineage.Transcript{}, err
+				}
+				if info.Size() > maxLegacyTranscriptBytes {
+					return lineage.Transcript{}, livesync.ErrPrefixTooLarge
+				}
 				return lineage.ReadTranscript(ctx, f, adapters[item.Agent])
 			}
 		}
@@ -151,24 +167,47 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 		return cfg.Checkpoints.Capture(ctx, r, mode, legacy, gate)
 	}
 	p.CapturedHistory = func(ctx context.Context, r runner.ProtocolReceipt) (lineage.Transcript, error) {
-		raw, err := os.ReadFile(objectPath(r.Checkpoint.Manifest))
+		// Deprecated bounded compatibility callback. Production prefers the
+		// stream callback above and never materializes the whole main file.
+		if r.Checkpoint == nil || !lineage.ValidHash(r.Checkpoint.Manifest) {
+			return lineage.Transcript{}, lineage.ErrConflict
+		}
+		raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 		if err != nil {
 			return lineage.Transcript{}, err
 		}
-		engine := agents.StateEngine()
+		if sha256Hex(raw) != r.Checkpoint.Manifest {
+			return lineage.Transcript{}, livesync.ErrObjectDigest
+		}
+		engine := cfg.recoveryEngine()
 		manifest, err := engine.ReadManifest(raw)
 		if err != nil {
 			return lineage.Transcript{}, err
 		}
-		adapter, _ := engine.For(manifest.Agent)
+		adapter, ok := engine.For(manifest.Agent)
+		if !ok {
+			return lineage.Transcript{}, lineage.ErrUnsupported
+		}
 		for _, file := range manifest.Files {
-			if file.Kind == adapter.MainKind() {
-				raw, err = os.ReadFile(objectPath(file.SHA256))
-				if err != nil {
-					return lineage.Transcript{}, err
-				}
-				return lineage.ReadTranscript(ctx, bytes.NewReader(raw), adapters[manifest.Agent])
+			if file.Kind != adapter.MainKind() {
+				continue
 			}
+			if !lineage.ValidHash(file.SHA256) {
+				return lineage.Transcript{}, lineage.ErrConflict
+			}
+			frozen, err := os.Open(objectPath(file.SHA256))
+			if err != nil {
+				return lineage.Transcript{}, err
+			}
+			defer frozen.Close()
+			info, err := frozen.Stat()
+			if err != nil {
+				return lineage.Transcript{}, err
+			}
+			if info.Size() > maxLegacyTranscriptBytes {
+				return lineage.Transcript{}, livesync.ErrPrefixTooLarge
+			}
+			return lineage.ReadTranscript(ctx, frozen, adapters[manifest.Agent])
 		}
 		return lineage.Transcript{}, lineage.ErrCheckpointLag
 	}

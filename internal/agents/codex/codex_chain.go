@@ -227,7 +227,13 @@ func collectCodexChain(l agentstate.Layout) ([]agentstate.SourceFile, error) {
 				return err
 			}
 		}
-		_, cwds, err := scanCodexBoundary(context.Background(), path, node, agentstate.RewriteOptions{SessionID: meta.ID, SourceCWD: meta.CWD, SourceOS: runtime.GOOS}, needed)
+		scanOpts := agentstate.RewriteOptions{SessionID: meta.ID, SourceCWD: meta.CWD, SourceOS: runtime.GOOS}
+		if l.AttachmentsEnabled {
+			// The engine discovers and declares the attachment closure after
+			// Collect; this validation pass must not block a declared shape.
+			scanOpts.AttachmentMode = agentstate.AttachmentEngineManaged
+		}
+		_, cwds, err := scanCodexBoundary(context.Background(), path, node, scanOpts, needed)
 		if err != nil {
 			return err
 		}
@@ -330,20 +336,36 @@ func DecodeCodexPackage(raw json.RawMessage) (codexPackage, error) {
 	return pkg, nil
 }
 
+func codexNativeFileCount(m agentstate.Manifest) int {
+	count := 0
+	for _, file := range m.Files {
+		if file.Kind != agentstate.KindAttachment {
+			count++
+		}
+	}
+	return count
+}
+
 func codexManifestPackage(m agentstate.Manifest) (codexPackage, error) {
 	pkg, err := DecodeCodexPackage(m.AgentData)
 	if err != nil {
 		return pkg, err
 	}
 	if len(pkg.Nodes) == 0 {
-		if len(m.Files) != 1 {
+		if codexNativeFileCount(m) != 1 {
 			return pkg, agentstate.ManifestError("旧 Codex 清单只能包含一个主记录")
 		}
-		sid, id, _, ok := codexPathIdentity(m.Files[0].Path)
+		main := ""
+		for _, file := range m.Files {
+			if file.Kind != agentstate.KindAttachment {
+				main = file.Path
+			}
+		}
+		sid, id, _, ok := codexPathIdentity(main)
 		if !ok || sid != m.NativeSessionID {
 			return pkg, agentstate.ManifestError("Codex 主记录路径无效")
 		}
-		pkg = codexPackage{Main: m.Files[0].Path, Nodes: []CodexChainNode{{Path: m.Files[0].Path, RolloutID: id, SessionID: m.NativeSessionID, CWD: m.SourceCWD, Version: m.CLIVersion}}}
+		pkg = codexPackage{Main: main, Nodes: []CodexChainNode{{Path: main, RolloutID: id, SessionID: m.NativeSessionID, CWD: m.SourceCWD, Version: m.CLIVersion}}}
 	}
 	return pkg, nil
 }
@@ -353,7 +375,7 @@ func validateCodexManifest(m agentstate.Manifest) error {
 	if err != nil {
 		return err
 	}
-	if len(m.Files) != len(pkg.Nodes) {
+	if codexNativeFileCount(m) != len(pkg.Nodes) {
 		return agentstate.ManifestError("Codex 原生文件集合与依赖闭包不一致")
 	}
 	main := pkg.Nodes[len(pkg.Nodes)-1]
@@ -413,9 +435,6 @@ func CodexTargetRel(m agentstate.Manifest, logical string) (string, error) {
 }
 
 func validateCodexTarget(m agentstate.Manifest, target agentstate.Target) error {
-	if err := agentstate.New(State{}).ValidateManifest(m); err != nil {
-		return err
-	}
 	pkg, err := codexManifestPackage(m)
 	if err != nil {
 		return err
@@ -477,11 +496,27 @@ func (State) PrepareRestore(m agentstate.Manifest, staged agentstate.Staged, tar
 	if err != nil {
 		return agentstate.RestorePreparation{}, err
 	}
+	targetRoot, err := (State{}).TargetRoot(target.Home, target.CWD)
+	if err != nil {
+		return agentstate.RestorePreparation{}, err
+	}
+	attachmentRewrites, err := agentstate.AttachmentRewritesFor(m, targetRoot)
+	if err != nil {
+		return agentstate.RestorePreparation{}, err
+	}
 	prepared := agentstate.RestorePreparation{Options: map[string]agentstate.RewriteOptions{}, TargetRoots: []string{filepath.Join(target.Home, "archived_sessions")}}
 	var parentOffset uint64
 	for i, n := range pkg.Nodes {
 		version, _ := (State{}).ParseVersion(n.Version)
-		opts := agentstate.RewriteOptions{SessionID: n.SessionID, CLIVersion: version.String(), SourceCWD: n.CWD, SourceOS: m.SourceOS, TargetCWD: target.CWD}
+		opts := agentstate.RewriteOptions{
+			SessionID:      n.SessionID,
+			CLIVersion:     version.String(),
+			SourceCWD:      n.CWD,
+			SourceOS:       m.SourceOS,
+			TargetCWD:      target.CWD,
+			AttachmentMode: agentstate.AttachmentAllowDeclared,
+			Attachments:    attachmentRewrites[n.Path],
+		}
 		data := codexRewriteData{ExpectedBase: n.Base, CWDs: n.CWDs}
 		if n.Base != nil {
 			p := *n.Base

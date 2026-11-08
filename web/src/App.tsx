@@ -16,6 +16,7 @@ import {
   api,
   ApiError,
   setUnauthorizedHandler,
+  checkStreamAuthentication,
   type AuthStatus,
   type Launch,
   type Session,
@@ -28,6 +29,7 @@ import {
   isAbortError,
   sessionCurrent,
   sessionEpoch,
+  sessionSignal,
 } from "./authView";
 import DeviceDrawer from "./DeviceDrawer";
 import LoginDialog from "./LoginDialog";
@@ -220,43 +222,56 @@ export default function App() {
     sessionReady && auth?.mode === "local",
   );
 
-  // One stream per authenticated page. Reconnect and foreground transitions
-  // invalidate snapshots; hints contain no scoped entity data.
+  // Native EventSource hides 401 and retries forever. Close on error and confirm
+  // authentication before reconnecting; epoch invalidation closes old streams now.
   useEffect(() => {
     if (!auth || !sessionReady) return;
+    let disposed = false;
     let events: EventSource | undefined;
-    const connect = () => {
+    let retry: number | undefined;
+    const epoch = sessionEpoch();
+    const signal = sessionSignal();
+    const current = () => !disposed && sessionCurrent(epoch) && !signal.aborted;
+    const disconnect = () => {
+      window.clearTimeout(retry);
+      retry = undefined;
       events?.close();
       events = undefined;
-      if (document.hidden) return;
-      events = new EventSource("/api/events");
-      events.addEventListener("open", () => notifyResource("all"));
-      events.addEventListener("history", () => {
-        notifyResource("history");
-      });
-      events.addEventListener("change", (event) => {
-        try {
-          const resource = (
-            JSON.parse((event as MessageEvent<string>).data) as {
-              resource: Resource;
-            }
-          ).resource;
-          if (
-            ["directory", "devices", "executions", "launches"].includes(
-              resource,
-            )
-          )
-            notifyResource(resource);
-        } catch {
-          /* malformed hints do not affect the durable replay cursor */
-        }
-      });
     };
+    const connect = () => {
+      disconnect();
+      if (!current() || document.hidden) return;
+      const stream = new EventSource("/api/events");
+      events = stream;
+      const active = () => current() && events === stream;
+      stream.addEventListener("open", () => { if (active()) notifyResource("all"); });
+      stream.addEventListener("history", () => { if (active()) notifyResource("history"); });
+      stream.addEventListener("change", (event) => {
+        if (!active()) return;
+        try {
+          const resource = (JSON.parse((event as MessageEvent<string>).data) as { resource: Resource }).resource;
+          if (["directory", "devices", "executions", "launches"].includes(resource)) notifyResource(resource);
+        } catch { /* malformed hints carry no authority */ }
+      });
+      stream.onerror = () => {
+        if (!active()) return;
+        disconnect();
+        void checkStreamAuthentication().then((valid) => {
+          if (valid && current() && !events) retry = window.setTimeout(connect, 1500);
+        }).catch(() => {
+          // A network failure is not a logout, but native blind retry stays off.
+          if (current() && !events) retry = window.setTimeout(connect, 3000);
+        });
+      };
+    };
+    signal.addEventListener("abort", disconnect, { once: true });
     document.addEventListener("visibilitychange", connect);
     connect();
     return () => {
+      disposed = true;
+      signal.removeEventListener("abort", disconnect);
       document.removeEventListener("visibilitychange", connect);
-      events?.close();
+      disconnect();
     };
   }, [auth, sessionReady]);
 
@@ -328,6 +343,9 @@ export default function App() {
         return;
       }
       setLoading(false);
+      // Logout invalidated the old stream epoch before the POST. If logout was
+      // rejected, resume only the still-held identity in a fresh stream effect.
+      setAuth((previous) => previous && (previous.mode === "local" || previous.authenticated) ? { ...previous } : previous);
       setError(cause instanceof Error ? cause.message : "无法退出登录");
       return;
     }

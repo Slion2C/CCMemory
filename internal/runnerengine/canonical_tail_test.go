@@ -17,7 +17,7 @@ func TestIncompleteTailCompletesAfterAppend(t *testing.T) {
 	ctx := context.Background()
 	f := newPersistFixture(t, 3)
 	live := f.liveFor(t)
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatalf("initial flush: %v", err)
 	}
 	line := claudeLine(t, f.item.Home, "user", "a record written in two steps")
@@ -30,7 +30,7 @@ func TestIncompleteTailCompletesAfterAppend(t *testing.T) {
 		t.Fatal(err)
 	}
 	fh.Close()
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); !errors.Is(err, lineage.ErrCheckpointLag) {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); !errors.Is(err, lineage.ErrCheckpointLag) {
 		t.Fatalf("a half written record must wait: %v", err)
 	}
 	if got := f.hub.state.HistoryHead.Records; got != 3 {
@@ -45,7 +45,7 @@ func TestIncompleteTailCompletesAfterAppend(t *testing.T) {
 		t.Fatal(err)
 	}
 	fh.Close()
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatalf("the completed record must flush: %v", err)
 	}
 	if got := f.hub.state.HistoryHead.Records; got != 4 {
@@ -54,7 +54,8 @@ func TestIncompleteTailCompletesAfterAppend(t *testing.T) {
 }
 
 // A file replaced at the same path between ticks is not the cached file, even when size and
-// modification time are kept. The cache is not shortcut, and the whole file is read.
+// modification time are kept. The cached head is no longer reproduced, so the read reports a
+// conflict and never takes the shortcut.
 func TestReplacedFileAtSamePathIsNotShortcut(t *testing.T) {
 	ctx := context.Background()
 	f := newPersistFixture(t, 4)
@@ -86,16 +87,13 @@ func TestReplacedFileAtSamePathIsNotShortcut(t *testing.T) {
 		t.Fatal(err)
 	}
 	scan, err := live.readCanonicalScan(ctx, f.item, head)
-	if err != nil {
-		// A changed prefix may also be reported as a read error. It must never be the cached
-		// shortcut, which would be silent.
-		if errors.Is(err, errSourceChanged) {
-			return
-		}
-		t.Fatal(err)
-	}
-	if scan.Base != (lineage.Head{}) {
+	// A changed prefix is reported as a conflict or a source change. A success would be the
+	// cached shortcut over the replaced bytes, which must never happen.
+	if err == nil {
 		t.Fatalf("a replaced file took the cached shortcut: base=%+v", scan.Base)
+	}
+	if !errors.Is(err, lineage.ErrConflict) && !errors.Is(err, errSourceChanged) {
+		t.Fatalf("a replaced file must be ErrConflict or ErrSourceChanged, got %v", err)
 	}
 }
 
@@ -132,10 +130,10 @@ func TestRenameDuringReadIsReported(t *testing.T) {
 	if renameErr != nil {
 		t.Skipf("this platform cannot replace a file that is open for reading: %v", renameErr)
 	}
-	if !errors.Is(err, errSourceChanged) && err != nil {
-		t.Fatalf("a rename during the read must be reported as a source change: %v", err)
-	}
 	if err == nil {
 		t.Fatal("a rename during the read must not produce a transcript")
+	}
+	if !errors.Is(err, errSourceChanged) && !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("a rename during the read must be ErrSourceChanged or ErrConflict: %v", err)
 	}
 }

@@ -21,6 +21,7 @@ type View = {
 const budgetErrorNames: Record<string, string> = {
   budget: "本窗口预算已用尽，等待下个窗口重试",
   budget_capacity: "预算容量不足：单次上传预留超过上限，需要调整配置",
+  quota: "服务端限流：上传配额暂时用尽，到时间后自动重试",
 };
 const pendingNames: Record<string, string> = {
   none: "无待确认任务",

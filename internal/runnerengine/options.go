@@ -49,11 +49,11 @@ type Options struct {
 	RefreshInterval    time.Duration
 	CheckpointInterval time.Duration
 
-	Source     *Source
-	Transport  *hubclient.ControlClient
-	Executor   *runner.Executor
-	Adapters   map[string]sessions.TranscriptAdapter
-	Ready      func()
+	Source    *Source
+	Transport *hubclient.ControlClient
+	Executor  *runner.Executor
+	Adapters  map[string]sessions.TranscriptAdapter
+	Ready     func()
 
 	Checkpoints        Checkpoints
 	CheckpointRestorer CheckpointRestorer

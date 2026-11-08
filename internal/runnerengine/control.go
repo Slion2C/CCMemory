@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
@@ -32,12 +33,30 @@ type runnerExit struct {
 	Time     time.Time `json:"time"`
 }
 
+// runnerShutdownBound bounds how long finish waits for in-flight control
+// requests to drain after the lifecycle exit record is durable.
+const runnerShutdownBound = 3 * time.Second
+
+// runnerControlHooks lets tests observe connections and wrap the handler.
+// Production passes zero values.
+type runnerControlHooks struct {
+	connState func(net.Conn, http.ConnState)
+	wrap      func(http.Handler) http.Handler
+}
+
 type runnerControl struct {
 	endpoint runnerControlEndpoint
 	dir      string
 	server   *http.Server
 	done     chan struct{}
 	result   runnerExit
+
+	// connMu guards conns and closing. conns holds every accepted connection
+	// that has not reached StateClosed or StateHijacked.
+	connMu  sync.Mutex
+	conns   map[net.Conn]http.ConnState
+	closing bool
+	observe func(net.Conn, http.ConnState)
 }
 
 func canonicalRunnerDir(dir string) (string, error) {
@@ -49,6 +68,10 @@ func canonicalRunnerDir(dir string) (string, error) {
 }
 
 func startRunnerControl(dir string, cancel context.CancelFunc) (*runnerControl, error) {
+	return startRunnerControlWithHooks(dir, cancel, runnerControlHooks{})
+}
+
+func startRunnerControlWithHooks(dir string, cancel context.CancelFunc, hooks runnerControlHooks) (*runnerControl, error) {
 	canonical, err := canonicalRunnerDir(dir)
 	if err != nil {
 		return nil, err
@@ -65,8 +88,8 @@ func startRunnerControl(dir string, cancel context.CancelFunc) (*runnerControl, 
 		listener.Close()
 		return nil, errors.New("runner control random generation failed")
 	}
-	c := &runnerControl{dir: dir, done: make(chan struct{}), endpoint: runnerControlEndpoint{Address: listener.Addr().String(), Token: hex.EncodeToString(secret[:32]), Instance: hex.EncodeToString(secret[32:]), DataDir: canonical}}
-	c.server = &http.Server{ReadHeaderTimeout: 3 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := &runnerControl{dir: dir, done: make(chan struct{}), conns: map[net.Conn]http.ConnState{}, observe: hooks.connState, endpoint: runnerControlEndpoint{Address: listener.Addr().String(), Token: hex.EncodeToString(secret[:32]), Instance: hex.EncodeToString(secret[32:]), DataDir: canonical}}
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, splitErr := net.SplitHostPort(r.RemoteAddr)
 		if splitErr != nil || host != "127.0.0.1" || r.Host != c.endpoint.Address || r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+c.endpoint.Token)) != 1 {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -86,7 +109,11 @@ func startRunnerControl(dir string, cancel context.CancelFunc) (*runnerControl, 
 			_ = json.NewEncoder(w).Encode(c.result)
 		case <-r.Context().Done():
 		}
-	})}
+	}))
+	if hooks.wrap != nil {
+		handler = hooks.wrap(handler)
+	}
+	c.server = &http.Server{ReadHeaderTimeout: 3 * time.Second, Handler: handler, ConnState: c.observeConn}
 	// Fence historical exit receipts before publishing the new endpoint.
 	running, _ := json.Marshal(runnerExit{Instance: c.endpoint.Instance, Status: "running", Time: time.Now().UTC()})
 	if err = atomicfile.Write(filepath.Join(dir, "runner", "exit.json"), running); err != nil {
@@ -115,11 +142,17 @@ func (c *runnerControl) finish(runErr error) error {
 		c.result.Status = "unconfirmed"
 	}
 	close(c.done)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// Keep-alive is off, so each answered request closes its connection and
+	// Shutdown closes idle ones. StateNew connections have no request to answer;
+	// net/http counts them as busy for 5s and reclaims them only through
+	// ReadHeaderTimeout, so they are closed here instead of waited on.
+	c.server.SetKeepAlivesEnabled(false)
+	c.closeNewConns()
+	ctx, cancel := context.WithTimeout(context.Background(), runnerShutdownBound)
 	defer cancel()
 	if shutdownErr := c.server.Shutdown(ctx); shutdownErr != nil {
+		err = errors.Join(err, c.shutdownIncomplete(shutdownErr))
 		_ = c.server.Close()
-		err = errors.Join(err, shutdownErr)
 	}
 	// The data lock still belongs to this runner; no successor can replace this file.
 	var removeErr error
@@ -132,6 +165,56 @@ func (c *runnerControl) finish(runErr error) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return errors.Join(err, removeErr)
+}
+
+// observeConn is the server ConnState hook. It runs on net/http's connection
+// goroutines and only updates bookkeeping; it never waits for finish.
+func (c *runnerControl) observeConn(conn net.Conn, st http.ConnState) {
+	c.connMu.Lock()
+	switch st {
+	case http.StateClosed, http.StateHijacked:
+		delete(c.conns, conn)
+	default:
+		c.conns[conn] = st
+		if c.closing && st == http.StateNew {
+			_ = conn.Close()
+		}
+	}
+	c.connMu.Unlock()
+	if c.observe != nil {
+		c.observe(conn, st)
+	}
+}
+
+// closeNewConns marks the control closing and closes every connection that has
+// not sent a request yet. Connections accepted later are closed by observeConn.
+func (c *runnerControl) closeNewConns() {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.closing = true
+	for conn, st := range c.conns {
+		if st == http.StateNew {
+			_ = conn.Close()
+		}
+	}
+}
+
+// shutdownIncomplete names the connections still open when Shutdown gave up.
+func (c *runnerControl) shutdownIncomplete(cause error) error {
+	c.connMu.Lock()
+	var active, idle, fresh int
+	for _, st := range c.conns {
+		switch st {
+		case http.StateActive:
+			active++
+		case http.StateIdle:
+			idle++
+		case http.StateNew:
+			fresh++
+		}
+	}
+	c.connMu.Unlock()
+	return fmt.Errorf("runner control shutdown incomplete after %s: %d active, %d idle, %d new connection(s) open: %w", runnerShutdownBound, active, idle, fresh, cause)
 }
 
 func StopRunner(ctx context.Context, dataDir string, out io.Writer) error {

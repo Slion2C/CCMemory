@@ -71,7 +71,7 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 		if err != nil {
 			return report, err
 		}
-		engine := agents.StateEngine()
+		engine := cfg.recoveryEngine()
 		manifest, err := engine.ReadManifest(raw)
 		if err != nil {
 			return report, err

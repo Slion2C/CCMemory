@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/runner"
@@ -61,7 +62,20 @@ func (f persistFixture) liveFor(t *testing.T) *LiveSync {
 	p := runnerProtocol(f.cfg, src, nil, nil, adapters)
 	p.Publish = func(context.Context, string, runner.ProtocolReceipt) error { return nil }
 	p.Transport = f.hub
-	return NewLiveSync(f.cfg, p, src, f.hub, adapters)
+	live := NewLiveSync(f.cfg, p, src, f.hub, adapters)
+	t.Cleanup(func() { closeTestPreparations(t, live) })
+	return live
+}
+
+// closeTestPreparations stops a test worker's preparation goroutines within a bounded
+// deadline. Tests call tick directly, so Run's own shutdown never runs for them.
+func closeTestPreparations(t *testing.T, l *LiveSync) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := l.closePreparations(ctx); err != nil {
+		t.Errorf("close live preparations: %v", err)
+	}
 }
 
 // A committed batch whose ACK is lost is replayed after a restart with the same
@@ -71,7 +85,7 @@ func TestCanonicalLostAckReplaysSameBatchAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	f.hub.loseAck = true
 	first := f.liveFor(t)
-	err := first.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item)
+	err := first.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0)
 	if err == nil {
 		t.Fatal("a lost ACK must surface as an error")
 	}
@@ -82,7 +96,7 @@ func TestCanonicalLostAckReplaysSameBatchAfterRestart(t *testing.T) {
 	bytesAfterLoss := f.hub.bodyBytes
 
 	restarted := f.liveFor(t)
-	if err := restarted.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := restarted.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(restarted.canonicalTaskPath(f.hub.state.ID)); !os.IsNotExist(err) {
@@ -114,7 +128,7 @@ func TestCanonicalStaleLeaseTaskIsDiscarded(t *testing.T) {
 	if err := live.saveCanonicalTask(f.hub.state.ID, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item); err != nil {
+	if err := live.flushCanonical(ctx, "tok", f.rt, f.hub.state, f.copy, f.item, 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range f.hub.batchIDs {

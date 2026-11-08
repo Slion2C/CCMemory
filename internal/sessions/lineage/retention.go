@@ -24,7 +24,7 @@ func (s *Service) RetryWorkspaceStart(ctx context.Context, caller Caller, id, ru
 			return err
 		}
 		r := st.Runs[runID]
-		if st.CurrentRun != runID || r.State != "not_started" || r.Failure == nil || r.Failure.ProcessState != "not_created" || r.Failure.Reason != "preparation_failed" || live(st) || st.Reservation != nil || r.RestoreCheckpointID == "" || CheckRecoveryCheckpoint(&st, r.RestoreCheckpointID) != nil {
+		if st.CurrentRun != runID || r.State != "not_started" || r.Failure == nil || r.Failure.ProcessState != "not_created" || r.Failure.Reason != "preparation_failed" || live(st) || st.Reservation != nil || r.RestoreCheckpointID == "" || CheckRestoreCheckpoint(&st, r.RestoreCheckpointID) != nil {
 			return ErrConflict
 		}
 		for _, other := range st.Runs {
@@ -108,7 +108,7 @@ func (s *Service) DiscardWorkspace(ctx context.Context, caller Caller, id, cpID 
 		if cp.Recoverability == "deleting" {
 			return nil
 		}
-		if !RecoveryAuthorized(cp) || st.RecoverableCheckpoint == cpID || live(st) || st.Reservation != nil {
+		if !CanAttemptRestore(cp) || st.RestorableCheckpoint == cpID || st.RecoverableCheckpoint == cpID || st.CanRecover(cp) || live(st) || st.Reservation != nil {
 			return ErrConflict
 		}
 		for _, r := range st.Runs {

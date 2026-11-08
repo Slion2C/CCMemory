@@ -38,6 +38,8 @@
 
 跨设备 Runner 的用户级安装、自启与安全停止说明见 [Runner 安装与生命周期](docs/runner-installation.md)。三平台配套工具尚待实机验收，不会自动修改本机自启或 Tailscale 设置。
 
+使用过 PR #72 候选版本的 Hub 数据库，升级前请执行 [PR #72 候选库离线迁移](docs/m1.1/pr72-offline-migration.md)。
+
 ## 快速开始
 
 需安装 Go、Node.js/npm 和 GNU Make；Windows 下 Makefile 还需 Bash 环境（如 Git Bash）。首次构建先安装依赖：
@@ -53,6 +55,8 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 多设备或手机访问请使用 [Tailscale 部署说明](docs/deployment.md)：支持云服务器共享 Hub，或电脑同机 Hub + Runner（不需要每位用户拥有云服务器或公网 IP）。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。
 
+认证升级、同机 Serve 信任、访问令牌撤销与显式仓库授权见 [Hub 认证安全](docs/authentication-security.md)。升级会作废旧网页登录与旧访问令牌，需重新登录和签发；设备令牌不受影响。当前安全改动及管理界面仍待构建和实际回归，不代表已完成安全验收。
+
 ## 计划历程
 
 | 里程碑 | 用户获得的能力 | 进展 |
@@ -67,17 +71,23 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 发布切片（R01–R13）、依赖与顺序见[里程碑](docs/milestones.md)，任务与验收说明见[需求待办](docs/requirements.md)。
 
+## 发布与版本信息
+
+六平台发布构建、SHA-256 校验和、手动 draft Release 及版本查询见 [发布说明](docs/releasing.md)。全局版本入口为 `agentrepo --version` 或 `agentrepo --version --json`，不会启动 Hub/Runner。发布工具和 CI 本次尚未执行验收，不代表已有可下载发行包。
+
 ## 文档目录
 
 ```text
 docs/
 ├── requirements.md          需求待办：领域对象、切片任务、约束与验收
 ├── milestones.md            里程碑与发布切片：总览、依赖与交付顺序
+├── releasing.md             六平台发布、版本信息、校验和与手动 draft Release
 ├── architecture.md          总体架构：控制层、设备执行层、持久化与交接流程
 ├── runner-installation.md   Runner 用户级安装、自启、安全停止与卸载
 ├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛
 ├── directory-structure.md   目录结构：仓库目录、Go 包职责与运行时数据目录
 ├── deployment.md            Tailscale 部署、Linux Hub 与一致性备份恢复（待实机验收）
+├── authentication-security.md Hub 认证、令牌撤销、仓库授权与升级迁移（待回归）
 ├── adr/                     架构决策记录
 │   ├── 0001-first-agent-combination.md   首个 Agent 组合（Claude Code）与认证就绪探针
 │   └── 0002-codex-native-state.md        Codex 原生会话与历史基底链恢复

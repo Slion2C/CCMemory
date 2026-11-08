@@ -22,6 +22,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		Bundles:          codeBundleAdapter{},
 		ResumeProbe:      cfg.resumeProbe,
 		Transport:        transport,
+		Snapshots:        transport,
 		WorkspaceRef:     runnerengine.WorkspaceRef,
 		PublishWorkspace: gitcheckpoint.Publish,
 		TestUpload:       testCheckpointUploadHook,

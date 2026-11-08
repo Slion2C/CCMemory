@@ -209,11 +209,14 @@ func (s *Server) blobUploadPart(w http.ResponseWriter, r *http.Request) {
 		writeBlobError(w, err)
 		return
 	}
-	response(w, map[string]any{
-		"partNo": part.PartNo,
-		"sha256": part.SHA256,
-		"size":   part.Size,
-	})
+	ack := map[string]any{"partNo": part.PartNo, "sha256": part.SHA256, "size": part.Size}
+	// Part durability is independent of a best-effort expiry refresh/status
+	// read. Never turn a committed part into an error because metadata is
+	// temporarily unavailable; older clients safely ignore this extra field.
+	if state, err := svc.Status(r.Context(), r.PathValue("id"), caller); err == nil && !state.ExpiresAt.IsZero() {
+		ack["expiresAt"] = state.ExpiresAt
+	}
+	response(w, ack)
 }
 
 func (s *Server) blobUploadComplete(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +312,7 @@ func (s *Server) blobDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+object.SHA256+`"`)
 	w.Header().Set("X-Content-SHA256", object.SHA256)
 	w.Header().Set("Accept-Ranges", "bytes")
-	http.ServeContent(w, r, object.SHA256, object.CreatedAt, file)
+	s.serveAuthenticatedContent(w, r, object.SHA256, object.CreatedAt, file, func() { _ = file.Close() })
 }
 
 func (s *Server) blobVerifyOne(w http.ResponseWriter, r *http.Request) {
@@ -370,6 +373,9 @@ func writeBlobError(w http.ResponseWriter, err error) {
 		denyRepo(w)
 	case errors.Is(err, content.ErrBlobNotFound), errors.Is(err, content.ErrUploadNotFound):
 		fail(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, content.ErrBlobQuotaExceeded):
+		w.Header().Set("Retry-After", "60")
+		fail(w, http.StatusTooManyRequests, "blob upload quota exceeded")
 	case errors.Is(err, content.ErrBlobIncomplete), errors.Is(err, content.ErrBlobConflict):
 		fail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, content.ErrPartHashMismatch), errors.Is(err, content.ErrBlobHashMismatch):

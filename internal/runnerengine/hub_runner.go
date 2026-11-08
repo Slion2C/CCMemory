@@ -165,6 +165,9 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 				}
 
 				if err = PrepareHubStart(ctx, cfg, source, p, transport, token, st, run, snap, byID); err != nil {
+					if errors.Is(err, runner.ErrObservationPending) {
+						continue
+					}
 					if errors.Is(err, context.Canceled) || errors.Is(err, runner.ErrUnauthorized) {
 						return err
 					}
@@ -207,7 +210,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			candidates = append(candidates, local{lineage.Copy{ID: id, DeviceID: run.Runtime.DeviceID, NativeKey: v.Key, LineageID: state.ID}, v})
 		}
 	}
-	selectedCheckpoint := state.Checkpoints[state.RecoverableCheckpoint]
+	selectedCheckpoint := state.Checkpoints[state.RestorableCheckpoint]
 	if run.RestoreCheckpointID != "" {
 		selectedCheckpoint = state.Checkpoints[run.RestoreCheckpointID]
 	}
@@ -268,7 +271,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	initialize := state.HistoryHead == lineage.EmptyHead() && !hasCopy
 	if !initialize && resumeLocal == nil {
-		if err := lineage.CheckRecoveryCheckpoint(&state, selectedCheckpoint.ID); err != nil {
+		if err := lineage.CheckRestoreCheckpoint(&state, selectedCheckpoint.ID); err != nil {
 			return err
 		}
 	}
@@ -294,7 +297,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		codeCheckpoint = state.Checkpoints[run.CodeCheckpointID]
 	}
 	if w := codeCheckpoint.Workspace; w != nil {
-		if !lineage.RecoveryAuthorized(codeCheckpoint) {
+		if !lineage.CanAttemptRestore(codeCheckpoint) {
 			return lineage.ErrCheckpointUnverified
 		}
 		// An imported session can already have its own physical copy here.
@@ -405,6 +408,14 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
 	}
 	cp := selectedCheckpoint
+	if cp.ID == "" {
+		return lineage.ErrCheckpointLag
+	}
+	// Preparation is an attempt. It is prechecked against the restorable checkpoint and never
+	// requires accepted proof. Execution re-verifies the native package, code, lease and copy.
+	if err := lineage.CheckRestoreCheckpoint(&state, cp.ID); err != nil {
+		return err
+	}
 	scratch, err := os.MkdirTemp(filepath.Join(cfg.DataDir, "runner"), "hub-restore-")
 	if err != nil {
 		return err
@@ -428,7 +439,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	if err != nil {
 		return err
 	}
-	engine := agents.StateEngine()
+	engine := cfg.recoveryEngine()
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
 		return err
@@ -503,7 +514,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	if fresh.HistoryHead != state.HistoryHead {
 		return lineage.ErrCheckpointLag
 	}
-	if err := lineage.CheckRecoveryCheckpoint(&fresh, cp.ID); err != nil {
+	if err := lineage.CheckRestoreCheckpoint(&fresh, cp.ID); err != nil {
 		return err
 	}
 	if lease := fresh.Lease; lease != nil && lease.Mode == "observed" && lease.Runtime == run.Runtime && lease.CopyID != c.ID {
@@ -588,4 +599,3 @@ func prepareNativeHome(cfg Options, agent, home string) error {
 func WorkspaceRef(lineageID, cpID string) string {
 	return "refs/agentrepo/checkpoints/" + ManagedDirectoryKey(lineageID) + "/" + ManagedDirectoryKey(cpID)
 }
-

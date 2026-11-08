@@ -16,22 +16,22 @@ var ErrUnauthorized = errors.New("Hub 拒绝了设备凭据")
 // Client pairs once and then keeps a control websocket open.
 type Client struct {
 	// BeforeClose cancels and joins application workers before stop proof or release.
-	BeforeClose       func() error
-	ShutdownError     error
-	Protocol          *ProtocolRunner
-	Executor          *Executor
-	Source            WorkspaceSource
-	RefreshInterval   time.Duration
-	Transport         Transport
-	DataDir           string
-	PairToken         string
-	DeviceName        string
-	CodexBin          string
-	ClaudeBin         string
-	CodexHome         string
-	ClaudeHome        string
-	RedactText        func(string) string
-	Heartbeat         time.Duration
+	BeforeClose     func() error
+	ShutdownError   error
+	Protocol        *ProtocolRunner
+	Executor        *Executor
+	Source          WorkspaceSource
+	RefreshInterval time.Duration
+	Transport       Transport
+	DataDir         string
+	PairToken       string
+	DeviceName      string
+	CodexBin        string
+	ClaudeBin       string
+	CodexHome       string
+	ClaudeHome      string
+	RedactText      func(string) string
+	Heartbeat       time.Duration
 }
 
 // Run blocks until ctx is cancelled or the hub rejects the device credentials.

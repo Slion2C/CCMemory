@@ -12,6 +12,29 @@ import (
 	testsupport "agentrepo/internal/testsupport"
 )
 
+func TestCreatePairingRequiresExplicitRepositoryGrant(t *testing.T) {
+	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
+	ctx := context.Background()
+	for _, test := range []struct {
+		name  string
+		repos []string
+	}{
+		{name: "missing", repos: nil},
+		{name: "empty", repos: []string{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pairing, err := devices.CreatePairing(ctx, "desk", test.repos)
+			if err == nil || pairing.Token != "" || len(pairing.AllowedRepos) != 0 {
+				t.Fatalf("unspecified repositories: token-present=%v grants=%v err=%v", pairing.Token != "", pairing.AllowedRepos, err)
+			}
+		})
+	}
+	pairing, err := devices.CreatePairing(ctx, "desk", []string{"*"})
+	if err != nil || pairing.Token == "" || len(pairing.AllowedRepos) != 1 || pairing.AllowedRepos[0] != "*" {
+		t.Fatalf("explicit all-repository grant: token-present=%v grants=%v err=%v", pairing.Token != "", pairing.AllowedRepos, err)
+	}
+}
+
 func TestRevokeKicksLiveConnection(t *testing.T) {
 	store := testsupport.OpenAuthStore(t)
 	devices := NewDevices(store, nil)
@@ -71,7 +94,7 @@ func TestRevokeKicksLiveConnection(t *testing.T) {
 func TestAttachAfterRevokeDoesNotRegister(t *testing.T) {
 	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
 	ctx := context.Background()
-	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	pairing, err := devices.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +137,7 @@ func TestAttachAfterRevokeDoesNotRegister(t *testing.T) {
 func TestRevokeAndAttachLeaveNoSocket(t *testing.T) {
 	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
 	ctx := context.Background()
-	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	pairing, err := devices.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +185,7 @@ func TestRevokeAndAttachLeaveNoSocket(t *testing.T) {
 func TestCloseAllDropsSocketsAndRejectsAttach(t *testing.T) {
 	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
 	ctx := context.Background()
-	pairing, err := devices.CreatePairing(ctx, "desk", nil)
+	pairing, err := devices.CreatePairing(ctx, "desk", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +249,7 @@ func TestKickDoesNotWaitOnABlockedCallback(t *testing.T) {
 func TestPairingNameWinsWhenRunnerOmitsName(t *testing.T) {
 	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
 	ctx := context.Background()
-	pairing, err := devices.CreatePairing(ctx, "书房电脑", nil)
+	pairing, err := devices.CreatePairing(ctx, "书房电脑", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +264,7 @@ func TestPairingNameWinsWhenRunnerOmitsName(t *testing.T) {
 		t.Fatalf("pairing name = %+v %v", device, err)
 	}
 
-	explicit, err := devices.CreatePairing(ctx, "配对名", nil)
+	explicit, err := devices.CreatePairing(ctx, "配对名", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +279,7 @@ func TestPairingNameWinsWhenRunnerOmitsName(t *testing.T) {
 		t.Fatalf("runner name = %+v %v", device, err)
 	}
 
-	blank, err := devices.CreatePairing(ctx, "", nil)
+	blank, err := devices.CreatePairing(ctx, "", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +298,7 @@ func TestPairingNameWinsWhenRunnerOmitsName(t *testing.T) {
 func TestPairRejectsBadIdentity(t *testing.T) {
 	devices := NewDevices(testsupport.OpenAuthStore(t), nil)
 	ctx := context.Background()
-	pairing, err := devices.CreatePairing(ctx, "", nil)
+	pairing, err := devices.CreatePairing(ctx, "", []string{"*"})
 	if err != nil {
 		t.Fatal(err)
 	}

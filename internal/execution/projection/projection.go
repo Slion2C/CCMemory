@@ -2,6 +2,7 @@ package projection
 
 import (
 	"encoding/json"
+	"errors"
 
 	"agentrepo/internal/execution"
 	"agentrepo/internal/sessions/lineage"
@@ -55,11 +56,18 @@ func View(s lineage.State, journal []byte, copyFor func(string) (lineage.Copy, e
 			} else {
 				v.Evidence.HistoryOffset, v.Evidence.HistoryHead = p.FinalHistory.Offset, p.FinalHistory.Hash
 			}
-		}
-		if p := s.Runs[v.SourceRun].Evidence; p != nil && p.LegacyCursor == nil {
-			cp := s.Checkpoints[p.CheckpointID]
-			if lineage.RecoveryAuthorized(cp) && cp.CoversThrough == s.HistoryHead && v.State == "stopping" {
-				v.State = "ready"
+			if v.State == "stopping" {
+				// Readiness is not the same as "a snapshot exists at this head". The source Run
+				// must have stopped with non-legacy evidence for the chosen checkpoint, and
+				// accepted evidence must back that exact checkpoint on the handoff target.
+				targetRun := s.Runs[v.Target.ID]
+				targetCopy, copyErr := copyFor(targetRun.CopyID)
+				if copyErr != nil && !errors.Is(copyErr, lineage.ErrMissing) {
+					return e, copyErr
+				}
+				if copyErr == nil && HandoffReady(s, v.SourceRun, targetRun, targetCopy) {
+					v.State = "ready"
+				}
 			}
 		}
 		e.Handoffs[id] = v
@@ -81,4 +89,32 @@ func View(s lineage.State, journal []byte, copyFor func(string) (lineage.Copy, e
 		}
 	}
 	return e, nil
+}
+
+// handoffReady reports whether a handoff may be shown as ready. It is stricter than "a snapshot
+// exists at this head": the source Run must have stopped with non-legacy evidence for the chosen
+// checkpoint, that checkpoint must cover the current canonical head exactly, and accepted evidence
+// must back that exact checkpoint on the handoff target's runtime and copy. A manual snapshot of
+// the same head is not automatically the latest stopped source/code package.
+// HandoffReady reports whether a handoff may be shown as ready.
+func HandoffReady(state lineage.State, sourceRun string, target lineage.Run, targetCopy lineage.Copy) bool {
+	source, ok := state.Runs[sourceRun]
+	if !ok || source.State != "stopped" || source.Evidence == nil {
+		return false
+	}
+	p := source.Evidence
+	if p.LegacyCursor != nil || !p.InputClosed || p.ActiveProcesses == nil || *p.ActiveProcesses != 0 || !execution.ValidStopSupervisor(p.Supervisor) {
+		return false
+	}
+	if p.RunID != source.ID || p.EpochAtStop != source.Epoch || p.CheckpointID == "" {
+		return false
+	}
+	cp, ok := state.Checkpoints[p.CheckpointID]
+	if !ok || cp.ID != p.CheckpointID || cp.Archived || cp.CoversThrough != state.HistoryHead || p.FinalHistory != cp.CoversThrough {
+		return false
+	}
+	if target.ID == "" || target.CopyID == "" || targetCopy.ID != target.CopyID {
+		return false
+	}
+	return state.CanRecoverTarget(cp, target.Runtime, targetCopy)
 }
