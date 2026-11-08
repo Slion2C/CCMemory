@@ -2,7 +2,10 @@ package handoffhub_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,8 +78,214 @@ func deviceRecord(status handoff.Status) handoff.Record {
 	}
 }
 
+type fakeSummaryCAS struct {
+	objects map[string][]byte
+}
+
+func newFakeSummaryCAS() *fakeSummaryCAS {
+	return &fakeSummaryCAS{objects: map[string][]byte{}}
+}
+
+func (f *fakeSummaryCAS) PutSummary(_ context.Context, body []byte) (handoff.SummaryDigest, error) {
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+	f.objects[digest] = append([]byte(nil), body...)
+	return handoff.SummaryDigest{SHA256: digest, Bytes: int64(len(body))}, nil
+}
+
+func (f *fakeSummaryCAS) GetSummary(_ context.Context, digest string) ([]byte, error) {
+	body, ok := f.objects[digest]
+	if !ok {
+		return nil, handoff.ErrSummaryNotFound
+	}
+	return body, nil
+}
+
 func newDeviceService(repo *fakeDeviceRepo) *handoffhub.DeviceService {
 	return handoffhub.NewDevice(repo, handoffhub.Options{Now: func() time.Time { return testNow }})
+}
+
+func newDeviceServiceWithCAS(repo *fakeDeviceRepo, cas handoff.SummaryCAS) *handoffhub.DeviceService {
+	return handoffhub.NewDevice(repo, handoffhub.Options{
+		Now:       func() time.Time { return testNow },
+		Summaries: cas,
+	})
+}
+
+const validSummaryBody = "## 主要请求和意图\n目标\n## 当前工作涉及的文件和代码片段\n文件\n## 所有用户消息\n原文\n## 待办任务\n任务\n## 正在的工作\n进行中\n## 下一步建议\n继续"
+
+func summaryMetadataFor(body string) handoff.Summary {
+	sum := sha256.Sum256([]byte(body))
+	return handoff.Summary{
+		SHA256:               hex.EncodeToString(sum[:]),
+		Bytes:                int64(len(body)),
+		TokensEstimated:      handoff.EstimateTokens(int64(len(body))),
+		SkillVersion:         strings.Repeat("a", 64),
+		RedactionRuleVersion: "redact-v1",
+		RedactionCount:       1,
+	}
+}
+
+func TestAssignedIncludesSourceWhileSummarizing(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	service := newDeviceService(newFakeDeviceRepo(record))
+
+	got, err := service.Assigned(context.Background(), "dev-source")
+	if err != nil {
+		t.Fatalf("assigned: %v", err)
+	}
+	if len(got) != 1 || !handoff.HasRole(got[0].Roles, handoff.RoleSource) {
+		t.Fatalf("assignments = %+v", got)
+	}
+	got, err = service.Assigned(context.Background(), "dev-target")
+	if err != nil {
+		t.Fatalf("assigned target: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("target assignment during summary = %+v", got)
+	}
+}
+
+func TestSummaryUploadIsSourceDeviceAndSummarizingOnly(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	repo := newFakeDeviceRepo(record)
+	cas := newFakeSummaryCAS()
+	service := newDeviceServiceWithCAS(repo, cas)
+
+	if _, err := service.UploadSummary(context.Background(), "dev-target", "ho-1", []byte(validSummaryBody)); !errors.Is(err, handoff.ErrWrongDevice) {
+		t.Fatalf("target upload err = %v", err)
+	}
+	ready := deviceRecord(handoff.StatusSummaryReady)
+	repo.records["ho-1"] = ready
+	if _, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", []byte(validSummaryBody)); err == nil {
+		t.Fatal("upload accepted after summary_ready")
+	}
+
+	repo.records["ho-1"] = record
+	digest, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", []byte(validSummaryBody))
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if digest.SHA256 != summaryMetadataFor(validSummaryBody).SHA256 || digest.Bytes != int64(len(validSummaryBody)) {
+		t.Fatalf("digest = %+v", digest)
+	}
+}
+
+func TestSummaryUploadRejectsInvalidStructure(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	service := newDeviceServiceWithCAS(newFakeDeviceRepo(record), newFakeSummaryCAS())
+
+	if _, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", []byte("没有六段结构")); !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("invalid body err = %v", err)
+	}
+}
+
+func TestSummaryReportMovesToSummaryReady(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	repo := newFakeDeviceRepo(record)
+	cas := newFakeSummaryCAS()
+	service := newDeviceServiceWithCAS(repo, cas)
+	body := []byte(validSummaryBody)
+	if _, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", body); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	summary := summaryMetadataFor(validSummaryBody)
+
+	got, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: true, Summary: summary,
+	})
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if got.Status != handoff.StatusSummaryReady || got.SummarySHA256 != summary.SHA256 ||
+		got.SummaryBytes != summary.Bytes || got.SummaryTokensEstimated != summary.TokensEstimated ||
+		got.SkillVersion != summary.SkillVersion || got.RedactionRuleVersion != summary.RedactionRuleVersion ||
+		got.RedactionCount != summary.RedactionCount {
+		t.Fatalf("record = %+v", got)
+	}
+	if len(repo.events) != 1 || repo.events[0].Action != handoff.EventSummaryReport ||
+		repo.events[0].FromStatus != handoff.StatusSummarizing || repo.events[0].ToStatus != handoff.StatusSummaryReady ||
+		repo.events[0].SummarySHA256 != summary.SHA256 {
+		t.Fatalf("events = %+v", repo.events)
+	}
+
+	events := len(repo.events)
+	repeat, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: true, Summary: summary,
+	})
+	if err != nil {
+		t.Fatalf("repeat report: %v", err)
+	}
+	if repeat.Status != handoff.StatusSummaryReady || len(repo.events) != events {
+		t.Fatalf("repeat changed state or wrote event: %+v (%d events)", repeat, len(repo.events))
+	}
+}
+
+func TestSummaryReportRejectsMismatchedOrMissingBody(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	repo := newFakeDeviceRepo(record)
+	cas := newFakeSummaryCAS()
+	service := newDeviceServiceWithCAS(repo, cas)
+	body := []byte(validSummaryBody)
+	if _, err := service.UploadSummary(context.Background(), "dev-source", "ho-1", body); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+
+	missing := summaryMetadataFor(validSummaryBody)
+	missing.SHA256 = strings.Repeat("f", 64)
+	if _, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: true, Summary: missing,
+	}); err == nil {
+		t.Fatal("report accepted a digest the CAS does not hold")
+	}
+
+	wrongSize := summaryMetadataFor(validSummaryBody)
+	wrongSize.Bytes++
+	if _, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: true, Summary: wrongSize,
+	}); !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("wrong size err = %v", err)
+	}
+	if repo.records["ho-1"].Status != handoff.StatusSummarizing {
+		t.Fatalf("invalid report changed status: %+v", repo.records["ho-1"])
+	}
+}
+
+func TestSummaryReportFailureCodeIsDurableAndIdempotent(t *testing.T) {
+	record := deviceRecord(handoff.StatusSummarizing)
+	repo := newFakeDeviceRepo(record)
+	service := newDeviceServiceWithCAS(repo, newFakeSummaryCAS())
+	report := handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: false,
+		FailureCode: handoff.FailureSummarizeTimeout, Message: "超过 15 分钟",
+	}
+
+	got, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", report)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if got.Status != handoff.StatusFailed || got.FailureCode != handoff.FailureSummarizeTimeout ||
+		got.FailureMessage != "超过 15 分钟" {
+		t.Fatalf("record = %+v", got)
+	}
+	events := len(repo.events)
+	repeat, err := service.ReportSummary(context.Background(), "dev-source", "ho-1", report)
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if repeat.Status != handoff.StatusFailed || repeat.FailureCode != handoff.FailureSummarizeTimeout || len(repo.events) != events {
+		t.Fatalf("repeat = %+v (%d events)", repeat, len(repo.events))
+	}
+}
+
+func TestSummaryReportRejectsOtherDevice(t *testing.T) {
+	service := newDeviceServiceWithCAS(newFakeDeviceRepo(deviceRecord(handoff.StatusSummarizing)), newFakeSummaryCAS())
+	_, err := service.ReportSummary(context.Background(), "dev-target", "ho-1", handoff.SummaryReport{
+		Role: handoff.RoleSource, Passed: false, FailureCode: handoff.FailureSummarizeInvalid,
+	})
+	if !errors.Is(err, handoff.ErrWrongDevice) {
+		t.Fatalf("err = %v", err)
+	}
 }
 
 func TestAssignedListsOnlyMatchingDeviceRoles(t *testing.T) {

@@ -1750,6 +1750,23 @@ code {
 .handoff-status { font-weight: 600; }
 .handoff-status.failed { color: var(--error-ink); }
 .handoff-status.ready { color: var(--green); }
+.handoff-summary { margin-top: 12px; display: grid; gap: 10px; }
+.handoff-summary dl { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0; }
+.handoff-summary dt { color: var(--muted); font-size: 12px; }
+.handoff-summary dd { margin: 0; }
+.handoff-summary-body {
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.handoff-summary > button { justify-self: start; }
 .hub-run { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px 0; }
 .hub-run > p, .hub-run > details { width: 100%; }
 .hub-run > button, .hub-start { margin-left: auto; }

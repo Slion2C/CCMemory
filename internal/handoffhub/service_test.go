@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,6 +152,24 @@ func newService(t *testing.T) (*handoffhub.Service, *fakeRepo, *fakeSources) {
 		},
 	})
 	return service, repo, sources
+}
+
+func newServiceWithCAS(t *testing.T, cas handoff.SummaryCAS) (*handoffhub.Service, *fakeRepo) {
+	t.Helper()
+	repo := newFakeRepo()
+	sources := &fakeSources{sources: map[string]handoff.Source{
+		"lin-source": {LineageID: "lin-source", Agent: "claude", DeviceID: "dev-source"},
+	}}
+	next := 0
+	service := handoffhub.New(repo, sources, handoffhub.Options{
+		Now:       func() time.Time { return testNow },
+		Summaries: cas,
+		NewID: func(prefix string) string {
+			next++
+			return fmt.Sprintf("%s%d", prefix, next)
+		},
+	})
+	return service, repo
 }
 
 func validRequest() handoff.CreateRequest {
@@ -368,6 +387,83 @@ func TestCancelRejectsNonAdmin(t *testing.T) {
 	}
 	if _, err := service.Cancel(context.Background(), handoff.Caller{Principal: "user"}, record.ID); !errors.Is(err, handoff.ErrForbidden) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAdminSummaryPreviewRequiresSummaryAndAdmin(t *testing.T) {
+	cas := newFakeSummaryCAS()
+	service, repo := newServiceWithCAS(t, cas)
+	body := []byte(validSummaryBody)
+	if _, err := cas.PutSummary(context.Background(), body); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	record := deviceRecord(handoff.StatusSummaryReady)
+	record.SummarySHA256 = summaryMetadataFor(validSummaryBody).SHA256
+	record.SummaryBytes = int64(len(body))
+	record.SummaryTokensEstimated = handoff.EstimateTokens(int64(len(body)))
+	record.SkillVersion = strings.Repeat("a", 64)
+	record.RedactionRuleVersion = "redact-v1"
+	record.RedactionCount = 2
+	repo.records[record.ID] = record
+
+	if _, err := service.Summary(context.Background(), handoff.Caller{Principal: "user"}, record.ID); !errors.Is(err, handoff.ErrForbidden) {
+		t.Fatalf("non-admin err = %v", err)
+	}
+	got, err := service.Summary(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if got.Body != validSummaryBody || got.Summary.SHA256 != record.SummarySHA256 ||
+		got.Summary.RedactionCount != 2 {
+		t.Fatalf("content = %+v", got)
+	}
+
+	missing := deviceRecord(handoff.StatusSummarizing)
+	repo.records[missing.ID] = missing
+	if _, err := service.Summary(context.Background(), admin, missing.ID); !errors.Is(err, handoff.ErrSummaryNotFound) {
+		t.Fatalf("missing summary err = %v", err)
+	}
+}
+
+func TestRegenerateReturnsToSummarizingAndKeepsOldMetadata(t *testing.T) {
+	service, repo := newServiceWithCAS(t, newFakeSummaryCAS())
+	record := deviceRecord(handoff.StatusSummaryReady)
+	record.Attempt = 1
+	record.SummarySHA256 = strings.Repeat("a", 64)
+	record.SummaryBytes = 100
+	record.SkillVersion = strings.Repeat("b", 64)
+	record.RedactionRuleVersion = "redact-v1"
+	repo.records[record.ID] = record
+
+	if _, err := service.Regenerate(context.Background(), handoff.Caller{Principal: "user"}, record.ID); !errors.Is(err, handoff.ErrForbidden) {
+		t.Fatalf("non-admin err = %v", err)
+	}
+	got, err := service.Regenerate(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("regenerate: %v", err)
+	}
+	if got.Status != handoff.StatusSummarizing || got.Attempt != 2 ||
+		got.SummarySHA256 != record.SummarySHA256 {
+		t.Fatalf("record = %+v", got)
+	}
+	if len(repo.events) != 1 || repo.events[0].Action != handoff.EventRegenerated ||
+		repo.events[0].FromStatus != handoff.StatusSummaryReady ||
+		repo.events[0].ToStatus != handoff.StatusSummarizing {
+		t.Fatalf("events = %+v", repo.events)
+	}
+
+	repeat, err := service.Regenerate(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if repeat.Attempt != 2 || len(repo.events) != 1 {
+		t.Fatalf("repeat = %+v (%d events)", repeat, len(repo.events))
+	}
+
+	notReady := deviceRecord(handoff.StatusRequested)
+	repo.records[notReady.ID] = notReady
+	if _, err := service.Regenerate(context.Background(), admin, notReady.ID); !errors.Is(err, handoff.ErrInvalidTransition) {
+		t.Fatalf("wrong status err = %v", err)
 	}
 }
 

@@ -16,19 +16,21 @@ import (
 	"agentrepo/internal/handoff"
 )
 
-// Options supplies deterministic time and IDs in tests. Production leaves both
-// nil.
+// Options supplies deterministic time and IDs in tests, and the summary CAS the
+// Hub stores bodies in. Production leaves Now and NewID nil.
 type Options struct {
-	Now   func() time.Time
-	NewID func(prefix string) string
+	Now       func() time.Time
+	NewID     func(prefix string) string
+	Summaries handoff.SummaryCAS
 }
 
 // Service is the Hub-side handoff administrator resource.
 type Service struct {
-	repo    handoff.AdminRepository
-	sources handoff.SourceResolver
-	now     func() time.Time
-	newID   func(prefix string) string
+	repo      handoff.AdminRepository
+	sources   handoff.SourceResolver
+	summaries handoff.SummaryCAS
+	now       func() time.Time
+	newID     func(prefix string) string
 }
 
 // New binds the service to its ports.
@@ -41,7 +43,7 @@ func New(repo handoff.AdminRepository, sources handoff.SourceResolver, opts Opti
 	if newID == nil {
 		newID = randomID
 	}
-	return &Service{repo: repo, sources: sources, now: now, newID: newID}
+	return &Service{repo: repo, sources: sources, summaries: opts.Summaries, now: now, newID: newID}
 }
 
 // Create persists a requested handoff. A repeated request id, or a repeated
@@ -192,6 +194,85 @@ func (s *Service) Cancel(ctx context.Context, caller handoff.Caller, id string) 
 		return handoff.Record{}, err
 	}
 	return next, nil
+}
+
+// Summary returns the stored body and metadata for an administrator preview.
+// The target Runner gets its own scoped read in a later slice.
+func (s *Service) Summary(ctx context.Context, caller handoff.Caller, id string) (handoff.SummaryContent, error) {
+	if !caller.Admin {
+		return handoff.SummaryContent{}, handoff.ErrForbidden
+	}
+	record, err := s.repo.Handoff(ctx, id)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	if record.SummarySHA256 == "" {
+		return handoff.SummaryContent{}, handoff.ErrSummaryNotFound
+	}
+	if s.summaries == nil {
+		return handoff.SummaryContent{}, errors.New("Hub 未配置摘要内容存储")
+	}
+	body, err := s.summaries.GetSummary(ctx, record.SummarySHA256)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	if int64(len(body)) != record.SummaryBytes {
+		return handoff.SummaryContent{}, handoff.ErrSummaryCorrupt
+	}
+	return handoff.SummaryContent{Summary: summaryFromRecord(record), Body: string(body)}, nil
+}
+
+// Regenerate moves summary_ready back to summarizing at the same cut. The
+// previous summary metadata stays until the source device reports a new one.
+// Repeating the call while the new run is already in flight is idempotent.
+func (s *Service) Regenerate(ctx context.Context, caller handoff.Caller, id string) (handoff.Record, error) {
+	if !caller.Admin {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		record, err := s.repo.Handoff(ctx, id)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		if record.Status == handoff.StatusSummarizing {
+			return record, nil
+		}
+		now := s.now().UTC()
+		next, _, err := handoff.DecideRegenerate(record, now)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		event := handoff.Event{
+			ID:            s.newID("hev-"),
+			HandoffID:     next.ID,
+			Action:        handoff.EventRegenerated,
+			ActorID:       caller.Principal,
+			DeviceID:      caller.DeviceID,
+			FromStatus:    record.Status,
+			ToStatus:      next.Status,
+			SummarySHA256: record.SummarySHA256,
+			CreatedAt:     now,
+		}
+		if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+			if errors.Is(err, handoff.ErrConflict) {
+				continue
+			}
+			return handoff.Record{}, err
+		}
+		return next, nil
+	}
+	return handoff.Record{}, handoff.ErrConflict
+}
+
+func summaryFromRecord(record handoff.Record) handoff.Summary {
+	return handoff.Summary{
+		SHA256:               record.SummarySHA256,
+		Bytes:                record.SummaryBytes,
+		TokensEstimated:      record.SummaryTokensEstimated,
+		SkillVersion:         record.SkillVersion,
+		RedactionRuleVersion: record.RedactionRuleVersion,
+		RedactionCount:       record.RedactionCount,
+	}
 }
 
 func cancellable(status handoff.Status) bool {

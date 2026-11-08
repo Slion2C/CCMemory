@@ -12,6 +12,7 @@ import (
 	"agentrepo/internal/devices"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffhub"
+	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sqlite"
 )
 
@@ -29,7 +30,8 @@ func (f *handoffTestSources) HandoffSource(_ context.Context, _ handoff.Caller, 
 
 func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "hub", "agentrepo.db")
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, "hub", "agentrepo.db")
 	store, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -51,12 +53,13 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 		"lin-source": {LineageID: "lin-source", Agent: "claude", DeviceID: "dev-source"},
 		"lin-other":  {LineageID: "lin-other", Agent: "claude", DeviceID: "dev-source"},
 	}}
-	service := handoffhub.New(store, sources, handoffhub.Options{})
+	summaries := contentfs.NewSummaryStore(dataDir)
+	service := handoffhub.New(store, sources, handoffhub.Options{Summaries: summaries})
 	srv := &Server{
 		Auth:           auth.NewAuthenticator(store, "admin-pass"),
 		Devices:        devices.NewDevices(store, nil),
 		Handoffs:       service,
-		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{}),
+		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{Summaries: summaries}),
 		AllowedHosts:   Hosts("7433"),
 	}
 	t.Cleanup(func() {

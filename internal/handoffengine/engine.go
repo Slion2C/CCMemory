@@ -19,6 +19,18 @@ import (
 // yet. It is transient: the next poll retries without touching the handoff.
 var ErrNotReady = errors.New("交接停止能力尚未就绪")
 
+var (
+	// ErrSummarizeTimeout marks a summary run that hit its deadline.
+	ErrSummarizeTimeout = errors.New("摘要运行超时")
+	// ErrSummarizeEmpty marks a summary run that produced no output.
+	ErrSummarizeEmpty = errors.New("摘要运行没有输出")
+	// ErrSummarizeOutputLimit marks output above the platform cap.
+	ErrSummarizeOutputLimit = errors.New("摘要输出超过上限")
+	// ErrSummarizeInvalid marks output that is not a valid six-section summary.
+	// It wraps handoff.ErrSummaryInvalid when the structure is wrong.
+	ErrSummarizeInvalid = handoff.ErrSummaryInvalid
+)
+
 // Task is one handoff this device must advance.
 type Task struct {
 	Handoff handoff.Record
@@ -76,12 +88,19 @@ type Snapshotter interface {
 	Snapshot(ctx context.Context, task Task, stopped StopResult) (handoff.SourceCut, error)
 }
 
+// Summarizer runs the source Agent against the fixed cut and returns validated,
+// redacted summary metadata after uploading the body to the Hub CAS.
+type Summarizer interface {
+	Summarize(ctx context.Context, task Task) (handoff.Summary, error)
+}
+
 // Reporter sends stage results to the Hub and returns the resulting record.
 // The returned record lets the engine see whether both preflights passed
 // without a second read.
 type Reporter interface {
 	ReportPreflight(ctx context.Context, task Task, report handoff.PreflightReport) (handoff.Record, error)
 	ReportStop(ctx context.Context, task Task, report handoff.StopReport) (handoff.Record, error)
+	ReportSummary(ctx context.Context, task Task, report handoff.SummaryReport) (handoff.Record, error)
 }
 
 // Options are the injected capabilities and polling settings.
@@ -90,6 +109,7 @@ type Options struct {
 	Preflight Preflighter
 	Stop      Stopper
 	Snapshot  Snapshotter
+	Summarize Summarizer
 	Report    Reporter
 	Interval  time.Duration
 	Logf      func(format string, args ...any)
@@ -102,6 +122,7 @@ type Engine struct {
 	preflight Preflighter
 	stop      Stopper
 	snapshot  Snapshotter
+	summarize Summarizer
 	report    Reporter
 	interval  time.Duration
 	logf      func(format string, args ...any)
@@ -122,6 +143,7 @@ func New(opts Options) *Engine {
 		preflight: opts.Preflight,
 		stop:      opts.Stop,
 		snapshot:  opts.Snapshot,
+		summarize: opts.Summarize,
 		report:    opts.Report,
 		interval:  interval,
 		logf:      logf,
@@ -206,6 +228,9 @@ func (e *Engine) Process(ctx context.Context, task Task) error {
 	if sourceRole && record.Status == handoff.StatusStopping {
 		return e.stopSource(ctx, task)
 	}
+	if sourceRole && record.Status == handoff.StatusSummarizing {
+		return e.summarizeSource(ctx, task)
+	}
 	return nil
 }
 
@@ -288,4 +313,64 @@ func (e *Engine) reportStopFailure(ctx context.Context, task Task, cause error) 
 	// The failure is now durable on the Hub. Reporting it is the successful
 	// outcome of this pass; the next retry follows the Hub's retry policy.
 	return nil
+}
+
+// summarizeSource runs the source Agent at the fixed cut and reports either the
+// validated metadata or one of the two summary failure codes. Errors that do
+// not map to a fixed code stay transient: the handoff keeps its status and the
+// next poll retries without inventing a failure.
+func (e *Engine) summarizeSource(ctx context.Context, task Task) error {
+	if e.summarize == nil {
+		return errors.New("交接引擎缺少摘要端口")
+	}
+	summary, err := e.summarize.Summarize(ctx, task)
+	if err != nil {
+		code := summarizeFailureCode(err)
+		if code == "" {
+			return err
+		}
+		return e.reportSummaryFailure(ctx, task, code, err)
+	}
+	if !summary.Valid() {
+		return e.reportSummaryFailure(ctx, task, handoff.FailureSummarizeInvalid,
+			fmt.Errorf("%w：摘要元数据不完整", handoff.ErrSummaryInvalid))
+	}
+	_, err = e.report.ReportSummary(ctx, task, handoff.SummaryReport{
+		Role:    handoff.RoleSource,
+		Passed:  true,
+		Summary: summary,
+	})
+	return err
+}
+
+func (e *Engine) reportSummaryFailure(ctx context.Context, task Task, code handoff.FailureCode, cause error) error {
+	message := strings.TrimSpace(cause.Error())
+	if len(message) > 1024 {
+		message = message[:1024]
+	}
+	_, reportErr := e.report.ReportSummary(ctx, task, handoff.SummaryReport{
+		Role:        handoff.RoleSource,
+		Passed:      false,
+		FailureCode: code,
+		Message:     message,
+	})
+	if reportErr != nil {
+		return errors.Join(cause, reportErr)
+	}
+	// The failure is durable on the Hub; the next retry follows its policy.
+	return nil
+}
+
+// summarizeFailureCode maps the documented summary failures onto fixed codes.
+// Any other error is transient and must not fail the handoff.
+func summarizeFailureCode(err error) handoff.FailureCode {
+	switch {
+	case errors.Is(err, ErrSummarizeTimeout), errors.Is(err, context.DeadlineExceeded):
+		return handoff.FailureSummarizeTimeout
+	case errors.Is(err, ErrSummarizeEmpty), errors.Is(err, ErrSummarizeOutputLimit),
+		errors.Is(err, handoff.ErrSummaryInvalid):
+		return handoff.FailureSummarizeInvalid
+	default:
+		return ""
+	}
 }

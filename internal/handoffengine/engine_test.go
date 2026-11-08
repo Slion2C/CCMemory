@@ -3,6 +3,7 @@ package handoffengine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -69,8 +70,11 @@ type fakeReporter struct {
 	preflightErr     error
 	stopRecord       handoff.Record
 	stopErr          error
+	summaryRecord    handoff.Record
+	summaryErr       error
 	preflights       []handoff.PreflightReport
 	stops            []handoff.StopReport
+	summaries        []handoff.SummaryReport
 }
 
 func (f *fakeReporter) ReportPreflight(_ context.Context, _ handoffengine.Task, report handoff.PreflightReport) (handoff.Record, error) {
@@ -92,6 +96,25 @@ func (f *fakeReporter) ReportStop(_ context.Context, _ handoffengine.Task, repor
 		return handoff.Record{}, f.stopErr
 	}
 	return f.stopRecord, nil
+}
+
+func (f *fakeReporter) ReportSummary(_ context.Context, _ handoffengine.Task, report handoff.SummaryReport) (handoff.Record, error) {
+	f.summaries = append(f.summaries, report)
+	if f.summaryErr != nil {
+		return handoff.Record{}, f.summaryErr
+	}
+	return f.summaryRecord, nil
+}
+
+type fakeSummarizer struct {
+	summary handoff.Summary
+	err     error
+	calls   int
+}
+
+func (f *fakeSummarizer) Summarize(context.Context, handoffengine.Task) (handoff.Summary, error) {
+	f.calls++
+	return f.summary, f.err
 }
 
 func baseRecord(status handoff.Status) handoff.Record {
@@ -139,6 +162,23 @@ func newEngine(t *testing.T, tasks *fakeTasks, pre *fakePreflight, stopper *fake
 		Snapshot:  snap,
 		Report:    report,
 	})
+}
+
+func newSummaryEngine(tasks *fakeTasks, summarizer *fakeSummarizer, report *fakeReporter) *handoffengine.Engine {
+	return handoffengine.New(handoffengine.Options{
+		Tasks: tasks, Summarize: summarizer, Report: report,
+	})
+}
+
+func validSummaryMetadata() handoff.Summary {
+	return handoff.Summary{
+		SHA256:               strings.Repeat("a", 64),
+		Bytes:                512,
+		TokensEstimated:      128,
+		SkillVersion:         strings.Repeat("b", 64),
+		RedactionRuleVersion: "redact-v1",
+		RedactionCount:       3,
+	}
 }
 
 func TestBothPreflightsPassThenStopAndCut(t *testing.T) {
@@ -346,8 +386,101 @@ func TestSnapshotCutIsMetadataOnly(t *testing.T) {
 	}
 }
 
+func TestSummarizingTaskReportsValidatedSummary(t *testing.T) {
+	record := baseRecord(handoff.StatusSummarizing)
+	record.CutID = "cut-1"
+	summary := validSummaryMetadata()
+	tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: []handoff.Role{handoff.RoleSource}}}}
+	summarizer := &fakeSummarizer{summary: summary}
+	report := &fakeReporter{summaryRecord: handoff.Record{Status: handoff.StatusSummaryReady}}
+	engine := newSummaryEngine(tasks, summarizer, report)
+
+	if err := engine.Poll(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if summarizer.calls != 1 {
+		t.Fatalf("summarize calls = %d, want 1", summarizer.calls)
+	}
+	if len(report.summaries) != 1 || !report.summaries[0].Passed ||
+		report.summaries[0].Summary.SHA256 != summary.SHA256 ||
+		report.summaries[0].Summary.RedactionCount != summary.RedactionCount {
+		t.Fatalf("summary reports = %+v", report.summaries)
+	}
+}
+
+func TestSummaryFailuresMapToFixedCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want handoff.FailureCode
+	}{
+		{"timeout", handoffengine.ErrSummarizeTimeout, handoff.FailureSummarizeTimeout},
+		{"deadline", context.DeadlineExceeded, handoff.FailureSummarizeTimeout},
+		{"empty", handoffengine.ErrSummarizeEmpty, handoff.FailureSummarizeInvalid},
+		{"invalid", fmt.Errorf("wrapper: %w", handoff.ErrSummaryInvalid), handoff.FailureSummarizeInvalid},
+		{"output limit", handoffengine.ErrSummarizeOutputLimit, handoff.FailureSummarizeInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record := baseRecord(handoff.StatusSummarizing)
+			tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: []handoff.Role{handoff.RoleSource}}}}
+			report := &fakeReporter{summaryRecord: handoff.Record{Status: handoff.StatusFailed, FailureCode: tc.want}}
+			engine := newSummaryEngine(tasks, &fakeSummarizer{err: tc.err}, report)
+
+			if err := engine.Poll(context.Background()); err != nil {
+				t.Fatalf("poll: %v", err)
+			}
+			if len(report.summaries) != 1 || report.summaries[0].Passed ||
+				report.summaries[0].FailureCode != tc.want {
+				t.Fatalf("summary reports = %+v", report.summaries)
+			}
+		})
+	}
+}
+
+func TestTransientSummaryErrorIsNotReportedAsFailure(t *testing.T) {
+	record := baseRecord(handoff.StatusSummarizing)
+	tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: []handoff.Role{handoff.RoleSource}}}}
+	report := &fakeReporter{}
+	engine := newSummaryEngine(tasks, &fakeSummarizer{err: errors.New("Hub 暂不可用")}, report)
+
+	err := engine.Poll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "Hub 暂不可用") {
+		t.Fatalf("poll error = %v", err)
+	}
+	if len(report.summaries) != 0 {
+		t.Fatalf("transient error reported as summary failure: %+v", report.summaries)
+	}
+}
+
+func TestInvalidSummaryMetadataFailsBeforeReporting(t *testing.T) {
+	record := baseRecord(handoff.StatusSummarizing)
+	tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: []handoff.Role{handoff.RoleSource}}}}
+	report := &fakeReporter{summaryRecord: handoff.Record{Status: handoff.StatusFailed, FailureCode: handoff.FailureSummarizeInvalid}}
+	engine := newSummaryEngine(tasks, &fakeSummarizer{summary: handoff.Summary{}}, report)
+
+	if err := engine.Poll(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if len(report.summaries) != 1 || report.summaries[0].Passed ||
+		report.summaries[0].FailureCode != handoff.FailureSummarizeInvalid {
+		t.Fatalf("summary reports = %+v", report.summaries)
+	}
+}
+
+func TestSummaryReportErrorIsReturnedForRetry(t *testing.T) {
+	record := baseRecord(handoff.StatusSummarizing)
+	tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: []handoff.Role{handoff.RoleSource}}}}
+	report := &fakeReporter{summaryErr: errors.New("report rejected")}
+	engine := newSummaryEngine(tasks, &fakeSummarizer{summary: validSummaryMetadata()}, report)
+
+	if err := engine.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "report rejected") {
+		t.Fatalf("poll error = %v", err)
+	}
+}
+
 func TestTerminalTaskIsNotReprocessed(t *testing.T) {
-	for _, status := range []handoff.Status{handoff.StatusSummarizing, handoff.StatusFailed, handoff.StatusCancelled, handoff.StatusReady} {
+	for _, status := range []handoff.Status{handoff.StatusSummaryReady, handoff.StatusFailed, handoff.StatusCancelled, handoff.StatusReady} {
 		record := baseRecord(status)
 		record.FailureCode = ""
 		if status == handoff.StatusFailed {
