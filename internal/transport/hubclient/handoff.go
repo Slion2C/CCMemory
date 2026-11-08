@@ -54,3 +54,21 @@ func (c *ControlClient) ReportHandoffSummary(ctx context.Context, token, id stri
 	}{Action: "summary_report", Report: report}, &out)
 	return out, err
 }
+
+// HandoffSummary downloads the summary body for the target device.
+func (c *ControlClient) HandoffSummary(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
+	var out handoff.SummaryContent
+	err := c.executionRequest(ctx, token, "GET", "/api/hub/handoffs/"+url.PathEscape(id)+"/summary", nil, &out)
+	return out, err
+}
+
+// ReportHandoffTarget submits the created native session and its first
+// history. The Hub binds the copy and marks the handoff ready.
+func (c *ControlClient) ReportHandoffTarget(ctx context.Context, token, id string, report handoff.TargetReport) (handoff.Record, error) {
+	var out handoff.Record
+	err := c.executionRequest(ctx, token, "POST", "/api/hub/handoffs/"+url.PathEscape(id), struct {
+		Action string               `json:"action"`
+		Report handoff.TargetReport `json:"report"`
+	}{Action: "target_report", Report: report}, &out)
+	return out, err
+}

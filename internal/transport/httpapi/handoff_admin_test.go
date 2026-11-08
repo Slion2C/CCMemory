@@ -12,12 +12,39 @@ import (
 	"agentrepo/internal/devices"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffhub"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sqlite"
 )
 
 type handoffTestSources struct {
 	sources map[string]handoff.Source
+}
+
+type handoffTestTargets struct {
+	store *sqlite.Store
+}
+
+func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.Caller, source, target, head string) error {
+	// The handoffs table has a foreign key to protocol_lineages, so the fake
+	// creator must produce the row the real lineage service would create.
+	return f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		if _, err := tx.State(target); err == nil {
+			return nil
+		}
+		return tx.PutState(lineage.State{
+			ID: target, RepoKey: "git:example/repo", Title: "目标会话", Agent: "codex",
+			HistoryHead: lineage.EmptyHead(), Runs: map[string]lineage.Run{},
+			Checkpoints: map[string]lineage.Checkpoint{}, IssuedClaims: map[string]lineage.Claim{},
+			Parent: &lineage.Parent{Kind: lineage.ParentKindHandoff, LineageID: source, Head: lineage.Head{Hash: head}},
+		})
+	})
+}
+
+type handoffTestBinder struct{}
+
+func (handoffTestBinder) BindHandoffTarget(context.Context, handoffhub.TargetBinding) (string, error) {
+	return "copy-target", nil
 }
 
 func (f *handoffTestSources) HandoffSource(_ context.Context, _ handoff.Caller, id string) (handoff.Source, error) {
@@ -50,17 +77,23 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 		t.Fatal(err)
 	}
 	sources := &handoffTestSources{sources: map[string]handoff.Source{
-		"lin-source": {LineageID: "lin-source", Agent: "claude", DeviceID: "dev-source"},
-		"lin-other":  {LineageID: "lin-other", Agent: "claude", DeviceID: "dev-source"},
+		"lin-source": {LineageID: "lin-source", Title: "源会话", Agent: "claude", DeviceID: "dev-source"},
+		"lin-other":  {LineageID: "lin-other", Title: "另一会话", Agent: "claude", DeviceID: "dev-source"},
 	}}
 	summaries := contentfs.NewSummaryStore(dataDir)
-	service := handoffhub.New(store, sources, handoffhub.Options{Summaries: summaries})
+	service := handoffhub.New(store, sources, handoffhub.Options{
+		Summaries: summaries,
+		Targets:   handoffTestTargets{store: store},
+	})
 	srv := &Server{
-		Auth:           auth.NewAuthenticator(store, "admin-pass"),
-		Devices:        devices.NewDevices(store, nil),
-		Handoffs:       service,
-		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{Summaries: summaries}),
-		AllowedHosts:   Hosts("7433"),
+		Auth:     auth.NewAuthenticator(store, "admin-pass"),
+		Devices:  devices.NewDevices(store, nil),
+		Handoffs: service,
+		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{
+			Summaries: summaries,
+			Binder:    handoffTestBinder{},
+		}),
+		AllowedHosts: Hosts("7433"),
 	}
 	t.Cleanup(func() {
 		srv.BeginShutdown()
@@ -313,7 +346,7 @@ func TestHandoffUnknownActionAndMissingRecord(t *testing.T) {
 		t.Fatalf("missing get = %d %s", missing.Code, missing.Body.String())
 	}
 	unsupported := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs/nope", "",
-		`{"action":"confirm"}`, "http://127.0.0.1:7433", headerCookie(cookie))
+		`{"action":"bogus"}`, "http://127.0.0.1:7433", headerCookie(cookie))
 	if unsupported.Code != http.StatusNotImplemented {
 		t.Fatalf("unsupported action = %d %s", unsupported.Code, unsupported.Body.String())
 	}

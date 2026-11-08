@@ -48,6 +48,7 @@ func (h handoffSource) HandoffSource(ctx context.Context, caller handoff.Caller,
 	}
 	return handoff.Source{
 		LineageID: view.ID,
+		Title:     view.Title,
 		Agent:     agent,
 		DeviceID:  deviceID,
 		CWD:       sourceCWD,

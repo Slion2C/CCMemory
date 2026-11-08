@@ -1,0 +1,152 @@
+package handoff_test
+
+import (
+	"strings"
+	"testing"
+
+	"agentrepo/internal/handoff"
+)
+
+func injectionRecord() handoff.Record {
+	return handoff.Record{
+		ID:                   "ho-1234",
+		Status:               handoff.StatusTargetCreating,
+		SourceLineageID:      "lin-source",
+		SourceTitle:          "实现交接绑定",
+		SourceAgent:          "claude",
+		SourceDeviceID:       "dev-source",
+		SourceHead:           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		CutID:                "cut-abcdef",
+		TargetAgent:          "codex",
+		TargetDeviceID:       "dev-target",
+		TargetCwd:            "/work/repo",
+		SkillVersion:         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+		RedactionRuleVersion: "redact-v1",
+		RedactionCount:       3,
+	}
+}
+
+func TestInjectionMessageContainsSummaryProvenanceAndInstruction(t *testing.T) {
+	body := "## 主要请求和意图\n目标\n## 所有用户消息\n原文\n"
+	message := handoff.InjectionMessage(injectionRecord(), body)
+
+	for _, want := range []string{
+		"## 主要请求和意图\n目标",
+		"---\n交接来源\n",
+		"源会话：实现交接绑定（lin-source）",
+		"源 Agent：claude",
+		"源设备：dev-source",
+		"源码切点：0123456789ab / cut-abcdef",
+		"交接 ID：ho-1234",
+		"摘要技能：handoff-summary@fedcba987654",
+		"脱敏：3 处",
+		handoff.InjectionInstruction,
+	} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("注入消息缺少 %q：\n%s", want, message)
+		}
+	}
+	if strings.HasSuffix(message, "\n\n") {
+		t.Fatalf("注入消息有多余尾部空行：%q", message)
+	}
+	if got := strings.Count(message, handoff.InjectionInstruction); got != 1 {
+		t.Fatalf("行为指令出现 %d 次", got)
+	}
+}
+
+func TestInjectionMessageKeepsSummaryBeforeProvenance(t *testing.T) {
+	body := "## 待办任务\n继续\n"
+	message := handoff.InjectionMessage(injectionRecord(), body+"\r\n")
+	summaryIndex := strings.Index(message, "## 待办任务")
+	provenanceIndex := strings.Index(message, "交接来源")
+	instructionIndex := strings.Index(message, handoff.InjectionInstruction)
+	if !(summaryIndex >= 0 && summaryIndex < provenanceIndex && provenanceIndex < instructionIndex) {
+		t.Fatalf("消息顺序不对：%d %d %d\n%s", summaryIndex, provenanceIndex, instructionIndex, message)
+	}
+}
+
+func targetLines() []string {
+	return []string{
+		"{\"messages\":[]}\n",
+		"{\"messages\":[{\"role\":\"user\",\"text\":\"hello\"}]}\n",
+	}
+}
+
+func passedTargetReport(t *testing.T) handoff.TargetReport {
+	t.Helper()
+	head, err := handoff.HeadFromLines(targetLines())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handoff.TargetReport{
+		Role:            handoff.RoleTarget,
+		Passed:          true,
+		ThreadID:        "thread-1",
+		NativeKey:       "native-key-1",
+		NativePath:      "/home/codex/sessions/thread-1.jsonl",
+		HomeID:          "/home/codex",
+		FileInstanceID:  "instance-1",
+		CWD:             "/work/repo",
+		InjectedMessage: "injected",
+		Lines:           targetLines(),
+		Head:            head,
+		Recovered:       true,
+	}
+}
+
+func TestTargetReportAcceptsConsistentPassedReport(t *testing.T) {
+	if err := passedTargetReport(t).Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+}
+
+func TestTargetReportRejectsHeadThatDoesNotMatchLines(t *testing.T) {
+	report := passedTargetReport(t)
+	report.Head.Hash = strings.Repeat("0", 64)
+	if err := report.Validate(); err == nil {
+		t.Fatal("head mismatch accepted")
+	}
+}
+
+func TestTargetReportRejectsMissingInjectionOrDeviceIdentity(t *testing.T) {
+	cases := map[string]func(*handoff.TargetReport){
+		"no message":    func(r *handoff.TargetReport) { r.InjectedMessage = "" },
+		"no thread":     func(r *handoff.TargetReport) { r.ThreadID = "" },
+		"no native key": func(r *handoff.TargetReport) { r.NativeKey = "" },
+		"no home":       func(r *handoff.TargetReport) { r.HomeID = "" },
+		"no instance":   func(r *handoff.TargetReport) { r.FileInstanceID = "" },
+		"no cwd":        func(r *handoff.TargetReport) { r.CWD = "" },
+		"no lines":      func(r *handoff.TargetReport) { r.Lines = nil },
+		"not recovered": func(r *handoff.TargetReport) { r.Recovered = false },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			report := passedTargetReport(t)
+			mutate(&report)
+			if err := report.Validate(); err == nil {
+				t.Fatal("invalid report accepted")
+			}
+		})
+	}
+}
+
+func TestTargetReportFailureNeedsTargetFailureCode(t *testing.T) {
+	report := handoff.TargetReport{Role: handoff.RoleTarget, Passed: false, FailureCode: handoff.FailureTargetCreateFailed}
+	if err := report.Validate(); err != nil {
+		t.Fatalf("target_create_failed rejected: %v", err)
+	}
+	report.FailureCode = handoff.FailureSummarizeInvalid
+	if err := report.Validate(); err == nil {
+		t.Fatal("non-target failure code accepted")
+	}
+	if err := (handoff.TargetReport{Role: handoff.RoleSource, Passed: false, FailureCode: handoff.FailureTargetBindFailed}).Validate(); err == nil {
+		t.Fatal("source role accepted for target report")
+	}
+}
+
+func TestRecordValidateRequiresTargetFieldsOnlyWhenPassed(t *testing.T) {
+	record := injectionRecord()
+	if err := record.Validate(); err != nil {
+		t.Fatalf("target_creating record without target fields rejected: %v", err)
+	}
+}

@@ -72,9 +72,12 @@ type fakeReporter struct {
 	stopErr          error
 	summaryRecord    handoff.Record
 	summaryErr       error
+	targetRecord     handoff.Record
+	targetErr        error
 	preflights       []handoff.PreflightReport
 	stops            []handoff.StopReport
 	summaries        []handoff.SummaryReport
+	targets          []handoff.TargetReport
 }
 
 func (f *fakeReporter) ReportPreflight(_ context.Context, _ handoffengine.Task, report handoff.PreflightReport) (handoff.Record, error) {
@@ -104,6 +107,14 @@ func (f *fakeReporter) ReportSummary(_ context.Context, _ handoffengine.Task, re
 		return handoff.Record{}, f.summaryErr
 	}
 	return f.summaryRecord, nil
+}
+
+func (f *fakeReporter) ReportTarget(_ context.Context, _ handoffengine.Task, report handoff.TargetReport) (handoff.Record, error) {
+	f.targets = append(f.targets, report)
+	if f.targetErr != nil {
+		return handoff.Record{}, f.targetErr
+	}
+	return f.targetRecord, nil
 }
 
 type fakeSummarizer struct {

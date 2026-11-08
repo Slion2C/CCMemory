@@ -209,6 +209,10 @@ export type Handoff = {
   targetAgent: string;
   targetDeviceId: string;
   targetCwd: string;
+  targetLineageId?: string;
+  targetCopyId?: string;
+  targetNativeKey?: string;
+  targetThreadId?: string;
   summarySha256?: string;
   summaryBytes?: number;
   summaryTokensEstimated?: number;
@@ -393,6 +397,20 @@ export function fetchHandoffSummary(id: string): Promise<HandoffSummary> {
 }
 
 /** Re-run the summary at the same source cut after summary_ready. */
+/** Confirm the summary and create the target lineage. Idempotent. */
+export function confirmHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "confirm",
+  });
+}
+
+/** Retry a failed handoff at the stage its failure code allows. */
+export function retryHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "retry",
+  });
+}
+
 export function regenerateHandoff(id: string): Promise<Handoff> {
   return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
     action: "regenerate",

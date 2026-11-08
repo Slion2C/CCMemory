@@ -120,7 +120,8 @@ func validateHandoffEvent(record handoff.Record, event handoff.Event) error {
 	}
 	switch event.Action {
 	case handoff.EventCreated, handoff.EventCancelled, handoff.EventPreflightReport,
-		handoff.EventStopReport, handoff.EventSummaryReport, handoff.EventRegenerated:
+		handoff.EventStopReport, handoff.EventSummaryReport, handoff.EventRegenerated,
+		handoff.EventConfirmed, handoff.EventTargetReport, handoff.EventRetried:
 	default:
 		return fmt.Errorf("未知交接事件动作 %q", event.Action)
 	}

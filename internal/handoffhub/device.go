@@ -25,6 +25,7 @@ type DeviceRepository interface {
 type DeviceService struct {
 	repo      DeviceRepository
 	summaries handoff.SummaryCAS
+	binder    TargetBinder
 	now       func() time.Time
 	newID     func(prefix string) string
 }
@@ -39,7 +40,7 @@ func NewDevice(repo DeviceRepository, opts Options) *DeviceService {
 	if newID == nil {
 		newID = randomID
 	}
-	return &DeviceService{repo: repo, summaries: opts.Summaries, now: now, newID: newID}
+	return &DeviceService{repo: repo, summaries: opts.Summaries, binder: opts.Binder, now: now, newID: newID}
 }
 
 // Assigned returns the active handoffs this device has a role in.
@@ -82,6 +83,10 @@ func assignedRoles(record handoff.Record, deviceID string) []handoff.Role {
 	case handoff.StatusStopping, handoff.StatusSummarizing:
 		if record.SourceDeviceID == deviceID {
 			roles = append(roles, handoff.RoleSource)
+		}
+	case handoff.StatusTargetCreating:
+		if record.TargetDeviceID == deviceID {
+			roles = append(roles, handoff.RoleTarget)
 		}
 	}
 	return roles
@@ -386,6 +391,217 @@ func (s *DeviceService) summaryEvent(record handoff.Record, from handoff.Status,
 		event.SummarySHA256 = report.Summary.SHA256
 	}
 	return event
+}
+
+// Summary returns the summary body to the target device only. The Hub has
+// already validated the body when the source reported it, so this is a scoped
+// read and not a second write authority.
+func (s *DeviceService) Summary(ctx context.Context, deviceID, id string) (handoff.SummaryContent, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return handoff.SummaryContent{}, handoff.ErrForbidden
+	}
+	record, err := s.repo.Handoff(ctx, id)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	if record.TargetDeviceID != deviceID {
+		return handoff.SummaryContent{}, handoff.ErrWrongDevice
+	}
+	if record.SummarySHA256 == "" {
+		return handoff.SummaryContent{}, handoff.ErrSummaryNotFound
+	}
+	if s.summaries == nil {
+		return handoff.SummaryContent{}, errors.New("Hub 未配置摘要内容存储")
+	}
+	body, err := s.summaries.GetSummary(ctx, record.SummarySHA256)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	if int64(len(body)) != record.SummaryBytes {
+		return handoff.SummaryContent{}, handoff.ErrSummaryCorrupt
+	}
+	return handoff.SummaryContent{Summary: summaryFromRecord(record), Body: string(body)}, nil
+}
+
+// ReportTarget records the target device's creation result. A passing report
+// must carry the exact injection message the Hub derives from the stored
+// summary; the Hub then binds the copy, imports the first history window and
+// marks the handoff ready. A bind failure keeps the target lineage and the
+// native identity so the same session can be bound again, never recreated.
+func (s *DeviceService) ReportTarget(ctx context.Context, deviceID, id string, report handoff.TargetReport) (handoff.Record, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	if err := report.Validate(); err != nil {
+		return handoff.Record{}, err
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		record, err := s.repo.Handoff(ctx, id)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		if record.TargetDeviceID != deviceID {
+			return handoff.Record{}, handoff.ErrWrongDevice
+		}
+		if !report.Passed {
+			next, changed, err := targetFailure(record, report, s.now().UTC())
+			if err != nil {
+				return handoff.Record{}, err
+			}
+			if !changed {
+				return next, nil
+			}
+			event := s.targetEvent(next, record.Status, deviceID)
+			if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+				if errors.Is(err, handoff.ErrConflict) {
+					continue
+				}
+				return handoff.Record{}, err
+			}
+			return next, nil
+		}
+		switch record.Status {
+		case handoff.StatusReady:
+			if record.TargetThreadID == report.ThreadID && record.TargetNativeKey == report.NativeKey {
+				return record, nil
+			}
+			return handoff.Record{}, handoff.ErrConflict
+		case handoff.StatusFailed:
+			if record.FailureCode == handoff.FailureTargetBindFailed &&
+				(record.TargetThreadID == "" || record.TargetThreadID == report.ThreadID) {
+				return record, nil
+			}
+			return handoff.Record{}, handoff.ErrConflict
+		case handoff.StatusTargetCreating:
+		default:
+			return handoff.Record{}, handoff.ErrConflict
+		}
+		if record.TargetThreadID != "" && record.TargetThreadID != report.ThreadID {
+			return handoff.Record{}, handoff.ErrConflict
+		}
+		if err := s.requireInjection(ctx, record, report); err != nil {
+			return handoff.Record{}, err
+		}
+		if s.binder == nil {
+			return handoff.Record{}, errors.New("Hub 未配置目标绑定能力")
+		}
+		copyID, bindErr := s.binder.BindHandoffTarget(ctx, TargetBinding{
+			TargetLineageID: record.TargetLineageID,
+			SourceLineageID: record.SourceLineageID,
+			DeviceID:        deviceID,
+			HomeID:          report.HomeID,
+			FileInstanceID:  report.FileInstanceID,
+			NativeKey:       report.NativeKey,
+			ThreadID:        report.ThreadID,
+			CWD:             report.CWD,
+			NativePath:      report.NativePath,
+			Lines:           report.Lines,
+			Head:            report.Head,
+		})
+		now := s.now().UTC()
+		if bindErr != nil {
+			next := record
+			next.TargetThreadID = report.ThreadID
+			next.TargetNativeKey = report.NativeKey
+			next.TargetHomeID = report.HomeID
+			next.TargetFileInstanceID = report.FileInstanceID
+			next.TargetNativePath = report.NativePath
+			next, _, err = handoff.DecideFailed(next, handoff.FailureTargetBindFailed, truncateMessage(bindErr.Error()), now)
+			if err != nil {
+				return handoff.Record{}, err
+			}
+			event := s.targetEvent(next, record.Status, deviceID)
+			if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+				if errors.Is(err, handoff.ErrConflict) {
+					continue
+				}
+				return handoff.Record{}, err
+			}
+			return next, nil
+		}
+		next := record
+		next.TargetCopyID = copyID
+		next.TargetThreadID = report.ThreadID
+		next.TargetNativeKey = report.NativeKey
+		next.TargetHomeID = report.HomeID
+		next.TargetFileInstanceID = report.FileInstanceID
+		next.TargetNativePath = report.NativePath
+		next, _, err = handoff.DecideTargetReady(next, now)
+		if err != nil {
+			return handoff.Record{}, err
+		}
+		event := s.targetEvent(next, record.Status, deviceID)
+		if err := s.repo.UpdateHandoffWithEvent(ctx, next, record.Status, event); err != nil {
+			if errors.Is(err, handoff.ErrConflict) {
+				continue
+			}
+			return handoff.Record{}, err
+		}
+		return next, nil
+	}
+	return handoff.Record{}, handoff.ErrConflict
+}
+
+// targetFailure writes a target creation failure. Repeating the same durable
+// failure is idempotent.
+func targetFailure(record handoff.Record, report handoff.TargetReport, now time.Time) (handoff.Record, bool, error) {
+	switch record.Status {
+	case handoff.StatusTargetCreating:
+		next, _, err := handoff.DecideFailed(record, report.FailureCode, truncateMessage(report.Message), now)
+		return next, true, err
+	case handoff.StatusFailed:
+		if record.FailureCode == report.FailureCode {
+			return record, false, nil
+		}
+		return handoff.Record{}, false, handoff.ErrConflict
+	default:
+		return handoff.Record{}, false, handoff.ErrConflict
+	}
+}
+
+// requireInjection derives the exact first user message from the stored
+// summary record and refuses a report whose message differs.
+func (s *DeviceService) requireInjection(ctx context.Context, record handoff.Record, report handoff.TargetReport) error {
+	if s.summaries == nil {
+		return errors.New("Hub 未配置摘要内容存储")
+	}
+	body, err := s.summaries.GetSummary(ctx, record.SummarySHA256)
+	if err != nil {
+		return fmt.Errorf("%w：无法读取摘要正文（%v）", handoff.ErrConflict, err)
+	}
+	if int64(len(body)) != record.SummaryBytes {
+		return fmt.Errorf("%w：摘要正文与记录不一致", handoff.ErrConflict)
+	}
+	want := handoff.InjectionMessage(record, string(body))
+	if report.InjectedMessage != want {
+		return fmt.Errorf("%w：目标会话注入消息与摘要不一致", handoff.ErrConflict)
+	}
+	return nil
+}
+
+func (s *DeviceService) targetEvent(record handoff.Record, from handoff.Status, deviceID string) handoff.Event {
+	return handoff.Event{
+		ID:            s.newID("hev-"),
+		HandoffID:     record.ID,
+		Action:        handoff.EventTargetReport,
+		ActorID:       "device:" + deviceID + ":target",
+		DeviceID:      deviceID,
+		FromStatus:    from,
+		ToStatus:      record.Status,
+		FailureCode:   record.FailureCode,
+		SummarySHA256: record.SummarySHA256,
+		CreatedAt:     record.UpdatedAt,
+	}
+}
+
+func truncateMessage(message string) string {
+	message = strings.TrimSpace(message)
+	if len(message) > 1024 {
+		return message[:1024]
+	}
+	return message
 }
 
 func requireRoleDevice(record handoff.Record, deviceID string, role handoff.Role) error {

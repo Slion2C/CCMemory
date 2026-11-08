@@ -370,6 +370,7 @@ type Record struct {
 	FailureMessage         string          `json:"failureMessage,omitempty"`
 	Attempt                int             `json:"attempt"`
 	SourceLineageID        string          `json:"sourceLineageId"`
+	SourceTitle            string          `json:"sourceTitle,omitempty"`
 	SourceAgent            string          `json:"sourceAgent"`
 	SourceDeviceID         string          `json:"sourceDeviceId"`
 	SourceCWD              string          `json:"sourceCwd,omitempty"`
@@ -387,6 +388,12 @@ type Record struct {
 	TargetAgent            string          `json:"targetAgent"`
 	TargetDeviceID         string          `json:"targetDeviceId"`
 	TargetCwd              string          `json:"targetCwd"`
+	TargetCopyID           string          `json:"targetCopyId,omitempty"`
+	TargetNativeKey        string          `json:"targetNativeKey,omitempty"`
+	TargetThreadID         string          `json:"targetThreadId,omitempty"`
+	TargetHomeID           string          `json:"targetHomeId,omitempty"`
+	TargetFileInstanceID   string          `json:"targetFileInstanceId,omitempty"`
+	TargetNativePath       string          `json:"targetNativePath,omitempty"`
 	SummarySHA256          string          `json:"summarySha256,omitempty"`
 	SummaryBytes           int64           `json:"summaryBytes,omitempty"`
 	SummaryTokensEstimated int             `json:"summaryTokensEstimated,omitempty"`
@@ -446,6 +453,7 @@ type CreateRequest struct {
 // starting point for source preflight; the source device re-probes them.
 type Source struct {
 	LineageID string
+	Title     string
 	Agent     string
 	DeviceID  string
 	CWD       string
@@ -468,6 +476,9 @@ const (
 	EventStopReport      EventAction = "stop_report"
 	EventSummaryReport   EventAction = "summary_report"
 	EventRegenerated     EventAction = "regenerated"
+	EventConfirmed       EventAction = "confirmed"
+	EventTargetReport    EventAction = "target_report"
+	EventRetried         EventAction = "retried"
 )
 
 // Event is one append-only audit row for a handoff. Storage has no update or

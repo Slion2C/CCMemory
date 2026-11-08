@@ -3,11 +3,13 @@ import {
   ApiError,
   agentName,
   cancelHandoff,
+  confirmHandoff,
   createHandoff,
   fetchHandoff,
   fetchHandoffSummary,
   listHandoffs,
   regenerateHandoff,
+  retryHandoff,
   type DeviceInfo,
   type Handoff,
   type HandoffStatus,
@@ -22,6 +24,8 @@ type Props = {
   sessionId: string;
   devices: DeviceInfo[];
   candidates: CwdCandidate[];
+  /** Opens another Hub session, used to jump to the handoff target. */
+  onOpenSession?: (id: string) => void;
 };
 
 const statusLabels: Record<HandoffStatus, string> = {
@@ -73,15 +77,16 @@ const describe = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
 /**
- * Administrator entry and progress view for a cross-agent handoff. This slice
- * creates and cancels requests and shows both preflight results; summary
- * preview, confirmation and target creation arrive in later issues.
+ * Administrator entry and progress view for a cross-agent handoff: request,
+ * preflight, summary preview, confirmation, target progress and the ready
+ * target link.
  */
 export default function HandoffPanel({
   admin,
   sessionId,
   devices,
   candidates,
+  onOpenSession,
 }: Props) {
   const [current, setCurrent] = useState<Handoff | null>(null);
   const [summary, setSummary] = useState<HandoffSummary | null>(null);
@@ -218,6 +223,39 @@ export default function HandoffPanel({
     }
   };
 
+  const confirm = async () => {
+    if (!current || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setCurrent(await confirmHandoff(current.id));
+    } catch (cause) {
+      setError(describe(cause));
+      if (cause instanceof ApiError && cause.status === 409) {
+        try {
+          setCurrent(await fetchHandoff(current.id));
+        } catch {
+          /* keep the conflict message */
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retry = async () => {
+    if (!current || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setCurrent(await retryHandoff(current.id));
+    } catch (cause) {
+      setError(describe(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const regenerate = async () => {
     if (!current || busy) return;
     setBusy(true);
@@ -269,6 +307,11 @@ export default function HandoffPanel({
             {statusLabels[status]}
           </span>
         )}
+        {status === "ready" && (
+          <span className="handoff-source-badge" data-testid="handoff-source-badge">
+            已交接
+          </span>
+        )}
         <button
           type="button"
           className="primary"
@@ -281,7 +324,8 @@ export default function HandoffPanel({
       </div>
       <p className="panel-hint">
         在目标设备上创建一个属于其他 Agent
-        的新会话。摘要生成后可在此预览全文、重新生成，确认创建目标会话将在下一阶段开放。
+        的新会话。摘要生成后可在此预览全文、重新生成；确认后目标设备会创建 Codex
+        会话并回填历史。
       </p>
 
       {current && (
@@ -338,6 +382,19 @@ export default function HandoffPanel({
               {current.failureMessage ||
                 failureLabels[current.failureCode ?? ""] ||
                 "交接失败"}
+              {(current.failureCode === "target_bind_failed" ||
+                current.failureCode === "target_create_failed") && (
+                <button
+                  type="button"
+                  data-testid="handoff-retry"
+                  disabled={busy}
+                  onClick={() => void retry()}
+                >
+                  {current.failureCode === "target_bind_failed"
+                    ? "用同一原生会话重试绑定"
+                    : "重试创建目标会话"}
+                </button>
+              )}
             </p>
           )}
           {current.status === "summary_ready" && (
@@ -382,7 +439,40 @@ export default function HandoffPanel({
               >
                 {busy ? "正在重新生成…" : "重新生成"}
               </button>
+              <button
+                type="button"
+                className="primary"
+                data-testid="handoff-confirm"
+                disabled={busy}
+                onClick={() => void confirm()}
+              >
+                {busy ? "正在创建目标会话…" : "确认并创建 Codex 会话"}
+              </button>
             </div>
+          )}
+          {current.status === "target_creating" && (
+            <p className="panel-hint" role="status" data-testid="handoff-target-progress">
+              目标设备正在创建 Codex 会话、验证注入消息并绑定历史…
+            </p>
+          )}
+          {current.status === "ready" && current.targetLineageId && (
+            <p className="handoff-target-link" data-testid="handoff-target-link">
+              目标会话已就绪
+              {current.targetThreadId ? (
+                <>
+                  {" "}
+                  · <code>{current.targetThreadId}</code>
+                </>
+              ) : null}
+              {onOpenSession && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(current.targetLineageId!)}
+                >
+                  打开目标会话
+                </button>
+              )}
+            </p>
           )}
           {cancellableStatuses.has(current.status) && (
             <button

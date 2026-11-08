@@ -15,11 +15,13 @@ var _ handoff.Repository = (*Store)(nil)
 
 const handoffColumns = `
 	id, request_id, status, failure_code, failure_message, attempt,
-	source_lineage_id, source_agent, source_device_id, source_cwd,
+	source_lineage_id, source_title, source_agent, source_device_id, source_cwd,
 	source_repo_key, source_commit, source_preflight, source_preflight_message,
 	target_preflight, target_preflight_message, source_copy_id,
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
+	target_copy_id, target_native_key, target_thread_id, target_home_id,
+	target_file_instance_id, target_native_path,
 	summary_sha256, summary_bytes, summary_tokens_estimated,
 	skill_version, redaction_rule_version, redaction_count,
 	created_at, updated_at, ready_at`
@@ -29,11 +31,13 @@ const activeHandoffStatuses = `('requested', 'preflighting', 'stopping', 'summar
 const handoffUpdateSQL = `
 	UPDATE handoffs SET
 		request_id = ?, status = ?, failure_code = ?, failure_message = ?, attempt = ?,
-		source_lineage_id = ?, source_agent = ?, source_device_id = ?, source_cwd = ?,
+		source_lineage_id = ?, source_title = ?, source_agent = ?, source_device_id = ?, source_cwd = ?,
 		source_repo_key = ?, source_commit = ?, source_preflight = ?, source_preflight_message = ?,
 		target_preflight = ?, target_preflight_message = ?, source_copy_id = ?,
 		cut_id = ?, source_head = ?, source_adapter_version = ?,
 		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
+		target_copy_id = ?, target_native_key = ?, target_thread_id = ?, target_home_id = ?,
+		target_file_instance_id = ?, target_native_path = ?,
 		summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
 		skill_version = ?, redaction_rule_version = ?, redaction_count = ?,
 		created_at = ?, updated_at = ?, ready_at = ?
@@ -41,7 +45,7 @@ const handoffUpdateSQL = `
 
 func handoffInsertSQL() string {
 	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` +
-		strings.Repeat("?, ", 32) + "?)"
+		strings.Repeat("?, ", 39) + "?)"
 }
 
 // CreateHandoff persists a new record. The partial unique index rejects a
@@ -163,11 +167,13 @@ func handoffArgs(record handoff.Record) []any {
 	}
 	return []any{
 		record.ID, record.RequestID, string(record.Status), string(record.FailureCode), record.FailureMessage, record.Attempt,
-		record.SourceLineageID, record.SourceAgent, record.SourceDeviceID, record.SourceCWD,
+		record.SourceLineageID, record.SourceTitle, record.SourceAgent, record.SourceDeviceID, record.SourceCWD,
 		record.SourceRepoKey, record.SourceCommit, string(record.SourcePreflight), record.SourcePreflightMessage,
 		string(record.TargetPreflight), record.TargetPreflightMessage, record.SourceCopyID,
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
+		record.TargetCopyID, record.TargetNativeKey, record.TargetThreadID, record.TargetHomeID,
+		record.TargetFileInstanceID, record.TargetNativePath,
 		record.SummarySHA256, record.SummaryBytes, record.SummaryTokensEstimated,
 		record.SkillVersion, record.RedactionRuleVersion, record.RedactionCount,
 		stamp(record.CreatedAt), stamp(record.UpdatedAt), stampOptional(record.ReadyAt),
@@ -189,11 +195,13 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 	)
 	if err := row.Scan(
 		&record.ID, &record.RequestID, &status, &failureCode, &record.FailureMessage, &record.Attempt,
-		&record.SourceLineageID, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCWD,
+		&record.SourceLineageID, &record.SourceTitle, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCWD,
 		&record.SourceRepoKey, &record.SourceCommit, &sourcePreflight, &record.SourcePreflightMessage,
 		&targetPreflight, &record.TargetPreflightMessage, &record.SourceCopyID,
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,
+		&record.TargetCopyID, &record.TargetNativeKey, &record.TargetThreadID, &record.TargetHomeID,
+		&record.TargetFileInstanceID, &record.TargetNativePath,
 		&record.SummarySHA256, &record.SummaryBytes, &record.SummaryTokensEstimated,
 		&record.SkillVersion, &record.RedactionRuleVersion, &record.RedactionCount,
 		&createdAt, &updatedAt, &readyAt,
