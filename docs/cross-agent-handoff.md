@@ -43,11 +43,12 @@
 ## 模块划分
 
 - `internal/handoff`：纯状态机、记录类型、摘要结构校验与失败码。状态转换写成 `Decide*` 纯函数，输入显式，返回新状态与 effects；不打开存储。
+- `internal/handoffhub`：Hub 侧用例。管理员创建/取消/确认/重试/重新生成/预览摘要，设备侧预检、停止、摘要、目标上报与作用域读取；记录、源会话解析、摘要 CAS 与目标谱系创建/绑定全部经 app 注入的端口。
 - `internal/handoffengine`：设备侧编排。源端负责预检、停止、隔离快照与摘要运行；目标端负责 app-server 创建、可恢复性验证与 copy 上报。所有外部能力经 consumer-side ports 注入。
 - `internal/app`：组合根。注入停止、摘要运行、目标创建、存储与 Hub 上报；只有 `app` 导入 `handoffengine`。
-- `storage/sqlite` 与 `lineage`：保存 `handoffs` 记录、目标 Lineage 与绑定事实；`handoff` 不另建写权威。
+- `storage/sqlite` 与 `lineage`：保存 `handoffs` 记录、目标 Lineage 与绑定事实；`handoff` 与 `handoffhub` 不另建写权威。
 
-`handoffengine` 不导入 `runnerengine` 或 `checkpointengine`；同 Agent Handoff 的停止与上报复用以 port 形式注入。实现时在 `internal/architecture/tests_test.go` 增加依赖规则。
+`handoffengine` 不导入 `runnerengine` 或 `checkpointengine`；同 Agent Handoff 的停止与上报复用以 port 形式注入。`handoffhub` 与 `handoffengine` 互不导入，也不得引用 `app`、`storage/*`、`transport/*` 或 `agents/*`；规则由 `internal/architecture/tests_test.go` 强制。
 
 ## 状态机
 
@@ -130,6 +131,8 @@ skill 文档随二进制内嵌，版本取内容哈希。开发期允许本地�
 
 软目标约 8k tokens，只影响其他段落的详略；用户消息不因软目标被截断。平台记录实际字节数与 token 估算值，不设硬上限。
 
+平台在摘要运行结束后从隔离恢复的源快照中提取全部用户消息，要求每一条原文都出现在「所有用户消息」段；缺失、截断或改写按 `summarize_invalid` 处理。该检查只针对用户消息原文，不判断模型是否真的遵守了“仅确认收到”的意图。
+
 ## 注入消息
 
 目标会话的第一条可见用户消息由三部分组成：
@@ -205,7 +208,7 @@ Runner 使用设备 token：
 
 ## 数据生命周期
 
-- 删除源或目标 Lineage 时，`handoffs` 通过外键级联删除。删除事务在级联前收集该 Lineage 拥有的 `summary_sha256`，提交后由 `handoffSummaryCleaner` 检查是否仍有其他交接引用该哈希，再删除 CAS 正文；内容寻址去重时不会误删共享正文。
+- 删除源或目标 Lineage 时，`handoffs` 通过外键级联删除。删除事务在级联前收集该 Lineage 拥有的 `summary_sha256`，提交后由 `handoffSummaryCleaner` 检查是否仍有其他交接引用该哈希，再删除 CAS 正文；内容寻址去重时不会误删共享正文。`Parent.Kind = handoff` 的子 Lineage 不是检查点分支，不阻止删除源 Lineage；目标 Lineage 继续作为独立会话存在，只有 `Parent.Kind = fork` 的子分支仍按原规则拒绝级联。
 - 审计事件不级联删除，保留用于追溯。
 - 源设备本地快照 `<data-dir>/handoff-cuts/<handoffId>-<attempt>/`：`ready`、`cancelled`、`handoff` 记录已删除或失败不可重试后清理；可重试的 `failed` 与 `summary_ready` 保留，因为重试/重新生成仍使用同一 `CutID`。`summary_ready` 不会因用户离开而超时。
 - 同一源 Lineage 同时只允许一个活动交接；由 SQLite 部分唯一索引和 Hub 服务共同保证，冲突返回 `ErrActiveConflict`。
@@ -216,7 +219,9 @@ Runner 使用设备 token：
 
 - 状态机每次转换、取消边界与重试规则；
 - 预检失败不停止源会话；
-- 摘要结构校验、超时与重新生成；
+- 摘要结构校验（忽略正文中未知的 `## ` 内容）、用户消息原文校验、超时与重新生成；
+- Hub 落库前重新应用脱敏规则并拒绝仍含敏感内容的摘要，记录 Hub 侧规则版本与条目数；
+- 源 Agent 仅支持 Claude、目标 Agent 仅支持 Codex，均在创建时拒绝；
 - 目标创建不可恢复时 `target_create_failed`、绑定失败重试不产生第二个原生会话；
 - 目标创建失败的有 thread / 无 thread / 无证据三种证据，及其对应重试路径；
 - 每个阶段转换（含失败、重试、取消、重新生成、绑定、ready）都有审计事件；
@@ -242,8 +247,15 @@ Runner 使用设备 token：
 已验证：
 
 - `codex login status` 输出 `Logged in using ChatGPT`。
-- 真实 app-server 能力探测：`version=0.166.0 platform=windows`，方法包含 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`，处于支持范围 `0.163.0`（含）至 `0.167.0`（不含）。
-- 真实目标创建：`AGENTREPO_REAL_CODEX_APP_SERVER=1` 下创建了原生 thread，`thread/resume` 在全新 app-server 进程中确认了注入消息与持久化 rollout；隔离 `CODEX_HOME` 未登录导致首轮 8 秒超时（`turnStatus=timeout`），按设计走可恢复路径而非创建失败。
+- 真实 app-server 能力探测：`version=0.166.0 platform=windows`，方法包含 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`，处于支持范围 `0.163.0`（含）至 `0.167.0`（不含）。目标预检现在先调用同一 `Probe`，协议/版本不支持会在停止源会话之前失败。
+- 真实目标创建：`AGENTREPO_REAL_CODEX_APP_SERVER=1` 下创建了原生 thread，`thread/resume` 在全新 app-server 进程中确认了注入消息与持久化 rollout；隔离 `CODEX_HOME` 未登录导致首轮 8 秒超时（`turnStatus=timeout`），按设计走可恢复路径而非创建失败。交接记录保存 `targetTurnStatus` 与 `targetRecovered`，Hub 再从目标上报的历史中核对第一条用户消息就是注入消息。
+- 复现命令（本机已安装处于支持范围的 Codex）：
+
+  ```text
+  AGENTREPO_REAL_CODEX_APP_SERVER=1 go test ./internal/agents/codex/appserver -run TestRealCodexAppServerCreate -v
+  ```
+
+  测试使用临时 `CODEX_HOME`，不读取用户凭据；未登录时按可恢复超时记录，不向真实模型提交任务。
 
 未完成与阻塞：
 

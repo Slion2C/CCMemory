@@ -15,7 +15,6 @@ import (
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/agentstate"
-	"agentrepo/internal/execution"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/platform/fileidentity"
@@ -23,6 +22,7 @@ import (
 	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -31,25 +31,28 @@ import (
 // client, managed-session stop and local native state. It is the only place
 // where those capabilities meet; handoffengine sees ports only.
 type handoffRunner struct {
-	dataDir    string
-	client     *hubclient.ControlClient
-	engine     *agentstate.Engine
-	codexBin   string
-	codexHome  string
-	claudeBin  string
-	claudeHome string
-	stop       *runnerengine.HandoffBridge
+	dataDir   string
+	client    *hubclient.ControlClient
+	engine    *agentstate.Engine
+	codexBin  string
+	codexHome string
+	stop      *runnerengine.HandoffBridge
 	// ready closes after the Runner completed its first protocol step and
 	// bound the stop capability. Before that, assignments are not actionable.
 	ready <-chan struct{}
-	// summary and newCodex are test seams. Production leaves them nil and uses
-	// the Hub client and the real app-server client.
-	summary  func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
-	newCodex func() (handoffTargetCodex, error)
+	// summary, newCodex and probeTarget are test seams. Production leaves them
+	// nil and uses the Hub client, the real app-server client and the native
+	// state engine's Agent probe.
+	summary     func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
+	newCodex    func() (handoffTargetCodex, error)
+	probeTarget func(ctx context.Context, agent, bin, home string) (agentstate.Target, error)
 }
 
-// handoffTargetCodex is the one app-server operation target creation needs.
+// handoffTargetCodex is the app-server surface target preflight and creation
+// need. Probe verifies the installed CLI version and protocol before any stop;
+// Create is the irreversible target-session creation.
 type handoffTargetCodex interface {
+	Probe(ctx context.Context, cwd string) (appserver.Capabilities, error)
 	Create(ctx context.Context, req appserver.CreateRequest) (appserver.CreateResult, error)
 }
 
@@ -187,6 +190,12 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 	if err != nil {
 		return handoffengine.TargetCreation{}, targetBindError(result.ThreadID, result.NativePath, err)
 	}
+	// Record how the read-only first turn actually ended. A timeout or failed
+	// turn is still recoverable when the injected message is durable, which is
+	// why Recovered and TurnStatus are evidence rather than pass/fail flags.
+	creation.TurnStatus = result.TurnStatus
+	creation.FirstTurnCompleted = result.FirstTurnCompleted
+	creation.Recovered = result.Recovered
 	return creation, nil
 }
 
@@ -230,10 +239,9 @@ func mapTargetCreateError(result appserver.CreateResult, err error) error {
 
 func targetBindError(threadID, nativePath string, err error) error {
 	return &handoffengine.TargetCreateError{
-		Proof:      handoff.TargetCreateProofThreadExists,
-		ThreadID:   threadID,
-		NativePath: nativePath,
-		Err:        err,
+		Proof:          handoff.TargetCreateProofThreadExists,
+		TargetIdentity: handoff.TargetIdentity{ThreadID: threadID, NativePath: nativePath},
+		Err:            err,
 	}
 }
 
@@ -269,13 +277,22 @@ func (h *handoffRunner) readTargetTranscript(ctx context.Context, threadID, nati
 			nativeID = info.ID
 		}
 	}
+	// The app-server proves this on create, but a retried bind reads an existing
+	// thread without it. Derive the first user message from the same transcript
+	// the Hub will import so a thread without the injection can never be bound.
+	first, ok := handoff.FirstUserMessage(transcript.Lines)
+	if !ok || first != redact.Text(message) {
+		return handoffengine.TargetCreation{}, errors.New("目标会话首条用户消息不是注入消息")
+	}
 	return handoffengine.TargetCreation{
-		ThreadID:        threadID,
-		NativeKey:       sessions.Key("codex", nativeID),
-		NativePath:      path,
-		HomeID:          home,
-		FileInstanceID:  instance,
-		CWD:             cwd,
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:       threadID,
+			NativeKey:      sessions.Key("codex", nativeID),
+			NativePath:     path,
+			HomeID:         home,
+			FileInstanceID: instance,
+			CWD:            cwd,
+		},
 		InjectedMessage: message,
 		Lines:           transcript.Lines,
 		Head:            transcript.Heads[len(transcript.Heads)-1],
@@ -317,7 +334,13 @@ func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.
 		return failedPreflight("源会话缺少工作目录，无法预检"), nil
 	}
 	workspace := gitmeta.ProbeDirectory(ctx, record.SourceDeviceID, record.SourceCWD)
-	if outcome, ok := checkWorkspace(workspace); !ok {
+	if outcome, ok := handoffengine.CheckWorkspace(handoffengine.Workspace{
+		IsGit:       workspace.IsGit,
+		StatusKnown: workspace.StatusKnown,
+		Clean:       workspace.Clean,
+		HeadSHA:     workspace.HeadSHA,
+		RepoKey:     workspace.RepoKey,
+	}); !ok {
 		return outcome, nil
 	}
 	token, ok := h.token()
@@ -328,7 +351,19 @@ func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.
 	if err != nil {
 		return handoffengine.PreflightOutcome{}, fmt.Errorf("无法检查未确认输入：%w", err)
 	}
-	if reason := execution.UnconfirmedInputReason(executions, record.SourceLineageID); reason != "" {
+	inputs := make([]handoffengine.ExecutionInput, 0, len(executions))
+	for _, execution := range executions {
+		states := make([]string, 0, len(execution.Inputs))
+		for _, input := range execution.Inputs {
+			states = append(states, input.State)
+		}
+		inputs = append(inputs, handoffengine.ExecutionInput{
+			Key:         execution.Key,
+			InputHolder: execution.InputHolder,
+			InputStates: states,
+		})
+	}
+	if reason := handoffengine.UnconfirmedInputReason(inputs, record.SourceLineageID); reason != "" {
 		return failedPreflight(reason), nil
 	}
 	return handoffengine.PreflightOutcome{Passed: true, RepoKey: workspace.RepoKey, Commit: workspace.HeadSHA}, nil
@@ -341,15 +376,16 @@ func (h *handoffRunner) PreflightTarget(ctx context.Context, task handoffengine.
 	if strings.TrimSpace(record.TargetCwd) == "" {
 		return failedPreflight("目标工作目录为空"), nil
 	}
-	bin, home := h.codexBin, h.codexHome
-	switch record.TargetAgent {
-	case "codex":
-	case "claude":
-		bin, home = h.claudeBin, h.claudeHome
-	default:
+	// v1 is Claude → Codex. Any other target is rejected at request time; this
+	// guard keeps a stale record from reaching the wrong Agent path.
+	if record.TargetAgent != "codex" {
 		return failedPreflight("不支持的目标 Agent：" + record.TargetAgent), nil
 	}
-	target, err := h.engine.ProbeTargetFor(ctx, record.TargetAgent, bin, home)
+	probe := h.probeTarget
+	if probe == nil {
+		probe = h.engine.ProbeTargetFor
+	}
+	target, err := probe(ctx, record.TargetAgent, h.codexBin, h.codexHome)
 	if err != nil {
 		return handoffengine.PreflightOutcome{}, err
 	}
@@ -363,34 +399,26 @@ func (h *handoffRunner) PreflightTarget(ctx context.Context, task handoffengine.
 		}
 		return failedPreflight(message), nil
 	}
+	// Probe the running app-server before any source stop. A protocol or
+	// version mismatch must fail preflight, not the irreversible creation.
+	client, err := h.codexClient()
+	if err != nil {
+		return failedPreflight("无法启动 Codex app-server 能力探测：" + err.Error()), nil
+	}
+	if _, err := client.Probe(ctx, record.TargetCwd); err != nil {
+		return failedPreflight("目标 Codex 版本或 app-server 协议不受支持：" + err.Error()), nil
+	}
 	workspace := gitmeta.ProbeDirectory(ctx, record.TargetDeviceID, record.TargetCwd)
-	if outcome, ok := checkWorkspace(workspace); !ok {
+	if outcome, ok := handoffengine.CheckTargetWorkspace(handoffengine.Workspace{
+		IsGit:       workspace.IsGit,
+		StatusKnown: workspace.StatusKnown,
+		Clean:       workspace.Clean,
+		HeadSHA:     workspace.HeadSHA,
+		RepoKey:     workspace.RepoKey,
+	}, record.SourceRepoKey, record.SourceCommit); !ok {
 		return outcome, nil
 	}
-	if record.SourceRepoKey != "" && workspace.RepoKey != record.SourceRepoKey {
-		return failedPreflight("目标工作区仓库与源不一致"), nil
-	}
-	if record.SourceCommit != "" && workspace.HeadSHA != record.SourceCommit {
-		return failedPreflight("目标工作区提交与源不一致"), nil
-	}
 	return handoffengine.PreflightOutcome{Passed: true}, nil
-}
-
-func checkWorkspace(workspace sessions.RepoWorkspace) (handoffengine.PreflightOutcome, bool) {
-	switch {
-	case !workspace.IsGit:
-		return failedPreflight("工作区不是 Git 仓库"), false
-	case !workspace.StatusKnown:
-		return failedPreflight("无法确认工作区状态"), false
-	case !workspace.Clean:
-		return failedPreflight("工作区有未提交修改"), false
-	case workspace.HeadSHA == "":
-		return failedPreflight("工作区没有可用的提交"), false
-	case workspace.RepoKey == "":
-		return failedPreflight("无法归一工作区仓库"), false
-	default:
-		return handoffengine.PreflightOutcome{}, true
-	}
 }
 
 func failedPreflight(message string) handoffengine.PreflightOutcome {

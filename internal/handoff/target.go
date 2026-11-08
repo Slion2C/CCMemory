@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -88,28 +89,60 @@ func InjectionMessage(record Record, summaryBody string) string {
 	return b.String()
 }
 
+// TargetIdentity is the native target-session identity one device proves about
+// a created or resumed session. Reports, Hub bindings and engine creation
+// results embed it, so the six-tuple is declared and validated once.
+type TargetIdentity struct {
+	ThreadID       string `json:"threadId,omitempty"`
+	NativeKey      string `json:"nativeKey,omitempty"`
+	NativePath     string `json:"nativePath,omitempty"`
+	HomeID         string `json:"homeId,omitempty"`
+	FileInstanceID string `json:"fileInstanceId,omitempty"`
+	CWD            string `json:"cwd,omitempty"`
+}
+
+// Validate checks the identity fields. required reports whether every field
+// must be present (a successful binding) or only every non-empty field must be
+// well formed (a failure report that may carry partial identity).
+func (t TargetIdentity) Validate(required bool) error {
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"线程 ID", t.ThreadID},
+		{"native key", t.NativeKey},
+		{"原生路径", t.NativePath},
+		{"home", t.HomeID},
+		{"文件实例", t.FileInstanceID},
+		{"工作目录", t.CWD},
+	} {
+		if !required && field.value == "" {
+			continue
+		}
+		if !ValidReportText(field.value, 4096) {
+			return fmt.Errorf("%w：目标会话缺少有效的%s", ErrInvalidRequest, field.name)
+		}
+	}
+	return nil
+}
+
 // TargetReport is the target device's creation and binding report. A passed
 // report carries the native identity, the exact injected message and the first
 // history window; the Hub binds the copy and imports the lines. A failed
 // report carries one of the target failure codes.
 type TargetReport struct {
-	Role               Role              `json:"role"`
-	Passed             bool              `json:"passed"`
-	Message            string            `json:"message,omitempty"`
-	FailureCode        FailureCode       `json:"failureCode,omitempty"`
-	CreateProof        TargetCreateProof `json:"createProof,omitempty"`
-	ThreadID           string            `json:"threadId,omitempty"`
-	NativeKey          string            `json:"nativeKey,omitempty"`
-	NativePath         string            `json:"nativePath,omitempty"`
-	HomeID             string            `json:"homeId,omitempty"`
-	FileInstanceID     string            `json:"fileInstanceId,omitempty"`
-	CWD                string            `json:"cwd,omitempty"`
-	InjectedMessage    string            `json:"injectedMessage,omitempty"`
-	Lines              []string          `json:"lines,omitempty"`
-	Head               HistoryHead       `json:"head"`
-	FirstTurnCompleted bool              `json:"firstTurnCompleted,omitempty"`
-	TurnStatus         string            `json:"turnStatus,omitempty"`
-	Recovered          bool              `json:"recovered,omitempty"`
+	Role        Role              `json:"role"`
+	Passed      bool              `json:"passed"`
+	Message     string            `json:"message,omitempty"`
+	FailureCode FailureCode       `json:"failureCode,omitempty"`
+	CreateProof TargetCreateProof `json:"createProof,omitempty"`
+	TargetIdentity
+	InjectedMessage    string      `json:"injectedMessage,omitempty"`
+	Lines              []string    `json:"lines,omitempty"`
+	Head               HistoryHead `json:"head"`
+	FirstTurnCompleted bool        `json:"firstTurnCompleted,omitempty"`
+	TurnStatus         string      `json:"turnStatus,omitempty"`
+	Recovered          bool        `json:"recovered,omitempty"`
 }
 
 // Validate rejects a malformed target report before any record or lineage
@@ -138,24 +171,13 @@ func (r TargetReport) Validate() error {
 	if !r.Recovered {
 		return fmt.Errorf("%w：目标会话未证明可恢复", ErrInvalidRequest)
 	}
-	for _, field := range []struct {
-		name  string
-		value string
-		max   int
-	}{
-		{"线程 ID", r.ThreadID, 4096},
-		{"native key", r.NativeKey, 4096},
-		{"原生路径", r.NativePath, 4096},
-		{"home", r.HomeID, 4096},
-		{"文件实例", r.FileInstanceID, 4096},
-		{"工作目录", r.CWD, 4096},
-		// The injected message contains the whole summary body, so it uses the
-		// summary cap plus the provenance trailer and instruction.
-		{"注入消息", r.InjectedMessage, int(MaxSummaryBytes) + 64<<10},
-	} {
-		if !validReportText(field.value, field.max) {
-			return fmt.Errorf("%w：目标会话缺少有效的%s", ErrInvalidRequest, field.name)
-		}
+	if err := r.TargetIdentity.Validate(true); err != nil {
+		return err
+	}
+	// The injected message contains the whole summary body, so it uses the
+	// summary cap plus the provenance trailer and instruction.
+	if !ValidReportText(r.InjectedMessage, int(MaxSummaryBytes)+64<<10) {
+		return fmt.Errorf("%w：目标会话缺少有效的注入消息", ErrInvalidRequest)
 	}
 	if len(r.Lines) == 0 {
 		return fmt.Errorf("%w：目标会话没有首批历史", ErrInvalidRequest)
@@ -187,21 +209,8 @@ func (r TargetReport) validateFailure() error {
 	if !r.CreateProof.Valid() {
 		return fmt.Errorf("%w：未知的目标创建证据 %q", ErrInvalidRequest, r.CreateProof)
 	}
-	for _, field := range []struct {
-		name  string
-		value string
-		max   int
-	}{
-		{"线程 ID", r.ThreadID, 4096},
-		{"native key", r.NativeKey, 4096},
-		{"原生路径", r.NativePath, 4096},
-		{"home", r.HomeID, 4096},
-		{"文件实例", r.FileInstanceID, 4096},
-		{"工作目录", r.CWD, 4096},
-	} {
-		if field.value != "" && !validReportText(field.value, field.max) {
-			return fmt.Errorf("%w：目标会话缺少有效的%s", ErrInvalidRequest, field.name)
-		}
+	if err := r.TargetIdentity.Validate(false); err != nil {
+		return err
 	}
 	switch r.FailureCode {
 	case FailureTargetCreateFailed:
@@ -231,17 +240,27 @@ func (r TargetReport) validateFailure() error {
 	return nil
 }
 
-func validReportText(value string, max int) bool {
-	if value == "" || len(value) > max {
-		return false
-	}
-	for _, r := range value {
-		if r == '\t' || r == '\n' || r == '\r' {
+// FirstUserMessage decodes platform history lines (the redacted
+// agentrepo-display-v1 records the target reports) and returns the first user
+// message text. A record carries a list of decoded messages; empty records are
+// ordinary metadata. The Hub uses this to prove the injection message really is
+// the first user turn, not merely the text the device claims it sent.
+func FirstUserMessage(lines []string) (string, bool) {
+	for _, line := range lines {
+		var record struct {
+			Messages []struct {
+				Role string `json:"role"`
+				Text string `json:"text"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
 			continue
 		}
-		if r < 0x20 || r == 0x7f {
-			return false
+		for _, message := range record.Messages {
+			if message.Role == "user" {
+				return message.Text, true
+			}
 		}
 	}
-	return true
+	return "", false
 }

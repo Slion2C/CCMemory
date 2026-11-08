@@ -158,3 +158,20 @@ func TestHandoffRequestIDIsUnique(t *testing.T) {
 		t.Fatal("duplicate request id accepted")
 	}
 }
+
+func TestHandoffEventActionsAreSeededAndEnforced(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	var actions int
+	if err := s.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM handoff_event_actions`).Scan(&actions); err != nil {
+		t.Fatalf("read action lookup: %v", err)
+	}
+	if actions != 9 {
+		t.Fatalf("seeded actions = %d, want 9", actions)
+	}
+	if _, err := s.write.ExecContext(ctx,
+		`INSERT INTO handoff_events(id, handoff_id, action, created_at) VALUES ('ev-unknown','ho-unknown','unknown_action',?)`,
+		stamp(time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC))); err == nil {
+		t.Fatal("unknown handoff event action was accepted")
+	}
+}

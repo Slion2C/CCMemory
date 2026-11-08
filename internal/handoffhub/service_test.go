@@ -502,3 +502,11 @@ func TestGetAndListBySource(t *testing.T) {
 		t.Fatalf("empty list = %+v, %v", empty, err)
 	}
 }
+
+func TestCreateRejectsUnsupportedSourceAgent(t *testing.T) {
+	service, _, sources := newService(t)
+	sources.sources["lin-source"] = handoff.Source{LineageID: "lin-source", Agent: "codex", DeviceID: "dev-source"}
+	if _, err := service.Create(context.Background(), admin, validRequest()); !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("non-Claude source err = %v", err)
+	}
+}

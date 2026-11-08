@@ -21,12 +21,27 @@ const handoffColumns = `
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
 	target_copy_id, target_native_key, target_thread_id, target_create_proof, target_home_id,
-	target_file_instance_id, target_native_path,
+	target_file_instance_id, target_native_path, target_turn_status, target_recovered,
 	summary_sha256, summary_bytes, summary_tokens_estimated,
 	skill_version, redaction_rule_version, redaction_count,
+	hub_redaction_rule_version, hub_redaction_count,
 	created_at, updated_at, ready_at`
 
-const activeHandoffStatuses = `('requested', 'preflighting', 'stopping', 'summarizing', 'summary_ready', 'target_creating')`
+// handoffColumnCount drives the INSERT placeholders, so adding a column cannot
+// leave a stale magic number behind.
+var handoffColumnCount = len(strings.Split(strings.TrimSpace(handoffColumns), ","))
+
+// activeHandoffStatuses is derived from handoff.ActiveStatuses; the domain
+// package owns the state set and this query only renders it.
+var activeHandoffStatuses = handoffStatusSQL(handoff.ActiveStatuses())
+
+func handoffStatusSQL(statuses []handoff.Status) string {
+	quoted := make([]string, len(statuses))
+	for i, status := range statuses {
+		quoted[i] = "'" + string(status) + "'"
+	}
+	return "(" + strings.Join(quoted, ", ") + ")"
+}
 
 const handoffUpdateSQL = `
 	UPDATE handoffs SET
@@ -37,15 +52,16 @@ const handoffUpdateSQL = `
 		cut_id = ?, source_head = ?, source_adapter_version = ?,
 		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
 		target_copy_id = ?, target_native_key = ?, target_thread_id = ?, target_create_proof = ?, target_home_id = ?,
-		target_file_instance_id = ?, target_native_path = ?,
+		target_file_instance_id = ?, target_native_path = ?, target_turn_status = ?, target_recovered = ?,
 		summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
 		skill_version = ?, redaction_rule_version = ?, redaction_count = ?,
+		hub_redaction_rule_version = ?, hub_redaction_count = ?,
 		created_at = ?, updated_at = ?, ready_at = ?
 	WHERE id = ?`
 
 func handoffInsertSQL() string {
-	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` +
-		strings.Repeat("?, ", 40) + "?)"
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", handoffColumnCount), ", ")
+	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` + placeholders + `)`
 }
 
 // CreateHandoff persists a new record. The partial unique index rejects a
@@ -213,9 +229,10 @@ func handoffArgs(record handoff.Record) []any {
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
 		record.TargetCopyID, record.TargetNativeKey, record.TargetThreadID, string(record.TargetCreateProof), record.TargetHomeID,
-		record.TargetFileInstanceID, record.TargetNativePath,
+		record.TargetFileInstanceID, record.TargetNativePath, record.TargetTurnStatus, record.TargetRecovered,
 		record.SummarySHA256, record.SummaryBytes, record.SummaryTokensEstimated,
 		record.SkillVersion, record.RedactionRuleVersion, record.RedactionCount,
+		record.HubRedactionRuleVersion, record.HubRedactionCount,
 		stamp(record.CreatedAt), stamp(record.UpdatedAt), stampOptional(record.ReadyAt),
 	}
 }
@@ -242,9 +259,10 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,
 		&record.TargetCopyID, &record.TargetNativeKey, &record.TargetThreadID, &createProof, &record.TargetHomeID,
-		&record.TargetFileInstanceID, &record.TargetNativePath,
+		&record.TargetFileInstanceID, &record.TargetNativePath, &record.TargetTurnStatus, &record.TargetRecovered,
 		&record.SummarySHA256, &record.SummaryBytes, &record.SummaryTokensEstimated,
 		&record.SkillVersion, &record.RedactionRuleVersion, &record.RedactionCount,
+		&record.HubRedactionRuleVersion, &record.HubRedactionCount,
 		&createdAt, &updatedAt, &readyAt,
 	); err != nil {
 		return handoff.Record{}, err

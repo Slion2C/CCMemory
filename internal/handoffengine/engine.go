@@ -42,10 +42,9 @@ var (
 // thread_exists reuses this thread; not_started permits a new creation;
 // unknown keeps the handoff locked. It never imports an Agent package.
 type TargetCreateError struct {
-	Proof      handoff.TargetCreateProof
-	ThreadID   string
-	NativePath string
-	Err        error
+	Proof handoff.TargetCreateProof
+	handoff.TargetIdentity
+	Err error
 }
 
 func (e *TargetCreateError) Error() string {
@@ -123,12 +122,7 @@ type Summarizer interface {
 // TargetCreation is one created or resumed target session. Lines and Head are
 // the redacted platform history the Hub imports into the target lineage.
 type TargetCreation struct {
-	ThreadID           string
-	NativeKey          string
-	NativePath         string
-	HomeID             string
-	FileInstanceID     string
-	CWD                string
+	handoff.TargetIdentity
 	InjectedMessage    string
 	Lines              []string
 	Head               handoff.HistoryHead
@@ -311,12 +305,7 @@ func (e *Engine) createTarget(ctx context.Context, task Task) error {
 	report := handoff.TargetReport{
 		Role:               handoff.RoleTarget,
 		Passed:             true,
-		ThreadID:           creation.ThreadID,
-		NativeKey:          creation.NativeKey,
-		NativePath:         creation.NativePath,
-		HomeID:             creation.HomeID,
-		FileInstanceID:     creation.FileInstanceID,
-		CWD:                creation.CWD,
+		TargetIdentity:     creation.TargetIdentity,
 		InjectedMessage:    creation.InjectedMessage,
 		Lines:              creation.Lines,
 		Head:               creation.Head,
@@ -332,10 +321,7 @@ func (e *Engine) createTarget(ctx context.Context, task Task) error {
 }
 
 func (e *Engine) reportTargetFailure(ctx context.Context, task Task, code handoff.FailureCode, cause error) error {
-	message := strings.TrimSpace(cause.Error())
-	if len(message) > 1024 {
-		message = message[:1024]
-	}
+	message := handoff.TruncateMessage(cause.Error(), 1024)
 	report := handoff.TargetReport{
 		Role:        handoff.RoleTarget,
 		Passed:      false,
@@ -449,10 +435,7 @@ func (e *Engine) stopSource(ctx context.Context, task Task) error {
 }
 
 func (e *Engine) reportStopFailure(ctx context.Context, task Task, cause error) error {
-	message := strings.TrimSpace(cause.Error())
-	if len(message) > 1024 {
-		message = message[:1024]
-	}
+	message := handoff.TruncateMessage(cause.Error(), 1024)
 	_, reportErr := e.report.ReportStop(ctx, task, handoff.StopReport{
 		Role:    handoff.RoleSource,
 		Passed:  false,
@@ -495,10 +478,7 @@ func (e *Engine) summarizeSource(ctx context.Context, task Task) error {
 }
 
 func (e *Engine) reportSummaryFailure(ctx context.Context, task Task, code handoff.FailureCode, cause error) error {
-	message := strings.TrimSpace(cause.Error())
-	if len(message) > 1024 {
-		message = message[:1024]
-	}
+	message := handoff.TruncateMessage(cause.Error(), 1024)
 	_, reportErr := e.report.ReportSummary(ctx, task, handoff.SummaryReport{
 		Role:        handoff.RoleSource,
 		Passed:      false,

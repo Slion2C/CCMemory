@@ -86,11 +86,12 @@ Runner 上报 native key 与 copy 后，Hub 把 copy 绑定到目标 Lineage，�
 ### 9. 模块归属
 
 - `internal/handoff`：纯状态机、记录类型、摘要结构校验与失败码；不打开存储、不依赖 transport/agents。
+- `internal/handoffhub`：Hub 侧交接用例（管理员动作、设备阶段上报、摘要 CAS 复核、目标谱系创建/绑定端口）；只引用 `handoff` 与注入端口，不打开存储、HTTP 或 Agent。
 - `internal/handoffengine`：源端预检/停止/摘要与目标端创建/绑定的设备侧编排，通过 consumer-side ports 获取停止、摘要运行、目标创建、存储与上报能力。
 - `app`：唯一组合根，注入 ports 并保持组合代码在既有预算内；只有 `app` 导入 `handoffengine`。
 - Hub 侧记录写入沿用 `storage/sqlite` 与现有 lineage 事务，不新建写权威。
 
-`handoffengine` 与 `runnerengine`、`checkpointengine` 互不导入；需要复用的停止与上报能力由 `app` 以 port 注入。实现落地时在 `internal/architecture/tests_test.go` 增加对应规则。
+`handoffengine` 与 `runnerengine`、`checkpointengine` 互不导入；`handoffhub` 与 `handoffengine` 也互不导入。需要复用的停止与上报能力由 `app` 以 port 注入。`internal/architecture/tests_test.go` 将 `handoffhub` 纳入 domain 规则并强制这些边界。
 
 ## 理由
 

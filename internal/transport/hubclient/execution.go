@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 
+	"agentrepo/internal/handoff"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -81,6 +82,12 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 	}
 	if res.StatusCode == 401 {
 		return runner.ErrUnauthorized
+	}
+	// A deleted handoff answers 404. The source Runner must see the typed
+	// sentinel so it can treat the local cut as terminal; a generic HTTP error
+	// would make every cleanup poll fail forever.
+	if res.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/api/hub/handoffs/") {
+		return handoff.ErrNotFound
 	}
 	if res.StatusCode != 200 {
 		return fmt.Errorf("执行请求被拒绝（HTTP %d）", res.StatusCode)

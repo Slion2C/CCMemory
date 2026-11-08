@@ -2,6 +2,7 @@ package handoffhub_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -71,33 +72,44 @@ func targetRecord(t *testing.T) (handoff.Record, []byte) {
 	return record, []byte(validSummaryBody)
 }
 
-func targetHistory() []string {
+func targetHistory(message string) []string {
 	return []string{
-		"{\"messages\":[{\"role\":\"user\",\"text\":\"注入消息\"}]}\n",
+		"{\"messages\":[{\"role\":\"user\",\"text\":" + quoteJSONText(message) + "}]}\n",
 		"{\"messages\":[{\"role\":\"assistant\",\"text\":\"已收到\"}]}\n",
 	}
 }
 
+// quoteJSONText encodes text as a JSON string without the surrounding callers
+// needing to know the escaping rules.
+func quoteJSONText(value string) string {
+	raw, _ := json.Marshal(value)
+	return string(raw)
+}
+
 func passingTargetReport(t *testing.T, record handoff.Record, body []byte) handoff.TargetReport {
 	t.Helper()
-	lines := targetHistory()
+	message := handoff.InjectionMessage(record, string(body))
+	lines := targetHistory(message)
 	head, err := handoff.HeadFromLines(lines)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return handoff.TargetReport{
-		Role:            handoff.RoleTarget,
-		Passed:          true,
-		ThreadID:        "thread-1",
-		NativeKey:       "native-1",
-		NativePath:      "/home/codex/sessions/thread-1.jsonl",
-		HomeID:          "/home/codex",
-		FileInstanceID:  "instance-1",
-		CWD:             "/work/repo",
-		InjectedMessage: handoff.InjectionMessage(record, string(body)),
+		Role:   handoff.RoleTarget,
+		Passed: true,
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:       "thread-1",
+			NativeKey:      "native-1",
+			NativePath:     "/home/codex/sessions/thread-1.jsonl",
+			HomeID:         "/home/codex",
+			FileInstanceID: "instance-1",
+			CWD:            "/work/repo",
+		},
+		InjectedMessage: message,
 		Lines:           lines,
 		Head:            head,
 		Recovered:       true,
+		TurnStatus:      "completed",
 	}
 }
 
@@ -282,13 +294,12 @@ func TestTargetCreateFailureStoresProofAndNativeIdentity(t *testing.T) {
 		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
 	})
 	report := handoff.TargetReport{
-		Role:        handoff.RoleTarget,
-		Passed:      false,
-		FailureCode: handoff.FailureTargetCreateFailed,
-		CreateProof: handoff.TargetCreateProofThreadExists,
-		ThreadID:    "thread-1",
-		NativePath:  "/home/codex/sessions/thread-1.jsonl",
-		Message:     "thread/resume 无法验证注入消息",
+		Role:           handoff.RoleTarget,
+		Passed:         false,
+		FailureCode:    handoff.FailureTargetCreateFailed,
+		CreateProof:    handoff.TargetCreateProofThreadExists,
+		TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1", NativePath: "/home/codex/sessions/thread-1.jsonl"},
+		Message:        "thread/resume 无法验证注入消息",
 	}
 	got, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report)
 	if err != nil {
@@ -393,5 +404,35 @@ func TestTargetCreateFailureMovesToFailed(t *testing.T) {
 	repeat, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report)
 	if err != nil || repeat.Status != handoff.StatusFailed || len(repo.events) != 1 {
 		t.Fatalf("repeat = %+v, %v events=%d", repeat, err, len(repo.events))
+	}
+}
+
+func TestTargetReportVerifiesFirstUserMessageAndRecordsTurnEvidence(t *testing.T) {
+	record, body := targetRecord(t)
+	service, repo, _, _ := newTargetDeviceService(t, record, &fakeBinder{})
+	got, err := service.ReportTarget(context.Background(), "dev-target", record.ID, passingTargetReport(t, record, body))
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if got.Status != handoff.StatusReady || got.TargetTurnStatus != "completed" || !got.TargetRecovered {
+		t.Fatalf("record = %+v", got)
+	}
+	if repo.events[len(repo.events)-1].ToStatus != handoff.StatusReady {
+		t.Fatalf("events = %+v", repo.events)
+	}
+}
+
+func TestTargetReportRejectsHistoryWhoseFirstUserMessageIsNotTheInjection(t *testing.T) {
+	record, body := targetRecord(t)
+	service, _, _, _ := newTargetDeviceService(t, record, &fakeBinder{})
+	report := passingTargetReport(t, record, body)
+	report.Lines = targetHistory("另一条用户消息")
+	head, err := handoff.HeadFromLines(report.Lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report.Head = head
+	if _, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report); !errors.Is(err, handoff.ErrConflict) {
+		t.Fatalf("mismatched history err = %v", err)
 	}
 }

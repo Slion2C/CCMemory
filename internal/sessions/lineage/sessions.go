@@ -605,10 +605,17 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 				return err
 			}
 			for _, other := range states {
-				if !other.DiscardedBranch() && other.Parent != nil && other.Parent.LineageID == id {
-					blocked = true
-					break
+				if other.DiscardedBranch() || other.Parent == nil || other.Parent.LineageID != id {
+					continue
 				}
+				// A handoff target is not a checkpoint branch: its parent names
+				// the source for provenance only, and the target stays fully
+				// usable after the source is deleted. Only a fork child blocks.
+				if other.Parent.Kind == ParentKindHandoff {
+					continue
+				}
+				blocked = true
+				break
 			}
 		}
 		if blocked {

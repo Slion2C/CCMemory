@@ -222,6 +222,17 @@ export type Handoff = {
   skillVersion?: string;
   redactionRuleVersion?: string;
   redactionCount?: number;
+  /** Derived by the server from handoff.Status; the panel never re-declares
+   * the status sets. */
+  active: boolean;
+  cancellable: boolean;
+  /** Retry action from handoff.RetryPlan, or the reason it is blocked. */
+  retryLabel?: string;
+  retryBlocked?: string;
+  targetTurnStatus?: string;
+  targetRecovered?: boolean;
+  hubRedactionRuleVersion?: string;
+  hubRedactionCount?: number;
   createdAt: string;
   updatedAt: string;
   readyAt?: string;

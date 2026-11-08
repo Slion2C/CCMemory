@@ -2,26 +2,6 @@ package execution
 
 import "fmt"
 
-// UnconfirmedInputReason names the first input that a stop would lose, or
-// returns an empty string when every queued input is delivered and no input
-// lock is held. Callers use it before stopping a session for a handoff.
-func UnconfirmedInputReason(executions []ExecutionView, lineageID string) string {
-	for _, execution := range executions {
-		if execution.Key != lineageID {
-			continue
-		}
-		if execution.InputHolder != "" {
-			return "源会话仍有等待确认的输入"
-		}
-		for _, input := range execution.Inputs {
-			if input.State != "delivered" {
-				return "源会话仍有未确认的输入"
-			}
-		}
-	}
-	return ""
-}
-
 type QueuedInput struct {
 	ID    string `json:"id"`
 	Text  string `json:"text"`
