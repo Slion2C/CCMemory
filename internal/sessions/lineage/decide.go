@@ -494,7 +494,7 @@ func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time,
 		return Decision{}, true, err
 	}
 	title, agent := sessionMetadata(parent)
-	child := State{ID: q.ForkID, RepoKey: parent.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
+	child := State{ID: q.ForkID, RepoKey: parent.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{Kind: ParentKindFork, LineageID: parent.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
 	if q.Action == "branch.capture" || !caller.Admin {
 		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}
 		child.CheckpointRequest = &CheckpointRequest{ID: newID(), DeviceID: copy.DeviceID, CreatedAt: now}

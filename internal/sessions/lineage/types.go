@@ -4,6 +4,7 @@ package lineage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -173,10 +174,37 @@ type CodeBinding struct {
 	CheckpointID string `json:"checkpointId"`
 }
 
+// Parent kinds distinguish a checkpoint branch from a cross-agent handoff.
+// Legacy rows have no Kind and read back as a checkpoint branch (fork).
+const (
+	ParentKindFork    = "fork"
+	ParentKindHandoff = "handoff"
+)
+
 type Parent struct {
+	Kind         string `json:"kind,omitempty"`
 	LineageID    string `json:"lineageId"`
 	CheckpointID string `json:"checkpointId"`
 	Head         Head   `json:"head"`
+}
+
+// IsFork reports whether this parent link is a checkpoint branch. A missing
+// Kind is legacy fork data; every non-handoff kind keeps fork semantics.
+func (p *Parent) IsFork() bool { return p != nil && p.Kind != ParentKindHandoff }
+
+// UnmarshalJSON gives legacy rows that predate Kind the fork default on every
+// read, without a storage migration.
+func (p *Parent) UnmarshalJSON(data []byte) error {
+	type plain Parent
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.Kind == "" {
+		v.Kind = ParentKindFork
+	}
+	*p = Parent(v)
+	return nil
 }
 
 // CheckpointRequest is an explicit administrator save. It carries the device

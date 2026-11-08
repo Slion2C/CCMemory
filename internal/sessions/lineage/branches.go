@@ -29,7 +29,7 @@ func (s State) DiscardedBranch() bool { return s.Branch != nil && s.Branch.Statu
 func branchViews(states []State, parent string, now time.Time) []CheckpointBranchView {
 	var out []CheckpointBranchView
 	for _, st := range states {
-		if st.Branch == nil || st.Branch.Status != "pending" || st.Parent == nil || st.Parent.LineageID != parent {
+		if st.Branch == nil || st.Branch.Status != "pending" || !st.Parent.IsFork() || st.Parent.LineageID != parent {
 			continue
 		}
 		v := CheckpointBranchView{ID: st.ID, CheckpointBranch: *st.Branch, Head: st.HistoryHead, Base: st.Parent.Head, Progress: st.CheckpointRequest}
@@ -80,7 +80,7 @@ func (s *Service) ResolveBranch(ctx context.Context, caller Caller, parent, id, 
 		if !visible(caller, original.RepoKey) || !visible(caller, st.RepoKey) {
 			return ErrForbidden
 		}
-		if st.Branch == nil || st.Parent == nil || st.Parent.LineageID != parent {
+		if st.Branch == nil || !st.Parent.IsFork() || st.Parent.LineageID != parent {
 			return ErrConflict
 		}
 		if action == "promote" && st.Branch.Status == "promoted" || action == "discard" && st.DiscardedBranch() {
