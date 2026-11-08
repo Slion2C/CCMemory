@@ -213,6 +213,9 @@ export type Handoff = {
   targetCopyId?: string;
   targetNativeKey?: string;
   targetThreadId?: string;
+  targetNativePath?: string;
+  /** What the target device proved when target_create_failed occurred. */
+  targetCreateProof?: "not_started" | "thread_exists" | "unknown";
   summarySha256?: string;
   summaryBytes?: number;
   summaryTokensEstimated?: number;

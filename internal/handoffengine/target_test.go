@@ -3,6 +3,7 @@ package handoffengine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -99,7 +100,10 @@ func TestTargetCreationFailureMapsToFixedCodes(t *testing.T) {
 	}{
 		{"create", errors.New("app-server 创建失败"), handoff.FailureTargetCreateFailed},
 		{"unavailable", handoffengine.ErrTargetUnavailable, handoff.FailureTargetUnavailable},
-		{"bind", handoffengine.ErrTargetBindFailed, handoff.FailureTargetBindFailed},
+		{"bind", &handoffengine.TargetCreateError{
+			Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
+			Err: fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
+		}, handoff.FailureTargetBindFailed},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,6 +117,68 @@ func TestTargetCreationFailureMapsToFixedCodes(t *testing.T) {
 			if len(report.targets) != 1 || report.targets[0].Passed ||
 				report.targets[0].FailureCode != tc.want {
 				t.Fatalf("target reports = %+v", report.targets)
+			}
+		})
+	}
+}
+
+func TestTargetCreationFailureReportsProofAndIdentity(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		wantCode  handoff.FailureCode
+		wantProof handoff.TargetCreateProof
+		wantID    string
+	}{
+		{
+			name: "thread exists",
+			err: &handoffengine.TargetCreateError{
+				Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
+				NativePath: "/home/codex/sessions/thread-1.jsonl", Err: errors.New("恢复验证失败"),
+			},
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofThreadExists,
+			wantID: "thread-1",
+		},
+		{
+			name: "proven not started",
+			err: &handoffengine.TargetCreateError{
+				Proof: handoff.TargetCreateProofNotStarted, Err: errors.New("app-server 启动失败"),
+			},
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofNotStarted,
+		},
+		{
+			name: "no evidence",
+			err: &handoffengine.TargetCreateError{
+				Proof: handoff.TargetCreateProofUnknown, Err: errors.New("thread/start 未返回线程 ID"),
+			},
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofUnknown,
+		},
+		{
+			name: "bind failed with identity",
+			err: &handoffengine.TargetCreateError{
+				Proof: handoff.TargetCreateProofThreadExists, ThreadID: "thread-1",
+				NativePath: "/home/codex/sessions/thread-1.jsonl",
+				Err:        fmt.Errorf("%w：历史无法解析", handoffengine.ErrTargetBindFailed),
+			},
+			wantCode: handoff.FailureTargetBindFailed, wantProof: handoff.TargetCreateProofThreadExists,
+			wantID: "thread-1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: targetCreatingRecord(), Roles: []handoff.Role{handoff.RoleTarget}}}}
+			report := &fakeReporter{targetRecord: handoff.Record{Status: handoff.StatusFailed, FailureCode: tc.wantCode}}
+			engine := newTargetEngine(tasks, &fakeTargetCreator{err: tc.err}, report)
+			if err := engine.Poll(context.Background()); err != nil {
+				t.Fatalf("poll: %v", err)
+			}
+			if len(report.targets) != 1 {
+				t.Fatalf("target reports = %+v", report.targets)
+			}
+			got := report.targets[0]
+			if got.Passed || got.FailureCode != tc.wantCode || got.CreateProof != tc.wantProof ||
+				got.ThreadID != tc.wantID {
+				t.Fatalf("report = %+v", got)
 			}
 		})
 	}

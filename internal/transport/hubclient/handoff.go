@@ -14,6 +14,14 @@ func (c *ControlClient) HandoffAssignments(ctx context.Context, token string) ([
 	return out, err
 }
 
+// Handoff reads one handoff this device holds a role in. The source device
+// uses the terminal status to remove its local cut snapshot.
+func (c *ControlClient) Handoff(ctx context.Context, token, id string) (handoff.Record, error) {
+	var out handoff.Record
+	err := c.executionRequest(ctx, token, "GET", "/api/hub/handoffs/"+url.PathEscape(id)+"/status", nil, &out)
+	return out, err
+}
+
 // ReportHandoffPreflight submits one side's preflight result and returns the
 // resulting record. The call is idempotent for an unchanged report.
 func (c *ControlClient) ReportHandoffPreflight(ctx context.Context, token, id string, report handoff.PreflightReport) (handoff.Record, error) {

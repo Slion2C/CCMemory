@@ -18,6 +18,10 @@ type Service struct {
 	// capabilities is the complete Snapshot list: the built-in live behavior
 	// first, then the validated extras this process actually implements.
 	capabilities []string
+	// summaryCleanup removes handoff summary bodies after a session delete
+	// committed. Digests are captured inside the same transaction as the
+	// cascade so a concurrently created handoff cannot leak a body.
+	summaryCleanup func(context.Context, []string) error
 }
 
 type Options struct {
@@ -31,6 +35,10 @@ type Options struct {
 	// never a fixed catalogue, so it does not import app or transport packages.
 	// Empty keeps the historical two-capability Snapshot exactly.
 	ExtraCapabilities []string
+	// SummaryCleanup deletes the content-addressed handoff summaries owned by a
+	// deleted lineage. The store captures digests inside the delete transaction
+	// and this callback runs after it commits. Nil leaves bodies untouched.
+	SummaryCleanup func(ctx context.Context, digests []string) error
 }
 
 func New(store Store, opts Options) *Service {
@@ -47,7 +55,11 @@ func New(store Store, opts Options) *Service {
 		}
 		capabilities = append(capabilities, capability)
 	}
-	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery, capabilities: capabilities}
+	return &Service{
+		store: store, now: opts.Now, verify: opts.VerifyCheckpoint,
+		allowRecovery: opts.AllowRecovery, capabilities: capabilities,
+		summaryCleanup: opts.SummaryCleanup,
+	}
 }
 
 const (

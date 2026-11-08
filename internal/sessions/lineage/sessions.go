@@ -578,7 +578,8 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 	if !caller.Admin {
 		return ErrForbidden
 	}
-	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+	var summaryDigests []string
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err
@@ -616,8 +617,29 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 			}
 			return ErrConflict
 		}
+		// Capture the summaries the cascade is about to orphan while the rows
+		// are still visible in this write transaction.
+		if collector, ok := tx.(handoffSummaryCollector); ok {
+			summaryDigests, err = collector.HandoffSummaryDigests(id)
+			if err != nil {
+				return err
+			}
+		}
 		return tx.DeleteState(id)
 	})
+	if err != nil {
+		return err
+	}
+	if s.summaryCleanup != nil && len(summaryDigests) > 0 {
+		return s.summaryCleanup(ctx, summaryDigests)
+	}
+	return nil
+}
+
+// handoffSummaryCollector is implemented by the storage transaction. It is an
+// optional interface so test doubles do not need to understand handoffs.
+type handoffSummaryCollector interface {
+	HandoffSummaryDigests(lineageID string) ([]string, error)
 }
 
 // ApprovedRecovery proves an exact administrator-created start intent. It never

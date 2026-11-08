@@ -207,6 +207,7 @@ func (s *Server) Handler() http.Handler {
 	// The literal "assigned" route is more specific than the {id} wildcard, so
 	// it wins for the Runner task feed.
 	mux.HandleFunc("GET /api/hub/handoffs/assigned", s.hubHandoffAssigned)
+	mux.HandleFunc("GET /api/hub/handoffs/{id}/status", s.hubHandoffDeviceStatus)
 	mux.HandleFunc("GET /api/hub/handoffs/{id}/summary", s.hubHandoffSummary)
 	mux.HandleFunc("POST /api/hub/handoffs/{id}/summary", s.hubHandoffSummary)
 	mux.HandleFunc("GET /api/hub/handoffs/{id}", s.hubHandoff)

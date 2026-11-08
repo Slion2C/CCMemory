@@ -93,22 +93,23 @@ func InjectionMessage(record Record, summaryBody string) string {
 // history window; the Hub binds the copy and imports the lines. A failed
 // report carries one of the target failure codes.
 type TargetReport struct {
-	Role               Role        `json:"role"`
-	Passed             bool        `json:"passed"`
-	Message            string      `json:"message,omitempty"`
-	FailureCode        FailureCode `json:"failureCode,omitempty"`
-	ThreadID           string      `json:"threadId,omitempty"`
-	NativeKey          string      `json:"nativeKey,omitempty"`
-	NativePath         string      `json:"nativePath,omitempty"`
-	HomeID             string      `json:"homeId,omitempty"`
-	FileInstanceID     string      `json:"fileInstanceId,omitempty"`
-	CWD                string      `json:"cwd,omitempty"`
-	InjectedMessage    string      `json:"injectedMessage,omitempty"`
-	Lines              []string    `json:"lines,omitempty"`
-	Head               HistoryHead `json:"head"`
-	FirstTurnCompleted bool        `json:"firstTurnCompleted,omitempty"`
-	TurnStatus         string      `json:"turnStatus,omitempty"`
-	Recovered          bool        `json:"recovered,omitempty"`
+	Role               Role              `json:"role"`
+	Passed             bool              `json:"passed"`
+	Message            string            `json:"message,omitempty"`
+	FailureCode        FailureCode       `json:"failureCode,omitempty"`
+	CreateProof        TargetCreateProof `json:"createProof,omitempty"`
+	ThreadID           string            `json:"threadId,omitempty"`
+	NativeKey          string            `json:"nativeKey,omitempty"`
+	NativePath         string            `json:"nativePath,omitempty"`
+	HomeID             string            `json:"homeId,omitempty"`
+	FileInstanceID     string            `json:"fileInstanceId,omitempty"`
+	CWD                string            `json:"cwd,omitempty"`
+	InjectedMessage    string            `json:"injectedMessage,omitempty"`
+	Lines              []string          `json:"lines,omitempty"`
+	Head               HistoryHead       `json:"head"`
+	FirstTurnCompleted bool              `json:"firstTurnCompleted,omitempty"`
+	TurnStatus         string            `json:"turnStatus,omitempty"`
+	Recovered          bool              `json:"recovered,omitempty"`
 }
 
 // Validate rejects a malformed target report before any record or lineage
@@ -123,13 +124,16 @@ func (r TargetReport) Validate() error {
 	if !r.Passed {
 		switch r.FailureCode {
 		case FailureTargetUnavailable, FailureTargetCreateFailed, FailureTargetBindFailed:
-			return nil
+			return r.validateFailure()
 		default:
 			return fmt.Errorf("%w：目标失败码必须是 target_unavailable、target_create_failed 或 target_bind_failed", ErrInvalidRequest)
 		}
 	}
 	if r.FailureCode != "" {
 		return fmt.Errorf("%w：成功的目标会话结果不能携带失败码", ErrInvalidRequest)
+	}
+	if r.CreateProof != "" {
+		return fmt.Errorf("%w：成功的目标会话结果不能携带创建证据", ErrInvalidRequest)
 	}
 	if !r.Recovered {
 		return fmt.Errorf("%w：目标会话未证明可恢复", ErrInvalidRequest)
@@ -172,6 +176,57 @@ func (r TargetReport) Validate() error {
 	}
 	if head != r.Head || !r.Head.Valid() {
 		return fmt.Errorf("%w：目标历史头与上报的原始行不一致", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// validateFailure checks the identity and proof a failed target report may
+// carry. A device must not claim a thread exists without naming it, and must
+// not claim nothing started while also naming a thread.
+func (r TargetReport) validateFailure() error {
+	if !r.CreateProof.Valid() {
+		return fmt.Errorf("%w：未知的目标创建证据 %q", ErrInvalidRequest, r.CreateProof)
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"线程 ID", r.ThreadID, 4096},
+		{"native key", r.NativeKey, 4096},
+		{"原生路径", r.NativePath, 4096},
+		{"home", r.HomeID, 4096},
+		{"文件实例", r.FileInstanceID, 4096},
+		{"工作目录", r.CWD, 4096},
+	} {
+		if field.value != "" && !validReportText(field.value, field.max) {
+			return fmt.Errorf("%w：目标会话缺少有效的%s", ErrInvalidRequest, field.name)
+		}
+	}
+	switch r.FailureCode {
+	case FailureTargetCreateFailed:
+		switch r.CreateProof {
+		case TargetCreateProofNotStarted:
+			if r.ThreadID != "" || r.NativeKey != "" || r.NativePath != "" {
+				return fmt.Errorf("%w：已证明未启动时不能携带线程身份", ErrInvalidRequest)
+			}
+		case TargetCreateProofThreadExists:
+			if r.ThreadID == "" {
+				return fmt.Errorf("%w：已存在线程时必须携带线程 ID", ErrInvalidRequest)
+			}
+		case "", TargetCreateProofUnknown:
+			if r.ThreadID != "" {
+				return fmt.Errorf("%w：无法证明未启动时不能声称线程已存在", ErrInvalidRequest)
+			}
+		}
+	case FailureTargetUnavailable:
+		if r.ThreadID != "" || r.NativeKey != "" || r.NativePath != "" {
+			return fmt.Errorf("%w：目标不可用时不能携带线程身份", ErrInvalidRequest)
+		}
+	case FailureTargetBindFailed:
+		if r.ThreadID == "" {
+			return fmt.Errorf("%w：绑定失败必须携带已创建的线程 ID", ErrInvalidRequest)
+		}
 	}
 	return nil
 }

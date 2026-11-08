@@ -28,3 +28,10 @@ type SummaryCAS interface {
 	PutSummary(ctx context.Context, body []byte) (SummaryDigest, error)
 	GetSummary(ctx context.Context, sha256 string) ([]byte, error)
 }
+
+// SummaryDeleter removes a summary body after every handoff that references it
+// has been cascaded away. Deleting an absent body is not an error, so cleanup
+// is idempotent across restarts.
+type SummaryDeleter interface {
+	DeleteSummary(ctx context.Context, sha256 string) error
+}

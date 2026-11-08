@@ -28,7 +28,9 @@ func (f *fakeTargetCodex) Create(_ context.Context, req appserver.CreateRequest)
 	f.calls++
 	f.req = req
 	if f.err != nil {
-		return appserver.CreateResult{}, f.err
+		// The real client returns the partial native identity alongside a
+		// CreateError so the caller can resume the thread instead of recreating.
+		return f.result, f.err
 	}
 	if f.write != "" {
 		body := strings.Join(f.lines, "")
@@ -176,6 +178,59 @@ func TestCreateTargetReusesRecordedThreadWithoutCreating(t *testing.T) {
 	}
 	if creation.ThreadID != "thread-1" || creation.InjectedMessage != handoff.InjectionMessage(record, body) {
 		t.Fatalf("creation = %+v", creation)
+	}
+}
+
+func TestCreateTargetMapsCreateErrorProofAndIdentity(t *testing.T) {
+	dataDir := t.TempDir()
+	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
+	cases := []struct {
+		name      string
+		result    appserver.CreateResult
+		err       error
+		wantProof handoff.TargetCreateProof
+		wantID    string
+	}{
+		{
+			name:      "process start failed",
+			err:       &appserver.CreateError{Phase: "start", Err: errors.New("无法启动进程")},
+			wantProof: handoff.TargetCreateProofNotStarted,
+		},
+		{
+			name:      "app-server initialize failed",
+			err:       &appserver.CreateError{Phase: "initialize", Err: errors.New("初始化失败")},
+			wantProof: handoff.TargetCreateProofNotStarted,
+		},
+		{
+			name:      "thread start lost its response",
+			err:       &appserver.CreateError{Phase: "thread/start", Err: errors.New("RPC 断开")},
+			wantProof: handoff.TargetCreateProofUnknown,
+		},
+		{
+			name:      "recoverability verification failed after creation",
+			result:    appserver.CreateResult{ThreadID: "thread-1", NativePath: native},
+			err:       &appserver.CreateError{Phase: "verify", ThreadID: "thread-1", Err: errors.New("注入消息缺失")},
+			wantProof: handoff.TargetCreateProofThreadExists,
+			wantID:    "thread-1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record := targetRecordForApp(t, dataDir)
+			codex := &fakeTargetCodex{result: tc.result, err: tc.err}
+			device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+			_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+			var typed *handoffengine.TargetCreateError
+			if !errors.As(err, &typed) {
+				t.Fatalf("err = %v, want TargetCreateError", err)
+			}
+			if typed.Proof != tc.wantProof || typed.ThreadID != tc.wantID {
+				t.Fatalf("proof = %+v, want proof=%q thread=%q", typed, tc.wantProof, tc.wantID)
+			}
+			if tc.wantProof == handoff.TargetCreateProofThreadExists && typed.NativePath != native {
+				t.Fatalf("native path = %q, want %q", typed.NativePath, native)
+			}
+		})
 	}
 }
 

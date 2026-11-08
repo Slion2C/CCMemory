@@ -144,6 +144,85 @@ func TestTargetReportFailureNeedsTargetFailureCode(t *testing.T) {
 	}
 }
 
+func TestTargetReportAcceptsCreateFailureProofAndIdentity(t *testing.T) {
+	withThread := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofThreadExists,
+		ThreadID:    "thread-1",
+		NativePath:  "/home/codex/sessions/thread-1.jsonl",
+		Message:     "可恢复性验证失败",
+	}
+	if err := withThread.Validate(); err != nil {
+		t.Fatalf("thread_exists failure rejected: %v", err)
+	}
+	notStarted := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofNotStarted,
+	}
+	if err := notStarted.Validate(); err != nil {
+		t.Fatalf("not_started failure rejected: %v", err)
+	}
+	unknown := handoff.TargetReport{
+		Role:        handoff.RoleTarget,
+		FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof: handoff.TargetCreateProofUnknown,
+	}
+	if err := unknown.Validate(); err != nil {
+		t.Fatalf("unknown failure rejected: %v", err)
+	}
+}
+
+func TestTargetReportRejectsContradictoryCreateProof(t *testing.T) {
+	cases := map[string]handoff.TargetReport{
+		"thread exists without identity": {
+			Role:        handoff.RoleTarget,
+			FailureCode: handoff.FailureTargetCreateFailed,
+			CreateProof: handoff.TargetCreateProofThreadExists,
+		},
+		"not started with thread": {
+			Role:        handoff.RoleTarget,
+			FailureCode: handoff.FailureTargetCreateFailed,
+			CreateProof: handoff.TargetCreateProofNotStarted,
+			ThreadID:    "thread-1",
+		},
+		"unknown but names a thread": {
+			Role:        handoff.RoleTarget,
+			FailureCode: handoff.FailureTargetCreateFailed,
+			CreateProof: handoff.TargetCreateProofUnknown,
+			ThreadID:    "thread-1",
+		},
+		"unknown proof value": {
+			Role:        handoff.RoleTarget,
+			FailureCode: handoff.FailureTargetCreateFailed,
+			CreateProof: handoff.TargetCreateProof("probably"),
+		},
+		"passed report with create proof": {
+			Role:        handoff.RoleTarget,
+			Passed:      true,
+			CreateProof: handoff.TargetCreateProofThreadExists,
+		},
+	}
+	for name, report := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := report.Validate(); err == nil {
+				t.Fatal("contradictory report accepted")
+			}
+		})
+	}
+}
+
+func TestRecordValidateRejectsUnknownTargetCreateProof(t *testing.T) {
+	record := injectionRecord()
+	record.Status = handoff.StatusFailed
+	record.FailureCode = handoff.FailureTargetCreateFailed
+	record.TargetCreateProof = handoff.TargetCreateProof("probably")
+	if err := record.Validate(); err == nil {
+		t.Fatal("unknown proof accepted")
+	}
+}
+
 func TestRecordValidateRequiresTargetFieldsOnlyWhenPassed(t *testing.T) {
 	record := injectionRecord()
 	if err := record.Validate(); err != nil {

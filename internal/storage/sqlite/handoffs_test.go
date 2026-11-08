@@ -52,6 +52,7 @@ func TestHandoffRoundTrip(t *testing.T) {
 	want.SourceHead = "head-1"
 	want.SourceAdapterVersion = "claude-v1"
 	want.TargetLineageID = "lin-target"
+	want.TargetCreateProof = handoff.TargetCreateProofNotStarted
 	want.Attempt = 2
 	want.Status = handoff.StatusSummaryReady
 	want.SummarySHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

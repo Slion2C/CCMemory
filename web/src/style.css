@@ -1749,6 +1749,7 @@ code {
 .session-handoff-form input, .session-handoff-form select { max-width: 100%; }
 .handoff-status { font-weight: 600; }
 .handoff-status.failed { color: var(--error-ink); }
+.handoff-retry-blocked { display: block; margin-top: 6px; color: var(--error-ink); font-weight: 600; }
 .handoff-status.ready { color: var(--green); }
 .handoff-source-badge {
   padding: 1px 8px; border: 1px solid var(--green); border-radius: 999px;

@@ -43,6 +43,24 @@ func NewDevice(repo DeviceRepository, opts Options) *DeviceService {
 	return &DeviceService{repo: repo, summaries: opts.Summaries, binder: opts.Binder, now: now, newID: newID}
 }
 
+// Get reads one handoff for a device that holds a source or target role. The
+// source device uses it to decide whether its local cut snapshot is terminal
+// and can be removed; it never exposes another device's handoff.
+func (s *DeviceService) Get(ctx context.Context, deviceID, id string) (handoff.Record, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return handoff.Record{}, handoff.ErrForbidden
+	}
+	record, err := s.repo.Handoff(ctx, id)
+	if err != nil {
+		return handoff.Record{}, err
+	}
+	if record.SourceDeviceID != deviceID && record.TargetDeviceID != deviceID {
+		return handoff.Record{}, handoff.ErrWrongDevice
+	}
+	return record, nil
+}
+
 // Assigned returns the active handoffs this device has a role in.
 func (s *DeviceService) Assigned(ctx context.Context, deviceID string) ([]handoff.DeviceAssignment, error) {
 	deviceID = strings.TrimSpace(deviceID)
@@ -545,11 +563,33 @@ func (s *DeviceService) ReportTarget(ctx context.Context, deviceID, id string, r
 }
 
 // targetFailure writes a target creation failure. Repeating the same durable
-// failure is idempotent.
+// failure is idempotent. The report's native identity and creation proof are
+// recorded before the state transition so a later retry can decide between
+// reusing the existing thread, creating again, or staying locked.
 func targetFailure(record handoff.Record, report handoff.TargetReport, now time.Time) (handoff.Record, bool, error) {
 	switch record.Status {
 	case handoff.StatusTargetCreating:
-		next, _, err := handoff.DecideFailed(record, report.FailureCode, truncateMessage(report.Message), now)
+		next := record
+		if report.ThreadID != "" {
+			next.TargetThreadID = report.ThreadID
+		}
+		if report.NativeKey != "" {
+			next.TargetNativeKey = report.NativeKey
+		}
+		if report.NativePath != "" {
+			next.TargetNativePath = report.NativePath
+		}
+		if report.HomeID != "" {
+			next.TargetHomeID = report.HomeID
+		}
+		if report.FileInstanceID != "" {
+			next.TargetFileInstanceID = report.FileInstanceID
+		}
+		if report.CWD != "" {
+			next.TargetCwd = report.CWD
+		}
+		next.TargetCreateProof = targetCreateProof(report)
+		next, _, err := handoff.DecideFailed(next, report.FailureCode, truncateMessage(report.Message), now)
 		return next, true, err
 	case handoff.StatusFailed:
 		if record.FailureCode == report.FailureCode {
@@ -559,6 +599,24 @@ func targetFailure(record handoff.Record, report handoff.TargetReport, now time.
 	default:
 		return handoff.Record{}, false, handoff.ErrConflict
 	}
+}
+
+// targetCreateProof normalizes a failure report for retry planning. A creation
+// failure without a proof is unknown, never implicitly not_started; a bind
+// failure always names an existing thread.
+func targetCreateProof(report handoff.TargetReport) handoff.TargetCreateProof {
+	proof := report.CreateProof
+	if proof == "" {
+		if report.FailureCode == handoff.FailureTargetBindFailed {
+			return handoff.TargetCreateProofThreadExists
+		}
+		return handoff.TargetCreateProofUnknown
+	}
+	if report.FailureCode == handoff.FailureTargetBindFailed &&
+		proof != handoff.TargetCreateProofThreadExists {
+		return handoff.TargetCreateProofThreadExists
+	}
+	return proof
 }
 
 // requireInjection derives the exact first user message from the stored

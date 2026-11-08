@@ -30,6 +30,9 @@ type HandoffService interface {
 // the source or target device recorded on the handoff.
 type HandoffDeviceService interface {
 	Assigned(ctx context.Context, deviceID string) ([]handoff.DeviceAssignment, error)
+	// Get reads one handoff the device holds a source or target role in. The
+	// source device uses terminal status to clean its local cut snapshot.
+	Get(ctx context.Context, deviceID, id string) (handoff.Record, error)
 	ReportPreflight(ctx context.Context, deviceID, id string, report handoff.PreflightReport) (handoff.Record, error)
 	ReportStop(ctx context.Context, deviceID, id string, report handoff.StopReport) (handoff.Record, error)
 	UploadSummary(ctx context.Context, deviceID, id string, body []byte) (handoff.SummaryDigest, error)
@@ -39,18 +42,20 @@ type HandoffDeviceService interface {
 	Summary(ctx context.Context, deviceID, id string) (handoff.SummaryContent, error)
 }
 
-// isHandoffDevicePath admits Runner device tokens only on the device task feed
-// and the per-record device action path. The administrator routes stay outside
-// this predicate.
+// isHandoffDevicePath admits Runner device tokens only on the device task feed,
+// the per-record read used for local cut cleanup, and the device action path.
+// The administrator routes stay outside this predicate.
 func isHandoffDevicePath(r *http.Request) bool {
 	if r.Method == http.MethodGet {
 		if r.URL.Path == "/api/hub/handoffs/assigned" {
 			return true
 		}
 		rest, ok := strings.CutPrefix(r.URL.Path, "/api/hub/handoffs/")
-		// The target device downloads the summary body. The service still
-		// checks the device against the handoff target.
-		return ok && strings.HasSuffix(rest, "/summary") && strings.Count(rest, "/") == 1
+		// The target device downloads the summary body; the source device reads
+		// a scoped status to decide whether its local cut is terminal. Neither
+		// is the administrator per-record read.
+		return ok && strings.Count(rest, "/") == 1 &&
+			(strings.HasSuffix(rest, "/summary") || strings.HasSuffix(rest, "/status"))
 	}
 	if r.Method != http.MethodPost {
 		return false
@@ -254,6 +259,23 @@ func readJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64)
 		return false
 	}
 	return true
+}
+
+// hubHandoffDeviceStatus returns one handoff to a device that holds a source or
+// target role. The source Runner uses the terminal status to clean its local
+// cut snapshot; this is deliberately not the administrator per-record read.
+func (s *Server) hubHandoffDeviceStatus(w http.ResponseWriter, r *http.Request) {
+	if s.HandoffDevices == nil {
+		fail(w, http.StatusNotFound, "接口不存在")
+		return
+	}
+	principal, _ := auth.PrincipalFrom(r.Context())
+	out, err := s.HandoffDevices.Get(r.Context(), principal.DeviceID, r.PathValue("id"))
+	if err != nil {
+		handoffError(w, err)
+		return
+	}
+	response(w, out)
 }
 
 // hubHandoffAssigned returns the active handoffs this Runner device has a role
