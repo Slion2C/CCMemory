@@ -47,8 +47,11 @@ type Server struct {
 	Sessions                SessionDirectory
 	Blobs                   ContentService
 	Terminal                TerminalService
-	Assets                  fs.FS
-	AllowedHosts            map[string]bool
+	// Handoffs is the administrator capability for cross-agent handoff
+	// records. Hub mode sets it; local and verify leave it nil.
+	Handoffs     HandoffService
+	Assets       fs.FS
+	AllowedHosts map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
@@ -196,6 +199,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/hub/projects/observations", s.hubWorkspaceObservations)
 	mux.HandleFunc("GET /api/hub/sessions", s.hubSessions)
 	mux.HandleFunc("POST /api/hub/sessions", s.hubSessions)
+	mux.HandleFunc("GET /api/hub/handoffs", s.hubHandoffs)
+	mux.HandleFunc("POST /api/hub/handoffs", s.hubHandoffs)
+	mux.HandleFunc("GET /api/hub/handoffs/{id}", s.hubHandoff)
+	mux.HandleFunc("POST /api/hub/handoffs/{id}", s.hubHandoff)
 	mux.HandleFunc("DELETE /api/hub/sessions/{id}", s.hubSessionDelete)
 	mux.HandleFunc("POST /api/hub/sessions/{id}/commands", s.hubSessionCommand)
 	mux.HandleFunc("GET /api/hub/sessions/{id}/objects/{sha}", s.hubSessionPackage)

@@ -176,6 +176,48 @@ export type AgentCapability = {
   available: boolean;
 };
 
+/** Cross-agent handoff stages. The UI only needs to know which stages are
+ * active and which still allow cancellation. */
+export type HandoffStatus =
+  | "requested"
+  | "preflighting"
+  | "stopping"
+  | "summarizing"
+  | "summary_ready"
+  | "target_creating"
+  | "ready"
+  | "failed"
+  | "cancelled";
+
+export type Handoff = {
+  id: string;
+  requestId?: string;
+  status: HandoffStatus;
+  failureCode?: string;
+  failureMessage?: string;
+  attempt: number;
+  sourceLineageId: string;
+  sourceAgent: string;
+  sourceDeviceId: string;
+  targetAgent: string;
+  targetDeviceId: string;
+  targetCwd: string;
+  summarySha256?: string;
+  summaryBytes?: number;
+  summaryTokensEstimated?: number;
+  createdAt: string;
+  updatedAt: string;
+  readyAt?: string;
+};
+
+export type HandoffCreate = {
+  sourceLineageId: string;
+  targetDeviceId: string;
+  targetCwd: string;
+  targetAgent: string;
+  requestId?: string;
+};
+
 export type DeviceInfo = {
   id: string;
   name: string;
@@ -294,6 +336,30 @@ export async function api<T>(path: string, method = "GET", body?: unknown, optio
   } finally {
     signals.forEach((signal) => signal.removeEventListener("abort", abort));
   }
+}
+
+/** One Hub handoff, read by ID. */
+export function fetchHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`);
+}
+
+/** Every handoff for a source lineage, newest first. */
+export function listHandoffs(sourceLineageId: string): Promise<Handoff[]> {
+  return api<Handoff[]>(
+    `/hub/handoffs?sourceLineageId=${encodeURIComponent(sourceLineageId)}`,
+  );
+}
+
+/** Administrator create. A repeated requestId resolves to the same record. */
+export function createHandoff(input: HandoffCreate): Promise<Handoff> {
+  return api<Handoff>("/hub/handoffs", "POST", input);
+}
+
+/** Cancel through summary_ready. target_creating and later return 409. */
+export function cancelHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "cancel",
+  });
 }
 
 let streamAuthProbe: { epoch: number; promise: Promise<boolean> } | undefined;

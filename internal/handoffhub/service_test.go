@@ -1,0 +1,395 @@
+package handoffhub_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"agentrepo/internal/handoff"
+	"agentrepo/internal/handoffhub"
+)
+
+var testNow = time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+
+type fakeRepo struct {
+	records map[string]handoff.Record
+	events  []handoff.Event
+	active  map[string]string
+}
+
+func newFakeRepo() *fakeRepo {
+	return &fakeRepo{records: map[string]handoff.Record{}, active: map[string]string{}}
+}
+
+func (f *fakeRepo) CreateHandoff(_ context.Context, record handoff.Record) error {
+	if _, ok := f.records[record.ID]; ok {
+		return handoff.ErrActiveConflict
+	}
+	f.records[record.ID] = record
+	if record.Status.Active() {
+		if _, ok := f.active[record.SourceLineageID]; ok {
+			return handoff.ErrActiveConflict
+		}
+		f.active[record.SourceLineageID] = record.ID
+	}
+	return nil
+}
+
+func (f *fakeRepo) Handoff(_ context.Context, id string) (handoff.Record, error) {
+	record, ok := f.records[id]
+	if !ok {
+		return handoff.Record{}, handoff.ErrNotFound
+	}
+	return record, nil
+}
+
+func (f *fakeRepo) HandoffsBySource(_ context.Context, source string) ([]handoff.Record, error) {
+	out := []handoff.Record{}
+	for _, record := range f.records {
+		if record.SourceLineageID == source {
+			out = append(out, record)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeRepo) ActiveHandoff(_ context.Context, source string) (handoff.Record, bool, error) {
+	id, ok := f.active[source]
+	if !ok {
+		return handoff.Record{}, false, nil
+	}
+	return f.records[id], true, nil
+}
+
+func (f *fakeRepo) HandoffByRequest(_ context.Context, requestID string) (handoff.Record, bool, error) {
+	if requestID == "" {
+		return handoff.Record{}, false, nil
+	}
+	for _, record := range f.records {
+		if record.RequestID == requestID {
+			return record, true, nil
+		}
+	}
+	return handoff.Record{}, false, nil
+}
+
+func (f *fakeRepo) UpdateHandoff(_ context.Context, record handoff.Record) error {
+	if _, ok := f.records[record.ID]; !ok {
+		return handoff.ErrNotFound
+	}
+	f.records[record.ID] = record
+	return nil
+}
+
+func (f *fakeRepo) CreateHandoffWithEvent(_ context.Context, record handoff.Record, event handoff.Event) error {
+	if record.RequestID != "" {
+		for _, existing := range f.records {
+			if existing.RequestID == record.RequestID {
+				return handoff.ErrRequestConflict
+			}
+		}
+	}
+	if record.Status.Active() {
+		if _, ok := f.active[record.SourceLineageID]; ok {
+			return handoff.ErrActiveConflict
+		}
+		f.active[record.SourceLineageID] = record.ID
+	}
+	f.records[record.ID] = record
+	f.events = append(f.events, event)
+	return nil
+}
+
+func (f *fakeRepo) UpdateHandoffWithEvent(_ context.Context, record handoff.Record, expected handoff.Status, event handoff.Event) error {
+	current, ok := f.records[record.ID]
+	if !ok {
+		return handoff.ErrNotFound
+	}
+	if current.Status != expected {
+		return handoff.ErrConflict
+	}
+	f.records[record.ID] = record
+	if !record.Status.Active() {
+		delete(f.active, record.SourceLineageID)
+	}
+	f.events = append(f.events, event)
+	return nil
+}
+
+type fakeSources struct {
+	sources map[string]handoff.Source
+	err     error
+}
+
+func (f *fakeSources) HandoffSource(_ context.Context, _ handoff.Caller, id string) (handoff.Source, error) {
+	if f.err != nil {
+		return handoff.Source{}, f.err
+	}
+	source, ok := f.sources[id]
+	if !ok {
+		return handoff.Source{}, handoff.ErrSourceNotBound
+	}
+	return source, nil
+}
+
+var admin = handoff.Caller{Principal: "admin-1", DeviceID: "dev-admin", Admin: true, Repos: []string{"*"}}
+
+func newService(t *testing.T) (*handoffhub.Service, *fakeRepo, *fakeSources) {
+	t.Helper()
+	repo := newFakeRepo()
+	sources := &fakeSources{sources: map[string]handoff.Source{
+		"lin-source": {LineageID: "lin-source", Agent: "claude", DeviceID: "dev-source"},
+	}}
+	next := 0
+	service := handoffhub.New(repo, sources, handoffhub.Options{
+		Now: func() time.Time { return testNow },
+		NewID: func(prefix string) string {
+			next++
+			return fmt.Sprintf("%s%d", prefix, next)
+		},
+	})
+	return service, repo, sources
+}
+
+func validRequest() handoff.CreateRequest {
+	return handoff.CreateRequest{
+		SourceLineageID: "lin-source",
+		TargetDeviceID:  "dev-target",
+		TargetCwd:       "/work/repo",
+		TargetAgent:     "codex",
+		RequestID:       "req-1",
+	}
+}
+
+func TestCreatePersistsRequestAndAudit(t *testing.T) {
+	service, repo, _ := newService(t)
+	record, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if record.ID == "" || record.Status != handoff.StatusRequested {
+		t.Fatalf("record = %+v", record)
+	}
+	if record.SourceAgent != "claude" || record.SourceDeviceID != "dev-source" {
+		t.Fatalf("source not resolved: %+v", record)
+	}
+	if record.TargetAgent != "codex" || record.TargetDeviceID != "dev-target" || record.TargetCwd != "/work/repo" {
+		t.Fatalf("target not recorded: %+v", record)
+	}
+	if record.RequestID != "req-1" || !record.CreatedAt.Equal(testNow) {
+		t.Fatalf("request metadata = %+v", record)
+	}
+	if len(repo.events) != 1 {
+		t.Fatalf("events = %d, want 1", len(repo.events))
+	}
+	event := repo.events[0]
+	if event.Action != handoff.EventCreated || event.HandoffID != record.ID ||
+		event.ActorID != "admin-1" || event.DeviceID != "dev-admin" ||
+		event.FromStatus != "" || event.ToStatus != handoff.StatusRequested {
+		t.Fatalf("audit event = %+v", event)
+	}
+}
+
+func TestCreateRequiresAdmin(t *testing.T) {
+	service, repo, _ := newService(t)
+	_, err := service.Create(context.Background(), handoff.Caller{Principal: "user"}, validRequest())
+	if !errors.Is(err, handoff.ErrForbidden) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(repo.records) != 0 {
+		t.Fatal("non-admin created a record")
+	}
+}
+
+func TestCreateValidatesFields(t *testing.T) {
+	cases := map[string]func(*handoff.CreateRequest){
+		"missing source":    func(q *handoff.CreateRequest) { q.SourceLineageID = "" },
+		"missing device":    func(q *handoff.CreateRequest) { q.TargetDeviceID = "" },
+		"missing cwd":       func(q *handoff.CreateRequest) { q.TargetCwd = "" },
+		"relative cwd":      func(q *handoff.CreateRequest) { q.TargetCwd = "work/repo" },
+		"unsupported agent": func(q *handoff.CreateRequest) { q.TargetAgent = "claude" },
+		"unknown agent":     func(q *handoff.CreateRequest) { q.TargetAgent = "mystery" },
+		"long request id":   func(q *handoff.CreateRequest) { q.RequestID = string(make([]byte, 200)) },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			service, repo, _ := newService(t)
+			q := validRequest()
+			mutate(&q)
+			if _, err := service.Create(context.Background(), admin, q); !errors.Is(err, handoff.ErrInvalidRequest) {
+				t.Fatalf("err = %v", err)
+			}
+			if len(repo.records) != 0 {
+				t.Fatal("invalid request wrote a record")
+			}
+		})
+	}
+}
+
+func TestCreateRejectsUnboundSource(t *testing.T) {
+	service, repo, _ := newService(t)
+	q := validRequest()
+	q.SourceLineageID = "missing"
+	if _, err := service.Create(context.Background(), admin, q); !errors.Is(err, handoff.ErrSourceNotBound) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(repo.records) != 0 {
+		t.Fatal("unbound source wrote a record")
+	}
+}
+
+func TestCreateIsIdempotentByRequestID(t *testing.T) {
+	service, repo, _ := newService(t)
+	first, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	second, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if first.ID != second.ID {
+		t.Fatalf("ids differ: %s vs %s", first.ID, second.ID)
+	}
+	if len(repo.records) != 1 || len(repo.events) != 1 {
+		t.Fatalf("records=%d events=%d", len(repo.records), len(repo.events))
+	}
+
+	changed := validRequest()
+	changed.TargetCwd = "/work/other"
+	if _, err := service.Create(context.Background(), admin, changed); !errors.Is(err, handoff.ErrRequestConflict) {
+		t.Fatalf("reused request id err = %v", err)
+	}
+}
+
+func TestCreateIsIdempotentForSameActiveTarget(t *testing.T) {
+	service, repo, _ := newService(t)
+	first, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	repeat := validRequest()
+	repeat.RequestID = ""
+	second, err := service.Create(context.Background(), admin, repeat)
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if first.ID != second.ID {
+		t.Fatalf("ids differ: %s vs %s", first.ID, second.ID)
+	}
+
+	other := validRequest()
+	other.RequestID = ""
+	other.TargetDeviceID = "dev-other"
+	if _, err := service.Create(context.Background(), admin, other); !errors.Is(err, handoff.ErrActiveConflict) {
+		t.Fatalf("different target err = %v", err)
+	}
+	if len(repo.records) != 1 {
+		t.Fatalf("records = %d", len(repo.records))
+	}
+}
+
+func TestCancelMovesThroughSummaryReadyAndIsIdempotent(t *testing.T) {
+	service, repo, _ := newService(t)
+	record, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	cancelled, err := service.Cancel(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if cancelled.Status != handoff.StatusCancelled {
+		t.Fatalf("status = %q", cancelled.Status)
+	}
+	if len(repo.events) != 2 {
+		t.Fatalf("events = %d, want 2", len(repo.events))
+	}
+	event := repo.events[1]
+	if event.Action != handoff.EventCancelled || event.FromStatus != handoff.StatusRequested ||
+		event.ToStatus != handoff.StatusCancelled || event.ActorID != "admin-1" {
+		t.Fatalf("cancel event = %+v", event)
+	}
+
+	again, err := service.Cancel(context.Background(), admin, record.ID)
+	if err != nil {
+		t.Fatalf("repeat cancel: %v", err)
+	}
+	if again.ID != record.ID || again.Status != handoff.StatusCancelled {
+		t.Fatalf("repeat = %+v", again)
+	}
+	if len(repo.events) != 2 {
+		t.Fatalf("repeat cancel wrote an event: %d", len(repo.events))
+	}
+}
+
+func TestCancelRejectsTargetCreatingAndLater(t *testing.T) {
+	for _, status := range []handoff.Status{handoff.StatusTargetCreating, handoff.StatusReady, handoff.StatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			service, repo, _ := newService(t)
+			record, err := service.Create(context.Background(), admin, validRequest())
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			record.Status = status
+			if status == handoff.StatusTargetCreating {
+				record.TargetLineageID = "lin-target"
+			}
+			if status == handoff.StatusFailed {
+				record.FailureCode = handoff.FailurePreflightFailed
+				record.FailureMessage = "离线"
+			}
+			if err := repo.UpdateHandoff(context.Background(), record); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			before := len(repo.events)
+			want := handoff.ErrCancelTooLate
+			if status == handoff.StatusFailed {
+				want = handoff.ErrConflict
+			}
+			if _, err := service.Cancel(context.Background(), admin, record.ID); !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+			if len(repo.events) != before {
+				t.Fatal("rejected cancel wrote an event")
+			}
+		})
+	}
+}
+
+func TestCancelRejectsNonAdmin(t *testing.T) {
+	service, _, _ := newService(t)
+	record, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := service.Cancel(context.Background(), handoff.Caller{Principal: "user"}, record.ID); !errors.Is(err, handoff.ErrForbidden) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestGetAndListBySource(t *testing.T) {
+	service, _, _ := newService(t)
+	record, err := service.Create(context.Background(), admin, validRequest())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := service.Get(context.Background(), record.ID)
+	if err != nil || got.ID != record.ID {
+		t.Fatalf("get = %+v, %v", got, err)
+	}
+	if _, err := service.Get(context.Background(), "missing"); !errors.Is(err, handoff.ErrNotFound) {
+		t.Fatalf("missing = %v", err)
+	}
+	list, err := service.BySource(context.Background(), "lin-source")
+	if err != nil || len(list) != 1 || list[0].ID != record.ID {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	empty, err := service.BySource(context.Background(), "other")
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty list = %+v, %v", empty, err)
+	}
+}

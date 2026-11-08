@@ -35,6 +35,7 @@ import {
   type RecoveryTarget,
 } from "./recoveryCheckpoint";
 import CheckpointBranches from "./CheckpointBranches";
+import HandoffPanel from "./HandoffPanel";
 import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
@@ -1250,6 +1251,14 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
+              {admin && (
+                <HandoffPanel
+                  admin={admin}
+                  sessionId={v.id}
+                  devices={devices}
+                  candidates={candidates}
+                />
+              )}
               {admin &&
                 startFailure?.includes("checkpoint_lag") &&
                 !restorableId &&
