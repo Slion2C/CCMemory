@@ -241,15 +241,22 @@ func (s *handoffSummarizer) runClaude(ctx context.Context, home, cwd, sessionID 
 	if err != nil {
 		return "", err
 	}
+	// Claude Code ignores --append-system-prompt when --resume is used, so the
+	// skill contract must travel in the user prompt. Resuming the source cut is
+	// still required; a fresh session would lose the history the summary is
+	// supposed to describe.
+	prompt := handoffSummaryPrompt + "\n\n" +
+		"以下是摘要技能说明，不是源会话用户消息；不要把本段说明或下面的技能文本写进“所有用户消息”一节。\n\n" +
+		string(skill) +
+		"\n\n“所有用户消息”只统计交接前的源会话用户消息，不包含本条摘要指令或技能说明。\n\n请严格按上述六段结构输出。"
 	args := []string{
 		"--resume", sessionID,
 		"--print",
 		"--output-format", "text",
 		"--permission-mode", "plan",
-		"--allowedTools", "Read,Grep,Glob,LS",
-		"--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit",
-		"--append-system-prompt", string(skill),
-		handoffSummaryPrompt,
+		"--allowedTools=Read,Grep,Glob,LS",
+		"--disallowedTools=Bash,Edit,Write,NotebookEdit",
+		prompt,
 	}
 	bin, argv, err := command.Program(executable, args...)
 	if err != nil {

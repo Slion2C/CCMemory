@@ -260,10 +260,16 @@ func TestSummarizerRunsIsolatedClaudeAndRedacts(t *testing.T) {
 		t.Fatalf("decode fake report: %v", err)
 	}
 	joined := strings.Join(report.Args, " ")
-	for _, want := range []string{"--resume " + fixture.sessionID, "--print", "--permission-mode plan", "--disallowedTools", "--append-system-prompt"} {
+	for _, want := range []string{"--resume " + fixture.sessionID, "--print", "--permission-mode plan", "--disallowedTools"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("args lack %q: %s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "--append-system-prompt") {
+		t.Fatalf("summary must not rely on --append-system-prompt with --resume: %s", joined)
+	}
+	if len(report.Args) == 0 || !strings.Contains(report.Args[len(report.Args)-1], "## 主要请求和意图") {
+		t.Fatalf("summary prompt does not carry the skill contract: %#v", report.Args)
 	}
 	if report.CWD != fixture.workspace {
 		t.Fatalf("cwd = %q, want %q", report.CWD, fixture.workspace)
