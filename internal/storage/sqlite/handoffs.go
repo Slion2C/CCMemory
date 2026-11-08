@@ -14,7 +14,7 @@ import (
 var _ handoff.Repository = (*Store)(nil)
 
 const handoffColumns = `
-	id, status, failure_code, failure_message, attempt,
+	id, request_id, status, failure_code, failure_message, attempt,
 	source_lineage_id, source_agent, source_device_id, source_copy_id,
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
@@ -24,16 +24,29 @@ const handoffColumns = `
 
 const activeHandoffStatuses = `('requested', 'preflighting', 'stopping', 'summarizing', 'summary_ready', 'target_creating')`
 
+const handoffUpdateSQL = `
+	UPDATE handoffs SET
+		request_id = ?, status = ?, failure_code = ?, failure_message = ?, attempt = ?,
+		source_lineage_id = ?, source_agent = ?, source_device_id = ?, source_copy_id = ?,
+		cut_id = ?, source_head = ?, source_adapter_version = ?,
+		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
+		summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
+		skill_version = ?, redaction_rule_version = ?, redaction_count = ?,
+		created_at = ?, updated_at = ?, ready_at = ?
+	WHERE id = ?`
+
+func handoffInsertSQL() string {
+	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` +
+		strings.Repeat("?, ", 25) + "?)"
+}
+
 // CreateHandoff persists a new record. The partial unique index rejects a
 // second active handoff for the same source lineage.
 func (s *Store) CreateHandoff(ctx context.Context, record handoff.Record) error {
 	if err := record.Validate(); err != nil {
 		return err
 	}
-	_, err := s.write.ExecContext(ctx, `
-		INSERT INTO handoffs (`+handoffColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, handoffArgs(record)...)
+	_, err := s.write.ExecContext(ctx, handoffInsertSQL(), handoffArgs(record)...)
 	if err != nil {
 		return handoffWriteError(err)
 	}
@@ -49,17 +62,7 @@ func (s *Store) UpdateHandoff(ctx context.Context, record handoff.Record) error 
 	}
 	args := handoffArgs(record)[1:]
 	args = append(args, record.ID)
-	res, err := s.write.ExecContext(ctx, `
-		UPDATE handoffs SET
-			status = ?, failure_code = ?, failure_message = ?, attempt = ?,
-			source_lineage_id = ?, source_agent = ?, source_device_id = ?, source_copy_id = ?,
-			cut_id = ?, source_head = ?, source_adapter_version = ?,
-			target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
-			summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
-			skill_version = ?, redaction_rule_version = ?, redaction_count = ?,
-			created_at = ?, updated_at = ?, ready_at = ?
-		WHERE id = ?
-	`, args...)
+	res, err := s.write.ExecContext(ctx, handoffUpdateSQL, args...)
 	if err != nil {
 		return handoffWriteError(err)
 	}
@@ -127,7 +130,7 @@ func handoffArgs(record handoff.Record) []any {
 		target = record.TargetLineageID
 	}
 	return []any{
-		record.ID, string(record.Status), string(record.FailureCode), record.FailureMessage, record.Attempt,
+		record.ID, record.RequestID, string(record.Status), string(record.FailureCode), record.FailureMessage, record.Attempt,
 		record.SourceLineageID, record.SourceAgent, record.SourceDeviceID, record.SourceCopyID,
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
@@ -150,7 +153,7 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 		readyAt              string
 	)
 	if err := row.Scan(
-		&record.ID, &status, &failureCode, &record.FailureMessage, &record.Attempt,
+		&record.ID, &record.RequestID, &status, &failureCode, &record.FailureMessage, &record.Attempt,
 		&record.SourceLineageID, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCopyID,
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,

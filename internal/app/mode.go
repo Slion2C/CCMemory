@@ -26,6 +26,7 @@ import (
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
+	"agentrepo/internal/handoffhub"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -696,6 +697,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
 		engine := cfg.recoveryEngine()
 		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
+		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and

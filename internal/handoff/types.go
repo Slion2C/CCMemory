@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -172,6 +173,7 @@ type Summary struct {
 // placement, summary provenance, attempts and failure state.
 type Record struct {
 	ID                     string      `json:"id"`
+	RequestID              string      `json:"requestId,omitempty"`
 	Status                 Status      `json:"status"`
 	FailureCode            FailureCode `json:"failureCode,omitempty"`
 	FailureMessage         string      `json:"failureMessage,omitempty"`
@@ -203,7 +205,78 @@ var (
 	ErrInvalidTransition = errors.New("非法的交接状态转换")
 	// ErrNotRetryable rejects a retry of a failure that has no retry path.
 	ErrNotRetryable = errors.New("该失败不可重试")
+	// ErrInvalidRequest rejects an administrator request whose fields are
+	// malformed before any record is written.
+	ErrInvalidRequest = errors.New("交接请求无效")
+	// ErrForbidden rejects a caller who is not a Hub administrator. The HTTP
+	// layer checks first; the service repeats the check so a direct caller
+	// cannot bypass it.
+	ErrForbidden = errors.New("需要管理员权限")
+	// ErrSourceNotBound rejects a source that is not a Hub lineage, including
+	// an unknown or hidden one.
+	ErrSourceNotBound = errors.New("源会话未绑定交接谱系")
+	// ErrConflict means the record moved between the read and the guarded write.
+	ErrConflict = errors.New("交接状态已变化")
+	// ErrCancelTooLate rejects cancellation from target_creating onward.
+	ErrCancelTooLate = errors.New("交接已进入目标创建阶段，不能取消")
+	// ErrRequestConflict rejects reusing one request id for a different request.
+	ErrRequestConflict = errors.New("请求编号已用于不同的交接")
 )
+
+// Caller is the authenticated administrator acting on a handoff. The HTTP
+// layer constructs it from the request context; it is never decoded from JSON.
+type Caller struct {
+	Principal string
+	DeviceID  string
+	Admin     bool
+	Repos     []string
+}
+
+// CreateRequest is the administrator input for a new handoff.
+type CreateRequest struct {
+	SourceLineageID string `json:"sourceLineageId"`
+	TargetDeviceID  string `json:"targetDeviceId"`
+	TargetCwd       string `json:"targetCwd"`
+	TargetAgent     string `json:"targetAgent"`
+	RequestID       string `json:"requestId,omitempty"`
+}
+
+// Source is the resolved origin lineage of a handoff.
+type Source struct {
+	LineageID string
+	Agent     string
+	DeviceID  string
+}
+
+// SourceResolver is the consumer-side port for proving that a source lineage
+// exists and is visible to the administrator. app implements it from lineage.
+type SourceResolver interface {
+	HandoffSource(ctx context.Context, caller Caller, lineageID string) (Source, error)
+}
+
+// EventAction is the audited lifecycle action.
+type EventAction string
+
+const (
+	EventCreated   EventAction = "created"
+	EventCancelled EventAction = "cancelled"
+)
+
+// Event is one append-only audit row for a handoff. Storage has no update or
+// delete path for events; the record and its event are written in one
+// transaction when they describe the same transition.
+type Event struct {
+	ID            string
+	HandoffID     string
+	Action        EventAction
+	ActorID       string
+	DeviceID      string
+	FromStatus    Status
+	ToStatus      Status
+	FailureCode   FailureCode
+	SummarySHA256 string
+	CreatedAt     time.Time
+}
 
 // Validate checks the fields every persisted handoff must carry.
 func (r Record) Validate() error {

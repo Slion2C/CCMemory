@@ -19,5 +19,16 @@ type Repository interface {
 	Handoff(ctx context.Context, id string) (Record, error)
 	HandoffsBySource(ctx context.Context, sourceLineageID string) ([]Record, error)
 	ActiveHandoff(ctx context.Context, sourceLineageID string) (Record, bool, error)
+	HandoffByRequest(ctx context.Context, requestID string) (Record, bool, error)
 	UpdateHandoff(ctx context.Context, record Record) error
+}
+
+// AdminRepository is the Hub administrator port. The WithEvent methods write
+// the record change and its audit event in one transaction. UpdateHandoffWith
+// Event only succeeds while the stored status still equals expected; otherwise
+// it returns ErrConflict (or ErrNotFound when the record is gone).
+type AdminRepository interface {
+	Repository
+	CreateHandoffWithEvent(ctx context.Context, record Record, event Event) error
+	UpdateHandoffWithEvent(ctx context.Context, record Record, expected Status, event Event) error
 }
