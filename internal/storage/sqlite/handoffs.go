@@ -15,7 +15,9 @@ var _ handoff.Repository = (*Store)(nil)
 
 const handoffColumns = `
 	id, request_id, status, failure_code, failure_message, attempt,
-	source_lineage_id, source_agent, source_device_id, source_copy_id,
+	source_lineage_id, source_agent, source_device_id, source_cwd,
+	source_repo_key, source_commit, source_preflight, source_preflight_message,
+	target_preflight, target_preflight_message, source_copy_id,
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
 	summary_sha256, summary_bytes, summary_tokens_estimated,
@@ -27,7 +29,9 @@ const activeHandoffStatuses = `('requested', 'preflighting', 'stopping', 'summar
 const handoffUpdateSQL = `
 	UPDATE handoffs SET
 		request_id = ?, status = ?, failure_code = ?, failure_message = ?, attempt = ?,
-		source_lineage_id = ?, source_agent = ?, source_device_id = ?, source_copy_id = ?,
+		source_lineage_id = ?, source_agent = ?, source_device_id = ?, source_cwd = ?,
+		source_repo_key = ?, source_commit = ?, source_preflight = ?, source_preflight_message = ?,
+		target_preflight = ?, target_preflight_message = ?, source_copy_id = ?,
 		cut_id = ?, source_head = ?, source_adapter_version = ?,
 		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
 		summary_sha256 = ?, summary_bytes = ?, summary_tokens_estimated = ?,
@@ -37,7 +41,7 @@ const handoffUpdateSQL = `
 
 func handoffInsertSQL() string {
 	return `INSERT INTO handoffs (` + handoffColumns + `) VALUES (` +
-		strings.Repeat("?, ", 25) + "?)"
+		strings.Repeat("?, ", 32) + "?)"
 }
 
 // CreateHandoff persists a new record. The partial unique index rejects a
@@ -124,6 +128,34 @@ func (s *Store) ActiveHandoff(ctx context.Context, sourceLineageID string) (hand
 	return record, true, nil
 }
 
+// AssignedHandoffs lists active handoffs this device holds a role in, oldest
+// first. Terminal records are excluded because the Hub is their only state
+// authority; a Runner must not replay old work.
+func (s *Store) AssignedHandoffs(ctx context.Context, deviceID string) ([]handoff.Record, error) {
+	if deviceID == "" {
+		return []handoff.Record{}, nil
+	}
+	rows, err := s.read.QueryContext(ctx, `
+		SELECT `+handoffColumns+` FROM handoffs
+		WHERE status IN `+activeHandoffStatuses+`
+			AND (source_device_id = ? OR target_device_id = ?)
+		ORDER BY created_at, id
+	`, deviceID, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取本设备交接任务：%w", err)
+	}
+	defer rows.Close()
+	out := make([]handoff.Record, 0)
+	for rows.Next() {
+		record, err := scanHandoff(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, record)
+	}
+	return out, rows.Err()
+}
+
 func handoffArgs(record handoff.Record) []any {
 	var target any
 	if record.TargetLineageID != "" {
@@ -131,7 +163,9 @@ func handoffArgs(record handoff.Record) []any {
 	}
 	return []any{
 		record.ID, record.RequestID, string(record.Status), string(record.FailureCode), record.FailureMessage, record.Attempt,
-		record.SourceLineageID, record.SourceAgent, record.SourceDeviceID, record.SourceCopyID,
+		record.SourceLineageID, record.SourceAgent, record.SourceDeviceID, record.SourceCWD,
+		record.SourceRepoKey, record.SourceCommit, string(record.SourcePreflight), record.SourcePreflightMessage,
+		string(record.TargetPreflight), record.TargetPreflightMessage, record.SourceCopyID,
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
 		record.SummarySHA256, record.SummaryBytes, record.SummaryTokensEstimated,
@@ -146,15 +180,18 @@ type rowScanner interface {
 
 func scanHandoff(row rowScanner) (handoff.Record, error) {
 	var (
-		record               handoff.Record
-		status, failureCode  string
-		targetLineage        sql.NullString
-		createdAt, updatedAt string
-		readyAt              string
+		record                           handoff.Record
+		status, failureCode              string
+		sourcePreflight, targetPreflight string
+		targetLineage                    sql.NullString
+		createdAt, updatedAt             string
+		readyAt                          string
 	)
 	if err := row.Scan(
 		&record.ID, &record.RequestID, &status, &failureCode, &record.FailureMessage, &record.Attempt,
-		&record.SourceLineageID, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCopyID,
+		&record.SourceLineageID, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCWD,
+		&record.SourceRepoKey, &record.SourceCommit, &sourcePreflight, &record.SourcePreflightMessage,
+		&targetPreflight, &record.TargetPreflightMessage, &record.SourceCopyID,
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,
 		&record.SummarySHA256, &record.SummaryBytes, &record.SummaryTokensEstimated,
@@ -165,6 +202,8 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 	}
 	record.Status = handoff.Status(status)
 	record.FailureCode = handoff.FailureCode(failureCode)
+	record.SourcePreflight = handoff.PreflightStatus(sourcePreflight)
+	record.TargetPreflight = handoff.PreflightStatus(targetPreflight)
 	record.TargetLineageID = targetLineage.String
 	var err error
 	if record.CreatedAt, err = parseStamp(createdAt); err != nil {

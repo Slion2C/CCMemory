@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -149,13 +150,144 @@ type Effect struct {
 	Kind EffectKind
 }
 
-// SourceCut is the immutable source cut a summary describes.
+// SourceCut is the immutable source cut a summary describes. It is metadata
+// only: the native snapshot itself stays on the source device and never enters
+// the content-addressed store.
 type SourceCut struct {
-	CutID                string
-	SourceHead           string
-	SourceAdapterVersion string
-	SourceCopyID         string
-	SourceDeviceID       string
+	CutID                string `json:"cutId"`
+	SourceHead           string `json:"sourceHead"`
+	SourceAdapterVersion string `json:"sourceAdapterVersion"`
+	SourceCopyID         string `json:"sourceCopyId,omitempty"`
+	SourceDeviceID       string `json:"sourceDeviceId,omitempty"`
+}
+
+// Valid reports whether the cut names every part the handoff record requires.
+func (c SourceCut) Valid() bool {
+	return strings.TrimSpace(c.CutID) != "" &&
+		ValidSHA256(c.SourceHead) &&
+		strings.TrimSpace(c.SourceAdapterVersion) != ""
+}
+
+// Role is the device role a handoff task assigns. A source and target may be
+// the same physical device.
+type Role string
+
+const (
+	RoleSource Role = "source"
+	RoleTarget Role = "target"
+)
+
+// Valid reports whether r is one of the fixed roles.
+func (r Role) Valid() bool { return r == RoleSource || r == RoleTarget }
+
+// PreflightStatus is the recorded result of one device's preflight.
+type PreflightStatus string
+
+const (
+	// PreflightPending means that device has not reported yet.
+	PreflightPending PreflightStatus = ""
+	// PreflightPassed means the device verified its side.
+	PreflightPassed PreflightStatus = "passed"
+	// PreflightFailed means the device rejected its side.
+	PreflightFailed PreflightStatus = "failed"
+)
+
+// Valid reports whether s is a stored preflight state.
+func (s PreflightStatus) Valid() bool {
+	return s == PreflightPending || s == PreflightPassed || s == PreflightFailed
+}
+
+// PreflightReport is one device's preflight result. RepoKey and Commit are
+// supplied by the source side so the target can prove it is on the same
+// repository and commit.
+type PreflightReport struct {
+	Role    Role   `json:"role"`
+	Passed  bool   `json:"passed"`
+	Message string `json:"message,omitempty"`
+	RepoKey string `json:"repoKey,omitempty"`
+	Commit  string `json:"commit,omitempty"`
+}
+
+// Validate rejects a malformed report before any record is written.
+func (r PreflightReport) Validate() error {
+	if !r.Role.Valid() {
+		return fmt.Errorf("%w：未知预检角色 %q", ErrInvalidRequest, r.Role)
+	}
+	if len(r.Message) > 1024 || len(r.RepoKey) > 1024 || len(r.Commit) > 256 {
+		return fmt.Errorf("%w：预检结果超出长度限制", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// StopEvidence is the device's proof that the source process tree ended. The
+// Hub validates it structurally; the device only produces it after the
+// existing same-agent stop path accepted the evidence.
+type StopEvidence struct {
+	Supervisor       string `json:"supervisor"`
+	InputClosed      bool   `json:"inputClosed"`
+	ActiveProcesses  int    `json:"activeProcesses"`
+	FinalHistoryHead string `json:"finalHistoryHead"`
+	ExitError        string `json:"exitError,omitempty"`
+}
+
+// Valid reports whether e proves a completed stop with a final history head.
+func (e StopEvidence) Valid() bool {
+	return strings.TrimSpace(e.Supervisor) != "" &&
+		e.InputClosed &&
+		e.ActiveProcesses == 0 &&
+		ValidSHA256(e.FinalHistoryHead)
+}
+
+// StopReport is the source device's stop result. A failed report carries no
+// cut and moves the handoff to failed(stop_failed) while leaving the source
+// locked exactly as the stop attempt left it.
+type StopReport struct {
+	Role     Role         `json:"role"`
+	Passed   bool         `json:"passed"`
+	Message  string       `json:"message,omitempty"`
+	Evidence StopEvidence `json:"evidence"`
+	Cut      SourceCut    `json:"cut"`
+}
+
+// Validate rejects malformed stop input. A passing report must carry complete
+// evidence and a complete cut whose head equals the proven final head.
+func (r StopReport) Validate() error {
+	if r.Role != RoleSource {
+		return fmt.Errorf("%w：停止结果必须来自源设备", ErrInvalidRequest)
+	}
+	if len(r.Message) > 1024 {
+		return fmt.Errorf("%w：停止结果超出长度限制", ErrInvalidRequest)
+	}
+	if !r.Passed {
+		return nil
+	}
+	if !r.Evidence.Valid() {
+		return fmt.Errorf("%w：停止证明不完整", ErrInvalidRequest)
+	}
+	if !r.Cut.Valid() {
+		return fmt.Errorf("%w：源码切点不完整", ErrInvalidRequest)
+	}
+	if r.Cut.SourceHead != r.Evidence.FinalHistoryHead {
+		return fmt.Errorf("%w：源码切点与最终历史不一致", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// DeviceAssignment is one task returned to a Runner. Roles are the roles that
+// device holds for the handoff; when the device is both, both are present.
+type DeviceAssignment struct {
+	Handoff Record `json:"handoff"`
+	Roles   []Role `json:"roles"`
+}
+
+// HasRole reports whether roles contains want.
+func HasRole(roles []Role, want Role) bool {
+	for _, role := range roles {
+		if role == want {
+			return true
+		}
+	}
+	return false
 }
 
 // Summary is the stored summary metadata. The body lives in a content-addressed
@@ -172,32 +304,39 @@ type Summary struct {
 // Record is one cross-agent handoff. It carries the source cut, the target
 // placement, summary provenance, attempts and failure state.
 type Record struct {
-	ID                     string      `json:"id"`
-	RequestID              string      `json:"requestId,omitempty"`
-	Status                 Status      `json:"status"`
-	FailureCode            FailureCode `json:"failureCode,omitempty"`
-	FailureMessage         string      `json:"failureMessage,omitempty"`
-	Attempt                int         `json:"attempt"`
-	SourceLineageID        string      `json:"sourceLineageId"`
-	SourceAgent            string      `json:"sourceAgent"`
-	SourceDeviceID         string      `json:"sourceDeviceId"`
-	SourceCopyID           string      `json:"sourceCopyId,omitempty"`
-	CutID                  string      `json:"cutId,omitempty"`
-	SourceHead             string      `json:"sourceHead,omitempty"`
-	SourceAdapterVersion   string      `json:"sourceAdapterVersion,omitempty"`
-	TargetLineageID        string      `json:"targetLineageId,omitempty"`
-	TargetAgent            string      `json:"targetAgent"`
-	TargetDeviceID         string      `json:"targetDeviceId"`
-	TargetCwd              string      `json:"targetCwd"`
-	SummarySHA256          string      `json:"summarySha256,omitempty"`
-	SummaryBytes           int64       `json:"summaryBytes,omitempty"`
-	SummaryTokensEstimated int         `json:"summaryTokensEstimated,omitempty"`
-	SkillVersion           string      `json:"skillVersion,omitempty"`
-	RedactionRuleVersion   string      `json:"redactionRuleVersion,omitempty"`
-	RedactionCount         int         `json:"redactionCount,omitempty"`
-	CreatedAt              time.Time   `json:"createdAt"`
-	UpdatedAt              time.Time   `json:"updatedAt"`
-	ReadyAt                time.Time   `json:"readyAt,omitempty"`
+	ID                     string          `json:"id"`
+	RequestID              string          `json:"requestId,omitempty"`
+	Status                 Status          `json:"status"`
+	FailureCode            FailureCode     `json:"failureCode,omitempty"`
+	FailureMessage         string          `json:"failureMessage,omitempty"`
+	Attempt                int             `json:"attempt"`
+	SourceLineageID        string          `json:"sourceLineageId"`
+	SourceAgent            string          `json:"sourceAgent"`
+	SourceDeviceID         string          `json:"sourceDeviceId"`
+	SourceCWD              string          `json:"sourceCwd,omitempty"`
+	SourceRepoKey          string          `json:"sourceRepoKey,omitempty"`
+	SourceCommit           string          `json:"sourceCommit,omitempty"`
+	SourcePreflight        PreflightStatus `json:"sourcePreflight,omitempty"`
+	SourcePreflightMessage string          `json:"sourcePreflightMessage,omitempty"`
+	TargetPreflight        PreflightStatus `json:"targetPreflight,omitempty"`
+	TargetPreflightMessage string          `json:"targetPreflightMessage,omitempty"`
+	SourceCopyID           string          `json:"sourceCopyId,omitempty"`
+	CutID                  string          `json:"cutId,omitempty"`
+	SourceHead             string          `json:"sourceHead,omitempty"`
+	SourceAdapterVersion   string          `json:"sourceAdapterVersion,omitempty"`
+	TargetLineageID        string          `json:"targetLineageId,omitempty"`
+	TargetAgent            string          `json:"targetAgent"`
+	TargetDeviceID         string          `json:"targetDeviceId"`
+	TargetCwd              string          `json:"targetCwd"`
+	SummarySHA256          string          `json:"summarySha256,omitempty"`
+	SummaryBytes           int64           `json:"summaryBytes,omitempty"`
+	SummaryTokensEstimated int             `json:"summaryTokensEstimated,omitempty"`
+	SkillVersion           string          `json:"skillVersion,omitempty"`
+	RedactionRuleVersion   string          `json:"redactionRuleVersion,omitempty"`
+	RedactionCount         int             `json:"redactionCount,omitempty"`
+	CreatedAt              time.Time       `json:"createdAt"`
+	UpdatedAt              time.Time       `json:"updatedAt"`
+	ReadyAt                time.Time       `json:"readyAt,omitempty"`
 }
 
 var (
@@ -221,6 +360,9 @@ var (
 	ErrCancelTooLate = errors.New("交接已进入目标创建阶段，不能取消")
 	// ErrRequestConflict rejects reusing one request id for a different request.
 	ErrRequestConflict = errors.New("请求编号已用于不同的交接")
+	// ErrWrongDevice rejects a device that does not hold the claimed role on a
+	// handoff. A device may only report for its own source or target side.
+	ErrWrongDevice = errors.New("设备与交接角色不匹配")
 )
 
 // Caller is the authenticated administrator acting on a handoff. The HTTP
@@ -241,11 +383,14 @@ type CreateRequest struct {
 	RequestID       string `json:"requestId,omitempty"`
 }
 
-// Source is the resolved origin lineage of a handoff.
+// Source is the resolved origin lineage of a handoff. CWD and CopyID are the
+// starting point for source preflight; the source device re-probes them.
 type Source struct {
 	LineageID string
 	Agent     string
 	DeviceID  string
+	CWD       string
+	CopyID    string
 }
 
 // SourceResolver is the consumer-side port for proving that a source lineage
@@ -258,8 +403,10 @@ type SourceResolver interface {
 type EventAction string
 
 const (
-	EventCreated   EventAction = "created"
-	EventCancelled EventAction = "cancelled"
+	EventCreated         EventAction = "created"
+	EventCancelled       EventAction = "cancelled"
+	EventPreflightReport EventAction = "preflight_report"
+	EventStopReport      EventAction = "stop_report"
 )
 
 // Event is one append-only audit row for a handoff. Storage has no update or
@@ -299,7 +446,41 @@ func (r Record) Validate() error {
 	if r.TargetAgent == "" || r.TargetDeviceID == "" || r.TargetCwd == "" {
 		return errors.New("交接缺少目标 Agent、设备或工作目录")
 	}
+	if !r.SourcePreflight.Valid() || !r.TargetPreflight.Valid() {
+		return errors.New("交接携带未知预检状态")
+	}
 	return nil
+}
+
+// RecordPreflight stores one preflight result on the record without changing
+// status. Callers must still use DecideStartPreflight, DecidePreflightPassed
+// or DecideFailed for every status transition.
+func RecordPreflight(r Record, report PreflightReport, now time.Time) Record {
+	next := r
+	message := strings.TrimSpace(report.Message)
+	if len(message) > 1024 {
+		message = message[:1024]
+	}
+	switch report.Role {
+	case RoleSource:
+		if report.Passed {
+			next.SourcePreflight = PreflightPassed
+			next.SourceRepoKey = strings.TrimSpace(report.RepoKey)
+			next.SourceCommit = strings.TrimSpace(report.Commit)
+		} else {
+			next.SourcePreflight = PreflightFailed
+		}
+		next.SourcePreflightMessage = message
+	case RoleTarget:
+		if report.Passed {
+			next.TargetPreflight = PreflightPassed
+		} else {
+			next.TargetPreflight = PreflightFailed
+		}
+		next.TargetPreflightMessage = message
+	}
+	next.UpdatedAt = now
+	return next
 }
 
 func expectStatus(r Record, want Status) (Record, error) {
@@ -455,6 +636,16 @@ func DecideRetry(r Record, now time.Time) (Record, []Effect, error) {
 	next.FailureMessage = ""
 	next.Attempt++
 	next.UpdatedAt = now
+	// A preflight retry must re-verify both sides against current state, so the
+	// previous result cannot make the next report look idempotent.
+	if route.status == StatusPreflighting {
+		next.SourcePreflight = PreflightPending
+		next.SourcePreflightMessage = ""
+		next.SourceRepoKey = ""
+		next.SourceCommit = ""
+		next.TargetPreflight = PreflightPending
+		next.TargetPreflightMessage = ""
+	}
 	return next, []Effect{{Kind: route.effect}}, nil
 }
 

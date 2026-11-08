@@ -22,7 +22,7 @@ func TestProductionDependencies(t *testing.T) {
 	legacy := map[string]bool{"service": true, "repository": true, "handler": true, "mode": true, "model": true, "atomicfile": true, "adapters": true}
 	// Orchestration engines may see core, agents, storage and transport, but only
 	// the composition root may import them, and they never import each other.
-	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true}
+	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true, "handoffengine": true}
 	// The legacy execution presentation is quarantined to these compatibility
 	// files until its HTTP window closes.
 	legacyExecutionFiles := map[string]bool{
@@ -110,6 +110,13 @@ func TestProductionDependencies(t *testing.T) {
 					bad = true
 				}
 				if len(parts) > 1 && parts[0] == "internal" && orchestration[parts[1]] && dep == "internal/app" {
+					bad = true
+				}
+				// The handoff engine gets every external capability through an
+				// app-injected port: no storage, transport or sibling engine.
+				if pkg == "internal/handoffengine" &&
+					(strings.HasPrefix(dep, "internal/storage/") || strings.HasPrefix(dep, "internal/transport/") ||
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine" || dep == "internal/app") {
 					bad = true
 				}
 				if business {

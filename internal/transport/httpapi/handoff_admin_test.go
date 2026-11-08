@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/auth"
+	"agentrepo/internal/devices"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffhub"
 	"agentrepo/internal/storage/sqlite"
@@ -50,10 +51,13 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 		"lin-source": {LineageID: "lin-source", Agent: "claude", DeviceID: "dev-source"},
 		"lin-other":  {LineageID: "lin-other", Agent: "claude", DeviceID: "dev-source"},
 	}}
+	service := handoffhub.New(store, sources, handoffhub.Options{})
 	srv := &Server{
-		Auth:         auth.NewAuthenticator(store, "admin-pass"),
-		Handoffs:     handoffhub.New(store, sources, handoffhub.Options{}),
-		AllowedHosts: Hosts("7433"),
+		Auth:           auth.NewAuthenticator(store, "admin-pass"),
+		Devices:        devices.NewDevices(store, nil),
+		Handoffs:       service,
+		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{}),
+		AllowedHosts:   Hosts("7433"),
 	}
 	t.Cleanup(func() {
 		srv.BeginShutdown()

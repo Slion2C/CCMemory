@@ -22,9 +22,10 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Runner device tokens are accepted only on the blob transfer routes.
-		// Everywhere else they stay unauthenticated.
-		if isBlobPath(r.URL.Path) || isExecutionPath(r.URL.Path) {
+		// Runner device tokens are accepted only on the blob transfer,
+		// execution/protocol and handoff device routes. Everywhere else they
+		// stay unauthenticated.
+		if isBlobPath(r.URL.Path) || isExecutionPath(r.URL.Path) || isHandoffDevicePath(r) {
 			if token, ok := bearerToken(r); ok && strings.HasPrefix(token, "ard_") {
 				if s.Devices == nil {
 					fail(w, http.StatusNotFound, "接口不存在")

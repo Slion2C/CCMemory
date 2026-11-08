@@ -60,13 +60,19 @@ const failureLabels: Record<string, string> = {
   target_bind_failed: "目标会话绑定失败",
 };
 
+const preflightLabel = (value?: "passed" | "failed"): string => {
+  if (value === "passed") return "已通过";
+  if (value === "failed") return "未通过";
+  return "等待中";
+};
+
 const describe = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
 /**
  * Administrator entry and progress view for a cross-agent handoff. This slice
- * creates and cancels requests only; summary preview, confirmation and target
- * creation arrive in later issues.
+ * creates and cancels requests and shows both preflight results; summary
+ * preview, confirmation and target creation arrive in later issues.
  */
 export default function HandoffPanel({
   admin,
@@ -255,6 +261,24 @@ export default function HandoffPanel({
               </dd>
             </div>
           </dl>
+          {(current.status === "preflighting" ||
+            current.sourcePreflight ||
+            current.targetPreflight) && (
+            <ul className="handoff-preflight" data-testid="handoff-preflight">
+              <li>
+                源设备预检：{preflightLabel(current.sourcePreflight)}
+                {current.sourcePreflightMessage
+                  ? `（${current.sourcePreflightMessage}）`
+                  : ""}
+              </li>
+              <li>
+                目标设备预检：{preflightLabel(current.targetPreflight)}
+                {current.targetPreflightMessage
+                  ? `（${current.targetPreflightMessage}）`
+                  : ""}
+              </li>
+            </ul>
+          )}
           {current.status === "failed" && (
             <p className="banner error" role="alert" data-testid="handoff-failure">
               失败码 <code>{current.failureCode || "unknown"}</code>：

@@ -199,6 +199,13 @@ export type Handoff = {
   sourceLineageId: string;
   sourceAgent: string;
   sourceDeviceId: string;
+  sourceCwd?: string;
+  sourceRepoKey?: string;
+  sourceCommit?: string;
+  sourcePreflight?: "passed" | "failed";
+  sourcePreflightMessage?: string;
+  targetPreflight?: "passed" | "failed";
+  targetPreflightMessage?: string;
   targetAgent: string;
   targetDeviceId: string;
   targetCwd: string;

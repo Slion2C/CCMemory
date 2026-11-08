@@ -40,6 +40,13 @@ func TestHandoffRoundTrip(t *testing.T) {
 	insertLineageRow(t, s, "lin-target")
 
 	want := handoffRecord("lin-source")
+	want.SourceCWD = "/work/source"
+	want.SourceRepoKey = "git:repo"
+	want.SourceCommit = "abc123"
+	want.SourcePreflight = handoff.PreflightPassed
+	want.SourcePreflightMessage = "源工作区干净"
+	want.TargetPreflight = handoff.PreflightPassed
+	want.TargetPreflightMessage = "目标 Agent 可用"
 	want.SourceCopyID = "copy-1"
 	want.CutID = "cut-1"
 	want.SourceHead = "head-1"

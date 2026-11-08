@@ -49,9 +49,12 @@ type Server struct {
 	Terminal                TerminalService
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
-	Handoffs     HandoffService
-	Assets       fs.FS
-	AllowedHosts map[string]bool
+	Handoffs HandoffService
+	// HandoffDevices is the Runner-scoped capability. It only answers for the
+	// device recorded on each handoff and is never usable by an administrator.
+	HandoffDevices HandoffDeviceService
+	Assets         fs.FS
+	AllowedHosts   map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
@@ -201,6 +204,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/hub/sessions", s.hubSessions)
 	mux.HandleFunc("GET /api/hub/handoffs", s.hubHandoffs)
 	mux.HandleFunc("POST /api/hub/handoffs", s.hubHandoffs)
+	// The literal "assigned" route is more specific than the {id} wildcard, so
+	// it wins for the Runner task feed.
+	mux.HandleFunc("GET /api/hub/handoffs/assigned", s.hubHandoffAssigned)
 	mux.HandleFunc("GET /api/hub/handoffs/{id}", s.hubHandoff)
 	mux.HandleFunc("POST /api/hub/handoffs/{id}", s.hubHandoff)
 	mux.HandleFunc("DELETE /api/hub/sessions/{id}", s.hubSessionDelete)

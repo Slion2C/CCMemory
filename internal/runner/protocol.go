@@ -124,12 +124,16 @@ type ProtocolRunner struct {
 	Publish                  func(context.Context, string, ProtocolReceipt) error
 	runtime                  lineage.Runtime
 	device, runtimeID, token string
-	processes                map[string]ManagedProcess
-	receipts                 map[string]ProtocolReceipt
-	homeLocks                map[string]func()
-	transcriptCache          map[string]transcriptCache
-	lastCapture              map[string]time.Time
-	captureCursor            int
+	// runMu serializes Step, Close and the cross-agent handoff stop. The stop
+	// uses the same receipts/processes maps Step does, so it must never run
+	// concurrently with a tick.
+	runMu           sync.Mutex
+	processes       map[string]ManagedProcess
+	receipts        map[string]ProtocolReceipt
+	homeLocks       map[string]func()
+	transcriptCache map[string]transcriptCache
+	lastCapture     map[string]time.Time
+	captureCursor   int
 	// Checkpoint capture runs on one background worker, so Step never waits on a
 	// network or a full native capture. Each job carries its own runner clone with
 	// the token and runtime it was scheduled with, so the worker never reads Step's
@@ -276,6 +280,8 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
 	p.token = token
 	snap, err := p.Transport.ProtocolSnapshot(ctx, token)
 	if err != nil {
@@ -1273,6 +1279,8 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 // Close uses a fresh context: cancellation of the control connection must not
 // cancel local stop verification or durable receipt creation.
 func (p *ProtocolRunner) Close() error {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
 	// Stop background capture first, so no pass runs after the runtime is released.
 	captureJoined := p.stopCaptureWorker()
 	if !captureJoined {
