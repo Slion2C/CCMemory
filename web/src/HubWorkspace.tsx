@@ -1255,8 +1255,15 @@ export default function HubWorkspace({
                 <HandoffPanel
                   admin={admin}
                   sessionId={v.id}
+                  projectId={v.state.projectId ?? ""}
                   devices={devices}
                   candidates={candidates}
+                  workspaces={catalog.workspaces}
+                  workspaceDefaults={
+                    v.state.projectId
+                      ? catalog.projects[v.state.projectId]?.defaults
+                      : undefined
+                  }
                   onOpenSession={(id) => {
                     setSelected(id);
                     setCreating(false);

@@ -1,4 +1,12 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import type { Workspace } from "./ProjectWorkspaces";
 import {
   ApiError,
   agentName,
@@ -22,8 +30,14 @@ type CwdCandidate = { deviceId: string; cwd: string; present: boolean };
 type Props = {
   admin: boolean;
   sessionId: string;
+  /** Project the source session belongs to, used to narrow target workspaces. */
+  projectId?: string;
   devices: DeviceInfo[];
   candidates: CwdCandidate[];
+  /** Project workspaces reported by Runners; the target cwd picker uses these. */
+  workspaces: Record<string, Workspace>;
+  /** Project default workspace per device, used to preselect the target. */
+  workspaceDefaults?: Record<string, string>;
   /** Opens another Hub session, used to jump to the handoff target. */
   onOpenSession?: (id: string) => void;
 };
@@ -67,8 +81,11 @@ const describe = (cause: unknown): string =>
 export default function HandoffPanel({
   admin,
   sessionId,
+  projectId = "",
   devices,
   candidates,
+  workspaces,
+  workspaceDefaults,
   onOpenSession,
 }: Props) {
   const [current, setCurrent] = useState<Handoff | null>(null);
@@ -76,6 +93,8 @@ export default function HandoffPanel({
   const [formOpen, setFormOpen] = useState(false);
   const [deviceId, setDeviceId] = useState("");
   const [cwd, setCwd] = useState("");
+  const [cwdMode, setCwdMode] = useState<"workspace" | "custom">("custom");
+  const [workspaceId, setWorkspaceId] = useState("");
   const [agent, setAgent] = useState("codex");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -89,6 +108,8 @@ export default function HandoffPanel({
     setFormOpen(false);
     setDeviceId("");
     setCwd("");
+    setCwdMode("custom");
+    setWorkspaceId("");
     setError("");
     requestRef.current = null;
     listHandoffs(sessionId)
@@ -148,6 +169,36 @@ export default function HandoffPanel({
       cancelled = true;
     };
   }, [current?.id, current?.status]);
+
+  const workspaceOptions = useMemo(
+    () =>
+      Object.values(workspaces).filter(
+        (workspace) =>
+          workspace.deviceId === deviceId &&
+          (!projectId || workspace.projectId === projectId),
+      ),
+    [workspaces, deviceId, projectId],
+  );
+
+  useEffect(() => {
+    if (!deviceId) {
+      setCwdMode("custom");
+      setWorkspaceId("");
+      return;
+    }
+    const preferred =
+      workspaceOptions.find(
+        (workspace) => workspace.id === workspaceDefaults?.[deviceId],
+      ) ?? workspaceOptions[0];
+    if (preferred) {
+      setCwdMode("workspace");
+      setWorkspaceId(preferred.id);
+      setCwd(preferred.path);
+      return;
+    }
+    setCwdMode("custom");
+    setWorkspaceId("");
+  }, [deviceId, workspaceOptions, workspaceDefaults]);
 
   if (!admin) return null;
 
@@ -523,24 +574,66 @@ export default function HandoffPanel({
             </select>
           </label>
           <label>
-            目标工作目录（绝对路径）
-            <input
-              aria-label="目标工作目录"
-              value={cwd}
-              onChange={(event) => {
-                requestRef.current = null;
-                setCwd(event.target.value);
-              }}
-              list={cwdListId}
-              placeholder="/path/to/repo"
-              disabled={busy}
-            />
-            <datalist id={cwdListId}>
-              {suggestions.map((path) => (
-                <option key={path} value={path} />
-              ))}
-            </datalist>
+            目标工作区
+            {workspaceOptions.length > 0 ? (
+              <select
+                aria-label="目标工作区"
+                value={cwdMode === "workspace" ? workspaceId : "__custom__"}
+                onChange={(event) => {
+                  requestRef.current = null;
+                  const value = event.target.value;
+                  if (value === "__custom__") {
+                    setCwdMode("custom");
+                    setWorkspaceId("");
+                    return;
+                  }
+                  const workspace = workspaceOptions.find(
+                    (item) => item.id === value,
+                  );
+                  setCwdMode("workspace");
+                  setWorkspaceId(value);
+                  setCwd(workspace?.path ?? "");
+                }}
+                disabled={busy}
+              >
+                {workspaceOptions.map((workspace) => (
+                  <option key={workspace.id} value={workspace.id}>
+                    {workspace.path}
+                    {workspace.dirty ? "（有未提交修改）" : ""}
+                    {workspace.status && workspace.status !== "ready"
+                      ? `（${workspace.status}）`
+                      : ""}
+                  </option>
+                ))}
+                <option value="__custom__">自定义路径…</option>
+              </select>
+            ) : (
+              <span className="panel-hint">
+                该 Runner 还没有登记的项目工作区。
+              </span>
+            )}
           </label>
+          {cwdMode === "custom" && (
+            <label>
+              目标工作目录（绝对路径）
+              <input
+                aria-label="目标工作目录"
+                value={cwd}
+                onChange={(event) => {
+                  requestRef.current = null;
+                  setCwd(event.target.value);
+                }}
+                list={cwdListId}
+                placeholder="/path/to/repo"
+                disabled={busy}
+              />
+              <datalist id={cwdListId}>
+                {suggestions.map((path) => (
+                  <option key={path} value={path} />
+                ))}
+              </datalist>
+            </label>
+          )}
           <button type="submit" className="primary" disabled={busy}>
             {busy ? "正在提交…" : "发起交接"}
           </button>
