@@ -13,9 +13,16 @@ import (
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffhub"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sqlite"
 )
+
+type handoffTestRedactor struct{}
+
+func (handoffTestRedactor) Text(value string) string { return redact.Text(value) }
+
+func (handoffTestRedactor) RuleVersion() string { return redact.RuleVersion }
 
 type handoffTestSources struct {
 	sources map[string]handoff.Source
@@ -84,6 +91,7 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 	service := handoffhub.New(store, sources, handoffhub.Options{
 		Summaries: summaries,
 		Targets:   handoffTestTargets{store: store},
+		Redactor:  handoffTestRedactor{},
 	})
 	srv := &Server{
 		Auth:     auth.NewAuthenticator(store, "admin-pass"),
@@ -92,6 +100,7 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 		HandoffDevices: handoffhub.NewDevice(store, handoffhub.Options{
 			Summaries: summaries,
 			Binder:    handoffTestBinder{},
+			Redactor:  handoffTestRedactor{},
 		}),
 		AllowedHosts: Hosts("7433"),
 	}

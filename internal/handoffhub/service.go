@@ -48,6 +48,7 @@ type Options struct {
 	Summaries handoff.SummaryCAS
 	Targets   TargetLineageCreator
 	Binder    TargetBinder
+	Redactor  handoff.Redactor
 }
 
 // Service is the Hub-side handoff administrator resource.

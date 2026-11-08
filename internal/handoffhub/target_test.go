@@ -35,8 +35,9 @@ func (f *fakeBinder) BindHandoffTarget(_ context.Context, in handoffhub.TargetBi
 
 func newDeviceServiceWithBinder(repo *fakeDeviceRepo, binder *fakeBinder) *handoffhub.DeviceService {
 	return handoffhub.NewDevice(repo, handoffhub.Options{
-		Now:    func() time.Time { return testNow },
-		Binder: binder,
+		Now:      func() time.Time { return testNow },
+		Binder:   binder,
+		Redactor: testRedactor{},
 	})
 }
 
@@ -52,6 +53,7 @@ func newTargetDeviceService(t *testing.T, record handoff.Record, binder *fakeBin
 		Now:       func() time.Time { return testNow },
 		Summaries: cas,
 		Binder:    binder,
+		Redactor:  testRedactor{},
 	})
 	return service, repo, cas, body
 }
@@ -259,7 +261,7 @@ func TestTargetBindFailureRetriesWithSameNativeKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := handoffhub.NewDevice(repo, handoffhub.Options{
-		Now: func() time.Time { return testNow }, Summaries: cas, Binder: binder,
+		Now: func() time.Time { return testNow }, Summaries: cas, Binder: binder, Redactor: testRedactor{},
 	})
 	report := passingTargetReport(t, record, body)
 
@@ -291,7 +293,7 @@ func TestTargetCreateFailureStoresProofAndNativeIdentity(t *testing.T) {
 	repo := newFakeRepo()
 	repo.records[record.ID] = record
 	service := handoffhub.NewDevice(repo, handoffhub.Options{
-		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{}, Redactor: testRedactor{},
 	})
 	report := handoff.TargetReport{
 		Role:           handoff.RoleTarget,
@@ -334,7 +336,7 @@ func TestTargetCreateFailureWithoutEvidenceStaysLocked(t *testing.T) {
 	repo := newFakeRepo()
 	repo.records[record.ID] = record
 	service := handoffhub.NewDevice(repo, handoffhub.Options{
-		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{}, Redactor: testRedactor{},
 	})
 	report := handoff.TargetReport{
 		Role:        handoff.RoleTarget,
@@ -361,7 +363,7 @@ func TestTargetCreateFailureProvenNotStartedRetriesCreation(t *testing.T) {
 	repo := newFakeRepo()
 	repo.records[record.ID] = record
 	service := handoffhub.NewDevice(repo, handoffhub.Options{
-		Now: func() time.Time { return testNow }, Binder: &fakeBinder{},
+		Now: func() time.Time { return testNow }, Binder: &fakeBinder{}, Redactor: testRedactor{},
 	})
 	report := handoff.TargetReport{
 		Role:        handoff.RoleTarget,

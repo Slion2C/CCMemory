@@ -118,7 +118,8 @@ func TestProductionDependencies(t *testing.T) {
 				// app-injected port: no storage, transport or sibling engine.
 				if pkg == "internal/handoffengine" &&
 					(strings.HasPrefix(dep, "internal/storage/") || strings.HasPrefix(dep, "internal/transport/") ||
-						dep == "internal/runnerengine" || dep == "internal/checkpointengine" || dep == "internal/app") {
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine" ||
+						dep == "internal/handoffhub" || dep == "internal/app") {
 					bad = true
 				}
 				if business {

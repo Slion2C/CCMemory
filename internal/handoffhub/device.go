@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"agentrepo/internal/handoff"
-	"agentrepo/internal/sessions/redact"
 )
 
 // DeviceRepository is the storage surface the device-facing service needs.
@@ -27,6 +26,7 @@ type DeviceService struct {
 	repo      DeviceRepository
 	summaries handoff.SummaryCAS
 	binder    TargetBinder
+	redactor  handoff.Redactor
 	now       func() time.Time
 	newID     func(prefix string) string
 }
@@ -41,7 +41,7 @@ func NewDevice(repo DeviceRepository, opts Options) *DeviceService {
 	if newID == nil {
 		newID = randomID
 	}
-	return &DeviceService{repo: repo, summaries: opts.Summaries, binder: opts.Binder, now: now, newID: newID}
+	return &DeviceService{repo: repo, summaries: opts.Summaries, binder: opts.Binder, redactor: opts.Redactor, now: now, newID: newID}
 }
 
 // Get reads one handoff for a device that holds a source or target role. The
@@ -283,7 +283,7 @@ func (s *DeviceService) UploadSummary(ctx context.Context, deviceID, id string, 
 	// The Hub never trusts the source device's redaction alone. Applying the
 	// shared rules again must be a no-op; any change means sensitive content
 	// survived the source pass and must not be stored.
-	if _, _, err := verifySummaryRedaction(body); err != nil {
+	if _, _, err := s.verifySummaryRedaction(body); err != nil {
 		return handoff.SummaryDigest{}, err
 	}
 	record, err := s.repo.Handoff(ctx, id)
@@ -404,19 +404,22 @@ func (s *DeviceService) requireStoredSummary(ctx context.Context, summary handof
 	if err := handoff.ValidateSummary(string(body)); err != nil {
 		return "", 0, fmt.Errorf("%w：%v", handoff.ErrInvalidRequest, err)
 	}
-	return verifySummaryRedaction(body)
+	return s.verifySummaryRedaction(body)
 }
 
-// verifySummaryRedaction replays the shared text rules on a stored body. A
+// verifySummaryRedaction replays the injected text rules on a stored body. A
 // change means the source pass missed sensitive content, so the Hub rejects the
 // body instead of storing it. The count records the redaction markers the Hub
-// independently observed.
-func verifySummaryRedaction(body []byte) (string, int, error) {
+// independently observed. A missing redactor fails closed.
+func (s *DeviceService) verifySummaryRedaction(body []byte) (string, int, error) {
+	if s.redactor == nil {
+		return "", 0, errors.New("Hub 未配置脱敏规则，拒绝保存摘要")
+	}
 	text := string(body)
-	if redacted := redact.Text(text); redacted != text {
+	if redacted := s.redactor.Text(text); redacted != text {
 		return "", 0, fmt.Errorf("%w：摘要仍含未脱敏的敏感内容", handoff.ErrInvalidRequest)
 	}
-	return redact.RuleVersion, strings.Count(text, "[REDACTED:"), nil
+	return s.redactor.RuleVersion(), strings.Count(text, "[REDACTED:"), nil
 }
 
 func summaryMatchesRecord(summary handoff.Summary, record handoff.Record) bool {
@@ -672,8 +675,11 @@ func (s *DeviceService) requireInjection(ctx context.Context, record handoff.Rec
 	// not just the text the device claims to have sent. History lines are
 	// platform records redacted by the lineage reader, so compare against the
 	// same redaction of the derived message.
+	if s.redactor == nil {
+		return errors.New("Hub 未配置脱敏规则，拒绝绑定目标会话")
+	}
 	first, ok := handoff.FirstUserMessage(report.Lines)
-	if !ok || first != redact.Text(want) {
+	if !ok || first != s.redactor.Text(want) {
 		return fmt.Errorf("%w：目标会话首条用户消息不是注入消息", handoff.ErrConflict)
 	}
 	return nil

@@ -743,10 +743,12 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},
+			Redactor:  handoffRedactor{},
 		})
 		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
 			Summaries: summaries,
 			Binder:    handoffTargetBinder{protocol: app.Protocol},
+			Redactor:  handoffRedactor{},
 		})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)

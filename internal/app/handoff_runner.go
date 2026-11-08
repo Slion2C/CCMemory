@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agents/codex/appserver"
@@ -37,6 +38,9 @@ type handoffRunner struct {
 	codexBin  string
 	codexHome string
 	stop      *runnerengine.HandoffBridge
+	// targetMu serializes the irreversible target-session creation with its
+	// local receipt, so two polls cannot both call thread/start.
+	targetMu sync.Mutex
 	// ready closes after the Runner completed its first protocol step and
 	// bound the stop capability. Before that, assignments are not actionable.
 	ready <-chan struct{}
@@ -136,7 +140,13 @@ func (h *handoffRunner) ReportTarget(ctx context.Context, task handoffengine.Tas
 	if !ok {
 		return handoff.Record{}, errors.New("设备尚未配对，无法上报目标会话")
 	}
-	return h.client.ReportHandoffTarget(ctx, token, task.Handoff.ID, report)
+	record, err := h.client.ReportHandoffTarget(ctx, token, task.Handoff.ID, report)
+	if err == nil {
+		// The Hub now owns the thread identity. The local receipt is no longer
+		// needed; a failed report keeps it for the next poll.
+		clearTargetReceipt(h.dataDir, task.Handoff)
+	}
+	return record, err
 }
 
 // CreateTarget creates the Codex target session through the app-server and
@@ -148,6 +158,10 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 	if record.TargetAgent != "codex" {
 		return handoffengine.TargetCreation{}, fmt.Errorf("%w：首版仅支持 Codex 目标", handoffengine.ErrTargetUnavailable)
 	}
+	// The native thread is irreversible. Serialize this path so two polls can
+	// never both observe no receipt and call thread/start.
+	h.targetMu.Lock()
+	defer h.targetMu.Unlock()
 	token, ok := h.token()
 	if !ok {
 		return handoffengine.TargetCreation{}, handoffengine.ErrNotReady
@@ -161,6 +175,36 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法下载摘要：%v", handoffengine.ErrTargetUnavailable, err)
 	}
 	message := handoff.InjectionMessage(record, content.Body)
+	// The Hub only learns the thread after target_report. If a previous attempt
+	// created the thread but the report was lost, resume the local receipt
+	// rather than creating a second native session.
+	if record.TargetThreadID == "" {
+		receipt, found, receiptErr := loadTargetReceipt(h.dataDir, record)
+		if receiptErr != nil {
+			return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
+				Proof: handoff.TargetCreateProofUnknown,
+				Err:   receiptErr,
+			}
+		}
+		if found {
+			if receipt.NativePath == "" {
+				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, "",
+					errors.New("本地目标会话记录缺少原生路径，拒绝重新创建"))
+			}
+			cwd := receipt.CWD
+			if cwd == "" {
+				cwd = record.TargetCwd
+			}
+			creation, readErr := h.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
+			if readErr != nil {
+				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
+			}
+			creation.TurnStatus = receipt.TurnStatus
+			creation.FirstTurnCompleted = receipt.FirstTurnCompleted
+			creation.Recovered = true
+			return creation, nil
+		}
+	}
 	if record.TargetThreadID != "" {
 		creation, err := h.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
 		if err != nil {
@@ -173,6 +217,21 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 		return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
 	}
 	result, err := client.Create(ctx, appserver.CreateRequest{CWD: record.TargetCwd, Message: message})
+	receiptResult := result
+	if receiptResult.ThreadID == "" {
+		var createErr *appserver.CreateError
+		if errors.As(err, &createErr) {
+			receiptResult.ThreadID = createErr.ThreadID
+		}
+	}
+	if receiptResult.ThreadID != "" {
+		// Persist before the report. If the report is lost, the next poll must
+		// resume this thread, not create another one.
+		if saveErr := saveTargetReceipt(h.dataDir, record, receiptResult); saveErr != nil {
+			return handoffengine.TargetCreation{}, targetBindError(receiptResult.ThreadID, receiptResult.NativePath,
+				fmt.Errorf("无法本地记录目标会话身份：%w", saveErr))
+		}
+	}
 	if err != nil {
 		return handoffengine.TargetCreation{}, mapTargetCreateError(result, err)
 	}

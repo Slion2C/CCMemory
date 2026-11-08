@@ -34,6 +34,7 @@ func auditServices(t *testing.T, cas handoff.SummaryCAS, binder *fakeBinder) (*h
 		NewID:     newID,
 		Summaries: cas,
 		Binder:    binder,
+		Redactor:  testRedactor{},
 	})
 	return admin, device, repo
 }

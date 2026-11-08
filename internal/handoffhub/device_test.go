@@ -11,9 +11,16 @@ import (
 
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffhub"
+	"agentrepo/internal/sessions/redact"
 )
 
 const testHead = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+type testRedactor struct{}
+
+func (testRedactor) Text(value string) string { return redact.Text(value) }
+
+func (testRedactor) RuleVersion() string { return redact.RuleVersion }
 
 type fakeDeviceRepo struct {
 	records map[string]handoff.Record
@@ -124,13 +131,14 @@ func TestDeviceReadsOwnHandoffOnly(t *testing.T) {
 }
 
 func newDeviceService(repo *fakeDeviceRepo) *handoffhub.DeviceService {
-	return handoffhub.NewDevice(repo, handoffhub.Options{Now: func() time.Time { return testNow }})
+	return handoffhub.NewDevice(repo, handoffhub.Options{Now: func() time.Time { return testNow }, Redactor: testRedactor{}})
 }
 
 func newDeviceServiceWithCAS(repo *fakeDeviceRepo, cas handoff.SummaryCAS) *handoffhub.DeviceService {
 	return handoffhub.NewDevice(repo, handoffhub.Options{
 		Now:       func() time.Time { return testNow },
 		Summaries: cas,
+		Redactor:  testRedactor{},
 	})
 }
 

@@ -204,7 +204,7 @@ Runner 使用设备 token：
 - 摘要离开源设备前，复用 `checkpointengine/redact.go` 的规则并叠加源 Agent 进程环境变量值脱敏；记录规则版本与条目数。Hub 落库前再校验一次。
 - 每次阶段转换写审计事件：操作者、设备、from/to、失败码、摘要哈希、交接 ID；记录变更与事件在同一事务提交。
 - 覆盖的动作：`created`、`preflight_report`、`stop_report`、`summary_report`、`regenerated`、`confirmed`、`target_report`、`retried`、`cancelled`。失败、绑定失败与 `ready` 都由对应阶段的 `*_report` 事件记录（`to_status = failed|ready`），重复上报同一结果不重复写事件。
-- `handoff_events` 没有外键，删除 Lineage 级联删除 `handoffs` 记录后审计事件仍保留；这是刻意的审计保留策略，不随记录删除。
+- `handoff_events` 没有指向 `handoffs` 的外键（`action` 外键只指向动作查找表），删除 Lineage 级联删除 `handoffs` 记录后审计事件仍保留；这是刻意的审计保留策略，不随记录删除。
 
 ## 数据生命周期
 
@@ -219,7 +219,7 @@ Runner 使用设备 token：
 
 - 状态机每次转换、取消边界与重试规则；
 - 预检失败不停止源会话；
-- 摘要结构校验（忽略正文中未知的 `## ` 内容）、用户消息原文校验、超时与重新生成；
+- 摘要结构校验（忽略正文中以 `##` 开头的未知标题）、用户消息原文校验、超时与重新生成；
 - Hub 落库前重新应用脱敏规则并拒绝仍含敏感内容的摘要，记录 Hub 侧规则版本与条目数；
 - 源 Agent 仅支持 Claude、目标 Agent 仅支持 Codex，均在创建时拒绝；
 - 目标创建不可恢复时 `target_create_failed`、绑定失败重试不产生第二个原生会话；

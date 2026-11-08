@@ -7,7 +7,17 @@ import (
 
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/sessions/redact"
 )
+
+// handoffRedactor adapts the shared redaction rules to the handoffhub port.
+// Keeping the concrete package in app lets handoffhub depend on handoff and
+// injected ports only.
+type handoffRedactor struct{}
+
+func (handoffRedactor) Text(value string) string { return redact.Text(value) }
+
+func (handoffRedactor) RuleVersion() string { return redact.RuleVersion }
 
 // handoffSource resolves a Hub lineage as a handoff source. It adapts the
 // lineage protocol to the handoff package's consumer-side port, so the
