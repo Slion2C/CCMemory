@@ -57,11 +57,14 @@ skill 文档随二进制内嵌，版本取内容哈希并写入摘要记录；�
 
 ### 5. 目标会话创建与注入
 
-目标 Runner 通过 Codex app-server 的 `thread/start` 创建会话，把摘要正文加 provenance 尾块作为第一条可见用户消息；消息末尾明确要求“仅确认收到，不执行任何任务”。首轮结束后用 `thread/resume` 验证注入消息在历史中，才上报创建成功。
+目标 Runner 通过目标 Agent 的 **target adapter** 创建会话，把摘要正文加 provenance 尾块作为第一条可见用户消息；消息末尾明确要求“仅确认收到，不执行任何任务”。首轮结束后用该 Agent 的原生恢复机制验证注入消息在历史中，才上报创建成功。
+
+- Codex adapter：app-server `thread/start`，首轮结束后用新进程 `thread/resume` 验证。
+- Claude adapter：`claude -p --output-format json` 创建可 resume 的会话，解析 `session_id`，再用原生 transcript 校验注入消息。
 
 Runner 上报 native key 与 copy 后，Hub 把 copy 绑定到目标 Lineage，导入含注入消息的首批历史并写入 `HistoryHead`，随后标记 `ready`。目标 Lineage 在确认创建时先建立，绑定前没有 copy。
 
-目标标题为源标题加“（Claude → Codex）”，Agent 为目标 Agent；UI 显示交接来源徽标并可跳回源会话。
+目标标题为源标题加 `（<Source> → <Target>）`，Agent 为目标 Agent；UI 显示交接来源徽标并可跳回源会话。
 
 ### 6. 失败、重试与幂等
 
@@ -89,6 +92,7 @@ Runner 上报 native key 与 copy 后，Hub 把 copy 绑定到目标 Lineage，�
 - `internal/handoffhub`：Hub 侧交接用例（管理员动作、设备阶段上报、摘要 CAS 复核、目标谱系创建/绑定端口）；只引用 `handoff` 与注入端口，不打开存储、HTTP 或 Agent。
 - `internal/handoffengine`：源端预检/停止/摘要与目标端创建/绑定的设备侧编排，通过 consumer-side ports 获取停止、摘要运行、目标创建、存储与上报能力。
 - `app`：唯一组合根，注入 ports 并保持组合代码在既有预算内；只有 `app` 导入 `handoffengine`。
+- `app` 内的 Agent 适配器：`sourceAdapter` 与 `targetAdapter` 注册表按 `SourceAgent` / `TargetAgent` 分发；Claude 与 Codex 各实现摘要与目标创建，新增 Agent 只需增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
 - Hub 侧记录写入沿用 `storage/sqlite` 与现有 lineage 事务，不新建写权威。
 
 `handoffengine` 与 `runnerengine`、`checkpointengine` 互不导入；`handoffhub` 与 `handoffengine` 也互不导入。需要复用的停止与上报能力由 `app` 以 port 注入。`internal/architecture/tests_test.go` 将 `handoffhub` 纳入 domain 规则并强制这些边界。
@@ -107,7 +111,7 @@ Runner 上报 native key 与 copy 后，Hub 把 copy 绑定到目标 Lineage，�
 - 新增 `handoffs` 表与摘要 CAS 对象；删除 Lineage 时级联清理。
 - 新增摘要 skill 文档与内嵌；新增源设备隔离摘要运行与目标设备 app-server 创建运行两种 Runner 编排。
 - Hub 新增管理员资源与目标设备作用域的摘要下载；UI 会话面板新增入口、进度视图、摘要预览与来源徽标。
-- 首版只支持 Claude → Codex；内部类型与 skill 保持 Agent 无关，反向支持只需补摘要运行与目标创建两个适配点。
+- 首版已支持 Claude ↔ Codex 双向；状态机、Hub 资源与 lineage 关系模型保持 Agent 无关，新增 Agent 只需实现 source/target 适配器。源与目标必须不同；未知 Agent 在创建时拒绝。
 
 ## 被否决的方案
 

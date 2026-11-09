@@ -60,3 +60,6 @@ _Avoid_: 设备本地可编辑的摘要模板
 
 **Handoff target（交接目标）**：跨 Agent 交接创建的新 Lineage 及其目标设备、工作区与 Agent；通过 `Parent.Kind = handoff` 指向源码切点。
 _Avoid_: 把交接目标显示为检查点分支
+
+**Agent handoff adapter（Agent 交接适配器）**：按源/目标 Agent 实现摘要运行与目标会话创建的设备侧适配器。统一接口由 `handoffengine` 的 `Summarizer` / `TargetCreator` 定义，`app` 按记录中的 Agent 分发；新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
+_Avoid_: 在 Hub 或 lineage 中写死 Agent 名称、把适配器做成全局注册表

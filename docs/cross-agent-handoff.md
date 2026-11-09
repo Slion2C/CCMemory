@@ -1,10 +1,10 @@
 # 跨 Agent 会话交接
 
-状态：M1.x 已实现（#74–#80），#81 补齐失败重试、审计与生命周期。配套决策见 [ADR-0006](adr/0006-cross-agent-handoff.md)。本文描述流程、数据与接口；实现时以 ADR 的决策为准。
+状态：M1.x 已实现（#74–#80），#81 补齐失败重试、审计与生命周期；统一的 source/target Agent 适配器已支持 Claude ↔ Codex 双向。配套决策见 [ADR-0006](adr/0006-cross-agent-handoff.md)。本文描述流程、数据与接口；实现时以 ADR 的决策为准。
 
 ## 范围
 
-首版只支持 Hub 模式下已绑定 Lineage 的受管会话，方向为 Claude → Codex。目标设备可以与源设备相同。local 模式、反向方向与更多 Agent 组合不在首版范围内。
+仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（当前支持 Claude ↔ Codex 两个方向）。目标设备可以与源设备相同。local 模式与更多 Agent 组合不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
 
 跨 Agent 交接不迁移原生状态，也不复用同 Agent Handoff 的 `executions` 状态机。它产生一条新的 Lineage，并通过 `Parent.Kind = handoff` 记录来源。
 
@@ -21,10 +21,10 @@
 
 - Hub：`agentrepo hub --data-dir <dir> --admin-password <pw> [--public-origin <url>]`。摘要 CAS 位于 `<data-dir>/hub/handoff-summaries/`。
 - Runner：`agentrepo runner --hub <url> --pair-token <arp_...>`（或已保存的设备令牌）。用 `--codex-bin` / `--claude-bin` 指向真实可执行文件或 npm 包装脚本；用 `--codex-home` / `--claude-home` 指定原生目录。
-- 源设备需要 `claude` 可执行；目标设备需要 `codex` 与 app-server 子命令。版本由各 Agent 适配器锁定：
-  - Claude：`2.1.296`（含）至 `2.2.0`（不含），用于摘要恢复与 `--resume --print`；
-  - Codex：`0.163.0`（含）至 `0.167.0`（不含），需要 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`。
-  超出范围时目标预检失败为 `preflight_failed`，创建阶段失败为 `target_unavailable`。
+- 源设备与目标设备都需要各自 Agent 的可执行文件；版本由 source/target 适配器锁定：
+  - Claude：`2.1.296`（含）至 `2.2.0`（不含）。源摘要使用隔离 home + `--resume --print`；目标创建使用 `-p --output-format json`，解析 `session_id` 并用原生 transcript 校验注入消息。
+  - Codex：`0.163.0`（含）至 `0.167.0`（不含）。源摘要使用 `thread/resume` + `turn/start`；目标创建使用 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`。
+  超出范围时预检失败为 `preflight_failed`，创建阶段失败为 `target_unavailable`。
 
 超时与输出上限：
 
@@ -34,8 +34,8 @@
 
 已知限制：
 
-- 仅 Hub 模式、仅 Claude → Codex；源与目标必须在同一仓库、同一提交且工作区干净。
-- 摘要运行依赖源设备的 Claude 登录态与 `--resume --print`；摘要超时不会用截断历史兜底。
+- 仅 Hub 模式；源与目标 Agent 必须不同，且必须在同一仓库、同一提交且工作区干净。
+- 摘要运行依赖源设备对应 Agent 的登录态；摘要超时不会用截断历史兜底。
 - 目标首轮在目标设备未登录时可能超时；只要 `thread/resume` 能看到注入消息仍按成功绑定，否则失败。
 - `thread/start` 已产生响应丢失且没有线程 ID 时只能判定为 `unknown` 并永久锁定该交接；这是为避免创建第二个原生会话的保守取舍。
 - 不自动清理可重试失败或 `summary_ready` 的本地切点；它们会一直保留到重试成功、取消或不可重试失败。
@@ -46,6 +46,7 @@
 - `internal/handoffhub`：Hub 侧用例。管理员创建/取消/确认/重试/重新生成/预览摘要，设备侧预检、停止、摘要、目标上报与作用域读取；记录、源会话解析、摘要 CAS 与目标谱系创建/绑定全部经 app 注入的端口。
 - `internal/handoffengine`：设备侧编排。源端负责预检、停止、隔离快照与摘要运行；目标端负责 app-server 创建、可恢复性验证与 copy 上报。所有外部能力经 consumer-side ports 注入。
 - `internal/app`：组合根。注入停止、摘要运行、目标创建、存储与 Hub 上报；只有 `app` 导入 `handoffengine`。
+- `internal/app` 内的 Agent 适配器：`sourceAdapter` / `targetAdapter` 注册表按记录的源/目标 Agent 分发。Claude 与 Codex 各实现“摘要”与“目标创建”；新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
 - `storage/sqlite` 与 `lineage`：保存 `handoffs` 记录、目标 Lineage 与绑定事实；`handoff` 与 `handoffhub` 不另建写权威。
 
 `handoffengine` 不导入 `runnerengine` 或 `checkpointengine`；同 Agent Handoff 的停止与上报复用以 port 形式注入。`handoffhub` 与 `handoffengine` 互不导入，也不得引用 `app`、`storage/*`、`transport/*` 或 `agents/*`；规则由 `internal/architecture/tests_test.go` 强制。
@@ -75,8 +76,8 @@
 3. **停止源会话**：复用 #25 的停止流程。只有停止证明（输入关闭、进程树归零）、历史 ACK 与最终历史 head 都就绪才继续。源 Runner 随后把原生 home 复制到本机隔离快照，记录 `cutId` 与 adapter 版本；快照不上传 Hub，也不进入 CAS。
 4. **生成摘要**：源 Runner 在隔离 home 中非交互恢复源会话，注入内嵌的 summary skill 与运行提示；源工作区只读。运行超时、无输出或缺少固定标题即失败。成功后源 Runner 脱敏并把摘要正文上传 Hub CAS，上报哈希、字节数、token 估算、skill 版本、脱敏条目数与规则版本。
 5. **确认**：Hub 校验六个标题存在且顺序正确，记录 `summary_ready`。管理员在面板查看摘要全文与脱敏条目数，可重新生成、取消或确认。
-6. **创建目标会话**：确认后 Hub 建立目标 Lineage（`Agent` = 目标 Agent，标题带“（Claude → Codex）”后缀，`Parent.Kind = handoff`，`Parent.Head` = 源码切点）。目标 Runner 下载摘要，通过 app-server `thread/start` 创建会话，把注入消息作为第一条用户消息；创建运行使用只读沙箱与禁止审批，保证即使模型尝试行动也无法改文件。等待“仅确认收到”的首轮结束后，用 `thread/resume` 验证注入消息在历史中。若首轮未在超时内完成但 `thread/resume` 能看到注入消息，仍按可恢复处理并绑定，避免留下无人认领的 thread；只有注入消息缺失才算 `target_create_failed`。
-7. **绑定**：目标 Runner 上报 native key 与 copy；Hub 把 copy 绑定到目标 Lineage，导入含注入消息的首批历史并写 `HistoryHead`，标记 `ready`。用户在目标设备执行 `codex resume <id>` 继续工作。
+6. **创建目标会话**：确认后 Hub 建立目标 Lineage（`Agent` = 目标 Agent，标题带 `（<Source> → <Target>）` 后缀，`Parent.Kind = handoff`，`Parent.Head` = 源码切点）。目标 Runner 下载摘要，通过目标 Agent 的 target adapter 创建会话，把注入消息作为第一条用户消息；创建运行使用只读沙箱或等价的只读模式，保证即使模型尝试行动也无法改文件。Codex 走 app-server `thread/start`，首轮结束后用新进程 `thread/resume` 验证；Claude 走 `claude -p --output-format json`，解析 `session_id` 并用原生 transcript 校验注入消息。只有注入消息缺失才算 `target_create_failed`。
+7. **绑定**：目标 Runner 上报 native key 与 copy；Hub 把 copy 绑定到目标 Lineage，导入含注入消息的首批历史并写 `HistoryHead`，标记 `ready`。用户在目标设备执行 `codex resume <id>` 或 `claude --resume <id>` 继续工作。
 
 ## 数据模型
 
@@ -221,7 +222,7 @@ Runner 使用设备 token：
 - 预检失败不停止源会话；
 - 摘要结构校验（忽略正文中以 `##` 开头的未知标题）、用户消息原文校验、超时与重新生成；
 - Hub 落库前重新应用脱敏规则并拒绝仍含敏感内容的摘要，记录 Hub 侧规则版本与条目数；
-- 源 Agent 仅支持 Claude、目标 Agent 仅支持 Codex，均在创建时拒绝；
+- 源/目标 Agent 必须是不同且受支持的 Agent；未知 Agent 或同 Agent 在创建时拒绝；
 - 目标创建不可恢复时 `target_create_failed`、绑定失败重试不产生第二个原生会话；
 - 目标创建失败的有 thread / 无 thread / 无证据三种证据，及其对应重试路径；
 - 每个阶段转换（含失败、重试、取消、重新生成、绑定、ready）都有审计事件；
@@ -233,12 +234,14 @@ Runner 使用设备 token：
 
 见文末“真实验收结果”。自动化测试使用隔离数据目录、SQLite/CAS 与假 Agent；真实 Agent 验收需要本机已登录的 Claude 与 Codex。
 
-真实 Agent 验收：
+真实 Agent 验收（每个方向至少一次）：
 
-1. 在 Claude 会话完成一段工作并提交、保持工作区干净。
+1. 在源会话完成一段工作并提交、保持工作区干净。
 2. 从会话面板发起交接，确认源会话停止且摘要六段完整。
-3. 确认摘要后，目标设备上 `codex resume <id>` 能看到注入消息与 provenance，并能继续对话。
-4. 源会话仍可 `claude --resume <id>` 继续，不被锁定。
+3. 确认摘要后，目标设备上能看到注入消息与 provenance，并能继续对话：
+   - Claude → Codex：`codex resume <id>`；
+   - Codex → Claude：`claude --resume <id>`。
+4. 源会话仍可 resume，不被锁定。
 
 ## 真实验收结果（2026-11-08）
 
@@ -257,16 +260,26 @@ Runner 使用设备 token：
 
   测试使用临时 `CODEX_HOME`，不读取用户凭据；未登录时按可恢复超时记录，不向真实模型提交任务。
 
+2026-11-09 手工环境补充：
+
+- 使用 VSCode 扩展内置的 Claude `2.1.314` 与 Codex `0.166.0` 完成了真实 Claude → Codex 交接：源会话停止、摘要六段（3224 字节）、管理员确认、目标 Lineage `lin-ho-4ed1ed4d7c9e3022cb92a9346c4c4f31`、目标线程 `01a1bbd4-8679-78b2-8d78-e95007b681d6`，状态 `ready`。
+- 源会话在 `summary_ready` 后恢复并推进了历史；确认仍以冻结的源码切点成功，没有被当前历史头阻塞。
+- 目标 rollout 已存在且可由 `codex resume` 打开；本次未在目标会话里继续对话。
+- Codex → Claude 的适配器（Codex 源摘要、Claude 目标创建）已实现并通过假 Agent 测试，尚未做真实登录态验收。
+
 未完成与阻塞：
 
-- Claude CLI 版本为 `2.0.34`，低于适配器支持的 `2.1.296`（含）至 `2.2.0`（不含），无法执行真实源会话导出、隔离恢复与摘要运行；源端版本门槛会拒绝该原生格式。
-- 因此未执行完整的真实 Hub/Runner 交接（源会话停止、真实模型摘要、摘要确认、目标绑定、`codex resume` 继续）。
+- 默认 PATH 中的 Claude CLI 曾为 `2.0.34`，低于适配器支持的 `2.1.296`（含）至 `2.2.0`（不含）；需显式使用符合范围的二进制（如 VSCode 扩展内置的 `2.1.314`）。
+- Codex → Claude 的真实摘要/目标创建尚未验收。
 
 复现完整验收所需条件：
 
-1. 安装 Claude Code `2.1.296`（含）至 `2.2.0`（不含） 并确保 `claude` 在 Runner 的 PATH 中，已完成登录；同一仓库工作区干净且已提交。
-2. 目标设备安装 Codex `0.163.0`（含）至 `0.167.0`（不含），`codex login status` 已登录，`codex` app-server 可用。
-3. 启动 Hub（`agentrepo hub --data-dir ... --admin-password ...`）与源/目标 Runner（`--hub`、`--pair-token` 或设备令牌），把源 Claude 会话登记为受管 Lineage。
-4. 按面板流程发起交接，确认源会话停止且摘要六段完整；确认后目标设备执行 `codex resume <thread>` 能看到注入消息与 provenance 并可继续对话；源会话仍可 `claude --resume <id>` 继续。
+1. 源设备安装源 Agent 的符合范围版本并登录：Claude `2.1.296`（含）至 `2.2.0`（不含）或 Codex `0.163.0`（含）至 `0.167.0`（不含）；同一仓库工作区干净且已提交。
+2. 目标设备安装目标 Agent 的符合范围版本并登录；Codex 需要 app-server，Claude 需要支持 `-p --output-format json`。
+3. 启动 Hub（`agentrepo hub --data-dir ... --admin-password ...`）与源/目标 Runner（`--hub`、`--pair-token` 或设备令牌），把源会话登记为受管 Lineage。
+4. 按面板流程发起交接，确认源会话停止且摘要六段完整；确认后目标设备能打开注入会话：
+   - Claude → Codex：`codex resume <thread>`；
+   - Codex → Claude：`claude --resume <session>`。
+   源会话仍可 resume。
 
-尚未验证：真实摘要质量与脱敏条目数、跨物理设备配对、`claude --resume` 源会话恢复。
+尚未验证：Codex → Claude 的真实源摘要与 Claude 目标创建、真实摘要质量与脱敏条目数、跨物理设备配对。
