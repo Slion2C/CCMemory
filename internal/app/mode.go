@@ -26,6 +26,7 @@ import (
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
+	"agentrepo/internal/handoffadapter"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/handoffhub"
 	datalock "agentrepo/internal/platform/datalock"
@@ -643,25 +644,41 @@ func runRunner(ctx context.Context, cfg Config) error {
 		engine: cfg.recoveryEngine(),
 		stop:   handoffStop, ready: runnerReady,
 	}
-	claudeSummary := &claudeSummarizer{
-		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome,
-		engine: cfg.recoveryEngine(), upload: transport, token: device.token,
+	deviceConfig := func(display string) handoffadapter.DeviceConfig {
+		return handoffadapter.DeviceConfig{
+			DataDir: cfg.DataDir,
+			Display: display,
+			Token:   device.token,
+			Environ: os.Environ,
+		}
 	}
-	codexSummary := &codexSummarizer{
-		dataDir: cfg.DataDir, codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
-		engine: cfg.recoveryEngine(), upload: transport, token: device.token,
+	claudeDevice, codexDevice := deviceConfig("Claude"), deviceConfig("Codex")
+	sourceConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.SourceConfig {
+		return handoffadapter.SourceConfig{
+			DeviceConfig: deviceCfg,
+			Engine:       cfg.recoveryEngine(),
+			Upload:       transport,
+		}
 	}
-	codexTarget := &codexTargetCreator{
-		dataDir: cfg.DataDir, codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
-		engine: cfg.recoveryEngine(), token: device.token, summary: device.summaryContent,
+	targetConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.TargetConfig {
+		return handoffadapter.TargetConfig{DeviceConfig: deviceCfg, Download: device.summaryContent}
 	}
-	claudeTarget := &claudeTargetCreator{
-		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome,
-		token: device.token, summary: device.summaryContent,
+	claudeNative := handoffadapter.ClaudeConfig{
+		Bin: cfg.ClaudeBin, Home: cfg.ClaudeHome, Environ: os.Environ,
 	}
-	device.adapters = newHandoffAdapters(
-		[]sourceAdapter{claudeSummary, codexSummary},
-		[]targetAdapter{codexTarget, claudeTarget},
+	codexNative := handoffadapter.CodexConfig{
+		Bin: cfg.CodexBin, Home: cfg.CodexHome, Environ: os.Environ,
+	}
+	device.adapters = handoffadapter.NewRegistry(
+		[]handoffadapter.SourceRole{
+			handoffadapter.NewClaudeSource(sourceConfig(claudeDevice), claudeNative),
+			handoffadapter.NewCodexSource(sourceConfig(codexDevice), codexNative),
+		},
+		[]handoffadapter.TargetRole{
+			handoffadapter.NewCodexTarget(targetConfig(codexDevice), codexNative),
+			handoffadapter.NewClaudeTarget(targetConfig(claudeDevice), claudeNative),
+		},
+		handoffAgentInfos(),
 	)
 	handoffEngine := handoffengine.New(handoffengine.Options{
 		Tasks:     device,

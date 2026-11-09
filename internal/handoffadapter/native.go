@@ -81,8 +81,10 @@ type SummaryTurn struct {
 }
 
 // CreateRequest asks one target Agent to create a native session whose first
-// visible user message is Message.
+// visible user message is Message. Home is the canonical target home the
+// pipeline resolved before any download.
 type CreateRequest struct {
+	Home    string
 	CWD     string
 	Message string
 }

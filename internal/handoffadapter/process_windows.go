@@ -1,6 +1,6 @@
 //go:build windows
 
-package app
+package handoffadapter
 
 import (
 	"os/exec"
@@ -13,17 +13,18 @@ const (
 	createNewProcessGroup = 0x00000200
 )
 
-// configureSummaryCommand puts the summary Agent in its own process group and
-// replaces the default single-process cancel with a whole-tree taskkill.
-func configureSummaryCommand(cmd *exec.Cmd) {
+// configureAgentCommand puts the summary or target Agent in its own process
+// group and replaces the default single-process cancel with a whole-tree
+// taskkill.
+func configureAgentCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindow | createNewProcessGroup,
 	}
-	cmd.Cancel = func() error { return terminateSummaryTree(cmd) }
+	cmd.Cancel = func() error { return terminateAgentTree(cmd) }
 }
 
-func terminateSummaryTree(cmd *exec.Cmd) error {
+func terminateAgentTree(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}

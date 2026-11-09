@@ -2,18 +2,17 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
+	"agentrepo/internal/handoffadapter"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -32,7 +31,7 @@ type handoffRunner struct {
 	stop    *runnerengine.HandoffBridge
 	// adapters dispatches summaries and target creation by Agent. It is the
 	// only Agent lookup in the device path.
-	adapters *handoffAdapters
+	adapters *handoffadapter.Registry
 	// ready closes after the Runner completed its first protocol step and
 	// bound the stop capability. Before that, assignments are not actionable.
 	ready <-chan struct{}
@@ -93,7 +92,7 @@ func (h *handoffRunner) Assigned(ctx context.Context) ([]handoffengine.Task, err
 	// device proactively removes their local cut snapshots. Failures are
 	// transient and must never block the assignment poll.
 	if h.client != nil {
-		if err := cleanupHandoffCuts(ctx, h.dataDir, func(ctx context.Context, id string) (handoff.Record, error) {
+		if err := (handoffadapter.CutStore{DataDir: h.dataDir}).Cleanup(ctx, func(ctx context.Context, id string) (handoff.Record, error) {
 			return h.client.Handoff(ctx, token, id)
 		}); err != nil {
 			log.Printf("清理交接本地切点失败：%v", err)
@@ -145,7 +144,7 @@ func (h *handoffRunner) ReportTarget(ctx context.Context, task handoffengine.Tas
 	// target_unavailable) leaves the Hub unable to resume this session, so the
 	// local receipt must survive the next poll.
 	if err == nil && report.ThreadID != "" {
-		clearTargetReceipt(h.dataDir, task.Handoff)
+		(handoffadapter.ReceiptStore{DataDir: h.dataDir}).Clear(task.Handoff)
 	}
 	return record, err
 }
@@ -335,26 +334,22 @@ func (h *handoffSnapshotter) Snapshot(ctx context.Context, task handoffengine.Ta
 	if err != nil {
 		return handoff.SourceCut{}, err
 	}
-	meta := map[string]any{
-		"handoffId":       task.Handoff.ID,
-		"cutId":           result.ManifestSHA256,
-		"sourceHead":      stopped.Evidence.FinalHistoryHead,
-		"sourceAdapter":   result.Manifest.CLIVersion,
-		"sourceAgent":     session.Agent,
-		"nativeSessionId": session.ID,
-		"manifestBytes":   len(result.ManifestJSON),
-		"manifestSHA256":  result.ManifestSHA256,
-		"sourceDeviceId":  task.Handoff.SourceDeviceID,
-		"sourceCopyId":    stopped.CopyID,
-	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
+	store := handoffadapter.CutStore{DataDir: h.dataDir}
+	if err := store.Write(temp, handoffadapter.Cut{
+		HandoffID:       task.Handoff.ID,
+		CutID:           result.ManifestSHA256,
+		SourceHead:      stopped.Evidence.FinalHistoryHead,
+		SourceAdapter:   result.Manifest.CLIVersion,
+		SourceAgent:     session.Agent,
+		NativeSessionID: session.ID,
+		ManifestBytes:   len(result.ManifestJSON),
+		ManifestSHA256:  result.ManifestSHA256,
+		SourceDeviceID:  task.Handoff.SourceDeviceID,
+		SourceCopyID:    stopped.CopyID,
+	}); err != nil {
 		return handoff.SourceCut{}, err
 	}
-	if err := copyBytes(raw, filepath.Join(temp, "cut.json")); err != nil {
-		return handoff.SourceCut{}, err
-	}
-	destination := filepath.Join(root, snapshotDirName(task.Handoff.ID, task.Handoff.Attempt))
+	destination := store.Dir(task.Handoff.ID, task.Handoff.Attempt)
 	_ = os.RemoveAll(destination)
 	if err := os.Rename(temp, destination); err != nil {
 		return handoff.SourceCut{}, fmt.Errorf("无法落盘本地切点：%w", err)
@@ -369,27 +364,6 @@ func (h *handoffSnapshotter) Snapshot(ctx context.Context, task handoffengine.Ta
 	}, nil
 }
 
-func snapshotDirName(handoffID string, attempt int) string {
-	return snapshotBaseName(handoffID) + "-" + strconv.Itoa(attempt)
-}
-
-// snapshotBaseName is the safe filesystem stem shared by cut directories and
-// target receipts. A trailing "-<attempt>" distinguishes retries.
-func snapshotBaseName(handoffID string) string {
-	clean := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
-			return r
-		default:
-			return '-'
-		}
-	}, handoffID)
-	if clean == "" {
-		clean = "handoff"
-	}
-	return clean
-}
-
 func copyFile(source, destination string) error {
 	in, err := os.Open(source)
 	if err != nil {
@@ -397,10 +371,6 @@ func copyFile(source, destination string) error {
 	}
 	defer in.Close()
 	return copyReader(in, destination)
-}
-
-func copyBytes(data []byte, destination string) error {
-	return copyReader(strings.NewReader(string(data)), destination)
 }
 
 func copyReader(reader io.Reader, destination string) error {

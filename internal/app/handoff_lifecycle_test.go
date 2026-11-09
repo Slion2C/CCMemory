@@ -2,12 +2,19 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/storage/contentfs"
 )
+
+func summaryDigest(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
 
 type fakeSummaryReferences struct {
 	referenced map[string]bool
@@ -24,7 +31,7 @@ func newLifecycleCAS(t *testing.T) (*contentfs.SummaryStore, string) {
 	if _, err := store.PutSummary(context.Background(), body); err != nil {
 		t.Fatal(err)
 	}
-	return store, handoffDigest(string(body))
+	return store, summaryDigest(body)
 }
 
 func TestHandoffSummaryCleanerDeletesUnreferencedObjects(t *testing.T) {

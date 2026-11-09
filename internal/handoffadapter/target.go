@@ -139,13 +139,17 @@ func (t *Target) CreateTarget(ctx context.Context, task handoffengine.Task) (han
 		return creation, nil
 	}
 
-	created, createErr := t.native.CreateSession(ctx, CreateRequest{CWD: record.TargetCwd, Message: message})
+	created, createErr := t.native.CreateSession(ctx, CreateRequest{Home: home, CWD: record.TargetCwd, Message: message})
 	if created.ThreadID != "" {
 		// Persist before the report. If the report is lost, the next poll must
 		// resume this session, not create another one.
 		if saveErr := t.receipts.Save(record, created); saveErr != nil {
 			return handoffengine.TargetCreation{}, targetBindError(created.ThreadID, created.NativePath,
 				fmt.Errorf("无法本地记录目标会话身份：%w", saveErr))
+		}
+		if !created.Recovered {
+			return handoffengine.TargetCreation{}, targetBindError(created.ThreadID, created.NativePath,
+				fmt.Errorf("%w：目标会话未证明可恢复，拒绝上报绑定", handoffengine.ErrTargetBindFailed))
 		}
 		creation, readErr := t.readTarget(ctx, ReadRequest{
 			ThreadID: created.ThreadID, NativePath: created.NativePath,

@@ -46,8 +46,8 @@
 - `internal/handoff`：纯状态机、记录类型、摘要结构校验与失败码。状态转换写成 `Decide*` 纯函数，输入显式，返回新状态与 effects；不打开存储。
 - `internal/handoffhub`：Hub 侧用例。管理员创建/取消/确认/重试/重新生成/预览摘要，设备侧预检、停止、摘要、目标上报与作用域读取；记录、源会话解析、摘要 CAS 与目标谱系创建/绑定全部经 app 注入的端口。
 - `internal/handoffengine`：设备侧编排。源端负责预检、停止、隔离快照与摘要运行；目标端负责经 target adapter 创建会话（Codex 走 app-server，Claude 走 `claude -p --output-format json`）、可恢复性验证与 copy 上报。所有外部能力经 consumer-side ports 注入。
-- `internal/app`：组合根。注入停止、摘要运行、目标创建、存储与 Hub 上报；只有 `app` 导入 `handoffengine`。
-- `internal/app` 内的 Agent 适配器：`sourceAdapter` / `targetAdapter` 注册表按记录的源/目标 Agent 分发。Claude 与 Codex 各实现“摘要”与“目标创建”；新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
+- `internal/app`：组合根。注入停止、摘要运行、目标创建、存储与 Hub 上报；只有 `app` 导入 `handoffengine` 与 `handoffadapter`。
+- `internal/handoffadapter`：设备侧 Agent 适配模块。共享管线负责回执先行、切点恢复、注入校验、错误分级、脱敏上传与本地 cut/receipt 制品；每个 Agent 只实现 `SourceNative` / `TargetNative` seam。`Registry` 按记录的源/目标 Agent 分发；新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
 - `storage/sqlite` 与 `lineage`：保存 `handoffs` 记录、目标 Lineage 与绑定事实；`handoff` 与 `handoffhub` 不另建写权威。
 
 `handoffengine` 不导入 `runnerengine` 或 `checkpointengine`；同 Agent Handoff 的停止与上报复用以 port 形式注入。`handoffhub` 与 `handoffengine` 互不导入，也不得引用 `app`、`storage/*`、`transport/*` 或 `agents/*`；规则由 `internal/architecture/tests_test.go` 强制。

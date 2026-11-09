@@ -1,20 +1,20 @@
 //go:build !windows
 
-package app
+package handoffadapter
 
 import (
 	"os/exec"
 	"syscall"
 )
 
-// configureSummaryCommand starts the summary Agent in its own process group and
-// replaces the default single-process cancel with a group kill.
-func configureSummaryCommand(cmd *exec.Cmd) {
+// configureAgentCommand starts the Agent in its own process group and replaces
+// the default single-process cancel with a group kill.
+func configureAgentCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return terminateSummaryTree(cmd) }
+	cmd.Cancel = func() error { return terminateAgentTree(cmd) }
 }
 
-func terminateSummaryTree(cmd *exec.Cmd) error {
+func terminateAgentTree(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}

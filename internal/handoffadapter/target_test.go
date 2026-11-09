@@ -152,7 +152,7 @@ func TestTargetRejectsTranscriptWhoseFirstMessageIsNotTheInjection(t *testing.T)
 	native := &fakeTargetNative{
 		agent: "codex", home: "/home/codex",
 		created: handoffadapter.CreatedSession{
-			ThreadID: "thread-1", NativePath: "/home/codex/sessions/thread-1.jsonl",
+			ThreadID: "thread-1", NativePath: "/home/codex/sessions/thread-1.jsonl", Recovered: true,
 		},
 		read: other,
 	}
