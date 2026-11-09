@@ -23,6 +23,8 @@ SQLite migration 0008 保存执行聚合、原生会话绑定以及全局 `run_i
 
 Runner 持有 `server.lock`，在启动前将许可写入 `runner/runs/<sha256(run_id)>.json` 并刷盘。相同 run_id 只允许查询或重发运行确认；崩溃遗留 starting 凭据不再次启动。运行确认丢包也不创建第二个 Worker。
 
+受管 Codex 终端在本机 CLI 的 `--help` 明确支持时添加 `--no-daemon`，包括新建与恢复会话。这样使用当前 Worker 下的前台进程，而不连接共享后台服务；也避免深层恢复 home 导致后台 Unix socket 路径超过长度限制。不修改原生目录、登录信息或权限设置；不支持该参数的旧 CLI 保持原有调用方式。
+
 Windows 先以挂起、隐藏方式创建 Worker，再加入禁止逃逸、关闭即杀死的 Job，最后恢复线程。Job 覆盖 Worker、PTY Agent 及其后代。停止顺序：
 
 1. 认证调用 Worker 的 `/pause`，不可逆关闭键盘和尺寸输入。

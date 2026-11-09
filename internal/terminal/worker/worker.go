@@ -75,7 +75,7 @@ func runWorker(ctx context.Context, specPath string, streams func() (io.Reader, 
 	// The service only reserves the key with O_EXCL and probes this lock; it
 	// never holds or releases a live worker's lock. Refusing here is the last
 	// line of defence against a second PTY for one native session.
-	lock, err := records.HoldSessionLock(spec.Key, specPath)
+	lock, err := records.HoldSessionLock(spec.SessionLockKey(), specPath)
 	if err != nil {
 		report.set(terminal.StatusFailed, err.Error())
 		return err
