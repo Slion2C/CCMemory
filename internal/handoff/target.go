@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	history "agentrepo/internal/kernel/history"
+	"agentrepo/internal/platform/agenttext"
 )
 
 // HistoryHead is the protocol history chain value used by the target report.
@@ -304,7 +305,7 @@ func FirstUserMessage(lines []string) (string, bool) {
 			continue
 		}
 		for _, message := range record.Messages {
-			if message.Role == "user" && !platformPreamble(message.Text) {
+			if message.Role == "user" && !IsPlatformPreamble(message.Text) {
 				return message.Text, true
 			}
 		}
@@ -314,24 +315,7 @@ func FirstUserMessage(lines []string) (string, bool) {
 
 // IsPlatformPreamble reports whether text is platform metadata rather than a
 // genuine user message. Source summary validation uses it to exclude synthetic
-// environment and command records from the "all user messages" check.
-func IsPlatformPreamble(text string) bool { return platformPreamble(text) }
-
-// platformPreamble reports whether text is platform metadata injected before
-// the first genuine user message. Codex app-server writes an
-// <environment_context> user record before the handoff injection; that record
-// is not the visible first user message the handoff contract names. Keep this
-// list aligned with internal/agents/internal/transcript.GenuinePrompt.
-func platformPreamble(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	for _, prefix := range []string{
-		"<environment_context>", "<permissions", "<user_instructions>", "<system",
-		"<local-command", "<command-name>", "<command-message>", "<command-args>",
-		"<task-notification>", "<ide_selection>", "<ide_opened_file>",
-	} {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
-	}
-	return false
-}
+// environment and command records from the "all user messages" check. The
+// canonical list lives in platform/agenttext so overview titles, summary input
+// and target injection all share one answer.
+func IsPlatformPreamble(text string) bool { return agenttext.IsPlatformPreamble(text) }

@@ -2,27 +2,17 @@ package transcript
 
 import (
 	"strings"
+
+	"agentrepo/internal/platform/agenttext"
 )
 
-// genuinePrompt filters out the synthetic context that both Agents record as
+// GenuinePrompt filters out the synthetic context that both Agents record as
 // user turns, so the catalog title comes from what the human actually typed.
+// The prefix list is shared with handoff summary validation and target
+// injection.
 func GenuinePrompt(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	for _, prefix := range []string{
-		"<environment_context>", "<permissions", "<user_instructions>", "<system",
-		"# AGENTS.md", "This session is being continued", "You are ",
-		"<local-command", "<command-name>", "<command-message>", "<command-args>",
-		"<task-notification>",
-		"<ide_selection>", "<ide_opened_file>",
-	} {
-		if strings.HasPrefix(s, prefix) {
-			return false
-		}
-	}
-	return true
+	return s != "" && !agenttext.IsPlatformPreamble(s)
 }
 
 // shortTitle collapses whitespace and bounds a native prompt for list display.
