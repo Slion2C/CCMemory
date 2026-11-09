@@ -37,6 +37,9 @@ type remoteRun struct {
 	// demand reports that this Runner gates output on browser subscription, so
 	// the Hub must tell it when the first viewer arrives and the last one leaves.
 	demand bool
+	// upWriteMu serializes Hub-to-Runner writes. Two browsers can attach on
+	// different goroutines, and a websocket permits only one concurrent writer.
+	upWriteMu sync.Mutex
 }
 
 func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocket.Conn, func(), error) {
@@ -139,6 +142,8 @@ func (s *Server) setTerminalDemand(rr *remoteRun, active bool) {
 	if up == nil {
 		return
 	}
+	rr.upWriteMu.Lock()
+	defer rr.upWriteMu.Unlock()
 	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = remoteWrite(writeCtx, up, remoteFrame{websocket.MessageText, wire.EncodeDemandFrame(active)})
