@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Play, ShieldCheck, X } from "lucide-react";
 import { ApiError, agentName, type Launch, type Session } from "./api";
+import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
 import RemoteSession from "./RemoteSession";
@@ -14,7 +15,7 @@ import {
   pickSessionLaunch,
 } from "./launches";
 
-type Tab = "terminal" | "history";
+type Tab = "terminal" | "chat" | "history";
 
 type Props = {
   remote?: boolean;
@@ -43,6 +44,9 @@ export default function SessionPanel({
   onClose,
 }: Props) {
   const [tab, setTab] = useState<Tab>("terminal");
+  // The chat pane is mounted on first use and then kept alive, so a panel that
+  // never opens it costs no transcript stream and no duplicate DOM.
+  const [chatMounted, setChatMounted] = useState(false);
   const [local, setLocal] = useState<Launch>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -59,6 +63,7 @@ export default function SessionPanel({
   // leak from the previous session.
   useEffect(() => {
     setTab("terminal");
+    setChatMounted(false);
     setLocal(undefined);
     setError("");
   }, [target]);
@@ -175,6 +180,22 @@ export default function SessionPanel({
           <button
             type="button"
             role="tab"
+            id="panel-tab-chat"
+            aria-selected={tab === "chat"}
+            aria-controls="panel-chat"
+            data-testid="panel-tab-chat"
+            onClick={() => {
+              setChatMounted(true);
+              setTab("chat");
+            }}
+          >
+            对话
+          </button>
+        )}
+        {session && (
+          <button
+            type="button"
+            role="tab"
             id="panel-tab-history"
             aria-selected={tab === "history"}
             aria-controls="panel-history"
@@ -186,6 +207,23 @@ export default function SessionPanel({
         )}
       </div>
 
+      {session && chatMounted && (
+        <div
+          className={tab === "chat" ? "panel-chat" : "panel-chat hidden"}
+          id="panel-chat"
+          role="tabpanel"
+          aria-labelledby="panel-tab-chat"
+          data-testid="panel-chat"
+        >
+          <ChatView
+            session={session}
+            launch={launch}
+            activity={launch?.activity}
+            onSwitchToTerminal={() => setTab("terminal")}
+          />
+        </div>
+      )}
+
       {tab === "history" && session ? (
         <div
           className="panel-history"
@@ -196,8 +234,10 @@ export default function SessionPanel({
           <HistoryView session={session} />
         </div>
       ) : (
+        // The terminal pane stays mounted while another tab is shown, so
+        // switching to 对话 never drops the PTY socket or the replay buffer.
         <div
-          className="panel-terminal"
+          className={tab === "terminal" ? "panel-terminal" : "panel-terminal hidden"}
           id="panel-terminal"
           role="tabpanel"
           aria-labelledby="panel-tab-terminal"

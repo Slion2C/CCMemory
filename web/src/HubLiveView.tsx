@@ -13,6 +13,12 @@ import { useLiveRefresh } from "./liveRefresh";
 const PAGE = 128;
 const SEARCH_LIMIT = 32;
 
+function liveText(message: LiveMessage): string {
+  if (message.text) return message.text;
+  if (message.meta?.summary) return message.meta.summary;
+  return message.meta?.kind ? "（结构化卡片，请在对话视图中查看）" : "";
+}
+
 const roleNames: Record<string, string> = {
   user: "你",
   assistant: "助手",
@@ -321,7 +327,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
                             </time>
                           )}
                         </div>
-                        <p>{message.text}</p>
+                        <p>{liveText(message)}</p>
                       </div>
                     ))}
                     <details className="live-provenance">
@@ -402,7 +408,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
                             </time>
                           )}
                         </div>
-                        <p>{message.text}</p>
+                        <p>{liveText(message)}</p>
                       </div>
                     ),
                   )

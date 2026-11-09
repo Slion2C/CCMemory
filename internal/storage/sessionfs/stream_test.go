@@ -1,0 +1,188 @@
+package sessionfs
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	agents "agentrepo/internal/agents"
+	sessions "agentrepo/internal/sessions"
+)
+
+func streamSession(t *testing.T, path string) sessions.Session {
+	t.Helper()
+	return sessions.Session{Key: "claude:" + path, Agent: "claude", File: path, CWD: t.TempDir()}
+}
+
+func claudeTurn(text string) string {
+	line, err := jsonMarshal(map[string]any{
+		"type": "assistant",
+		"message": map[string]any{
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "text", "text": text}},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return line + "\n"
+}
+
+func openStream(t *testing.T, path string) sessions.SessionStream {
+	t.Helper()
+	stream, err := Streamer{Adapters: agents.Transcripts()}.OpenStream(streamSession(t, path), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	return stream
+}
+
+func nextFrame(t *testing.T, stream sessions.SessionStream) sessions.StreamFrame {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		frame, ok, err := stream.Next(ctx)
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		if ok {
+			return frame
+		}
+	}
+}
+
+func TestStreamBacklogThenAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	body := claudeTurn("第一句") + claudeTurn("第二句")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stream := openStream(t, path)
+
+	backlog := nextFrame(t, stream)
+	if backlog.Event != "backlog" {
+		t.Fatalf("first event = %q", backlog.Event)
+	}
+	if len(backlog.Messages) != 2 {
+		t.Fatalf("backlog messages = %d", len(backlog.Messages))
+	}
+	if backlog.Messages[0].Text != "第一句" || backlog.Messages[0].Meta != nil {
+		t.Fatalf("unexpected first message: %+v", backlog.Messages[0])
+	}
+	if backlog.NextOffset != int64(len(body)) {
+		t.Fatalf("nextOffset = %d, want %d", backlog.NextOffset, len(body))
+	}
+	if backlog.TurnState != sessions.TurnIdle {
+		t.Fatalf("turnState = %q", backlog.TurnState)
+	}
+
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(claudeTurn("第三句")); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+
+	appendFrame := nextFrame(t, stream)
+	if appendFrame.Event != "append" || len(appendFrame.Messages) != 1 {
+		t.Fatalf("unexpected append frame: %+v", appendFrame)
+	}
+	if appendFrame.Messages[0].Text != "第三句" {
+		t.Fatalf("text = %q", appendFrame.Messages[0].Text)
+	}
+}
+
+func TestStreamIgnoresHalfWrittenRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(claudeTurn("完整")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stream := openStream(t, path)
+	if got := nextFrame(t, stream); len(got.Messages) != 1 {
+		t.Fatalf("backlog = %+v", got)
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"半行`
+	if _, err := file.WriteString(half); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	for {
+		frame, ok, err := stream.Next(ctx)
+		if err != nil {
+			break // the half-written record was never decoded
+		}
+		if ok && len(frame.Messages) > 0 {
+			t.Fatalf("half-written record leaked: %+v", frame)
+		}
+	}
+
+	appendRest(t, path)
+	frame := nextFrame(t, stream)
+	if len(frame.Messages) != 1 || !strings.Contains(frame.Messages[0].Text, "半行") {
+		t.Fatalf("completed record missing: %+v", frame)
+	}
+}
+
+func appendRest(t *testing.T, path string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString("\"}]}}\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamResetsWhenFileIsRewritten(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(claudeTurn("原始对话")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stream := openStream(t, path)
+	nextFrame(t, stream)
+
+	if err := os.WriteFile(path, []byte(claudeTurn("重写后的对话")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frame := nextFrame(t, stream)
+	if frame.Event != "reset" {
+		t.Fatalf("event = %q, want reset", frame.Event)
+	}
+	if len(frame.Messages) != 1 || frame.Messages[0].Text != "重写后的对话" {
+		t.Fatalf("reset window = %+v", frame.Messages)
+	}
+	if frame.Reason == "" {
+		t.Fatal("reset must explain itself")
+	}
+}
+
+func TestStreamReportsRunningToolFromTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	tool := `{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(claudeTurn("先看看")+tool), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frame := nextFrame(t, openStream(t, path))
+	if frame.TurnState != sessions.TurnRunningTool {
+		t.Fatalf("turnState = %q", frame.TurnState)
+	}
+	if frame.Messages[1].Meta.Kind != sessions.BlockToolCall || frame.Messages[1].Meta.CallID != "t1" {
+		t.Fatalf("tool block = %+v", frame.Messages[1].Meta)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 
 	"agentrepo/internal/sessions"
 )
@@ -162,15 +163,143 @@ func readOneRecord(ctx context.Context, br *bufio.Reader, headBytes int, prefix 
 	}
 }
 
-// projectable keeps the conversational text an operator needs to read and
-// search: user and assistant messages. Tool output, tool arguments and status
-// records never enter the projection.
-func projectable(in []sessions.Message) []sessions.SyncedMessage {
+// Bounds for one projected block. A tool card is metadata plus a short excerpt;
+// it must never turn a 200 KiB tool result into bandwidth.
+const (
+	projectionTextBytes    = 1 << 10
+	projectionResultBytes  = 512
+	projectionSummaryBytes = 200
+	projectionPreviewLines = 20
+	projectionBlocks       = 32
+)
+
+// compactForProjection is the low-bandwidth view of one decoded record.
+//
+// Unstructured text (a Hub-era row or a record an older adapter wrote) keeps the
+// original rule: only user and assistant prose is projected, so unknown tool
+// output never leaves the host. A record that carries StructuredMeta is projected
+// as a compact card: correlation ID, tool name, bounded summary, bounded diff
+// preview and omitted-output flags. The body stays on the host and is read from
+// canonical history or the terminal on demand.
+func compactForProjection(in []sessions.Message) []sessions.SyncedMessage {
 	var out []sessions.SyncedMessage
+	budget := 0
 	for _, m := range in {
-		if (m.Role == "user" || m.Role == "assistant") && m.Text != "" {
-			out = append(out, sessions.SyncedMessage{Role: m.Role, Kind: "text", Text: m.Text, Timestamp: m.Time})
+		if len(out) >= projectionBlocks {
+			break
 		}
+		if m.Meta == nil {
+			if (m.Role == "user" || m.Role == "assistant") && m.Text != "" {
+				out = append(out, sessions.SyncedMessage{Role: m.Role, Kind: "text", Text: m.Text, Timestamp: m.Time})
+			}
+			continue
+		}
+		meta := compactMeta(m.Meta)
+		entry := sessions.SyncedMessage{Role: m.Role, Kind: "block", Timestamp: m.Time, Meta: meta}
+		switch m.Meta.Kind {
+		case sessions.BlockPlan, sessions.BlockQuestion:
+			// The metadata already carries the whole payload.
+		case sessions.BlockToolResult:
+			entry.Kind = "tool_result"
+			entry.Text, meta.BodyOmitted = clampResult(m.Text)
+		case sessions.BlockSystemNotice:
+			entry.Kind = "notice"
+			entry.Text = clampText(m.Text, projectionSummaryBytes)
+		default:
+			entry.Text = clampText(m.Text, projectionTextBytes)
+		}
+		budget += len(entry.Text)
+		if budget > 2*projectionTextBytes && len(out) > 0 {
+			break
+		}
+		out = append(out, entry)
 	}
 	return out
+}
+
+// compactMeta copies the metadata into the projection's bounded form.
+func compactMeta(meta *sessions.StructuredMeta) *sessions.StructuredMeta {
+	copied := &sessions.StructuredMeta{
+		Kind:     meta.Kind,
+		CallID:   clampText(meta.CallID, 128),
+		ToolName: clampText(meta.ToolName, 64),
+		Summary:  clampText(meta.Summary, projectionSummaryBytes),
+		IsError:  meta.IsError,
+	}
+	for _, file := range meta.Files {
+		if len(copied.Files) >= 8 {
+			break
+		}
+		copied.Files = append(copied.Files, sessions.DiffFileSummary{
+			Path:      clampText(file.Path, projectionSummaryBytes),
+			Additions: file.Additions,
+			Deletions: file.Deletions,
+			Preview:   clampLines(file.Preview, projectionPreviewLines),
+		})
+	}
+	for _, step := range meta.Plan {
+		if len(copied.Plan) >= 40 {
+			break
+		}
+		copied.Plan = append(copied.Plan, sessions.PlanStep{
+			Step: clampText(step.Step, projectionSummaryBytes), Status: clampText(step.Status, 32),
+		})
+	}
+	for _, question := range meta.Questions {
+		if len(copied.Questions) >= 8 {
+			break
+		}
+		item := sessions.QuestionItem{
+			Header: clampText(question.Header, projectionSummaryBytes),
+			Prompt: clampText(question.Prompt, projectionSummaryBytes),
+		}
+		for _, option := range question.Options {
+			if len(item.Options) >= 8 {
+				break
+			}
+			item.Options = append(item.Options, clampText(option, projectionSummaryBytes))
+		}
+		copied.Questions = append(copied.Questions, item)
+	}
+	return copied
+}
+
+// clampResult keeps a head and a tail of a tool result so a card can show what
+// happened without carrying the body.
+func clampResult(text string) (string, bool) {
+	if len(text) <= projectionResultBytes {
+		return text, false
+	}
+	half := projectionResultBytes / 2
+	return text[:half] + "…" + text[len(text)-half:], true
+}
+
+func clampText(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	cut := limit
+	for cut > 0 && text[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return text[:cut] + "…"
+}
+
+func clampLines(text string, limit int) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) > limit {
+		lines = lines[:limit]
+	}
+	for i := range lines {
+		lines[i] = clampText(lines[i], 160)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// projectable keeps the conversational text an operator needs to read and
+// search: user and assistant messages. Tool output, tool arguments and status
+// records never enter the projection unless the adapter supplied structured
+// metadata for them.
+func projectable(in []sessions.Message) []sessions.SyncedMessage {
+	return compactForProjection(in)
 }

@@ -44,10 +44,16 @@ type Server struct {
 	// leaves it empty so an unsupported manifest is rejected explicitly.
 	NativeStateCapabilities []string
 	Sessions                SessionDirectory
-	Blobs                   ContentService
-	Terminal                TerminalService
-	Assets                  fs.FS
-	AllowedHosts            map[string]bool
+	// Streams is the live transcript capability. It is optional: a process
+	// without a native transcript reader serves history only.
+	Streams  sessions.StreamOpener
+	Blobs    ContentService
+	Terminal TerminalService
+	// Activity is the zero-hook turn-state fallback used by /api/status and the
+	// managed input fence.
+	Activity     ActivityReader
+	Assets       fs.FS
+	AllowedHosts map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
@@ -228,10 +234,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
+	mux.HandleFunc("GET /api/sessions/{key}/stream", s.sessionStream)
 	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)
+	mux.HandleFunc("POST /api/launches/{id}/input", s.terminalInput)
 	mux.HandleFunc("POST /api/launches/{id}/acknowledge", s.acknowledge)
 	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
@@ -634,19 +642,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	launches := []terminal.Launch{}
 	if s.Terminal != nil {
-		launches = s.Terminal.States()
-	}
-	if scoped {
-		visible := make([]terminal.Launch, 0, len(launches))
-		for _, launch := range launches {
-			ok, err := s.launchVisible(r, launch)
-			if err != nil {
-				fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
-				return
-			}
-			if ok {
-				visible = append(visible, launch)
-			}
+		// Binding runs before the scope filter: a launch that just attached to a
+		// session outside the grant must be hidden, not shown half-filled.
+		launches = s.bindLaunches(r, s.Terminal.States())
+		visible, err := s.filterLaunches(r, launches)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+			return
 		}
 		launches = visible
 	}

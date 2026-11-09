@@ -74,6 +74,12 @@ type TerminalService interface {
 	Endpoint(id string) (terminal.WorkerEndpoint, error)
 }
 
+// ActivityReader derives turn activity from a native transcript without opening
+// a live stream. Local mode wires it; a process without it reports no activity.
+type ActivityReader interface {
+	TurnState(session sessions.Session) (sessions.TurnState, error)
+}
+
 // SessionDirectory is the catalog capability consumed by HTTP handlers.
 type SessionDirectory interface {
 	List() ([]sessions.Session, string, error)

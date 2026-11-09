@@ -222,8 +222,48 @@ func redactMessages(in []sessions.SyncedMessage, redact func(string) string) []s
 	}
 	for i := range out {
 		out[i].Text = redact(out[i].Text)
+		out[i].Meta = redactMeta(out[i].Meta, redact)
 	}
 	return out
+}
+
+// redactMeta applies the caller's redactor to every free-text field of the GUI
+// metadata. Without it a secret inside a tool summary or a diff preview would
+// reach the Hub even though the same text is masked everywhere else.
+func redactMeta(meta *sessions.StructuredMeta, redact func(string) string) *sessions.StructuredMeta {
+	if meta == nil {
+		return nil
+	}
+	copied := *meta
+	copied.Summary = redact(copied.Summary)
+	copied.ToolName = redact(copied.ToolName)
+	if meta.Files != nil {
+		copied.Files = make([]sessions.DiffFileSummary, len(meta.Files))
+		for i, file := range meta.Files {
+			copied.Files[i] = file
+			copied.Files[i].Path = redact(file.Path)
+			copied.Files[i].Preview = redact(file.Preview)
+		}
+	}
+	if meta.Plan != nil {
+		copied.Plan = make([]sessions.PlanStep, len(meta.Plan))
+		for i, step := range meta.Plan {
+			copied.Plan[i] = sessions.PlanStep{Step: redact(step.Step), Status: step.Status}
+		}
+	}
+	if meta.Questions != nil {
+		copied.Questions = make([]sessions.QuestionItem, len(meta.Questions))
+		for i, question := range meta.Questions {
+			options := make([]string, len(question.Options))
+			for j, option := range question.Options {
+				options[j] = redact(option)
+			}
+			copied.Questions[i] = sessions.QuestionItem{
+				Header: redact(question.Header), Prompt: redact(question.Prompt), Options: options,
+			}
+		}
+	}
+	return &copied
 }
 
 func chain(prev, rawHash string) string {

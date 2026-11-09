@@ -633,6 +633,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	}
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
+		Streams:      sessionfs.Streamer{Adapters: agents.Transcripts()},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),

@@ -96,7 +96,45 @@ func Redact(value string) string { return Text(value) }
 // Message returns an independent, redacted copy of a decoded message.
 func Message(value sessions.Message) sessions.Message {
 	value.Text = Text(value.Text)
+	value.Meta = Structured(value.Meta)
 	return value
+}
+
+// Structured returns an independent redacted copy of GUI metadata. A nil input
+// stays nil so plain-text records keep their zero overhead.
+func Structured(value *sessions.StructuredMeta) *sessions.StructuredMeta {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	copied.Summary = Text(copied.Summary)
+	if value.Files != nil {
+		copied.Files = make([]sessions.DiffFileSummary, len(value.Files))
+		for i, file := range value.Files {
+			copied.Files[i] = file
+			copied.Files[i].Path = Text(file.Path)
+			copied.Files[i].Preview = Text(file.Preview)
+		}
+	}
+	if value.Plan != nil {
+		copied.Plan = make([]sessions.PlanStep, len(value.Plan))
+		for i, step := range value.Plan {
+			copied.Plan[i] = sessions.PlanStep{Step: Text(step.Step), Status: step.Status}
+		}
+	}
+	if value.Questions != nil {
+		copied.Questions = make([]sessions.QuestionItem, len(value.Questions))
+		for i, question := range value.Questions {
+			options := make([]string, len(question.Options))
+			for j, option := range question.Options {
+				options[j] = Text(option)
+			}
+			copied.Questions[i] = sessions.QuestionItem{
+				Header: Text(question.Header), Prompt: Text(question.Prompt), Options: options,
+			}
+		}
+	}
+	return &copied
 }
 
 // Messages returns an independent redacted slice. A nil input remains nil.

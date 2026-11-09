@@ -63,7 +63,82 @@ export type RepositorySummary = {
   workspaces: RepoWorkspace[];
 };
 
-export type Message = { role: "user" | "assistant" | "tool"; text: string; time?: string };
+export type Message = {
+  role: "user" | "assistant" | "tool" | "system";
+  text: string;
+  time?: string;
+  /** Structured GUI metadata decoded from the native record. */
+  meta?: StructuredMeta;
+};
+
+/** Kinds the backend assigns to one block of a conversation. */
+export type BlockKind =
+  | "text"
+  | "tool_call"
+  | "tool_result"
+  | "plan"
+  | "question"
+  | "approval_request"
+  | "system_notice";
+
+export type DiffFileSummary = {
+  path: string;
+  additions?: number;
+  deletions?: number;
+  preview?: string;
+};
+
+export type PlanStep = { step: string; status: string };
+
+export type QuestionItem = { header?: string; prompt: string; options?: string[] };
+
+/**
+ * StructuredMeta is the GUI view of one decoded block: correlation id, tool
+ * name, bounded summary, diff preview and omitted-body flag. It is optional so
+ * a plain text message stays exactly what it was.
+ */
+export type StructuredMeta = {
+  kind: BlockKind;
+  callId?: string;
+  toolName?: string;
+  summary?: string;
+  isError?: boolean;
+  bodyOmitted?: boolean;
+  files?: DiffFileSummary[];
+  plan?: PlanStep[];
+  questions?: QuestionItem[];
+};
+
+/** One message inside a live transcript stream frame. */
+export type StreamMessage = {
+  role: string;
+  kind?: string;
+  text: string;
+  timestamp?: string;
+  meta?: StructuredMeta;
+  lineOffset?: number;
+  lineEndOffset?: number;
+  msgIndex?: number;
+};
+
+/** One server-sent frame of GET /api/sessions/{key}/stream. */
+export type StreamFrame = {
+  messages: StreamMessage[];
+  startOffset?: number;
+  nextOffset: number;
+  fileHeadHash?: string;
+  hasOlder?: boolean;
+  turnState?: string;
+  reason?: string;
+};
+
+/** Turn activity derived from the transcript when no hook reported one. */
+export type TurnState =
+  | "idle"
+  | "thinking"
+  | "running_tool"
+  | "awaiting_approval"
+  | "awaiting_input";
 
 /** One decoded message inside a history-only projection record. */
 export type LiveMessage = {
@@ -71,6 +146,7 @@ export type LiveMessage = {
   kind?: string;
   text: string;
   timestamp?: string;
+  meta?: StructuredMeta;
   lineOffset?: number;
   lineEndOffset?: number;
   msgIndex?: number;
@@ -148,6 +224,11 @@ export type Launch = {
   status: LaunchStatus;
   error?: string;
   created: string;
+  /** Agent-native session id once a transcript is bound to this launch. */
+  nativeSessionId?: string;
+  /** Derived turn activity of the bound transcript. */
+  activity?: TurnState;
+  activityUpdatedAt?: string;
 };
 
 export type RefreshResult = {
@@ -343,5 +424,39 @@ export function liveSearch(
   const params = new URLSearchParams({ q: query, limit: String(limit) });
   return api<LiveSearch>(
     `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/search?${params}`,
+  );
+}
+
+/** The same-origin SSE endpoint of one native transcript. */
+export function sessionStreamUrl(key: string): string {
+  return `/api/sessions/${encodeURIComponent(key)}/stream`;
+}
+
+export type TerminalInputKind = "prompt" | "interrupt";
+
+export type TerminalInput = {
+  /** Client idempotency key; a retry with the same id is a no-op. */
+  id: string;
+  kind: TerminalInputKind;
+  text?: string;
+};
+
+export type TerminalInputResult = { status: string; id: string; kind: string };
+
+/**
+ * sendTerminalInput writes one GUI prompt or interrupt into the launch's PTY.
+ * The server validates the launch state and encodes the keystrokes; the browser
+ * never talks to the worker directly.
+ */
+export function sendTerminalInput(
+  launchId: string,
+  input: TerminalInput,
+  signal?: AbortSignal,
+): Promise<TerminalInputResult> {
+  return api<TerminalInputResult>(
+    `/launches/${encodeURIComponent(launchId)}/input`,
+    "POST",
+    input,
+    { signal },
   );
 }

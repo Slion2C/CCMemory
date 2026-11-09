@@ -14,6 +14,16 @@ type Launch struct {
 	Status  string    `json:"status"`
 	Error   string    `json:"error,omitempty"`
 	Created time.Time `json:"created"`
+	// NativeSessionID is the Agent's own session id once a transcript has been
+	// bound to this launch. A new session starts empty and is filled by the
+	// directory match, so the GUI can attach without a hook.
+	NativeSessionID string `json:"nativeSessionId,omitempty"`
+	// Activity is the derived turn activity of the bound transcript. It is
+	// advisory: the terminal remains the only writer of the session.
+	Activity string `json:"activity,omitempty"`
+	// TranscriptPath is server-internal. It is never sent to a scoped caller.
+	TranscriptPath    string    `json:"-"`
+	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
 }
 
 // Spec is the launch registry record written by the service at
