@@ -82,6 +82,24 @@ func TestJavaScriptEntryUsesNodeAndKeepsProbeLimits(t *testing.T) {
 	}
 }
 
+func TestVersionProbeSkipsWrapperDiagnostics(t *testing.T) {
+	// Shape of the real npm Codex entry on a machine where codex cannot create
+	// its arg0 PATH aliases: the warning comes first, the version second.
+	got := sanitizeVersion("WARNING: failed to clean up stale arg0 temp dirs: 拒绝访问。 (os error 5)\ncodex-cli 0.167.0\n")
+	if got != "codex-cli 0.167.0" {
+		t.Fatalf("version = %q, want the version line", got)
+	}
+	if got := sanitizeVersion("codex-cli 0.167.0\n"); got != "codex-cli 0.167.0" {
+		t.Fatalf("plain version = %q", got)
+	}
+	if got := sanitizeVersion("error: something broke"); got != "" {
+		t.Fatalf("diagnostic-only output = %q, want empty", got)
+	}
+	if got := sanitizeVersion("2.1.143 (Claude Code)"); got != "2.1.143 (Claude Code)" {
+		t.Fatalf("claude version = %q", got)
+	}
+}
+
 func TestVersionProbeTimesOut(t *testing.T) {
 	dir := t.TempDir()
 	exe := buildFake(t, dir, "slow.exe", fakeSleepSource)

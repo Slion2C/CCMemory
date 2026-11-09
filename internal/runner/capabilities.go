@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -80,16 +81,29 @@ func commandVersion(path string) string {
 	return sanitizeVersion(out.String())
 }
 
+// sanitizeVersion reduces probe output to one version line. Agents wrap their
+// CLI, so stdout and stderr are merged and a wrapper may print a diagnostic
+// first: the npm Codex entry prints "WARNING: failed to clean up stale arg0
+// temp dirs" before the real "codex-cli 0.167.0" line, and taking the first
+// line reported that warning as the Agent version.
 func sanitizeVersion(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if line, _, ok := strings.Cut(raw, "\n"); ok {
-		raw = strings.TrimSpace(line)
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	chosen := ""
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || probeNoise(line) {
+			continue
+		}
+		if versionToken.MatchString(line) {
+			chosen = line
+			break
+		}
+		if chosen == "" {
+			chosen = line
+		}
 	}
 	var b strings.Builder
-	for _, r := range raw {
+	for _, r := range chosen {
 		if r == '\t' || r >= 32 {
 			b.WriteRune(r)
 		}
@@ -99,6 +113,21 @@ func sanitizeVersion(raw string) string {
 		text = string([]rune(text)[:120])
 	}
 	return text
+}
+
+// versionToken matches the "1.2" / "1.2.3" shape every Agent CLI prints.
+var versionToken = regexp.MustCompile(`\d+\.\d+`)
+
+// probeNoise reports diagnostics that a wrapper writes to stderr next to the
+// version, so they are never mistaken for it.
+func probeNoise(line string) bool {
+	lower := strings.ToLower(line)
+	for _, prefix := range []string{"warning:", "warn:", "error:", "错误", "警告", "traceback"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // cappedWriter keeps the first 512 bytes and discards the rest so a noisy
