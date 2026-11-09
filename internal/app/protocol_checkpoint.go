@@ -16,6 +16,7 @@ import (
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/content"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
@@ -25,7 +26,7 @@ import (
 // native state manifest and the code manifest. The size is checked before any buffer is
 // allocated. It equals the codecheckpoint manifest ceiling, so no larger code manifest
 // could be valid.
-const maxCheckpointMetadataBytes int64 = 16 << 20
+const maxCheckpointMetadataBytes = safefs.MaxMetadataBytes
 
 // manifestFileName is the name the code manifest takes inside its private verify directory.
 const manifestFileName = "manifest.json"

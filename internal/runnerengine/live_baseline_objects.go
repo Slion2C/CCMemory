@@ -2,15 +2,13 @@ package runnerengine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -66,7 +64,7 @@ func (l *LiveSync) prepareBaselineCandidate(ctx context.Context, s lineage.State
 	if !lineage.ValidHash(cp.Manifest) {
 		return baselineTask{}, lineage.ErrConflict
 	}
-	raw, err := readCheckpointMetadataFile(ctx, l.objectPath(cp.Manifest), maxCheckpointMetadataBytes)
+	raw, err := safefs.ReadBounded(ctx, l.objectPath(cp.Manifest), maxCheckpointMetadataBytes)
 	if err != nil {
 		return baselineTask{}, err
 	}
@@ -258,7 +256,7 @@ func verifyBaselineObject(ctx context.Context, o baselineObject) (string, error)
 	case info.Size() != o.Size:
 		return fmt.Sprintf("size %d, want %d", info.Size(), o.Size), nil
 	}
-	digest, n, err := hashBaselineFile(ctx, o.Path)
+	digest, n, err := safefs.Hash(ctx, o.Path)
 	if err != nil {
 		return "", err
 	}
@@ -269,31 +267,4 @@ func verifyBaselineObject(ctx context.Context, o baselineObject) (string, error)
 		return "digest mismatch", nil
 	}
 	return "", nil
-}
-
-// hashBaselineFile streams a file through SHA-256 and checks ctx between chunks.
-func hashBaselineFile(ctx context.Context, path string) (string, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	buf := make([]byte, 1<<20)
-	var n int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", n, err
-		}
-		m, rerr := f.Read(buf)
-		h.Write(buf[:m])
-		n += int64(m)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return "", n, rerr
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
 }

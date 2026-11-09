@@ -90,7 +90,7 @@ func ReadBounded(ctx context.Context, path string, limit int64) ([]byte, error) 
 	if int64(len(raw)) > limit {
 		return nil, ErrObjectTooLarge
 	}
-	if err := unchanged(f, path, info); err != nil {
+	if err := Unchanged(f, path, info); err != nil {
 		return nil, err
 	}
 	return raw, nil
@@ -204,9 +204,9 @@ func Hash(ctx context.Context, path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// unchanged rechecks that the open handle still names the same file at the
+// Unchanged rechecks that the open handle still names the same file at the
 // path with the same size and modification time.
-func unchanged(f *os.File, path string, before os.FileInfo) error {
+func Unchanged(f *os.File, path string, before os.FileInfo) error {
 	after, err := f.Stat()
 	if err != nil {
 		return err

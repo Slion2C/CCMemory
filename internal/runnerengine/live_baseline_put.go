@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -166,7 +167,7 @@ func (l *LiveSync) confirmBaseline(ctx context.Context, t *baselineTask, stored 
 // readBaselineManifest reads the private manifest under its digest. The read is
 // bounded by maxCheckpointMetadataBytes before the buffer is allocated.
 func (l *LiveSync) readBaselineManifest(ctx context.Context, digest string) (agentstate.Manifest, error) {
-	raw, err := readCheckpointMetadataFile(ctx, l.objectPath(digest), maxCheckpointMetadataBytes)
+	raw, err := safefs.ReadBounded(ctx, l.objectPath(digest), maxCheckpointMetadataBytes)
 	if err != nil {
 		return agentstate.Manifest{}, err
 	}

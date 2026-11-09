@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/datalock"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -309,7 +310,7 @@ func offlineBaselineTaskView(ctx context.Context, live *LiveSync, baselineDir st
 		view.Error = baselineAdminErrorPath
 		return view, nil
 	}
-	raw, err := readCheckpointMetadataFile(ctx, path, maxBaselineAdminTaskBytes)
+	raw, err := safefs.ReadBounded(ctx, path, maxBaselineAdminTaskBytes)
 	if err != nil {
 		if ctx.Err() != nil {
 			return view, ctx.Err()
@@ -420,7 +421,7 @@ func offlineDiscardBaselineTaskHooks(ctx context.Context, base, lineageID, expec
 		return BaselineDiscardResult{}, fmt.Errorf("%w：任务不是普通文件", ErrBaselineTaskUnsafe)
 	}
 
-	raw, err := readCheckpointMetadataFile(ctx, taskPath, maxBaselineAdminTaskBytes)
+	raw, err := safefs.ReadBounded(ctx, taskPath, maxBaselineAdminTaskBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return offlineBaselineDiscardReceipt(ctx, liveDir, lineageID, expectedCheckpointID, expectedLedgerFingerprint, expectedTaskSHA256)
@@ -517,7 +518,7 @@ func offlineDiscardBaselineTaskHooks(ctx context.Context, base, lineageID, expec
 	// Re-read the source under the still-held data lock. The lock makes a live
 	// worker replacement impossible, but an external editor can still race us. The
 	// checksum guard is the final authority before removal.
-	again, err := readCheckpointMetadataFile(ctx, taskPath, maxBaselineAdminTaskBytes)
+	again, err := safefs.ReadBounded(ctx, taskPath, maxBaselineAdminTaskBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return result, fmt.Errorf("%w：任务在审计后消失", ErrConflict)
@@ -543,7 +544,7 @@ func offlineBaselineDiscardReceipt(ctx context.Context, liveDir, lineageID, expe
 	discardDir := filepath.Join(liveDir, "baseline", "discarded")
 	taskPath := filepath.Join(discardDir, expectedTaskSHA256+".task.json")
 	auditPath := filepath.Join(discardDir, expectedTaskSHA256+".audit.json")
-	rawTask, err := readCheckpointMetadataFile(ctx, taskPath, maxBaselineAdminTaskBytes)
+	rawTask, err := safefs.ReadBounded(ctx, taskPath, maxBaselineAdminTaskBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return BaselineDiscardResult{}, ErrBaselineTaskMissing
 	}
@@ -568,7 +569,7 @@ func offlineBaselineDiscardReceipt(ctx context.Context, liveDir, lineageID, expe
 	if err := live.validateBaselineTask(t, lineageID); err != nil {
 		return BaselineDiscardResult{}, fmt.Errorf("%w：隔离副本无效", ErrConflict)
 	}
-	rawAudit, err := readCheckpointMetadataFile(ctx, auditPath, maxBaselineAdminTaskBytes)
+	rawAudit, err := safefs.ReadBounded(ctx, auditPath, maxBaselineAdminTaskBytes)
 	if err != nil {
 		return BaselineDiscardResult{}, fmt.Errorf("%w：隔离审计不可读", ErrConflict)
 	}
@@ -626,7 +627,7 @@ func ensureBaselineQuarantineAudit(ctx context.Context, path string, audit basel
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	existing, err := readCheckpointMetadataFile(ctx, path, maxBaselineAdminTaskBytes)
+	existing, err := safefs.ReadBounded(ctx, path, maxBaselineAdminTaskBytes)
 	if err == nil {
 		var got baselineDiscardAudit
 		if json.Unmarshal(existing, &got) != nil || !sameBaselineDiscardAudit(got, audit) {
@@ -681,7 +682,7 @@ func writeBaselineQuarantineExclusive(ctx context.Context, path string, data []b
 		if !info.Mode().IsRegular() {
 			return errBaselineAuditUnsafe
 		}
-		existing, err := readCheckpointMetadataFile(ctx, path, maxBaselineAdminTaskBytes)
+		existing, err := safefs.ReadBounded(ctx, path, maxBaselineAdminTaskBytes)
 		if err != nil {
 			return err
 		}
@@ -715,7 +716,7 @@ func writeBaselineQuarantineExclusive(ctx context.Context, path string, data []b
 	}
 	if err := os.Link(temp, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			existing, rerr := readCheckpointMetadataFile(ctx, path, maxBaselineAdminTaskBytes)
+			existing, rerr := safefs.ReadBounded(ctx, path, maxBaselineAdminTaskBytes)
 			if rerr != nil {
 				return rerr
 			}
@@ -756,7 +757,7 @@ func baselineAdminLedgerFingerprint(ctx context.Context, liveDir, lineageID stri
 		}
 		return "", err
 	}
-	raw, err := readCheckpointMetadataFile(ctx, path, maxBaselineAdminTaskBytes)
+	raw, err := safefs.ReadBounded(ctx, path, maxBaselineAdminTaskBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return baselineAbsentLedger, nil
 	}

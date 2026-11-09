@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 )
 
@@ -95,7 +96,7 @@ func readDeltaDependency(ctx context.Context, candidate depCandidate) ([]byte, e
 	defer f.Close()
 	// A source growing after Collect cannot turn preparation into an unbounded
 	// ReadFile. The digest is checked against the original native plan afterward.
-	raw, err := io.ReadAll(io.LimitReader(canonicalContextReader{ctx: ctx, src: f}, candidate.ref.Size+1))
+	raw, err := io.ReadAll(io.LimitReader(safefs.NewContextReader(ctx, f), candidate.ref.Size+1))
 	if err != nil {
 		return nil, err
 	}

@@ -15,8 +15,6 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-var errSourceChanged = errors.New("native source changed during a transcript read")
-
 // All production native paths stream their content. The object admission
 // limit is distinct from the fixed retained transcript/read-window limits.
 const liveNativeSourceMaxBytes int64 = content.MaxObjectSize

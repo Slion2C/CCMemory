@@ -9,6 +9,7 @@ import (
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -68,11 +69,11 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 	objectPath := func(digest string) string {
 		return filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects", digest)
 	}
-	raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
+	raw, err := safefs.ReadBounded(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 	if err != nil {
 		return err
 	}
-	if sha256Hex(raw) != r.Checkpoint.Manifest {
+	if safefs.SHA256Hex(raw) != r.Checkpoint.Manifest {
 		return livesync.ErrObjectDigest
 	}
 	engine := e.opts.State

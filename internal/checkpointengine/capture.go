@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -18,6 +16,7 @@ import (
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/content"
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -121,10 +120,13 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		workspace = &sessions.WorkspaceCheckpoint{RemoteURL: ws.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
 	}
 	result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
+		dir := filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects")
+		limit := content.MaxObjectSize
 		if kind == agentstate.KindManifest {
-			return stageCheckpointObjectLimited(ctx, filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects"), path, maxCheckpointMetadataBytes)
+			limit = maxCheckpointMetadataBytes
 		}
-		return stageCheckpointObject(ctx, filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects"), path)
+		digest, _, err := safefs.Freeze(ctx, dir, path, limit)
+		return digest, err
 	})
 	if err != nil {
 		return lineage.Checkpoint{}, err
@@ -293,198 +295,5 @@ func captureBinding(manifestSHA, cutHash string, cutOffset int64) string {
 
 const recoveryRulesVersion = "recovery-rules/v1"
 
-// maxCheckpointMetadataBytes bounds every metadata object the runner reads
-// whole: the manifest, never a native main file or a code bundle.
-const maxCheckpointMetadataBytes int64 = 16 << 20
-
-// sha256Hex returns the lowercase hex SHA-256 of raw.
-func sha256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
-// readCheckpointMetadataFile is only for bounded manifests, never native main
-// files or bundles. Stat admission occurs before allocating the result buffer.
-func readCheckpointMetadataFile(ctx context.Context, path string, limit int64) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	entry, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !entry.Mode().IsRegular() {
-		return nil, errors.New("checkpoint metadata is not regular")
-	}
-	if limit < 0 || limit > content.MaxObjectSize || entry.Size() > limit {
-		return nil, errCheckpointObjectTooLarge
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !os.SameFile(entry, info) || info.Size() > limit {
-		return nil, errSourceChanged
-	}
-	raw, err := io.ReadAll(io.LimitReader(canonicalContextReader{ctx: ctx, src: f}, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) > limit {
-		return nil, errCheckpointObjectTooLarge
-	}
-	if err := checkpointObjectUnchanged(f, path, info); err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
-// stageCheckpointObject freezes one export object without reading the entire
-// native file or code bundle into memory. Only a complete fsynced copy receives
-// a digest pathname; an existing mismatched object is never silently repaired.
-var errCheckpointObjectTooLarge = errors.New("checkpoint object exceeds its admission limit")
-
-func stageCheckpointObject(ctx context.Context, dir, path string) (string, error) {
-	return stageCheckpointObjectLimited(ctx, dir, path, content.MaxObjectSize)
-}
-
-func stageCheckpointObjectLimited(ctx context.Context, dir, path string, limit int64) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	src, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer src.Close()
-	info, err := src.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("checkpoint export object is not regular")
-	}
-	if limit < 0 || info.Size() > limit {
-		return "", fmt.Errorf("%w: %d > %d", errCheckpointObjectTooLarge, info.Size(), limit)
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, ".capture-*")
-	if err != nil {
-		return "", err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	h := sha256.New()
-	n, copyErr := io.CopyBuffer(io.MultiWriter(tmp, h), canonicalContextReader{ctx: ctx, src: src}, make([]byte, 1<<20))
-	if copyErr != nil {
-		_ = tmp.Close()
-		return "", copyErr
-	}
-	if n != info.Size() {
-		_ = tmp.Close()
-		return "", errSourceChanged
-	}
-	after, err := src.Stat()
-	atPath, pathErr := os.Stat(path)
-	if err != nil || pathErr != nil || !os.SameFile(info, after) || !os.SameFile(after, atPath) || after.Size() != info.Size() || after.ModTime() != info.ModTime() {
-		_ = tmp.Close()
-		return "", errSourceChanged
-	}
-	if err := ctx.Err(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	digest := hex.EncodeToString(h.Sum(nil))
-	target := filepath.Join(dir, digest)
-	if existing, err := os.Lstat(target); err == nil {
-		if !existing.Mode().IsRegular() || existing.Size() != n {
-			return "", fmt.Errorf("private checkpoint object is inconsistent")
-		}
-		got, size, err := hashBaselineFile(ctx, target)
-		if err != nil {
-			return "", err
-		}
-		if got != digest || size != n {
-			return "", fmt.Errorf("private checkpoint object checksum mismatch")
-		}
-		return digest, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if err := atomicfile.Replace(name, target); err != nil {
-		return "", err
-	}
-	return digest, nil
-}
-
-var errSourceChanged = errors.New("native source changed during a transcript read")
-
-// checkpointObjectUnchanged rechecks that the open handle still names the same
-// file at the path with the same size and modification time.
-func checkpointObjectUnchanged(f *os.File, path string, before os.FileInfo) error {
-	after, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	atPath, err := os.Stat(path)
-	if err != nil {
-		return errSourceChanged
-	}
-	if !os.SameFile(before, after) || !os.SameFile(after, atPath) || after.Size() != before.Size() || after.ModTime() != before.ModTime() {
-		return errSourceChanged
-	}
-	return nil
-}
-
-// canonicalContextReader stops a streamed copy as soon as ctx is done.
-type canonicalContextReader struct {
-	ctx context.Context
-	src io.Reader
-}
-
-func (r canonicalContextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.src.Read(p)
-}
-
-func hashBaselineFile(ctx context.Context, path string) (string, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	buf := make([]byte, 1<<20)
-	var n int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", n, err
-		}
-		m, rerr := f.Read(buf)
-		h.Write(buf[:m])
-		n += int64(m)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return "", n, rerr
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
-}
+// maxCheckpointMetadataBytes is the shared bound for metadata objects.
+const maxCheckpointMetadataBytes = safefs.MaxMetadataBytes

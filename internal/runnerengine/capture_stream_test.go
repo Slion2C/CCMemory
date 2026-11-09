@@ -1,6 +1,8 @@
 package runnerengine
 
 import (
+	"agentrepo/internal/content"
+	"agentrepo/internal/platform/safefs"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -20,7 +22,7 @@ func TestCaptureObjectStreamsAndPreservesExistingDigestObject(t *testing.T) {
 	dir := t.TempDir()
 	sum := sha256.Sum256(data)
 	want := hex.EncodeToString(sum[:])
-	got, err := stageCheckpointObject(context.Background(), dir, input)
+	got, _, err := safefs.Freeze(context.Background(), dir, input, content.MaxObjectSize)
 	if err != nil || got != want {
 		t.Fatalf("streamed object: %s %v", got, err)
 	}
@@ -29,7 +31,7 @@ func TestCaptureObjectStreamsAndPreservesExistingDigestObject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err = stageCheckpointObject(context.Background(), dir, input)
+	got, _, err = safefs.Freeze(context.Background(), dir, input, content.MaxObjectSize)
 	if err != nil || got != want {
 		t.Fatal(err)
 	}
@@ -60,7 +62,7 @@ func TestCaptureObjectRejectsCorruptExistingCASWithoutRepair(t *testing.T) {
 	if err := os.WriteFile(target, bad, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stageCheckpointObject(context.Background(), dir, input); err == nil {
+	if _, _, err := safefs.Freeze(context.Background(), dir, input, content.MaxObjectSize); err == nil {
 		t.Fatal("corrupt object silently repaired")
 	}
 	got, err := os.ReadFile(target)
@@ -79,7 +81,7 @@ func TestCaptureObjectSizeAdmissionRunsBeforeCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "not-created")
-	if _, err := stageCheckpointObjectLimited(context.Background(), dir, path, 5); !errors.Is(err, errCheckpointObjectTooLarge) {
+	if _, _, err := safefs.Freeze(context.Background(), dir, path, 5); !errors.Is(err, safefs.ErrObjectTooLarge) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -91,7 +93,7 @@ func TestCaptureObjectCancelledBeforeIOCreatesNoObject(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dir := t.TempDir()
-	if _, err := stageCheckpointObject(ctx, dir, "does-not-exist"); !errors.Is(err, context.Canceled) {
+	if _, _, err := safefs.Freeze(ctx, dir, "does-not-exist", content.MaxObjectSize); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	files, err := os.ReadDir(dir)

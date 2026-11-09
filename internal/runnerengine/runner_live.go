@@ -20,6 +20,7 @@ import (
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -1270,7 +1271,7 @@ func (l *LiveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 	if cp.NativeCut.Offset > liveNativeSourceMaxBytes {
 		return agentstate.Manifest{}, false, nil
 	}
-	raw, err := readCheckpointMetadataFile(ctx, filepath.Join(l.objectDir, cp.Manifest), maxCheckpointMetadataBytes)
+	raw, err := safefs.ReadBounded(ctx, filepath.Join(l.objectDir, cp.Manifest), maxCheckpointMetadataBytes)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCheckpointObjectTooLarge) {
 		return agentstate.Manifest{}, false, nil
 	}
@@ -1323,7 +1324,7 @@ func (l *LiveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 		return agentstate.Manifest{}, false, nil
 	}
 	h := sha256.New()
-	stats, err := lineage.ReadTranscriptStats(ctx, io.TeeReader(canonicalContextReader{ctx: ctx, src: f}, h), decode)
+	stats, err := lineage.ReadTranscriptStats(ctx, io.TeeReader(safefs.NewContextReader(ctx, f), h), decode)
 	if err != nil {
 		if ctx.Err() != nil {
 			return agentstate.Manifest{}, false, ctx.Err()
@@ -1334,7 +1335,7 @@ func (l *LiveSync) verifyCheckpoint(ctx context.Context, cp lineage.Checkpoint, 
 	if frozenDigest != filepath.Base(frozen) || !stats.Complete || stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
 		return agentstate.Manifest{}, false, nil
 	}
-	if err := checkpointObjectUnchanged(f, frozen, info); err != nil {
+	if err := safefs.Unchanged(f, frozen, info); err != nil {
 		return agentstate.Manifest{}, false, err
 	}
 	proofs, err := livesync.PrefixDigestsForFile(ctx, item.File, []int64{cp.NativeCut.Offset}, maxPrefixVerifyBytes)

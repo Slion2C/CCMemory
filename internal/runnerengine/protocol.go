@@ -12,6 +12,7 @@ import (
 
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
@@ -172,7 +173,7 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 		if r.Checkpoint == nil || !lineage.ValidHash(r.Checkpoint.Manifest) {
 			return lineage.Transcript{}, lineage.ErrConflict
 		}
-		raw, err := readCheckpointMetadataFile(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
+		raw, err := safefs.ReadBounded(ctx, objectPath(r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 		if err != nil {
 			return lineage.Transcript{}, err
 		}

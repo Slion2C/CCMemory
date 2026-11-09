@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -152,7 +153,7 @@ func (l *LiveSync) planProjectionData(ctx context.Context, adapter sessions.Tran
 	if err := ctx.Err(); err != nil {
 		return projectionPreparation{}, err
 	}
-	if err := checkpointObjectUnchanged(f, item.File, info); err != nil {
+	if err := safefs.Unchanged(f, item.File, info); err != nil {
 		return projectionPreparation{}, err
 	}
 	return projectionPreparation{Batch: batch, Proofs: boundaries}, nil

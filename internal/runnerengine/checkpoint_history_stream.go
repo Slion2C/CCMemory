@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 
 	"agentrepo/internal/content"
@@ -34,7 +35,7 @@ func stoppedCheckpointStream(cfg Options, source runner.WorkspaceSource, adapter
 				continue
 			}
 			dir := filepath.Join(cfg.DataDir, "runner", "checkpoint-objects")
-			digest, err := stageCheckpointObject(ctx, dir, item.File)
+			digest, _, err := safefs.Freeze(ctx, dir, item.File, content.MaxObjectSize)
 			if err != nil {
 				return lineage.TranscriptStats{}, err
 			}
@@ -50,7 +51,7 @@ func capturedCheckpointStream(cfg Options, adapters map[string]sessions.Transcri
 			return lineage.TranscriptStats{}, lineage.ErrConflict
 		}
 		dir := filepath.Join(cfg.DataDir, "runner", "checkpoint-objects")
-		raw, err := readCheckpointMetadataFile(ctx, filepath.Join(dir, r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
+		raw, err := safefs.ReadBounded(ctx, filepath.Join(dir, r.Checkpoint.Manifest), maxCheckpointMetadataBytes)
 		if err != nil {
 			return lineage.TranscriptStats{}, err
 		}
@@ -79,21 +80,6 @@ func capturedCheckpointStream(cfg Options, adapters map[string]sessions.Transcri
 		}
 		return lineage.TranscriptStats{}, lineage.ErrCheckpointLag
 	}
-}
-
-func checkpointObjectUnchanged(f *os.File, path string, before os.FileInfo) error {
-	after, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	atPath, err := os.Stat(path)
-	if err != nil {
-		return errSourceChanged
-	}
-	if !os.SameFile(before, after) || !os.SameFile(after, atPath) || after.Size() != before.Size() || after.ModTime() != before.ModTime() {
-		return errSourceChanged
-	}
-	return nil
 }
 
 // streamCheckpointHistory is only for a private frozen object. It verifies the
@@ -136,7 +122,7 @@ func streamCheckpointHistory(ctx context.Context, path, digest string, adapter s
 	if proofs[info.Size()].SHA256 != digest {
 		return lineage.TranscriptStats{}, livesync.ErrObjectDigest
 	}
-	if err := checkpointObjectUnchanged(f, path, info); err != nil {
+	if err := safefs.Unchanged(f, path, info); err != nil {
 		return lineage.TranscriptStats{}, err
 	}
 	if info.Size() > 0 {
@@ -185,21 +171,21 @@ func streamCheckpointHistory(ctx context.Context, path, digest string, adapter s
 		if err != nil {
 			return lineage.TranscriptStats{}, err
 		}
-		if err := checkpointObjectUnchanged(f, path, info); err != nil {
+		if err := safefs.Unchanged(f, path, info); err != nil {
 			return lineage.TranscriptStats{}, err
 		}
 		if err := consume(window); err != nil {
 			return lineage.TranscriptStats{}, err
 		}
 		anchor = lineage.TranscriptAnchor{Head: window.Heads[len(window.Heads)-1], Cut: window.Cut}
-		if err := checkpointObjectUnchanged(f, path, info); err != nil {
+		if err := safefs.Unchanged(f, path, info); err != nil {
 			return lineage.TranscriptStats{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return lineage.TranscriptStats{}, err
 	}
-	if err := checkpointObjectUnchanged(f, path, info); err != nil {
+	if err := safefs.Unchanged(f, path, info); err != nil {
 		return lineage.TranscriptStats{}, err
 	}
 	return lineage.TranscriptStats{Head: anchor.Head, Cut: anchor.Cut, Complete: true}, nil

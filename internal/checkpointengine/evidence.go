@@ -2,14 +2,14 @@ package checkpointengine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"agentrepo/internal/codecheckpoint"
+	"agentrepo/internal/content"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -96,14 +96,14 @@ func CaptureEvidence(ctx context.Context, in EvidenceInput, bundles CodeBundle) 
 	if err != nil {
 		return nil, err
 	}
-	manifestSHA := sha256Hex(manifestRaw)
+	manifestSHA := safefs.SHA256Hex(manifestRaw)
 	if m.SnapshotSHA == "" || m.TreeSHA == "" || m.ExcludeRules == "" || in.AdapterVersion == "" {
 		return nil, fmt.Errorf("代码清单缺少必要字段")
 	}
 	// The bundle is never read whole. The helper streams it into the CAS
 	// directory under its own digest. The digest must match the manifest before
 	// any binding is returned.
-	bundleSHA, err := stageCheckpointObject(ctx, in.ObjectDir, pkg.BundlePath)
+	bundleSHA, _, err := safefs.Freeze(ctx, in.ObjectDir, pkg.BundlePath, content.MaxObjectSize)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func CaptureEvidence(ctx context.Context, in EvidenceInput, bundles CodeBundle) 
 	}
 	// The manifest copy must be the same bytes that were hashed above. A file
 	// that changed between the two reads gives a different digest and is refused.
-	stagedManifest, err := stageCheckpointObjectLimited(ctx, in.ObjectDir, pkg.ManifestPath, maxCheckpointMetadataBytes)
+	stagedManifest, _, err := safefs.Freeze(ctx, in.ObjectDir, pkg.ManifestPath, maxCheckpointMetadataBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +148,7 @@ func readCodeManifest(ctx context.Context, path string, limit int64) ([]byte, er
 	if info.Size() > limit {
 		return nil, fmt.Errorf("代码清单为 %d 字节，超过上限 %d", info.Size(), limit)
 	}
-	raw, err := io.ReadAll(io.LimitReader(canonicalContextReader{ctx: ctx, src: f}, limit+1))
+	raw, err := io.ReadAll(io.LimitReader(safefs.NewContextReader(ctx, f), limit+1))
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +159,4 @@ func readCodeManifest(ctx context.Context, path string, limit int64) ([]byte, er
 }
 
 // SHA256Hex returns the hex SHA-256 digest of raw.
-func SHA256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
+func SHA256Hex(raw []byte) string { return safefs.SHA256Hex(raw) }
