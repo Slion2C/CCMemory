@@ -12,6 +12,8 @@ import (
 	"agentrepo/internal/devices"
 	wire "agentrepo/internal/protocol/terminal"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
+	"agentrepo/internal/storage/sqlite"
 	"github.com/coder/websocket"
 )
 
@@ -43,6 +45,29 @@ func readRelayFrame(t *testing.T, c *websocket.Conn, within time.Duration) (webs
 	return kind, data
 }
 
+// connectOnlyLineage stores a real connect-only lineage so the relay sees the
+// session policy a Runner would have stamped at creation. The policy field is a
+// plain stored fact, so writing the state directly exercises the same read path
+// the production relay uses.
+func connectOnlyLineage(t *testing.T, srv *Server, st *sqlite.Store, id, deviceID, runtimeID string) {
+	t.Helper()
+	srv.Protocol = lineage.New(st, lineage.Options{})
+	stamp := time.Now().UTC()
+	state := lineage.State{
+		ID: id, RepoKey: "local:" + id, HistoryHead: lineage.EmptyHead(),
+		Runs: map[string]lineage.Run{}, Checkpoints: map[string]lineage.Checkpoint{}, IssuedClaims: map[string]lineage.Claim{},
+		TransportPolicy: lineage.TransportPolicyConnectOnly, TransportPolicyVersion: lineage.TransportPolicyVersion,
+		TransportPolicyUpdatedAt: &stamp,
+	}
+	if err := st.ProtocolTransaction(context.Background(), func(tx lineage.Transaction) error {
+		return tx.PutState(state)
+	}); err != nil {
+		t.Fatalf("store connect-only lineage: %v", err)
+	}
+	_ = deviceID
+	_ = runtimeID
+}
+
 func TestRemoteRelayDemandFollowsViewerAndDropsBuffer(t *testing.T) {
 	srv, st, cleanup := newHistoryServer(t, t.TempDir())
 	defer cleanup()
@@ -52,6 +77,7 @@ func TestRemoteRelayDemandFollowsViewerAndDropsBuffer(t *testing.T) {
 	control := dialRunner(t, srv, token)
 	defer control.CloseNow()
 	admin := loginAdmin(t, srv)
+	connectOnlyLineage(t, srv, st, "demand", "dev_demand01", "rt-dev_demand01")
 	r := sessions.RunView{ID: "demand-run", DeviceID: "dev_demand01", RuntimeID: "rt-dev_demand01", NativeKey: "claude:demand"}
 	e, err := srv.Executions.Apply(context.Background(), "demand", sessions.ExecutionRequest{Action: "start", Run: r})
 	if err != nil {
@@ -143,6 +169,9 @@ func TestRemoteRelayKeepsStreamingForLegacyRunner(t *testing.T) {
 	control := dialRunner(t, srv, token)
 	defer control.CloseNow()
 	admin := loginAdmin(t, srv)
+	// Even a connect-only session cannot gate a Runner that never advertised the
+	// capability: an old Runner would treat the control frame as terminal input.
+	connectOnlyLineage(t, srv, st, "legacy", "dev_legacy01", "rt-dev_legacy01")
 	r := sessions.RunView{ID: "legacy-run", DeviceID: "dev_legacy01", RuntimeID: "rt-dev_legacy01", NativeKey: "claude:legacy"}
 	e, err := srv.Executions.Apply(context.Background(), "legacy", sessions.ExecutionRequest{Action: "start", Run: r})
 	if err != nil {

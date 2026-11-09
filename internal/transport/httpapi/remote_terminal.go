@@ -13,6 +13,7 @@ import (
 	"agentrepo/internal/auth"
 	wire "agentrepo/internal/protocol/terminal"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	"github.com/coder/websocket"
 )
 
@@ -188,9 +189,19 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	if err != nil || current.Fence(claim, false) != nil {
 		return
 	}
+	// Only a connect-only session stops streaming when nobody is watching. A sync
+	// session keeps the historical behaviour, so output that arrived before the
+	// first viewer is still replayable from the Hub buffer.
+	connectOnly := false
+	if s.Protocol != nil {
+		caller := lineage.Caller{Principal: p.ID, DeviceID: p.DeviceID, Admin: p.Admin, Repos: p.AllowedRepos}
+		if state, stateErr := s.Protocol.Get(queryCtx, caller, e.Key); stateErr == nil {
+			connectOnly = state.ConnectOnly()
+		}
+	}
 	// Only a Runner that advertises demand gating may receive demand frames: an
 	// older Runner would forward an unknown text frame into its terminal input.
-	demand := s.terminalDemand(queryCtx, p.DeviceID)
+	demand := connectOnly && s.terminalDemand(queryCtx, p.DeviceID)
 	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30), demand: demand}
 	s.relayMu.Lock()
 	if s.relays == nil {

@@ -194,25 +194,10 @@ func TestAuthConcurrentChildCreationAndRevocationLeavesNoActiveChildren(t *testi
 func TestAuthMigrationInvalidatesAllLegacyCredentialsButNotRunnerTokens(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy-auth.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	// Recreate only the pre-0020 auth table. No production migration is edited.
-	if _, err := s.write.ExecContext(ctx, `DROP TABLE auth_sessions`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.write.ExecContext(ctx, `CREATE TABLE auth_sessions (
-		id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL DEFAULT '',
-		is_admin INTEGER NOT NULL CHECK (is_admin IN (0,1)), allowed_repos TEXT NOT NULL,
-		created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=20`); err != nil {
-		t.Fatal(err)
-	}
+	// Build the real schema at the version before the auth migration. Rewinding a
+	// newer database by hand would leave later tables behind and break as soon as
+	// another migration is added.
+	s := openSchemaAt(t, path, 19)
 	now := time.Now().UTC()
 	oldRevoked := stamp(now.Add(-time.Hour))
 	for _, item := range []struct {
