@@ -202,9 +202,20 @@ func (r TargetReport) Validate() error {
 	return nil
 }
 
+// NormalizeTargetProof returns the failure code and creation proof a target
+// report should carry. It repairs the two conservative cases the device path
+// can produce: a bind failure without a thread becomes a locked creation
+// failure, and a target-unavailable failure without a proof becomes
+// not_started. The engine and the Hub both call it, so retry planning sees one
+// table rather than four partial ones.
+func NormalizeTargetProof(code FailureCode, proof TargetCreateProof, identity TargetIdentity) (FailureCode, TargetCreateProof, error) {
+	return normalizeTargetProof(code, proof, identity, true)
+}
+
 // validateFailure checks the identity and proof a failed target report may
 // carry. A device must not claim a thread exists without naming it, and must
-// not claim nothing started while also naming a thread.
+// not claim nothing started while also naming a thread. Validation uses the
+// same table as NormalizeTargetProof but refuses to repair a contradiction.
 func (r TargetReport) validateFailure() error {
 	if !r.CreateProof.Valid() {
 		return fmt.Errorf("%w：未知的目标创建证据 %q", ErrInvalidRequest, r.CreateProof)
@@ -212,32 +223,68 @@ func (r TargetReport) validateFailure() error {
 	if err := r.TargetIdentity.Validate(false); err != nil {
 		return err
 	}
-	switch r.FailureCode {
-	case FailureTargetCreateFailed:
-		switch r.CreateProof {
-		case TargetCreateProofNotStarted:
-			if r.ThreadID != "" || r.NativeKey != "" || r.NativePath != "" {
-				return fmt.Errorf("%w：已证明未启动时不能携带线程身份", ErrInvalidRequest)
-			}
-		case TargetCreateProofThreadExists:
-			if r.ThreadID == "" {
-				return fmt.Errorf("%w：已存在线程时必须携带线程 ID", ErrInvalidRequest)
-			}
-		case "", TargetCreateProofUnknown:
-			if r.ThreadID != "" {
-				return fmt.Errorf("%w：无法证明未启动时不能声称线程已存在", ErrInvalidRequest)
-			}
-		}
+	_, _, err := normalizeTargetProof(r.FailureCode, r.CreateProof, r.TargetIdentity, false)
+	return err
+}
+
+// normalizeTargetProof is the shared proof table. repair decides whether a bind
+// failure without a thread is rewritten to the conservative locked state or
+// rejected as contradictory.
+func normalizeTargetProof(code FailureCode, proof TargetCreateProof, identity TargetIdentity, repair bool) (FailureCode, TargetCreateProof, error) {
+	if !proof.Valid() {
+		return "", "", fmt.Errorf("%w：未知的目标创建证据 %q", ErrInvalidRequest, proof)
+	}
+	hasThread := identity.ThreadID != ""
+	hasIdentity := hasThread || identity.NativeKey != "" || identity.NativePath != ""
+	switch code {
 	case FailureTargetUnavailable:
-		if r.ThreadID != "" || r.NativeKey != "" || r.NativePath != "" {
-			return fmt.Errorf("%w：目标不可用时不能携带线程身份", ErrInvalidRequest)
+		if hasIdentity {
+			return "", "", fmt.Errorf("%w：目标不可用时不能携带线程身份", ErrInvalidRequest)
+		}
+		switch proof {
+		case "", TargetCreateProofUnknown:
+			return code, TargetCreateProofNotStarted, nil
+		case TargetCreateProofNotStarted:
+			return code, proof, nil
+		default:
+			return "", "", fmt.Errorf("%w：目标不可用不能声称线程已存在", ErrInvalidRequest)
 		}
 	case FailureTargetBindFailed:
-		if r.ThreadID == "" {
-			return fmt.Errorf("%w：绑定失败必须携带已创建的线程 ID", ErrInvalidRequest)
+		if !hasThread {
+			if repair {
+				// A bind failure without identity cannot be reused. Record the
+				// locked creation state instead of pretending a thread exists.
+				return FailureTargetCreateFailed, TargetCreateProofUnknown, nil
+			}
+			return "", "", fmt.Errorf("%w：绑定失败必须携带已创建的线程 ID", ErrInvalidRequest)
+		}
+		if proof == TargetCreateProofNotStarted {
+			return "", "", fmt.Errorf("%w：绑定失败与未启动证明矛盾", ErrInvalidRequest)
+		}
+		return code, TargetCreateProofThreadExists, nil
+	case FailureTargetCreateFailed:
+		if hasThread {
+			if proof == TargetCreateProofNotStarted {
+				return "", "", fmt.Errorf("%w：已证明未启动时不能携带线程身份", ErrInvalidRequest)
+			}
+			if !repair && (proof == "" || proof == TargetCreateProofUnknown) {
+				return "", "", fmt.Errorf("%w：无法证明未启动时不能声称线程已存在", ErrInvalidRequest)
+			}
+			return code, TargetCreateProofThreadExists, nil
+		}
+		switch proof {
+		case TargetCreateProofNotStarted:
+			if hasIdentity {
+				return "", "", fmt.Errorf("%w：已证明未启动时不能携带线程身份", ErrInvalidRequest)
+			}
+			return code, proof, nil
+		case TargetCreateProofThreadExists:
+			return "", "", fmt.Errorf("%w：已存在线程时必须携带线程 ID", ErrInvalidRequest)
+		case "", TargetCreateProofUnknown:
+			return code, TargetCreateProofUnknown, nil
 		}
 	}
-	return nil
+	return "", "", fmt.Errorf("%w：目标失败码必须是 target_unavailable、target_create_failed 或 target_bind_failed", ErrInvalidRequest)
 }
 
 // FirstUserMessage decodes platform history lines (the redacted

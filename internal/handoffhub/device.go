@@ -623,8 +623,14 @@ func targetFailure(record handoff.Record, report handoff.TargetReport, now time.
 		if report.Recovered {
 			next.TargetRecovered = true
 		}
-		next.TargetCreateProof = targetCreateProof(report)
-		next, _, err := handoff.DecideFailed(next, report.FailureCode, handoff.TruncateMessage(report.Message, 1024), now)
+		code, proof, err := handoff.NormalizeTargetProof(report.FailureCode, report.CreateProof, report.TargetIdentity)
+		if err != nil {
+			// Validate already refuses contradictions; never trust a report the
+			// shared table cannot describe.
+			return handoff.Record{}, false, handoff.ErrConflict
+		}
+		next.TargetCreateProof = proof
+		next, _, err = handoff.DecideFailed(next, code, handoff.TruncateMessage(report.Message, 1024), now)
 		return next, true, err
 	case handoff.StatusFailed:
 		if record.FailureCode == report.FailureCode {
@@ -634,24 +640,6 @@ func targetFailure(record handoff.Record, report handoff.TargetReport, now time.
 	default:
 		return handoff.Record{}, false, handoff.ErrConflict
 	}
-}
-
-// targetCreateProof normalizes a failure report for retry planning. A creation
-// failure without a proof is unknown, never implicitly not_started; a bind
-// failure always names an existing thread.
-func targetCreateProof(report handoff.TargetReport) handoff.TargetCreateProof {
-	proof := report.CreateProof
-	if proof == "" {
-		if report.FailureCode == handoff.FailureTargetBindFailed {
-			return handoff.TargetCreateProofThreadExists
-		}
-		return handoff.TargetCreateProofUnknown
-	}
-	if report.FailureCode == handoff.FailureTargetBindFailed &&
-		proof != handoff.TargetCreateProofThreadExists {
-		return handoff.TargetCreateProofThreadExists
-	}
-	return proof
 }
 
 // requireInjection derives the exact first user message from the stored

@@ -203,6 +203,17 @@ func TestTargetReportRejectsContradictoryCreateProof(t *testing.T) {
 			FailureCode: handoff.FailureTargetCreateFailed,
 			CreateProof: handoff.TargetCreateProof("probably"),
 		},
+		"bind failure without thread": {
+			Role:        handoff.RoleTarget,
+			FailureCode: handoff.FailureTargetBindFailed,
+			CreateProof: handoff.TargetCreateProofUnknown,
+		},
+		"bind failure with not started proof": {
+			Role:           handoff.RoleTarget,
+			FailureCode:    handoff.FailureTargetBindFailed,
+			CreateProof:    handoff.TargetCreateProofNotStarted,
+			TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
+		},
 		"passed report with create proof": {
 			Role:        handoff.RoleTarget,
 			Passed:      true,
@@ -232,6 +243,90 @@ func TestRecordValidateRequiresTargetFieldsOnlyWhenPassed(t *testing.T) {
 	record := injectionRecord()
 	if err := record.Validate(); err != nil {
 		t.Fatalf("target_creating record without target fields rejected: %v", err)
+	}
+}
+
+func TestNormalizeTargetProofRepairsAndRejects(t *testing.T) {
+	tests := []struct {
+		name      string
+		code      handoff.FailureCode
+		proof     handoff.TargetCreateProof
+		identity  handoff.TargetIdentity
+		wantCode  handoff.FailureCode
+		wantProof handoff.TargetCreateProof
+		wantErr   bool
+	}{
+		{
+			name: "bind failure without thread becomes locked creation failure",
+			code: handoff.FailureTargetBindFailed, proof: handoff.TargetCreateProofUnknown,
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofUnknown,
+		},
+		{
+			name: "bind failure with thread proves thread exists",
+			code: handoff.FailureTargetBindFailed, proof: "",
+			identity: handoff.TargetIdentity{ThreadID: "thread-1"},
+			wantCode: handoff.FailureTargetBindFailed, wantProof: handoff.TargetCreateProofThreadExists,
+		},
+		{
+			name: "unavailable without proof proves nothing started",
+			code: handoff.FailureTargetUnavailable, proof: "",
+			wantCode: handoff.FailureTargetUnavailable, wantProof: handoff.TargetCreateProofNotStarted,
+		},
+		{
+			name: "creation failure without proof stays unknown",
+			code: handoff.FailureTargetCreateFailed, proof: "",
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofUnknown,
+		},
+		{
+			name: "creation failure with thread proves thread exists",
+			code: handoff.FailureTargetCreateFailed, proof: "",
+			identity: handoff.TargetIdentity{ThreadID: "thread-1"},
+			wantCode: handoff.FailureTargetCreateFailed, wantProof: handoff.TargetCreateProofThreadExists,
+		},
+		{
+			name: "not started must not carry a native path",
+			code: handoff.FailureTargetCreateFailed, proof: handoff.TargetCreateProofNotStarted,
+			identity: handoff.TargetIdentity{NativePath: "/home/codex/sessions/t.jsonl"},
+			wantErr:  true,
+		},
+		{
+			name: "unavailable must not carry a thread",
+			code: handoff.FailureTargetUnavailable, proof: handoff.TargetCreateProofNotStarted,
+			identity: handoff.TargetIdentity{ThreadID: "thread-1"},
+			wantErr:  true,
+		},
+		{
+			name: "thread exists proof needs a thread",
+			code: handoff.FailureTargetCreateFailed, proof: handoff.TargetCreateProofThreadExists,
+			wantErr: true,
+		},
+		{
+			name: "unknown proof value",
+			code: handoff.FailureTargetCreateFailed, proof: handoff.TargetCreateProof("probably"),
+			wantErr: true,
+		},
+		{
+			name: "unknown failure code",
+			code: handoff.FailureSummarizeInvalid, proof: handoff.TargetCreateProofUnknown,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, proof, err := handoff.NormalizeTargetProof(tt.code, tt.proof, tt.identity)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("normalize accepted contradictory input: %q %q", code, proof)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalize: %v", err)
+			}
+			if code != tt.wantCode || proof != tt.wantProof {
+				t.Fatalf("normalize = %q/%q, want %q/%q", code, proof, tt.wantCode, tt.wantProof)
+			}
+		})
 	}
 }
 

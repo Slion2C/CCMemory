@@ -337,20 +337,15 @@ func (e *Engine) reportTargetFailure(ctx context.Context, task Task, code handof
 	if code == handoff.FailureTargetBindFailed && report.ThreadID == "" {
 		report.ThreadID = task.Handoff.TargetThreadID
 	}
-	// A failure without device evidence must never look like a safe retry.
-	switch {
-	case code == handoff.FailureTargetBindFailed && report.ThreadID != "":
-		report.CreateProof = handoff.TargetCreateProofThreadExists
-	case code == handoff.FailureTargetBindFailed:
-		// No native identity means the session cannot be reused; record the
-		// locked creation state instead of pretending a thread exists.
-		report.FailureCode = handoff.FailureTargetCreateFailed
-		report.CreateProof = handoff.TargetCreateProofUnknown
-	case report.CreateProof == "" && code == handoff.FailureTargetUnavailable:
-		report.CreateProof = handoff.TargetCreateProofNotStarted
-	case report.CreateProof == "":
-		report.CreateProof = handoff.TargetCreateProofUnknown
+	// A failure without device evidence must never look like a safe retry. The
+	// shared table repairs the two conservative cases; a contradiction means
+	// this device produced an error it cannot describe, so report nothing.
+	code, proof, err := handoff.NormalizeTargetProof(code, report.CreateProof, report.TargetIdentity)
+	if err != nil {
+		return errors.Join(cause, err)
 	}
+	report.FailureCode = code
+	report.CreateProof = proof
 	_, reportErr := e.report.ReportTarget(ctx, task, report)
 	if reportErr != nil {
 		return errors.Join(cause, reportErr)
