@@ -15,7 +15,7 @@ import (
 type Manifest struct {
 	Schema       string `json:"schema"`
 	Mode         string `json:"mode"`
-	CheckpointID string `json:"checkpoint_id"`
+	CheckpointID string `json:"checkpoint_id,omitempty"`
 	SessionKey   string `json:"session_key,omitempty"`
 	RefName      string `json:"ref_name"`
 	// SourceHEAD identifies the source commit. It is recorded for provenance only. The
@@ -43,7 +43,7 @@ type Manifest struct {
 	// Limits are the limits that the capture enforced. Restore and Verify check every file
 	// against them.
 	Limits    Limits `json:"limits"`
-	CreatedAt string `json:"created_at"`
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // FileEntry records one file in the snapshot.
@@ -88,16 +88,15 @@ func validateManifest(m Manifest) error {
 	if m.Mode != ModeCodeContent {
 		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupported, m.Mode)
 	}
-	if err := validateIdentifier("checkpoint id", m.CheckpointID); err != nil {
-		return err
+	if m.CheckpointID != "" {
+		if err := validateIdentifier("checkpoint id", m.CheckpointID); err != nil {
+			return err
+		}
 	}
 	if m.SessionKey != "" {
 		if err := validateIdentifier("session key", m.SessionKey); err != nil {
 			return err
 		}
-	}
-	if m.RefName != refNameFor(m.SessionKey, m.CheckpointID) {
-		return fmt.Errorf("%w: ref %q does not match checkpoint", ErrVerify, m.RefName)
 	}
 	if m.SourceHEAD != "" && !hex40Pattern.MatchString(m.SourceHEAD) {
 		return fmt.Errorf("%w: source head is not a sha1", ErrVerify)
@@ -105,7 +104,16 @@ func validateManifest(m Manifest) error {
 	if !hex40Pattern.MatchString(m.SnapshotSHA) || !hex40Pattern.MatchString(m.TreeSHA) {
 		return fmt.Errorf("%w: snapshot or tree id is not a sha1", ErrVerify)
 	}
-	if !isBundleFileName(m.BundleFile, m.CheckpointID) {
+	refOK := m.RefName == snapshotRefName(m.SnapshotSHA)
+	if !refOK && m.CheckpointID != "" {
+		// Legacy manifests are checkpoint-scoped. New manifests are
+		// snapshot-scoped and have no checkpoint ID.
+		refOK = m.RefName == refNameFor(m.SessionKey, m.CheckpointID)
+	}
+	if !refOK {
+		return fmt.Errorf("%w: ref %q does not match snapshot %s", ErrVerify, m.RefName, m.SnapshotSHA)
+	}
+	if !isBundleFileName(m.BundleFile, m.CheckpointID, m.SnapshotSHA) {
 		return fmt.Errorf("%w: bundle file %q", ErrUnsafePath, m.BundleFile)
 	}
 	if !hex64Pattern.MatchString(m.BundleSHA256) {
@@ -177,9 +185,16 @@ func validateManifest(m Manifest) error {
 }
 
 // isBundleFileName requires a bare file name, so a manifest cannot point outside its
-// directory.
-func isBundleFileName(name, checkpointID string) bool {
-	return name == checkpointID+bundleSuffix && !strings.ContainsAny(name, `/\`)
+// directory. New manifests use the snapshot address; legacy manifests use the
+// checkpoint ID.
+func isBundleFileName(name, checkpointID, snapshotSHA string) bool {
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	if checkpointID != "" && name == checkpointID+bundleSuffix {
+		return true
+	}
+	return name == snapshotBundleName(snapshotSHA)
 }
 
 // LoadManifest reads and validates a manifest file. The read stops at 16 MiB, unknown fields

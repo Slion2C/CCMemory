@@ -153,9 +153,11 @@ func TestCodeRestoreRejectsManifestOfAnotherCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = restoreCodeFiles(ctx, t.TempDir(), "ckpt-restore-other", pkg.ManifestPath, pkg.BundlePath)
-	if !errors.Is(err, errCodeRestore) {
-		t.Fatalf("a foreign manifest must be refused: %v", err)
+	// Snapshot-addressed manifests are content-addressed and may be shared by
+	// several checkpoint IDs. Only legacy checkpoint-scoped manifests are
+	// foreign to another checkpoint.
+	if _, err = restoreCodeFiles(ctx, t.TempDir(), "ckpt-restore-other", pkg.ManifestPath, pkg.BundlePath); err != nil {
+		t.Fatalf("a shared snapshot manifest must be reusable: %v", err)
 	}
 }
 
@@ -170,7 +172,7 @@ func TestBindingMustAgreeWithManifestFieldByField(t *testing.T) {
 		CheckpointID: "ckpt-b", SnapshotSHA: "snap", TreeSHA: "tree", BundleSHA256: "bundle",
 		SourceHEAD: "head", ExcludeRules: "rules",
 	}
-	if err := checkBindingAgainstManifest(&good, m); err != nil {
+	if err := checkBindingAgainstManifest(&good, m, "ckpt-b"); err != nil {
 		t.Fatalf("an agreeing binding must pass: %v", err)
 	}
 	cases := map[string]func(*lineage.CodeBinding){
@@ -184,7 +186,7 @@ func TestBindingMustAgreeWithManifestFieldByField(t *testing.T) {
 	for name, mutate := range cases {
 		c := good
 		mutate(&c)
-		if err := checkBindingAgainstManifest(&c, m); !errors.Is(err, errCodeRestore) {
+		if err := checkBindingAgainstManifest(&c, m, "ckpt-b"); !errors.Is(err, errCodeRestore) {
 			t.Fatalf("a mismatched %s must be refused as a code restore failure: %v", name, err)
 		}
 	}
