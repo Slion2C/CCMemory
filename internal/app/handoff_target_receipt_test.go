@@ -11,6 +11,7 @@ import (
 	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
+	"agentrepo/internal/runner"
 )
 
 func bindFailure(err error, threadID string) bool {
@@ -41,6 +42,9 @@ func TestCreateTargetReusesLocalReceiptAfterLostReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first create: %v", err)
 	}
+	// A retry increments the attempt; the receipt is still the only proof of
+	// the target session already created for this handoff.
+	record.Attempt = 1
 	second, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if err != nil {
 		t.Fatalf("second create: %v", err)
@@ -128,5 +132,137 @@ func TestCreateTargetRefusesCorruptLocalReceipt(t *testing.T) {
 	}
 	if codex.calls != 0 {
 		t.Fatalf("corrupt receipt created a native session: %d calls", codex.calls)
+	}
+}
+
+func TestCreateTargetKeepsReceiptIdentityWhenSummaryUnavailable(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	native := filepath.Join(dataDir, "sessions", "thread-1.jsonl")
+	record := targetRecordForApp(t, dataDir)
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	lines := codexTranscriptLinesFor("thread-1", handoff.InjectionMessage(record, body))
+	codex := &fakeTargetCodex{
+		result: appserver.CreateResult{ThreadID: "thread-1", NativePath: native, Recovered: true},
+		write:  native,
+		lines:  lines,
+	}
+	device, _ := newTargetRunner(t, dataDir, home, codex, body)
+
+	if _, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record}); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	device.summary = func(context.Context, string, string) (handoff.SummaryContent, error) {
+		return handoff.SummaryContent{}, errors.New("摘要下载失败")
+	}
+	record.Attempt = 1
+	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	var typed *handoffengine.TargetCreateError
+	if !errors.As(err, &typed) {
+		t.Fatalf("err = %v, want TargetCreateError", err)
+	}
+	if typed.Proof != handoff.TargetCreateProofThreadExists || typed.ThreadID != "thread-1" ||
+		typed.NativePath != native {
+		t.Fatalf("receipt identity lost: %+v", typed)
+	}
+	if codex.calls != 1 {
+		t.Fatalf("summary failure created a second target session: %d calls", codex.calls)
+	}
+
+	// Once the summary is available again, the retry binds the same thread.
+	device.summary = func(context.Context, string, string) (handoff.SummaryContent, error) {
+		return handoff.SummaryContent{Body: body}, nil
+	}
+	second, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("retry after summary failure: %v", err)
+	}
+	if second.ThreadID != "thread-1" || codex.calls != 1 {
+		t.Fatalf("second = %+v, calls = %d", second, codex.calls)
+	}
+}
+
+func TestReportTargetClearsReceiptOnlyWhenHubRecordsThread(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := runner.Save(dataDir, runner.Identity{DeviceID: "device-target", Token: "token-1"}); err != nil {
+		t.Fatal(err)
+	}
+	record := targetRecordForApp(t, dataDir)
+	save := func() {
+		t.Helper()
+		if err := saveTargetReceipt(dataDir, record, appserver.CreateResult{
+			ThreadID: "thread-1", NativePath: filepath.Join(dataDir, "sessions", "thread-1.jsonl"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receiptExists := func() bool {
+		t.Helper()
+		_, found, err := loadTargetReceipt(dataDir, record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+
+	var reportErr error
+	var last handoff.TargetReport
+	device := &handoffRunner{
+		dataDir: dataDir,
+		reportTarget: func(_ context.Context, _, _ string, report handoff.TargetReport) (handoff.Record, error) {
+			last = report
+			return handoff.Record{}, reportErr
+		},
+	}
+
+	// A failure without a thread identity leaves the Hub unable to resume the
+	// session, so the receipt must survive.
+	save()
+	if _, err := device.ReportTarget(context.Background(), handoffengine.Task{Handoff: record}, handoff.TargetReport{
+		Role: handoff.RoleTarget, Passed: false,
+		FailureCode: handoff.FailureTargetUnavailable, CreateProof: handoff.TargetCreateProofNotStarted,
+	}); err != nil {
+		t.Fatalf("report unavailable: %v", err)
+	}
+	if last.FailureCode != handoff.FailureTargetUnavailable || !receiptExists() {
+		t.Fatal("thread-less failure cleared the local receipt")
+	}
+
+	// A failure that names the thread records the identity; the receipt is no
+	// longer needed.
+	if _, err := device.ReportTarget(context.Background(), handoffengine.Task{Handoff: record}, handoff.TargetReport{
+		Role: handoff.RoleTarget, Passed: false, FailureCode: handoff.FailureTargetCreateFailed,
+		CreateProof:    handoff.TargetCreateProofThreadExists,
+		TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
+	}); err != nil {
+		t.Fatalf("report thread: %v", err)
+	}
+	if receiptExists() {
+		t.Fatal("thread-bearing failure kept the local receipt")
+	}
+
+	// A transport error means the Hub did not accept the report.
+	save()
+	reportErr = errors.New("connection reset")
+	if _, err := device.ReportTarget(context.Background(), handoffengine.Task{Handoff: record}, handoff.TargetReport{
+		Role: handoff.RoleTarget, Passed: true, Recovered: true,
+		TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
+	}); err == nil {
+		t.Fatal("expected report error")
+	}
+	if !receiptExists() {
+		t.Fatal("failed report cleared the local receipt")
+	}
+
+	// An accepted passed report records the identity.
+	reportErr = nil
+	if _, err := device.ReportTarget(context.Background(), handoffengine.Task{Handoff: record}, handoff.TargetReport{
+		Role: handoff.RoleTarget, Passed: true, Recovered: true,
+		TargetIdentity: handoff.TargetIdentity{ThreadID: "thread-1"},
+	}); err != nil {
+		t.Fatalf("report passed: %v", err)
+	}
+	if receiptExists() {
+		t.Fatal("accepted passed report kept the local receipt")
 	}
 }
