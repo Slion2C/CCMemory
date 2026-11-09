@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"agentrepo/internal/platform/datalock"
+	"agentrepo/internal/platform/safefs"
 )
 
 // ReclaimPreview is deliberately read-only. No state currently grants permission
@@ -25,12 +26,12 @@ type ReclaimPreview struct {
 func previewCodeAttempt(ctx context.Context, dataDir, path string) ReclaimPreview {
 	p := ReclaimPreview{Attempt: path, Disposition: "protected", Reasons: []string{}}
 	add := func(reason string) { p.Reasons = append(p.Reasons, reason) }
-	base, err := plainAbsolutePath(dataDir, false)
+	base, err := safefs.PlainAbsolutePath(dataDir, false)
 	if err != nil {
 		add("data-path: " + err.Error())
 		return p
 	}
-	dir, err := plainAbsolutePath(path, false)
+	dir, err := safefs.PlainAbsolutePath(path, false)
 	if err != nil {
 		add("attempt-path: " + err.Error())
 		return p
@@ -38,7 +39,7 @@ func previewCodeAttempt(ctx context.Context, dataDir, path string) ReclaimPrevie
 	root := filepath.Join(base, "runner", "code-restore")
 	rel, err := filepath.Rel(root, dir)
 	parts := strings.Split(rel, string(os.PathSeparator))
-	if err != nil || !withinPath(root, dir) || len(parts) != 3 || parts[1] != "attempts" || !strings.HasPrefix(parts[2], "attempt-") {
+	if err != nil || !safefs.Within(root, dir) || len(parts) != 3 || parts[1] != "attempts" || !strings.HasPrefix(parts[2], "attempt-") {
 		add("path-outside-owned-attempt-layout")
 		return p
 	}
@@ -50,7 +51,7 @@ func previewCodeAttempt(ctx context.Context, dataDir, path string) ReclaimPrevie
 	}
 	// Owned attempts already have a lock directory. Preview never creates one
 	// for a historical or partially-created directory.
-	if _, err := plainAbsolutePath(filepath.Join(dir, ".restore-lock", "server.lock"), false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(filepath.Join(dir, ".restore-lock", "server.lock"), false); err != nil {
 		add("restore-lock-missing-or-unknown")
 		return p
 	}
@@ -88,7 +89,7 @@ func previewCodeAttempt(ctx context.Context, dataDir, path string) ReclaimPrevie
 			add("extra-attempt-entry: " + e.Name())
 		}
 	}
-	if _, err := plainAbsolutePath(a.wt, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(a.wt, false); err != nil {
 		add("worktree-path: " + err.Error())
 	} else {
 		walkErr := filepath.WalkDir(a.wt, func(path string, entry os.DirEntry, err error) error {
@@ -135,7 +136,7 @@ func reclaimGit(ctx context.Context, dir string, args ...string) ([]byte, error)
 
 func listCodeAttempts(dataDir string) ([]string, error) {
 	root := filepath.Join(dataDir, "runner", "code-restore")
-	if _, err := plainAbsolutePath(root, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(root, false); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
@@ -148,14 +149,14 @@ func listCodeAttempts(dataDir string) ([]string, error) {
 	var paths []string
 	for _, entry := range checkpoints {
 		checkpoint := filepath.Join(root, entry.Name())
-		if _, err := plainAbsolutePath(checkpoint, false); err != nil {
+		if _, err := safefs.PlainAbsolutePath(checkpoint, false); err != nil {
 			return nil, err
 		}
 		if !entry.IsDir() {
 			continue
 		}
 		attempts := filepath.Join(checkpoint, "attempts")
-		if _, err := plainAbsolutePath(attempts, false); err != nil {
+		if _, err := safefs.PlainAbsolutePath(attempts, false); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
@@ -187,7 +188,7 @@ type ReclaimOptions struct {
 // It is read-only unless Retire is set.
 func Reclaim(ctx context.Context, opts ReclaimOptions) error {
 	// Offline CLI fences the service and therefore every restore before inspection.
-	if _, err := plainAbsolutePath(opts.DataDir, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(opts.DataDir, false); err != nil {
 		return err
 	}
 	lock, err := datalock.Acquire(opts.DataDir)

@@ -12,6 +12,7 @@ import (
 
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
@@ -85,7 +86,7 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 	if checkpointID == "" || checkpointID == "." || checkpointID == ".." || filepath.Base(checkpointID) != checkpointID || strings.ContainsAny(checkpointID, `/\\:`) {
 		return Attempt{}, fmt.Errorf("%w: invalid checkpoint path component", errCodeRestore)
 	}
-	if _, err := plainAbsolutePath(codeRestoreRoot(dataDir, checkpointID), true); err != nil {
+	if _, err := safefs.PlainAbsolutePath(codeRestoreRoot(dataDir, checkpointID), true); err != nil {
 		return Attempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
 	root := codeRestoreRoot(dataDir, checkpointID)

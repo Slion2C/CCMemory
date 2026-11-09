@@ -16,6 +16,7 @@ import (
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -488,7 +489,7 @@ func TestAttachmentRestoreOrdersDependenciesAndRewritesTarget(t *testing.T) {
 		t.Fatalf("last planned file = %q, want the main transcript", plan.Files[len(plan.Files)-1].Kind)
 	}
 	attachmentPlan := plan.Files[0]
-	if !agentstate.WithinDir(targetHome, attachmentPlan.Dst) {
+	if !safefs.WithinOrEqual(targetHome, attachmentPlan.Dst) {
 		t.Fatalf("attachment destination %s escaped the target home", attachmentPlan.Dst)
 	}
 	if err := cfg.engine.ApplyRestore(context.Background(), plan); err != nil {

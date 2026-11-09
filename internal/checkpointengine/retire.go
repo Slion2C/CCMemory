@@ -2,6 +2,7 @@ package checkpointengine
 
 import (
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/safefs"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -97,7 +98,7 @@ func previewCodeRetired(p ReclaimPreview) ReclaimPreview {
 func checkRetireReferences(ctx context.Context, dataDir, worktree, runID string) error {
 	for _, name := range []string{"launches", filepath.Join("runner", "protocol-runs"), filepath.Join("runner", "runs")} {
 		root := filepath.Join(dataDir, name)
-		if _, err := plainAbsolutePath(root, false); err != nil {
+		if _, err := safefs.PlainAbsolutePath(root, false); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
@@ -115,7 +116,7 @@ func checkRetireReferences(ctx context.Context, dataDir, worktree, runID string)
 				return err
 			}
 			path := filepath.Join(root, entry.Name())
-			if _, err = plainAbsolutePath(path, false); err != nil {
+			if _, err = safefs.PlainAbsolutePath(path, false); err != nil {
 				return err
 			}
 			if entry.IsDir() {
@@ -153,7 +154,7 @@ func referencesAttempt(value any, worktree, runID string) bool {
 		if runID != "" && v == runID {
 			return true
 		}
-		return filepath.IsAbs(v) && (sameAttemptPath(v, worktree) || withinPath(worktree, v))
+		return filepath.IsAbs(v) && (sameAttemptPath(v, worktree) || safefs.Within(worktree, v))
 	case []any:
 		for _, item := range v {
 			if referencesAttempt(item, worktree, runID) {

@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
+	"agentrepo/internal/platform/safefs"
 )
 
 const attemptLedgerVersion = 2
@@ -49,49 +49,18 @@ type attemptPublication struct {
 	CWD      string `json:"cwd"`
 }
 
-// Reject links at every existing component, including ancestors of DataDir.
-// Missing descendants are allowed only while creating a fresh owned attempt.
-func plainAbsolutePath(path string, allowMissing bool) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	current := abs
-	for {
-		info, err := os.Lstat(current)
-		if err != nil {
-			if !allowMissing || !os.IsNotExist(err) {
-				return "", err
-			}
-		} else if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 {
-			return "", fmt.Errorf("linked or irregular path: %s", current)
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			break
-		}
-		current = parent
-	}
-	return filepath.Clean(abs), nil
-}
-
-func withinPath(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
-}
-
 func ledgerPath(a Attempt) string { return filepath.Join(a.dir, "attempt.json") }
 
 func newAttemptLedger(dataDir, checkpoint string, a Attempt) error {
-	base, err := plainAbsolutePath(dataDir, false)
+	base, err := safefs.PlainAbsolutePath(dataDir, false)
 	if err != nil {
 		return err
 	}
-	dir, err := plainAbsolutePath(a.dir, false)
+	dir, err := safefs.PlainAbsolutePath(a.dir, false)
 	if err != nil {
 		return err
 	}
-	if !withinPath(base, dir) {
+	if !safefs.Within(base, dir) {
 		return fmt.Errorf("attempt escapes data directory")
 	}
 	var nonce [16]byte
@@ -111,7 +80,7 @@ func saveAttemptLedger(a Attempt, l attemptLedger) error {
 
 func readAttemptLedger(a Attempt) (attemptLedger, error) {
 	var l attemptLedger
-	if _, err := plainAbsolutePath(ledgerPath(a), false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(ledgerPath(a), false); err != nil {
 		return l, err
 	}
 	raw, err := os.ReadFile(ledgerPath(a))
@@ -156,7 +125,7 @@ func applyWithAttemptIntent(a Attempt, agent, home, nativeID string, apply func(
 	if l.Retirement != nil || l.State != attemptCodeOK || l.Publication != nil {
 		return fmt.Errorf("attempt does not permit native publication")
 	}
-	canonicalHome, err := plainAbsolutePath(home, false)
+	canonicalHome, err := safefs.PlainAbsolutePath(home, false)
 	if err != nil {
 		return err
 	}

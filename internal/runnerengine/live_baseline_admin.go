@@ -237,7 +237,7 @@ func baselineAdminDataDir(ctx context.Context, dataDir string) (string, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return "", errors.New("数据目录为空")
 	}
-	base, err := plainAbsolutePath(dataDir, false)
+	base, err := safefs.PlainAbsolutePath(dataDir, false)
 	if err != nil {
 		return "", fmt.Errorf("数据目录无效：%w", err)
 	}
@@ -258,7 +258,7 @@ func offlineBaselineTasksLocked(ctx context.Context, base string) ([]BaselineTas
 	liveDir := filepath.Join(base, "runner", "live")
 	baselineDir := filepath.Join(liveDir, "baseline")
 	views := make([]BaselineTaskView, 0)
-	if _, err := plainAbsolutePath(baselineDir, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(baselineDir, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return views, nil
 		}
@@ -306,7 +306,7 @@ func offlineBaselineTaskView(ctx context.Context, live *LiveSync, baselineDir st
 		return view, nil
 	}
 	path := filepath.Join(baselineDir, name)
-	if !withinPath(baselineDir, path) {
+	if !safefs.Within(baselineDir, path) {
 		view.Error = baselineAdminErrorPath
 		return view, nil
 	}
@@ -404,13 +404,13 @@ func offlineDiscardBaselineTaskHooks(ctx context.Context, base, lineageID, expec
 
 	// Reject a linked or irregular path before reading. A missing task is handled
 	// as a possible idempotent receipt below.
-	if _, err := plainAbsolutePath(taskPath, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(taskPath, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return offlineBaselineDiscardReceipt(ctx, liveDir, lineageID, expectedCheckpointID, expectedLedgerFingerprint, expectedTaskSHA256)
 		}
 		return BaselineDiscardResult{}, fmt.Errorf("%w：%v", ErrBaselineTaskUnsafe, err)
 	}
-	// plainAbsolutePath rejects links and irregular entries but not a directory.
+	// The path guard rejects links and irregular entries but not a directory.
 	// The live task must be a regular file, so classify that case as unsafe too.
 	if info, lerr := os.Lstat(taskPath); lerr != nil {
 		if errors.Is(lerr, os.ErrNotExist) {
@@ -675,7 +675,7 @@ func writeBaselineQuarantineExclusive(ctx context.Context, path string, data []b
 	}
 	// MkdirAll follows a linked directory. Check the resolved layout before
 	// creating or trusting anything inside it.
-	if _, err := plainAbsolutePath(dir, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(dir, false); err != nil {
 		return fmt.Errorf("%w：%v", errBaselineAuditUnsafe, err)
 	}
 	if info, err := os.Lstat(path); err == nil {
@@ -751,7 +751,7 @@ func baselineAdminLedgerFingerprint(ctx context.Context, liveDir, lineageID stri
 		return "", err
 	}
 	path := baselineAdminLedgerPath(liveDir, lineageID)
-	if _, err := plainAbsolutePath(path, false); err != nil {
+	if _, err := safefs.PlainAbsolutePath(path, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return baselineAbsentLedger, nil
 		}
@@ -786,35 +786,4 @@ func baselineAdminLedgerPath(liveDir, lineageID string) string {
 func baselineAdminTaskName(lineageID string) string {
 	sum := sha256.Sum256([]byte(lineageID))
 	return hex.EncodeToString(sum[:]) + ".task.json"
-}
-
-// Reject links at every existing component, including ancestors of DataDir.
-// Missing descendants are allowed only while creating a fresh owned attempt.
-func plainAbsolutePath(path string, allowMissing bool) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	current := abs
-	for {
-		info, err := os.Lstat(current)
-		if err != nil {
-			if !allowMissing || !os.IsNotExist(err) {
-				return "", err
-			}
-		} else if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 {
-			return "", fmt.Errorf("linked or irregular path: %s", current)
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			break
-		}
-		current = parent
-	}
-	return filepath.Clean(abs), nil
-}
-
-func withinPath(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
 }

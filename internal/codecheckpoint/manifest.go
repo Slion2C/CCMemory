@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -234,13 +233,4 @@ func decodeManifest(data []byte) (Manifest, error) {
 // canonicalJSON gives one byte form per manifest, so equality can be checked by bytes.
 func canonicalJSON(m Manifest) ([]byte, error) {
 	return json.Marshal(m)
-}
-
-// pathInside reports whether child is root or lies under it, after both are cleaned.
-func pathInside(root, child string) bool {
-	rel, err := filepath.Rel(root, child)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }

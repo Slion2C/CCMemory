@@ -11,6 +11,7 @@ import (
 
 	claude "agentrepo/internal/agents/claude"
 	agentstate "agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 )
 
 func mustResolveCWD(t *testing.T, cwd string) string {
@@ -74,7 +75,7 @@ func TestPlanRestoreComputesTargetWithoutWriting(t *testing.T) {
 		t.Fatal("plan must list directories to create")
 	}
 	for _, dir := range plan.CreateDirs {
-		if !agentstate.WithinDir(target.Home, dir) {
+		if !safefs.WithinOrEqual(target.Home, dir) {
 			t.Fatalf("directory outside target home: %s", dir)
 		}
 	}

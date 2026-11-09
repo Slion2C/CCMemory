@@ -1,6 +1,7 @@
 package codecheckpoint
 
 import (
+	"agentrepo/internal/platform/safefs"
 	"bufio"
 	"bytes"
 	"context"
@@ -319,7 +320,7 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: output dir: %v", ErrInvalidRequest, err)
 	}
-	if pathInside(root, abs) {
+	if safefs.WithinOrEqual(root, abs) {
 		return "", fmt.Errorf("%w: output dir lies inside the source tree", ErrInvalidRequest)
 	}
 	if err := rejectLinkChain(abs); err != nil {
@@ -349,7 +350,7 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if pathInside(resolved, real) {
+		if safefs.WithinOrEqual(resolved, real) {
 			return "", fmt.Errorf("%w: output dir resolves inside the source or its git directory", ErrUnsafePath)
 		}
 	}
