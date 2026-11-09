@@ -80,6 +80,7 @@ internal/
 │
 ├── platform/
 │   ├── atomicfile/       原子写文件
+│   ├── safefs/           文件冻结、有界读取、哈希、路径包含与明文路径规则
 │   ├── datalock/         数据目录进程锁（server.lock）
 │   └── processjob/       Windows 受管进程树创建、终止与活跃进程归零核验
 │
