@@ -6,12 +6,11 @@
 package livesync
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 
+	"agentrepo/internal/platform/safefs"
 	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions"
 )
@@ -196,10 +195,7 @@ func chain(prev, rawHash string) string {
 	return sha256Hex([]byte(prev + "\n" + rawHash))
 }
 
-func sha256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
+func sha256Hex(raw []byte) string { return safefs.SHA256Hex(raw) }
 
 // digest hashes parts as a JSON array so that field boundaries are unambiguous.
 func digest(parts ...string) string {
