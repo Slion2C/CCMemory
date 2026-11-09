@@ -79,17 +79,12 @@ func (c *claudeTargetCreator) Create(ctx context.Context, task handoffengine.Tas
 	if !ok {
 		return handoffengine.TargetCreation{}, handoffengine.ErrNotReady
 	}
-	home, err := canonicalClaudeHome(c.claudeHome)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法确定 Claude home：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	content, err := c.summaryContent(ctx, token, record.ID)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法下载摘要：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	message := handoff.InjectionMessage(record, content.Body)
+	// Check the local receipt before downloading the summary or resolving the
+	// home. The receipt is the only proof a target session exists when the Hub
+	// report was lost, so a later failure must never fall through to creation.
+	var receipt *handoffTargetReceipt
 	if record.TargetThreadID == "" {
-		receipt, found, receiptErr := loadTargetReceipt(c.dataDir, record)
+		loaded, found, receiptErr := loadTargetReceipt(c.dataDir, record)
 		if receiptErr != nil {
 			return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
 				Proof: handoff.TargetCreateProofUnknown,
@@ -97,22 +92,54 @@ func (c *claudeTargetCreator) Create(ctx context.Context, task handoffengine.Tas
 			}
 		}
 		if found {
-			if receipt.NativePath == "" {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, "",
+			if loaded.NativePath == "" {
+				return handoffengine.TargetCreation{}, targetBindError(loaded.ThreadID, "",
 					errors.New("本地目标会话记录缺少原生路径，拒绝重新创建"))
 			}
-			cwd := receipt.CWD
-			if cwd == "" {
-				cwd = record.TargetCwd
-			}
-			creation, readErr := c.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
-			if readErr != nil {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
-			}
-			creation.TurnStatus = receipt.TurnStatus
-			creation.FirstTurnCompleted = receipt.FirstTurnCompleted
-			return creation, nil
+			receipt = loaded
 		}
+	}
+	home, homeErr := canonicalClaudeHome(c.claudeHome)
+	if homeErr != nil {
+		homeErr = fmt.Errorf("无法确定 Claude home：%v", homeErr)
+	}
+	content, summaryErr := c.summaryContent(ctx, token, record.ID)
+	if summaryErr != nil {
+		summaryErr = fmt.Errorf("无法下载摘要：%v", summaryErr)
+	}
+	if homeErr != nil || summaryErr != nil {
+		cause := homeErr
+		if cause == nil {
+			cause = summaryErr
+		}
+		switch {
+		case receipt != nil:
+			return handoffengine.TargetCreation{}, recoverableTargetError(
+				receipt.ThreadID, receipt.NativePath, receipt.CWD,
+				fmt.Errorf("本地已有目标会话，但无法准备绑定：%w", cause))
+		case record.TargetThreadID != "":
+			return handoffengine.TargetCreation{}, recoverableTargetError(
+				record.TargetThreadID, record.TargetNativePath, record.TargetCwd,
+				fmt.Errorf("Hub 已记录目标线程，但无法准备绑定：%w", cause))
+		case homeErr != nil:
+			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, homeErr)
+		default:
+			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, summaryErr)
+		}
+	}
+	message := handoff.InjectionMessage(record, content.Body)
+	if receipt != nil {
+		cwd := receipt.CWD
+		if cwd == "" {
+			cwd = record.TargetCwd
+		}
+		creation, readErr := c.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
+		if readErr != nil {
+			return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
+		}
+		creation.TurnStatus = receipt.TurnStatus
+		creation.FirstTurnCompleted = receipt.FirstTurnCompleted
+		return creation, nil
 	}
 	if record.TargetThreadID != "" {
 		creation, err := c.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
@@ -193,18 +220,21 @@ func (c *claudeTargetCreator) timeoutValue() time.Duration {
 // runClaude creates the native session. It returns the parsed session id and
 // the turn evidence. A non-zero exit is not fatal when the CLI still printed a
 // session id and wrote the transcript; the caller verifies the native file.
+// A timeout is also recoverable: the CLI may already have printed the id or
+// written the transcript before it was killed.
 func (c *claudeTargetCreator) runClaude(ctx context.Context, home, cwd, message string) (string, string, bool, error) {
 	executable, err := command.Resolve(claude.Agent, c.claudeBin)
 	if err != nil {
 		return "", "", false, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
 	}
+	// The injected message can be up to the summary cap (8 MiB), which exceeds
+	// the Windows and Linux argv limits. The prompt goes through stdin instead.
 	args := []string{
 		"-p",
 		"--output-format", "json",
 		"--permission-mode", "plan",
 		"--allowedTools=Read,Grep,Glob,LS",
 		"--disallowedTools=Bash,Edit,Write,NotebookEdit",
-		message,
 	}
 	bin, argv, err := command.Program(executable, args...)
 	if err != nil {
@@ -215,39 +245,108 @@ func (c *claudeTargetCreator) runClaude(ctx context.Context, home, cwd, message 
 	cmd := exec.CommandContext(runCtx, bin, argv...)
 	cmd.Dir = cwd
 	cmd.Env = command.Environment(claude.Agent, home, c.environment())
-	cmd.Stdin = nil
+	cmd.Stdin = strings.NewReader(message)
 	cmd.WaitDelay = 5 * time.Second
 	configureSummaryCommand(cmd)
 	stdout := &cappedBuffer{limit: claudeTargetOutputLimit}
 	stderr := &cappedBuffer{limit: 64 << 10}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	startedAt := time.Now()
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
 		return "", "", false, ctx.Err()
 	}
-	if runCtx.Err() != nil {
+	timedOut := runCtx.Err() != nil
+	if timedOut && stdout.truncated {
+		return "", "", false, fmt.Errorf("claude 创建目标会话超时：%v", runCtx.Err())
+	}
+	// Parse stdout even after a timeout. A session id printed before the kill
+	// is enough to resume the native transcript instead of locking the handoff.
+	result, parseErr := parseClaudeResult(stdout.String())
+	if result.SessionID != "" {
+		status := "completed"
+		completed := runErr == nil && !result.IsError && !timedOut
+		switch {
+		case timedOut:
+			status = "timeout"
+		case result.IsError || runErr != nil:
+			status = "failed"
+		}
+		return result.SessionID, status, completed, nil
+	}
+	if timedOut {
+		// stdout was empty or incomplete. Claude may still have written the
+		// transcript before the process was killed, so look for the session
+		// this run just created.
+		if sessionID, scanErr := c.findCreatedClaudeTranscript(ctx, home, cwd, message, startedAt); scanErr == nil && sessionID != "" {
+			return sessionID, "timeout", false, nil
+		}
 		return "", "", false, fmt.Errorf("claude 创建目标会话超时：%v", runCtx.Err())
 	}
 	if stdout.truncated {
 		return "", "", false, fmt.Errorf("claude 输出超过 %d 字节", claudeTargetOutputLimit)
 	}
-	result, parseErr := parseClaudeResult(stdout.String())
-	if result.SessionID == "" {
-		if parseErr != nil {
-			return "", "", false, fmt.Errorf("无法解析 claude 输出：%w", parseErr)
-		}
-		if runErr != nil {
-			return "", "", false, fmt.Errorf("claude 创建会话失败：%v；stderr=%s", runErr, compact(stderr.String()))
-		}
-		return "", "", false, errors.New("claude 输出缺少 session_id")
+	if parseErr != nil {
+		return "", "", false, fmt.Errorf("无法解析 claude 输出：%w", parseErr)
 	}
-	status := "completed"
-	completed := runErr == nil && !result.IsError
-	if result.IsError || runErr != nil {
-		status = "failed"
+	if runErr != nil {
+		return "", "", false, fmt.Errorf("claude 创建会话失败：%v；stderr=%s", runErr, compact(stderr.String()))
 	}
-	return result.SessionID, status, completed, runErr
+	return "", "", false, errors.New("claude 输出缺少 session_id")
+}
+
+// findCreatedClaudeTranscript scans the target home for a session file created
+// by this run whose first real user message is the injection. It is the last
+// recovery path when Claude times out without printing a session id.
+func (c *claudeTargetCreator) findCreatedClaudeTranscript(ctx context.Context, home, cwd, message string, since time.Time) (string, error) {
+	root := filepath.Join(home, "projects")
+	var matches []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if entry.Name() == "subagents" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".jsonl") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		// File timestamps can be coarse; allow a small window around the start.
+		if info.ModTime().Before(since.Add(-2 * time.Second)) {
+			return nil
+		}
+		sessionID := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		if sessionID == "" {
+			return nil
+		}
+		if _, readErr := c.readTargetTranscript(ctx, sessionID, path, cwd, message, home); readErr != nil {
+			return nil
+		}
+		matches = append(matches, sessionID)
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch len(matches) {
+	case 0:
+		return "", nil
+	case 1:
+		return matches[0], nil
+	default:
+		return "", errors.New("找到多个与注入消息匹配的新目标会话，拒绝猜测")
+	}
 }
 
 type claudeJSONResult struct {

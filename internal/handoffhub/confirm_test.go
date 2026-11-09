@@ -36,6 +36,7 @@ func newConfirmService(t *testing.T, record handoff.Record, targets *fakeTargets
 	repo := newFakeRepo()
 	repo.records[record.ID] = record
 	service := handoffhub.New(repo, nil, handoffhub.Options{
+		Agents:  testHubAgents{},
 		Targets: targets,
 	})
 	return service, repo

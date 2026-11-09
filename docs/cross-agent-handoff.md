@@ -14,7 +14,7 @@
 
 - Hub 管理端创建、查询、确认、取消、重试、重新生成与摘要预览；
 - 源设备预检、停止证明、本地原生切点、隔离摘要运行与摘要上传；
-- 目标设备 app-server 创建、`thread/resume` 可恢复性验证、copy 绑定与首批历史导入；
+- 目标设备经 target adapter 创建会话，用该 Agent 的原生恢复机制验证注入消息、绑定 copy 并导入首批历史；
 - 失败码与可重试性、创建证据、事件审计、Lineage 删除级联清理与本地切点清理。
 
 运行模式与参数（`cmd/agentrepo`）：
@@ -22,29 +22,30 @@
 - Hub：`agentrepo hub --data-dir <dir> --admin-password <pw> [--public-origin <url>]`。摘要 CAS 位于 `<data-dir>/hub/handoff-summaries/`。
 - Runner：`agentrepo runner --hub <url> --pair-token <arp_...>`（或已保存的设备令牌）。用 `--codex-bin` / `--claude-bin` 指向真实可执行文件或 npm 包装脚本；用 `--codex-home` / `--claude-home` 指定原生目录。
 - 源设备与目标设备都需要各自 Agent 的可执行文件；版本由 source/target 适配器锁定：
-  - Claude：`2.1.296`（含）至 `2.2.0`（不含）。源摘要使用隔离 home + `--resume --print`；目标创建使用 `-p --output-format json`，解析 `session_id` 并用原生 transcript 校验注入消息。
-  - Codex：`0.163.0`（含）至 `0.167.0`（不含）。源摘要使用 `thread/resume` + `turn/start`；目标创建使用 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`。
+  - Claude：`2.1.296`（含）至 `2.2.0`（不含）。源摘要使用隔离 home + `--resume --print`；目标创建使用 `claude -p --output-format json`，注入消息经 stdin 传入（不放进 argv），解析 `session_id` 并用原生 transcript 校验注入消息。
+  - Codex：`0.163.0`（含）至 `0.167.0`（不含）。源摘要使用 `thread/resume` + `turn/start`；目标创建使用 app-server `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`。
   超出范围时预检失败为 `preflight_failed`，创建阶段失败为 `target_unavailable`。
 
 超时与输出上限：
 
 - 摘要运行：单次 15 分钟（`handoffSummaryTimeout`）；输出最多 8 MiB（与 `handoff.MaxSummaryBytes` 一致），超过即 `summarize_invalid`；无输出同样是 `summarize_invalid`；超时为 `summarize_timeout`。
-- 目标首轮：默认 90 秒（app-server `TurnTimeout`），超时后仍以 `thread/resume` 的持久化历史判定；注入消息缺失为 `target_create_failed`。
+- 目标首轮：Codex 默认 90 秒（app-server `TurnTimeout`），超时后仍以新进程 `thread/resume` 的持久化历史判定；Claude 默认 5 分钟（`claudeTargetTimeout`），超时后仍解析已输出的 `session_id`，stdout 为空时扫描目标 home 中本次新建、cwd 匹配且首条真实用户消息等于注入消息的 transcript。找到原生会话即可上报绑定；只有无法证明线程身份时才记录为 `target_create_failed` 且证据为 `unknown`。
+- 目标会话一旦创建不可重建：失败上报带线程身份时，Hub 记录身份并只允许重试绑定，禁止再次 `thread/start` 或 `claude -p`。本地回执（`<data-dir>/handoff-targets/<handoffId>-<attempt>.json`）会在上报丢失时跨 attempt 复用；只有 Hub 接受且真正记录了线程身份的上报才会清除回执。
 - 所有阶段在 Hub 侧保持人工或设备驱动的幂等重试，没有自动过期。
 
 已知限制：
 
 - 仅 Hub 模式；源与目标 Agent 必须不同，且必须在同一仓库、同一提交且工作区干净。
 - 摘要运行依赖源设备对应 Agent 的登录态；摘要超时不会用截断历史兜底。
-- 目标首轮在目标设备未登录时可能超时；只要 `thread/resume` 能看到注入消息仍按成功绑定，否则失败。
-- `thread/start` 已产生响应丢失且没有线程 ID 时只能判定为 `unknown` 并永久锁定该交接；这是为避免创建第二个原生会话的保守取舍。
+- 目标首轮在目标设备未登录时可能超时；只要 Codex `thread/resume` 或 Claude 原生 transcript 能看到注入消息仍按成功绑定，否则失败。
+- Codex `thread/start` 已产生响应丢失且没有线程 ID，或 Claude 超时后既无 `session_id` 也扫描不到本次新建的 transcript 时，只能判定为 `unknown` 并永久锁定该交接；这是为避免创建第二个原生会话的保守取舍。
 - 不自动清理可重试失败或 `summary_ready` 的本地切点；它们会一直保留到重试成功、取消或不可重试失败。
 
 ## 模块划分
 
 - `internal/handoff`：纯状态机、记录类型、摘要结构校验与失败码。状态转换写成 `Decide*` 纯函数，输入显式，返回新状态与 effects；不打开存储。
 - `internal/handoffhub`：Hub 侧用例。管理员创建/取消/确认/重试/重新生成/预览摘要，设备侧预检、停止、摘要、目标上报与作用域读取；记录、源会话解析、摘要 CAS 与目标谱系创建/绑定全部经 app 注入的端口。
-- `internal/handoffengine`：设备侧编排。源端负责预检、停止、隔离快照与摘要运行；目标端负责 app-server 创建、可恢复性验证与 copy 上报。所有外部能力经 consumer-side ports 注入。
+- `internal/handoffengine`：设备侧编排。源端负责预检、停止、隔离快照与摘要运行；目标端负责经 target adapter 创建会话（Codex 走 app-server，Claude 走 `claude -p --output-format json`）、可恢复性验证与 copy 上报。所有外部能力经 consumer-side ports 注入。
 - `internal/app`：组合根。注入停止、摘要运行、目标创建、存储与 Hub 上报；只有 `app` 导入 `handoffengine`。
 - `internal/app` 内的 Agent 适配器：`sourceAdapter` / `targetAdapter` 注册表按记录的源/目标 Agent 分发。Claude 与 Codex 各实现“摘要”与“目标创建”；新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
 - `storage/sqlite` 与 `lineage`：保存 `handoffs` 记录、目标 Lineage 与绑定事实；`handoff` 与 `handoffhub` 不另建写权威。
@@ -72,11 +73,11 @@
 ## 流程
 
 1. **创建请求**：管理员在会话面板选择目标设备、绝对 cwd 与目标 Agent。Hub 校验源会话已绑定 Lineage、没有活动交接，写入 `handoffs` 记录。
-2. **预检**：源 Runner 检查源工作区同仓库、同提交、干净，且当前没有未确认输入；目标 Runner 检查目标设备在线、目标 Agent 已安装、已登录、支持 app-server `thread/start`，目标工作区同仓库、同提交、干净。任何失败都在停止之前返回 `preflight_failed`。
+2. **预检**：源 Runner 检查源工作区同仓库、同提交、干净，且当前没有未确认输入；目标 Runner 检查目标设备在线、目标 Agent 已安装、已登录，且对应 target adapter 可用（Codex 的 app-server 协议/版本受支持，Claude 支持从 stdin 读取提示的 `-p --output-format json`），目标工作区同仓库、同提交、干净。任何失败都在停止之前返回 `preflight_failed`。
 3. **停止源会话**：复用 #25 的停止流程。只有停止证明（输入关闭、进程树归零）、历史 ACK 与最终历史 head 都就绪才继续。源 Runner 随后把原生 home 复制到本机隔离快照，记录 `cutId` 与 adapter 版本；快照不上传 Hub，也不进入 CAS。
 4. **生成摘要**：源 Runner 在隔离 home 中非交互恢复源会话，注入内嵌的 summary skill 与运行提示；源工作区只读。运行超时、无输出或缺少固定标题即失败。成功后源 Runner 脱敏并把摘要正文上传 Hub CAS，上报哈希、字节数、token 估算、skill 版本、脱敏条目数与规则版本。
 5. **确认**：Hub 校验六个标题存在且顺序正确，记录 `summary_ready`。管理员在面板查看摘要全文与脱敏条目数，可重新生成、取消或确认。
-6. **创建目标会话**：确认后 Hub 建立目标 Lineage（`Agent` = 目标 Agent，标题带 `（<Source> → <Target>）` 后缀，`Parent.Kind = handoff`，`Parent.Head` = 源码切点）。目标 Runner 下载摘要，通过目标 Agent 的 target adapter 创建会话，把注入消息作为第一条用户消息；创建运行使用只读沙箱或等价的只读模式，保证即使模型尝试行动也无法改文件。Codex 走 app-server `thread/start`，首轮结束后用新进程 `thread/resume` 验证；Claude 走 `claude -p --output-format json`，解析 `session_id` 并用原生 transcript 校验注入消息。只有注入消息缺失才算 `target_create_failed`。
+6. **创建目标会话**：确认后 Hub 建立目标 Lineage（`Agent` = 目标 Agent，标题带 `（<Source> → <Target>）` 后缀，`Parent.Kind = handoff`，`Parent.Head` = 源码切点）。目标 Runner 下载摘要，通过目标 Agent 的 target adapter 创建会话，把注入消息作为第一条用户消息；创建运行使用只读沙箱或等价的只读模式，保证即使模型尝试行动也无法改文件。Codex 走 app-server `thread/start`，首轮结束后用新进程 `thread/resume` 验证；Claude 走 `claude -p --output-format json`，注入消息经 stdin 传入，解析 `session_id` 并用原生 transcript 校验注入消息。已有线程身份但无法读取或校验时按 `target_bind_failed` 重试绑定；没有可证明的线程身份才按创建失败处理，其中能证明未启动为 `not_started`，无法证明为 `unknown`。
 7. **绑定**：目标 Runner 上报 native key 与 copy；Hub 把 copy 绑定到目标 Lineage，导入含注入消息的首批历史并写 `HistoryHead`，标记 `ready`。用户在目标设备执行 `codex resume <id>` 或 `claude --resume <id>` 继续工作。
 
 ## 数据模型
@@ -185,16 +186,16 @@ Runner 使用设备 token：
 | `summarize_timeout` | 摘要运行超时 | 用同一 `CutID` 重试或重新生成 | 用同一源码切点重试摘要 |
 | `summarize_invalid` | 无输出、超限或六段结构不合规 | 用同一 `CutID` 重试或重新生成 | 用同一源码切点重试摘要 |
 | `target_unavailable` | 目标设备/Agent 在创建时不可用 | 重新预检后重试，未创建会话 | 重新预检后重试 |
-| `target_create_failed` | app-server 创建或可恢复性验证失败 | 见下表的创建证据规则 | 按证据显示绑定或创建 |
+| `target_create_failed` | target adapter 创建或可恢复性验证失败（Codex 为 app-server，Claude 为 `claude -p --output-format json`） | 见下表的创建证据规则 | 按证据显示绑定或创建 |
 | `target_bind_failed` | 原生会话已创建但绑定/历史导入失败 | 用同一 native key/thread 重试绑定，不重新创建 | 用同一原生会话重试绑定 |
 
 `target_create_failed` 必须携带目标设备能证明的创建证据（记录字段 `targetCreateProof`）：
 
 | 证据 | 含义 | 重试行为 |
 | --- | --- | --- |
-| `not_started` | 失败发生在 `thread/start` 成功之前，可证明没有进程/thread | 允许重新创建目标会话 |
-| `thread_exists` | `CreateError` 带出了线程身份，原生 thread 已存在 | 只允许用同一 `threadId` 读取历史并绑定，禁止第二次创建 |
-| `unknown` / 空 | 无法证明是否已启动（例如 `thread/start` 响应丢失且没有线程 ID） | 保持锁定，`retry` 明确返回 `ErrNotRetryable`，面板不提供创建按钮 |
+| `not_started` | 失败发生在目标 CLI/app-server 成功启动原生会话之前（Codex 为 `thread/start` 之前，Claude 为 `claude -p` 未能启动），可证明没有进程/thread | 允许重新创建目标会话 |
+| `thread_exists` | 适配器已获得线程身份（Codex app-server 返回的 thread，或 Claude 已打印/扫描到的 `session_id`），原生会话已存在 | 只允许用同一 `threadId` 读取历史并绑定，禁止第二次创建 |
+| `unknown` / 空 | 无法证明是否已启动（例如 Codex `thread/start` 响应丢失且没有线程 ID；Claude 超时后既无 `session_id` 也扫描不到本次 transcript） | 保持锁定，`retry` 明确返回 `ErrNotRetryable`，面板不提供创建按钮 |
 
 `summary_ready` 后重新生成使用同一源码切点，替换摘要并把尝试次数加一；旧摘要保留在 CAS。目标会话一旦创建不可重建，只能 resume。所有重试判断集中在 `handoff.RetryPlan`，Hub 与面板使用同一套规则和文案。
 
@@ -275,7 +276,7 @@ Runner 使用设备 token：
 复现完整验收所需条件：
 
 1. 源设备安装源 Agent 的符合范围版本并登录：Claude `2.1.296`（含）至 `2.2.0`（不含）或 Codex `0.163.0`（含）至 `0.167.0`（不含）；同一仓库工作区干净且已提交。
-2. 目标设备安装目标 Agent 的符合范围版本并登录；Codex 需要 app-server，Claude 需要支持 `-p --output-format json`。
+2. 目标设备安装目标 Agent 的符合范围版本并登录；Codex 需要 app-server，Claude 需要支持从 stdin 读取提示的 `-p --output-format json`。
 3. 启动 Hub（`agentrepo hub --data-dir ... --admin-password ...`）与源/目标 Runner（`--hub`、`--pair-token` 或设备令牌），把源会话登记为受管 Lineage。
 4. 按面板流程发起交接，确认源会话停止且摘要六段完整；确认后目标设备能打开注入会话：
    - Claude → Codex：`codex resume <thread>`；

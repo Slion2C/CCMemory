@@ -18,6 +18,23 @@ import (
 	"agentrepo/internal/storage/sqlite"
 )
 
+type handoffTestAgents struct{}
+
+func (handoffTestAgents) Supported(agent string) bool {
+	return agent == "claude" || agent == "codex"
+}
+
+func (handoffTestAgents) Display(agent string) string {
+	switch agent {
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	default:
+		return agent
+	}
+}
+
 type handoffTestRedactor struct{}
 
 func (handoffTestRedactor) Text(value string) string { return redact.Text(value) }
@@ -92,6 +109,7 @@ func newHandoffServer(t *testing.T) (*Server, *sqlite.Store) {
 		Summaries: summaries,
 		Targets:   handoffTestTargets{store: store},
 		Redactor:  handoffTestRedactor{},
+		Agents:    handoffTestAgents{},
 	})
 	srv := &Server{
 		Auth:     auth.NewAuthenticator(store, "admin-pass"),

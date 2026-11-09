@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/handoff"
@@ -29,32 +31,78 @@ type handoffTargetReceipt struct {
 	Recovered          bool   `json:"recovered,omitempty"`
 }
 
-func targetReceiptPath(dataDir string, record handoff.Record) string {
-	return filepath.Join(dataDir, "handoff-targets", snapshotDirName(record.ID, record.Attempt)+".json")
+func targetReceiptDir(dataDir string) string {
+	return filepath.Join(dataDir, "handoff-targets")
 }
 
-// loadTargetReceipt returns the receipt for this exact handoff attempt. A
-// corrupt or mismatched receipt is an error: the caller must not create a new
-// native session when it cannot prove the previous one is gone.
+func targetReceiptPath(dataDir string, record handoff.Record) string {
+	return filepath.Join(targetReceiptDir(dataDir), snapshotBaseName(record.ID)+"-"+strconv.Itoa(record.Attempt)+".json")
+}
+
+// loadTargetReceipt returns the receipt for this handoff, across attempts. A
+// retry increments the attempt but must not create a second target session for
+// the same handoff: the receipt identity is the only proof of the thread that
+// already exists locally. A corrupt or mismatched receipt is an error: the
+// caller must not create a new native session when it cannot prove the
+// previous one is gone.
 func loadTargetReceipt(dataDir string, record handoff.Record) (*handoffTargetReceipt, bool, error) {
-	raw, err := os.ReadFile(targetReceiptPath(dataDir, record))
+	dir := targetReceiptDir(dataDir)
+	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
+	prefix := snapshotBaseName(record.ID) + "-"
+	exact := targetReceiptPath(dataDir, record)
+	var found *handoffTargetReceipt
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		receipt, err := readTargetReceipt(path)
+		if err != nil {
+			return nil, false, err
+		}
+		if receipt.HandoffID != record.ID || receipt.ThreadID == "" {
+			return nil, false, errors.New("本地目标会话记录与当前交接不匹配")
+		}
+		if receipt.TargetLineageID != "" && record.TargetLineageID != "" && receipt.TargetLineageID != record.TargetLineageID {
+			return nil, false, errors.New("本地目标会话记录指向了另一个目标谱系")
+		}
+		// Prefer the receipt written by the current attempt when several exist;
+		// otherwise a stale copy from another attempt is still this handoff's
+		// one target session.
+		if filepath.Clean(path) == filepath.Clean(exact) {
+			return receipt, true, nil
+		}
+		if found != nil {
+			return nil, false, errors.New("存在多个本地目标会话记录，拒绝重新创建目标会话")
+		}
+		found = receipt
+	}
+	if found == nil {
+		return nil, false, nil
+	}
+	return found, true, nil
+}
+
+func readTargetReceipt(path string) (*handoffTargetReceipt, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 	var receipt handoffTargetReceipt
 	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return nil, false, fmt.Errorf("解析本地目标会话记录失败：%w", err)
+		return nil, fmt.Errorf("解析本地目标会话记录失败：%w", err)
 	}
-	if receipt.HandoffID != record.ID || receipt.Attempt != record.Attempt || receipt.ThreadID == "" {
-		return nil, false, errors.New("本地目标会话记录与当前交接不匹配")
-	}
-	if receipt.TargetLineageID != "" && record.TargetLineageID != "" && receipt.TargetLineageID != record.TargetLineageID {
-		return nil, false, errors.New("本地目标会话记录指向了另一个目标谱系")
-	}
-	return &receipt, true, nil
+	return &receipt, nil
 }
 
 // saveTargetReceipt writes the identity immediately after thread/start returns.
@@ -83,7 +131,39 @@ func saveTargetReceipt(dataDir string, record handoff.Record, result appserver.C
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return atomicfile.Write(path, raw)
+	if err := atomicfile.Write(path, raw); err != nil {
+		return err
+	}
+	removeOtherTargetReceipts(dataDir, record, path)
+	return nil
+}
+
+// removeOtherTargetReceipts keeps one receipt per handoff when a retry writes a
+// new identity. The receipt is a lookup aid, not an audit log, so a stale
+// attempt file must not later look like an ambiguous second target session.
+func removeOtherTargetReceipts(dataDir string, record handoff.Record, keep string) {
+	dir := targetReceiptDir(dataDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := snapshotBaseName(record.ID) + "-"
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if filepath.Clean(path) == filepath.Clean(keep) {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("清理旧的本地目标会话记录失败（%s）：%v", record.ID, err)
+		}
+	}
 }
 
 // clearTargetReceipt removes the receipt after the Hub accepted the bind. A

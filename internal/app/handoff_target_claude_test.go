@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/handoff"
@@ -22,8 +23,11 @@ const fakeClaudeTargetSource = `package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 )
 
 func main() {
@@ -35,7 +39,8 @@ func main() {
 		}
 	}
 	cwd, _ := os.Getwd()
-	message := os.Args[len(os.Args)-1]
+	rawMessage, _ := io.ReadAll(os.Stdin)
+	message := string(rawMessage)
 	if report := os.Getenv("FAKE_CLAUDE_REPORT"); report != "" {
 		raw, _ := json.MarshalIndent(map[string]any{
 			"args": os.Args[1:], "cwd": cwd,
@@ -57,10 +62,16 @@ func main() {
 		})
 		_ = os.WriteFile(transcript, []byte(string(user)+"\n"+string(assistant)+"\n"), 0o600)
 	}
-	out, _ := json.Marshal(map[string]any{
-		"session_id": session, "is_error": false, "subtype": "success", "result": "已收到",
-	})
-	fmt.Print(string(out))
+	if os.Getenv("FAKE_CLAUDE_SKIP_STDOUT") == "" {
+		out, _ := json.Marshal(map[string]any{
+			"session_id": session, "is_error": false, "subtype": "success", "result": "已收到",
+		})
+		fmt.Print(string(out))
+	}
+	if delay := os.Getenv("FAKE_CLAUDE_SLEEP_MS"); delay != "" {
+		ms, _ := strconv.Atoi(delay)
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
 }
 `
 
@@ -211,6 +222,11 @@ func TestClaudeTargetCreatorRunsReadOnlyCLIAndBindsTranscript(t *testing.T) {
 	if report.Message != wantMessage || report.CWD != fixture.workspace {
 		t.Fatalf("report = %+v", report)
 	}
+	// The message must not be an argv element: the summary cap exceeds the
+	// platform argument limits.
+	if strings.Contains(joined, wantMessage) {
+		t.Fatal("injection message was passed as an argument instead of stdin")
+	}
 	if !samePath(report.ConfigDir, fixture.home) {
 		t.Fatalf("target home not used through CLAUDE_CONFIG_DIR: %q, want %q", report.ConfigDir, fixture.home)
 	}
@@ -254,5 +270,51 @@ func TestClaudeTargetCreatorReusesReceiptAndRecordedThread(t *testing.T) {
 	raw, _ = os.ReadFile(fixture.counter)
 	if runs := strings.Count(string(raw), "run"); runs != 1 {
 		t.Fatalf("recorded thread ran the cli again: %d", runs)
+	}
+}
+
+func TestClaudeTargetCreatorRecoversPrintedSessionAfterTimeout(t *testing.T) {
+	fixture := newClaudeTargetFixture(t)
+	t.Setenv("FAKE_CLAUDE_SLEEP_MS", "5000")
+	record := claudeTargetRecord(t, fixture.dataDir, fixture.workspace)
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	creator := fixture.creator(body)
+	creator.timeout = 200 * time.Millisecond
+
+	creation, err := creator.Create(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("create after timeout: %v", err)
+	}
+	if creation.ThreadID != fixture.sessionID || creation.NativePath == "" {
+		t.Fatalf("creation = %+v", creation)
+	}
+	// The first turn did not finish, but the transcript is durable and the
+	// identity must be reported so the Hub can bind it.
+	if creation.TurnStatus != "timeout" || creation.FirstTurnCompleted {
+		t.Fatalf("turn evidence = %+v", creation)
+	}
+	if !creation.Recovered {
+		t.Fatal("timeout recovery did not prove the session is recoverable")
+	}
+}
+
+func TestClaudeTargetCreatorScansTranscriptAfterTimeoutWithoutStdout(t *testing.T) {
+	fixture := newClaudeTargetFixture(t)
+	t.Setenv("FAKE_CLAUDE_SLEEP_MS", "5000")
+	t.Setenv("FAKE_CLAUDE_SKIP_STDOUT", "1")
+	record := claudeTargetRecord(t, fixture.dataDir, fixture.workspace)
+	body := "## 主要请求和意图\n目标\n## 下一步建议\n继续"
+	creator := fixture.creator(body)
+	creator.timeout = 200 * time.Millisecond
+
+	creation, err := creator.Create(context.Background(), handoffengine.Task{Handoff: record})
+	if err != nil {
+		t.Fatalf("create after silent timeout: %v", err)
+	}
+	if creation.ThreadID != fixture.sessionID || creation.NativePath == "" {
+		t.Fatalf("creation = %+v", creation)
+	}
+	if creation.TurnStatus != "timeout" || creation.FirstTurnCompleted || !creation.Recovered {
+		t.Fatalf("turn evidence = %+v", creation)
 	}
 }

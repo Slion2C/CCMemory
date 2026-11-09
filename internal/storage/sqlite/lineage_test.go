@@ -33,7 +33,10 @@ func newProtocolFixture(t *testing.T) *protocolFixture {
 	t.Cleanup(func() { _ = st.Close() })
 	f := &protocolFixture{t: t, store: st}
 	f.clock.Store(time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC).Unix())
-	f.svc = lineage.New(st, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }})
+	f.svc = lineage.New(st, lineage.Options{
+		Now:           func() time.Time { return time.Unix(f.clock.Load(), 0) },
+		HandoffAgents: testLineageHandoffAgents{},
+	})
 	f.a = lineage.Runtime{DeviceID: "a", ID: "a-runtime", MachineID: "machine-a"}
 	f.b = lineage.Runtime{DeviceID: "b", ID: "b-runtime", MachineID: "machine-b"}
 	f.a = *f.apply(f.q("runtime.register", f.a)).Runtime
@@ -558,5 +561,23 @@ func TestCheckpointPutAnswersManualRequest(t *testing.T) {
 	}
 	if _, ok := s.Checkpoints[cp.Checkpoint.ID]; !ok {
 		t.Fatal("checkpoint was not stored")
+	}
+}
+
+// testLineageHandoffAgents is the Agent catalogue the protocol fixture injects.
+type testLineageHandoffAgents struct{}
+
+func (testLineageHandoffAgents) Supported(agent string) bool {
+	return agent == "claude" || agent == "codex"
+}
+
+func (testLineageHandoffAgents) Display(agent string) string {
+	switch agent {
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	default:
+		return agent
 	}
 }

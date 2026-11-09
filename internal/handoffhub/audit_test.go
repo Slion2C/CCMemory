@@ -24,6 +24,7 @@ func auditServices(t *testing.T, cas handoff.SummaryCAS, binder *fakeBinder) (*h
 		return fmt.Sprintf("%s%d", prefix, next)
 	}
 	admin := handoffhub.New(repo, sources, handoffhub.Options{
+		Agents:    testHubAgents{},
 		Now:       func() time.Time { return testNow },
 		NewID:     newID,
 		Summaries: cas,

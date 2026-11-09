@@ -38,6 +38,9 @@ type handoffRunner struct {
 	ready <-chan struct{}
 	// summary is a test seam. Production leaves it nil and uses the Hub client.
 	summary func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
+	// reportTarget is a test seam. Production leaves it nil and uses the Hub
+	// client.
+	reportTarget func(ctx context.Context, token, id string, report handoff.TargetReport) (handoff.Record, error)
 }
 
 // Summarize delegates to the source Agent's summary adapter.
@@ -136,13 +139,25 @@ func (h *handoffRunner) ReportTarget(ctx context.Context, task handoffengine.Tas
 	if !ok {
 		return handoff.Record{}, errors.New("设备尚未配对，无法上报目标会话")
 	}
-	record, err := h.client.ReportHandoffTarget(ctx, token, task.Handoff.ID, report)
-	if err == nil {
-		// The Hub now owns the thread identity. The local receipt is no longer
-		// needed; a failed report keeps it for the next poll.
+	record, err := h.reportTargetValue(ctx, token, task.Handoff.ID, report)
+	// Only a report the Hub accepted and that carries a thread identity records
+	// that identity. A failed report without a thread (for example
+	// target_unavailable) leaves the Hub unable to resume this session, so the
+	// local receipt must survive the next poll.
+	if err == nil && report.ThreadID != "" {
 		clearTargetReceipt(h.dataDir, task.Handoff)
 	}
 	return record, err
+}
+
+func (h *handoffRunner) reportTargetValue(ctx context.Context, token, id string, report handoff.TargetReport) (handoff.Record, error) {
+	if h.reportTarget != nil {
+		return h.reportTarget(ctx, token, id, report)
+	}
+	if h.client == nil {
+		return handoff.Record{}, errors.New("Hub 客户端未配置，无法上报目标会话")
+	}
+	return h.client.ReportHandoffTarget(ctx, token, id, report)
 }
 
 func (h *handoffRunner) summaryContent(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
@@ -353,6 +368,12 @@ func (h *handoffSnapshotter) Snapshot(ctx context.Context, task handoffengine.Ta
 }
 
 func snapshotDirName(handoffID string, attempt int) string {
+	return snapshotBaseName(handoffID) + "-" + strconv.Itoa(attempt)
+}
+
+// snapshotBaseName is the safe filesystem stem shared by cut directories and
+// target receipts. A trailing "-<attempt>" distinguishes retries.
+func snapshotBaseName(handoffID string) string {
 	clean := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
@@ -364,7 +385,7 @@ func snapshotDirName(handoffID string, attempt int) string {
 	if clean == "" {
 		clean = "handoff"
 	}
-	return clean + "-" + strconv.Itoa(attempt)
+	return clean
 }
 
 func copyFile(source, destination string) error {
