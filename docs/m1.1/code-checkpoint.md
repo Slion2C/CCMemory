@@ -1,6 +1,28 @@
 # 代码检查点（internal/codecheckpoint）
 
-本包是 M2 批次 C 的独立模块，负责代码内容检查点的采集、校验、隔离恢复和显式推送。它只依赖标准库与系统 `git`，不依赖 app、transport、storage 或 agents。尚未接入产品流程，也没有做真实双机验收。
+本包是 M2 批次 C 的独立模块，负责代码内容检查点的采集、校验、隔离恢复和显式推送。它只依赖标准库与系统 `git`，不依赖 app、transport、storage 或 agents。现由 `checkpointengine` 接入原生检查点的代码证据采集；本机回归测试不等于真实双机验收。
+
+## 产品保存入口与代码快照复用
+
+原生检查点记录会话历史切点；代码快照记录工作文件。只增加聊天记录时，可以新增原生检查点，但不应因此生成新的代码提交。
+
+| 保存入口 | 代码采集路径 |
+| --- | --- |
+| 受管运行的手动保存、后台空闲保存 | `runner.ProtocolRunner` → `runnerengine` → `checkpointengine.Capture`；满足工作区采集条件时调用 `gitcheckpoint.Capture` |
+| 停止后的保存、停止后再次手动保存 | 同一 `checkpointengine.Capture`，使用 `quiesced` 模式 |
+| 分歧副本的检查点分支 | 复用同一采集回调，仅改变所属 lineage；不另建代码提交逻辑 |
+| 用户自启会话的观察者手动保存、本地无远程仓库、旧迁移兼容路径、原生实时基线 | 无 Workspace 绑定时，通过 `CaptureEvidence` → `codecheckpoint.Capture` 附加代码包；不满足采集条件时保留原有失败/部分证据语义 |
+| 跨 Agent 交接摘要切点 | `handoffSnapshotter` 只导出原生文件，不创建 Git 代码提交 |
+| 上传重试、检查点分支提升、灾备校验 | 复用已冻结材料/引用，不重新生成代码提交 |
+
+两种代码格式分别保持以下规则：
+
+- **Git 工作区快照**：临时 index 按 Git 规则纳入文件后，比较文件树与采集开始时 HEAD 的文件树。相同则直接返回该 HEAD；有实际差异才创建以该 HEAD 为父节点的确定性快照提交。恢复到快照后再保存、仅更改忽略文件、仅改变未生效于工作文件的暂存内容，都不会生成空提交。真实源 HEAD、index、工作文件和合并状态不变。
+- **独立代码包**：仍使用无父提交格式；提交身份只取决于纳入的文件树及固定元数据，不包含检查点 ID、时间或来源 HEAD。相同文件树生成同一 SnapshotSHA，包括恢复后再次采集；manifest/ref 可因新的原生检查点而变化。
+
+工作区快照保留 Git 合并历史，独立代码包不带源历史，所以两种格式不要求 commit SHA 相同；判断代码内容是否相同应比较 tree SHA。已有检查点和历史空提交不被改写或删除。
+
+启动时，如果工作区 HEAD 与来源提交的文件树相同，代码集成直接返回 `unchanged`，不执行无意义的合并；即使来源于无共同祖先的代码包也适用。本地暂存、未暂存修改保持原样。已有未完成的合并仍保留原来的提示，文件树不同且历史不相关时仍由 Git 拒绝，不自动强行合并。
 
 ## API
 
@@ -81,8 +103,6 @@
 | LFS pointer 内容，或 `filter=lfs` 属性 | `ErrUnsupported` |
 | 任何自定义 filter 属性（clean/smudge/process），不执行该 filter | `ErrUnsupported` |
 | `working-tree-encoding` 属性 | `ErrUnsupported` |
-| 会改变原始字节的 text/eol/crlf 转换（见下文） | `ErrUnsupported` |
-| `ident` 属性且内容含 `$Id:` | `ErrUnsupported` |
 | submodule（gitlink）、未合并 index、嵌套仓库 | `ErrUnsupported` |
 | 超过限制的单文件、总大小、文件数，或 manifest 超过 16 MiB | `ErrTooLarge` |
 | 符号链接、junction 或 reparse point，包括 OutputDir 的任一段 | `ErrUnsafePath` |
@@ -92,20 +112,21 @@
 
 ### 属性与行尾（为什么不能只存原始字节）
 
-快照存的是工作区的原始字节。若仓库属性会让 git 的 clean 转换改变这些字节，那么恢复后的 `git status` 会显示为已修改，无法保证干净。因此采集对每个纳入文件执行以下判断，结果来自 `git check-attr`，不运行任何 filter：
+快照保存经过 Git clean 规则处理后的代码对象，与工作区检查点保持一致。采集在临时索引中执行 `git add`，继承源仓库的 Git 配置及属性，真实 HEAD、暂存区和工作文件不变。
 
-- `filter`：任何自定义驱动都拒绝（不执行它），包括 `lfs`。
-- `working-tree-encoding`：拒绝。
-- `ident` 与内容含 `$Id:`：拒绝。
-- `text`、`eol`、`crlf` 生效且内容含 CRLF：拒绝。`text=auto` 时，含 NUL 的内容视为二进制，不转换。
+- `core.autocrlf`、`text`、`eol`、`crlf`、`ident` 由 Git 处理，不自行替换换行符。二进制、`-text` 以及索引里已有的 CRLF 内容同样遵循 Git 规则。
+- 自定义 filter（包括 LFS）和 `working-tree-encoding` 仍拒绝采集。
+- 原始文件 SHA-256 用于检测采集期间的修改；manifest 的文件大小和 SHA-256 对应规范化后的 Git blob。二者分开，避免规范化掩盖源文件变化。
+- 快照提交使用固定说明和身份时间，检查点 ID 只保存在 manifest 和隐藏 ref 中；相同代码树的重复保存复用同一个快照提交。
+- 快照仍是无父提交，不等同于源 HEAD。比较代码内容使用 `TreeSHA`，不能用快照提交 ID 是否等于源 HEAD 判断用户是否改过代码。
 
-只有内容真正会被转换时才拒绝。例如 `*.txt text eol=lf` 下，LF 内容允许采集；同一规则下的 CRLF 内容拒绝采集。普通的 `* text=auto`、`*.md text eol=lf` 等规则只要不改变纳入文件的字节，就不会造成阻断。
+旧包仍按原 manifest 校验和恢复，不重写已有检查点。新采集采用上述规则。
 
 ## 采集流程与变化检测
 
 1. 检查 OutputDir（见下）、读取源状态（HEAD、index 文件哈希、tracked、deleted、untracked、ignored 清单及其指纹）、读取全局 excludes，并调用 guard（第 1 次）。
 2. 构建计划：路径、排除、大小、属性判断。
-3. 第一遍：读取每个文件并存入私有对象库。需要检查内容的文件，内容只读一次，判断与存储使用同一份字节。
+3. 第一遍：读取每个文件并记录原始摘要；在临时索引中按 Git 规则采集，再把选中的规范化 blob 写入私有对象库。
 4. 第二遍：重新核对每个文件的哈希与执行位，再读取源状态并比较指纹，然后调用 guard（第 2 次）。
 5. 构建快照、bundle，并自检 bundle 与 manifest。
 6. 发布前最终检查：再次比较源状态、excludes 文件哈希，并重新核对每个文件的哈希与执行位，然后调用 guard（第 3 次）。
@@ -138,7 +159,7 @@
 3. 校验目标仓库、目标路径，并检查 bundle SHA-256。
 4. 在临时仓库中导入并验证 bundle，然后导入目标的隐藏 ref。已存在且指向不同快照时返回 `ErrRefConflict`。
 5. 创建调用方给定的全新目录（必须不存在，且位于目标工作树与 git 目录之外），然后 `git worktree add --no-checkout --detach`。
-6. 用 `read-tree` 设置 worktree 的 index，并把原始字节写入文件（不经过 filter 或换行转换），再核对文件集合与哈希。
+6. 用 `read-tree` 设置 worktree 的 index，并把已验证 blob 的字节写入文件（不额外经过 filter 或换行转换），再核对文件集合与哈希。
 7. 检查属性：任何 filter 或会改写内容的 text/eol 规则返回 `ErrUnsupported`。
 8. 用隔离配置之外的目标仓库配置，执行 `git status`。输出非空则返回 `ErrVerify`。
 

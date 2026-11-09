@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -110,20 +111,50 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 	objects := filepath.Join(repo, ".git", "objects")
 
-	// Pass 1: read each file once and store its blob from the bytes that were read.
+	// Pass 1: record raw file digests before Git reads them through its clean rules.
 	for i := range pl.files {
 		if err := ctx.Err(); err != nil {
 			return Package{}, err
 		}
 		f := &pl.files[i]
-		d, err := captureFile(objects, root, f)
+		raw, err := captureFile(objects, root, f)
 		if err != nil {
 			return Package{}, err
 		}
-		f.blob, f.sha256 = d.blob, d.sha256
+		f.sourceSHA256 = raw.sha256
 		if hooks.afterRead != nil {
 			hooks.afterRead(f.rel)
 		}
+	}
+	if err := normalizeFiles(ctx, root, objects, filepath.Join(staging, "source-index"), pl.files); err != nil {
+		if changed := recheckFiles(ctx, root, pl.files); changed != nil {
+			return Package{}, changed
+		}
+		return Package{}, err
+	}
+	// Manifest hashes describe the canonical Git blobs, not the source's checkout
+	// bytes. Keep the latter separately so normalization cannot hide concurrent edits.
+	ids := make([]string, len(pl.files))
+	for i, f := range pl.files {
+		ids[i] = f.blob
+	}
+	sourceObjects, err := gitPathOf(ctx, root, "objects")
+	if err != nil {
+		return Package{}, err
+	}
+	opt := gitOptions{Dir: repo, Env: []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + strconv.Quote(filepath.ToSlash(sourceObjects))}}
+	err = catFileBatchWithOptions(ctx, opt, ids, func(i int, r io.Reader, size int64) error {
+		if size > limits.MaxFileBytes {
+			return ErrTooLarge
+		}
+		// Git may reuse an object from the source instead of writing it again.
+		// Materialize just the selected blobs so the bundle is self-contained.
+		digest, err := storeBlob(objects, r, size, true)
+		pl.files[i].blobSize, pl.files[i].sha256 = size, digest.sha256
+		return err
+	})
+	if err != nil {
+		return Package{}, err
 	}
 
 	// Pass 2: re-check every file, then the source state.
@@ -161,8 +192,10 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		return Package{}, err
 	}
 	tree := strings.TrimSpace(string(treeOut))
+	// Checkpoint identity belongs in the manifest/ref, not the content commit.
+	// Equal trees must produce the same snapshot even across different saves.
 	commitOut, err := runGit(ctx, gitOptions{Dir: repo, IndexFile: index, Env: identityEnv()},
-		"commit-tree", tree, "-m", "agentrepo code checkpoint "+id)
+		"commit-tree", tree, "-m", "agentrepo code checkpoint")
 	if err != nil {
 		return Package{}, err
 	}
@@ -199,7 +232,7 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		CreatedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, f := range pl.files {
-		m.Files = append(m.Files, FileEntry{Path: f.rel, Mode: f.mode, Size: f.size, SHA256: f.sha256, GitBlob: f.blob})
+		m.Files = append(m.Files, FileEntry{Path: f.rel, Mode: f.mode, Size: f.blobSize, SHA256: f.sha256, GitBlob: f.blob})
 	}
 	sort.Slice(m.Excluded, func(i, j int) bool { return m.Excluded[i].Path < m.Excluded[j].Path })
 	if err := validateManifest(m); err != nil {
@@ -356,10 +389,10 @@ type trackedEntry struct {
 	mode string
 }
 
-// sourceOpts reads the source with the user's global config, so the user's global excludes
-// file is honored. Hooks, fsmonitor, filters and the system config are still disabled.
+// sourceOpts reads the source with its usual Git configuration and attributes.
+// Hooks and fsmonitor stay disabled; custom filter attributes are rejected before add.
 func sourceOpts(root, excludes string) gitOptions {
-	opt := gitOptions{Dir: root, UserConfig: true}
+	opt := gitOptions{Dir: root, UserConfig: true, InheritTextConfig: true}
 	if excludes != "" {
 		opt.Config = []string{"core.excludesFile=" + excludes}
 	}
@@ -543,16 +576,14 @@ func gitPathOf(ctx context.Context, root, name string) (string, error) {
 }
 
 type plannedFile struct {
-	rel     string
-	mode    string
-	size    int64
-	tracked bool
-	blob    string
-	sha256  string
-	// attrs holds the conversion attributes. check is true when the content must be
-	// checked against them during the first pass.
-	attrs attrSet
-	check bool
+	rel          string
+	mode         string
+	size         int64
+	tracked      bool
+	blob         string
+	sha256       string
+	blobSize     int64
+	sourceSHA256 string
 }
 
 type plan struct {
@@ -785,7 +816,7 @@ func recheckFiles(ctx context.Context, root string, files []plannedFile) error {
 		if err != nil {
 			return fmt.Errorf("re-hash %s: %w", f.rel, err)
 		}
-		if sum != f.sha256 {
+		if sum != f.sourceSHA256 {
 			return fmt.Errorf("%w: %s content changed during capture", ErrSourceChanged, f.rel)
 		}
 	}
