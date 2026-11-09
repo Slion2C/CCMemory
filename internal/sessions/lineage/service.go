@@ -1044,9 +1044,10 @@ func activate(state *State, q Request, now time.Time) (Result, error) {
 		if state.HistoryHead != p.ExpectedHead {
 			return Result{}, ErrCheckpointLag
 		}
-		if state.HistoryHead != EmptyHead() && !isHandoffTarget(*state) {
-			// A handoff target activates from its bound native copy; it has no
-			// checkpoint covering the imported first history window.
+		if state.HistoryHead != EmptyHead() && !localNativeCopy(*state, p.Runtime, p.CopyID) {
+			// A start on the Runner that already owns the bound native copy can
+			// resume it directly. Every other start needs a checkpoint covering
+			// the current HistoryHead.
 			if err := CheckRestoreCheckpoint(state, p.CheckpointID); err != nil {
 				return Result{}, err
 			}

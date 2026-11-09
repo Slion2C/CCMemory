@@ -379,6 +379,7 @@ func TestActivateHandoffTargetWithoutCheckpoint(t *testing.T) {
 		Parent:       &Parent{Kind: ParentKindHandoff, LineageID: "parent", Head: head},
 		Runs:         map[string]Run{"run": {ID: "run", State: "starting", Runtime: rt, CopyID: c.ID}},
 		Reservation:  &Reservation{ID: "res", RunID: "run", Runtime: rt, CopyID: c.ID, ExpectedHead: head},
+		DeviceCopies: map[string]string{"A": "copy"},
 		IssuedClaims: map[string]Claim{},
 	}
 	q := Request{Action: "lease.activate", ReservationID: "res", RunID: "run", Runtime: rt, Copy: c, SessionAcquired: "yes", ProcessHandle: "handle"}
@@ -387,6 +388,33 @@ func TestActivateHandoffTargetWithoutCheckpoint(t *testing.T) {
 	}
 	if state.Lease == nil || state.Lease.RunID != "run" {
 		t.Fatalf("lease = %+v", state.Lease)
+	}
+}
+
+func TestReserveAndActivateRequireCheckpointWithoutLocalCopy(t *testing.T) {
+	rt := Runtime{DeviceID: "A"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	head := Head{Offset: 10, Records: 2, Hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	reserveState := State{
+		ID: "lin", RepoKey: "git:repo", HistoryHead: head,
+		Runs:       map[string]Run{"run": {ID: "run", Runtime: rt, State: "pending"}},
+		CurrentRun: "run",
+	}
+	q := Request{Action: "start.reserve", RunID: "run", ReservationID: "res", Runtime: rt, Copy: c, ExpectedHead: head}
+	in := ReserveInputs{Caller: Caller{Principal: "a"}, AllowRecovery: func(string) bool { return true }, Now: time.Now()}
+	if _, _, err := DecideReserve(reserveState, q, in); !errors.Is(err, ErrCheckpointLag) {
+		t.Fatalf("reserve without local copy = %v, want ErrCheckpointLag", err)
+	}
+
+	activateState := State{
+		ID: "lin", HistoryHead: head,
+		Runs:         map[string]Run{"run": {ID: "run", State: "starting", Runtime: rt, CopyID: c.ID}},
+		Reservation:  &Reservation{ID: "res", RunID: "run", Runtime: rt, CopyID: c.ID, ExpectedHead: head},
+		IssuedClaims: map[string]Claim{},
+	}
+	aq := Request{Action: "lease.activate", ReservationID: "res", RunID: "run", Runtime: rt, Copy: c, SessionAcquired: "yes", ProcessHandle: "handle"}
+	if _, err := activate(&activateState, aq, time.Now()); !errors.Is(err, ErrCheckpointLag) {
+		t.Fatalf("activate without local copy = %v, want ErrCheckpointLag", err)
 	}
 }
 

@@ -151,11 +151,12 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 	return out, err
 }
 
-// isHandoffTarget reports whether the lineage was created by a cross-agent
-// handoff. Its bound native copy, not a checkpoint, materializes HistoryHead,
-// so start reservation and activation must not demand a covering checkpoint.
-func isHandoffTarget(state State) bool {
-	return state.Parent != nil && state.Parent.Kind == ParentKindHandoff
+// localNativeCopy reports whether the starting runtime already has the bound
+// native copy for this session. Such a start can resume the copy directly and
+// does not need a checkpoint covering HistoryHead. A session started on a
+// different Runner still needs a checkpoint (or must upload one first).
+func localNativeCopy(state State, runtime Runtime, copyID string) bool {
+	return copyID != "" && state.DeviceCopies[runtime.DeviceID] == copyID
 }
 
 // validateHandoffParent proves an existing target still names a real source

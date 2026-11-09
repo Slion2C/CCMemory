@@ -274,7 +274,7 @@ const failure = (e: unknown) => {
   return text.includes("checkpoint_unverified")
     ? "上次启动被旧版恢复校验阻止，可以重新尝试恢复。"
     : text.includes("checkpoint_lag")
-      ? "恢复检查点尚未覆盖云端最新历史，请在源 Runner 保存最新检查点。"
+      ? "该 Runner 没有此会话的本地原生副本；请先上传覆盖当前历史头的检查点，或选择持有该副本的 Runner。"
       : text.includes("recovery_confirmation_required")
         ? "旧运行尚无停止证明，需要显式确认异常恢复。"
         : text.includes("fenced")
