@@ -61,6 +61,21 @@ func TestValidateSummaryRejectsStructureViolations(t *testing.T) {
 	}
 }
 
+func TestValidateSummaryAcceptsQuotedPreviousSummary(t *testing.T) {
+	// A handoff of a handoff quotes the previous summary verbatim in
+	// "所有用户消息". Its six headings are content inside a fenced block, not
+	// structural headings of the new summary.
+	body := strings.Replace(validSummary,
+		"用户：实现 #75",
+		"```text\n"+validSummary+"```", 1)
+	if err := handoff.ValidateSummary(body); err != nil {
+		t.Fatalf("quoted previous summary rejected: %v", err)
+	}
+	if err := handoff.ValidateSummaryUserMessages(body, []string{validSummary}); err != nil {
+		t.Fatalf("quoted previous summary missing from user messages: %v", err)
+	}
+}
+
 func TestValidateSummaryIgnoresUnknownLevelTwoHeadingsInContent(t *testing.T) {
 	// A user message or code snippet may itself contain a "## " heading. It is
 	// section content, not a structural heading.

@@ -75,16 +75,32 @@ func EstimateTokens(bytes int64) int {
 func ValidateSummary(body string) error {
 	next := 0
 	preamble := false
+	fenced := false
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
+		if isSummaryFence(trimmed) {
+			fenced = !fenced
+			continue
+		}
+		if fenced {
+			// Headings inside a fenced code block are quoted content, not
+			// structural headings. This matters when a handoff summary quotes
+			// a previous handoff summary in "所有用户消息".
+			continue
+		}
 		if next < len(SummarySections) && trimmed == SummarySections[next] {
 			next++
 			continue
 		}
 		if isKnownSummaryHeading(trimmed) {
-			// A known heading in the wrong place is a real structural error;
-			// only unknown headings are content.
-			return fmt.Errorf("%w：标题顺序错误或重复：%q", ErrSummaryInvalid, trimmed)
+			if next == len(SummarySections) {
+				// A duplicate known heading after the final section is a real
+				// structural error.
+				return fmt.Errorf("%w：标题顺序错误或重复：%q", ErrSummaryInvalid, trimmed)
+			}
+			// A known heading that is not the next expected one is content:
+			// a user message may quote a previous handoff summary.
+			continue
 		}
 		if strings.HasPrefix(trimmed, "## ") {
 			// Unknown level-two heading: content when it follows a section,
@@ -107,6 +123,10 @@ func ValidateSummary(body string) error {
 	return nil
 }
 
+func isSummaryFence(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")
+}
+
 func isKnownSummaryHeading(line string) bool {
 	for _, section := range SummarySections {
 		if line == section {
@@ -120,15 +140,31 @@ func isKnownSummaryHeading(line string) bool {
 func summarySection(body, heading string) (string, bool) {
 	lines := strings.Split(body, "\n")
 	start := -1
+	nextHeading := ""
+	for i, section := range SummarySections {
+		if section == heading && i+1 < len(SummarySections) {
+			nextHeading = SummarySections[i+1]
+		}
+	}
+	fenced := false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		if isSummaryFence(trimmed) {
+			fenced = !fenced
+			continue
+		}
+		if fenced {
+			continue
+		}
 		if start < 0 {
 			if trimmed == heading {
 				start = i + 1
 			}
 			continue
 		}
-		if isKnownSummaryHeading(trimmed) {
+		// Only the canonical next section ends this section. Known headings
+		// quoted inside "所有用户消息" are content, not section boundaries.
+		if nextHeading != "" && trimmed == nextHeading {
 			return strings.Join(lines[start:i], "\n"), true
 		}
 	}
