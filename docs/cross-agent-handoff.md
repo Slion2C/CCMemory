@@ -34,7 +34,7 @@
 
 已知限制：
 
-- 仅 Hub 模式；源与目标 Agent 必须不同，且必须在同一仓库、同一提交且工作区干净。
+- 仅 Hub 模式；源与目标 Agent 必须不同，且必须在同一仓库、同一代码树且工作区干净。
 - 摘要运行依赖源设备对应 Agent 的登录态；摘要超时不会用截断历史兜底。
 - 目标首轮在目标设备未登录时可能超时；只要 `thread/resume` 能看到注入消息仍按成功绑定，否则失败。
 - `thread/start` 已产生响应丢失且没有线程 ID 时只能判定为 `unknown` 并永久锁定该交接；这是为避免创建第二个原生会话的保守取舍。
@@ -56,7 +56,7 @@
 | 状态 | 进入条件 | 退出 |
 | --- | --- | --- |
 | `requested` | 管理员提交 `sourceLineageId`、目标设备、目标 cwd、目标 Agent | 预检开始；或校验失败 → `failed` |
-| `preflighting` | 源会话受管且当前没有活动交接；目标设备在线、目标 Agent 可用、目标工作区同仓库同提交且干净 | 预检通过 → `stopping`；失败 → `failed(preflight_failed)` |
+| `preflighting` | 源会话受管且当前没有活动交接；目标设备在线、目标 Agent 可用、目标工作区同仓库同代码树且干净 | 预检通过 → `stopping`；失败 → `failed(preflight_failed)` |
 | `stopping` | 预检通过 | 停止证明、最终历史 head、本机原生快照就绪 → `summarizing`；失败 → `failed(stop_failed)` |
 | `summarizing` | 源码切点固定 | 摘要通过结构校验 → `summary_ready`；超时/无输出/结构不合规 → `failed(summarize_*)` |
 | `summary_ready` | 摘要已存 CAS | 管理员确认 → `target_creating`；重新生成；取消 → `cancelled` |
@@ -72,7 +72,7 @@
 ## 流程
 
 1. **创建请求**：管理员在会话面板选择目标设备、绝对 cwd 与目标 Agent。Hub 校验源会话已绑定 Lineage、没有活动交接，写入 `handoffs` 记录。
-2. **预检**：源 Runner 检查源工作区同仓库、同提交、干净，且当前没有未确认输入；目标 Runner 检查目标设备在线、目标 Agent 已安装、已登录、支持 app-server `thread/start`，目标工作区同仓库、同提交、干净。任何失败都在停止之前返回 `preflight_failed`。
+2. **预检**：源 Runner 检查源工作区同仓库、同代码树、干净，且当前没有未确认输入；目标 Runner 检查目标设备在线、目标 Agent 已安装、已登录、支持 app-server `thread/start`，目标工作区同仓库、同代码树、干净。任何失败都在停止之前返回 `preflight_failed`。
 3. **停止源会话**：复用 #25 的停止流程。只有停止证明（输入关闭、进程树归零）、历史 ACK 与最终历史 head 都就绪才继续。源 Runner 随后把原生 home 复制到本机隔离快照，记录 `cutId` 与 adapter 版本；快照不上传 Hub，也不进入 CAS。
 4. **生成摘要**：源 Runner 在隔离 home 中非交互恢复源会话，注入内嵌的 summary skill 与运行提示；源工作区只读。运行超时、无输出或缺少固定标题即失败。成功后源 Runner 脱敏并把摘要正文上传 Hub CAS，上报哈希、字节数、token 估算、skill 版本、脱敏条目数与规则版本。
 5. **确认**：Hub 校验六个标题存在且顺序正确，记录 `summary_ready`。管理员在面板查看摘要全文与脱敏条目数，可重新生成、取消或确认。
@@ -283,3 +283,5 @@ Runner 使用设备 token：
    源会话仍可 resume。
 
 尚未验证：Codex → Claude 的真实源摘要与 Claude 目标创建、真实摘要质量与脱敏条目数、跨物理设备配对。
+
+代码一致性按源预检上报的 Git tree SHA 比较，允许系统快照提交与源 HEAD 不同；缺少 tree SHA 的旧记录仍回退到提交一致检查，重新预检后可取得新证据。工作区干净要求保持不变。

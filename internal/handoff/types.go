@@ -312,15 +312,16 @@ func (s PreflightStatus) Valid() bool {
 	return s == PreflightPending || s == PreflightPassed || s == PreflightFailed
 }
 
-// PreflightReport is one device's preflight result. RepoKey and Commit are
-// supplied by the source side so the target can prove it is on the same
-// repository and commit.
+// PreflightReport is one device's preflight result. The source supplies the
+// repository and tree for content comparison, retaining Commit as provenance
+// and as the compatibility fallback when an older Runner has no tree evidence.
 type PreflightReport struct {
 	Role    Role   `json:"role"`
 	Passed  bool   `json:"passed"`
 	Message string `json:"message,omitempty"`
 	RepoKey string `json:"repoKey,omitempty"`
 	Commit  string `json:"commit,omitempty"`
+	TreeSHA string `json:"treeSha,omitempty"`
 }
 
 // Validate rejects a malformed report before any record is written.
@@ -328,7 +329,7 @@ func (r PreflightReport) Validate() error {
 	if !r.Role.Valid() {
 		return fmt.Errorf("%w：未知预检角色 %q", ErrInvalidRequest, r.Role)
 	}
-	if len(r.Message) > 1024 || len(r.RepoKey) > 1024 || len(r.Commit) > 256 {
+	if len(r.Message) > 1024 || len(r.RepoKey) > 1024 || len(r.Commit) > 256 || len(r.TreeSHA) > 256 {
 		return fmt.Errorf("%w：预检结果超出长度限制", ErrInvalidRequest)
 	}
 	return nil
@@ -491,6 +492,7 @@ type Record struct {
 	SourceCWD              string            `json:"sourceCwd,omitempty"`
 	SourceRepoKey          string            `json:"sourceRepoKey,omitempty"`
 	SourceCommit           string            `json:"sourceCommit,omitempty"`
+	SourceTreeSHA          string            `json:"sourceTreeSha,omitempty"`
 	SourcePreflight        PreflightStatus   `json:"sourcePreflight,omitempty"`
 	SourcePreflightMessage string            `json:"sourcePreflightMessage,omitempty"`
 	TargetPreflight        PreflightStatus   `json:"targetPreflight,omitempty"`
@@ -684,6 +686,7 @@ func RecordPreflight(r Record, report PreflightReport, now time.Time) Record {
 			next.SourcePreflight = PreflightPassed
 			next.SourceRepoKey = strings.TrimSpace(report.RepoKey)
 			next.SourceCommit = strings.TrimSpace(report.Commit)
+			next.SourceTreeSHA = strings.TrimSpace(report.TreeSHA)
 		} else {
 			next.SourcePreflight = PreflightFailed
 		}
@@ -932,6 +935,7 @@ func DecideRetry(r Record, now time.Time) (Record, []Effect, error) {
 		next.SourcePreflightMessage = ""
 		next.SourceRepoKey = ""
 		next.SourceCommit = ""
+		next.SourceTreeSHA = ""
 		next.TargetPreflight = PreflightPending
 		next.TargetPreflightMessage = ""
 	}

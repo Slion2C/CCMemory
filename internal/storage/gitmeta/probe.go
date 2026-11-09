@@ -496,6 +496,9 @@ func ProbeDirectory(parent context.Context, deviceID, cwd string) sessions.RepoW
 	headKnown := headErr == nil && sessions.ValidCommitSHA(head)
 	if headKnown {
 		w.HeadSHA = head
+		if tree, err := readGitSnapshot(ctx, snapshot, "rev-parse", "--verify", head+"^{tree}"); err == nil && sessions.ValidCommitSHA(tree) {
+			w.TreeSHA = tree
+		}
 	}
 	w.Clean, w.StatusKnown = probeStatus(ctx, snapshot, w.WorktreeRoot)
 	if !headKnown {

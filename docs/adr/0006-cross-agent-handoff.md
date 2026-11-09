@@ -22,7 +22,7 @@
 
 `requested → preflighting → stopping → summarizing → summary_ready → target_creating → ready`，另有 `failed` 与 `cancelled`。
 
-- `preflighting` 必须在停止之前完成：目标设备在线、目标 Agent 已安装、已登录、支持非交互创建会话，目标工作区同仓库、同提交且干净。
+- `preflighting` 必须在停止之前完成：目标设备在线、目标 Agent 已安装、已登录、支持非交互创建会话，目标工作区同仓库、同代码树且干净。
 - `stopping` 复用 #25 的停止证明、历史 ACK 与 fencing；停止后得到的最终历史 head 与源设备上的原生文件快照共同构成源码切点。
 - `summary_ready` 是人工确认点。目标会话创建不可逆，摘要又是模型产物，未确认不得创建。
 - `target_creating` 起不可取消。
@@ -127,3 +127,5 @@ Runner 上报 native key 与 copy 后，Hub 把 copy 绑定到目标 Lineage，�
 - ~~目标 Agent 的 app-server 版本兼容矩阵与最低版本要求。~~ 已确定：首版 Codex `0.163.0`（含）至 `0.167.0`（不含）、Claude `2.1.296`（含）至 `2.2.0`（不含）。
 - 摘要 token 估算方式与 UI 展示口径。当前使用字节数估算，UI 展示估算值。
 - ~~交接记录在 Lineage 删除后的审计保留策略是否需要独立于级联删除。~~ 已确定：交接记录与摘要正文级联清理，审计事件保留。
+
+代码一致性按源预检上报的 Git tree SHA 比较，允许系统快照提交与源 HEAD 不同；缺少 tree SHA 的旧记录仍回退到提交一致检查，重新预检后可取得新证据。工作区干净要求保持不变。

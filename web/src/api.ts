@@ -202,6 +202,7 @@ export type Handoff = {
   sourceCwd?: string;
   sourceRepoKey?: string;
   sourceCommit?: string;
+  sourceTreeSha?: string;
   sourcePreflight?: "passed" | "failed";
   sourcePreflightMessage?: string;
   targetPreflight?: "passed" | "failed";

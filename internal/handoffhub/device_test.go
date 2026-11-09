@@ -371,13 +371,13 @@ func TestSourcePreflightStartsAndRecords(t *testing.T) {
 	service := newDeviceService(repo)
 
 	got, err := service.ReportPreflight(context.Background(), "dev-source", "ho-1", handoff.PreflightReport{
-		Role: handoff.RoleSource, Passed: true, RepoKey: "git:repo", Commit: "abc123",
+		Role: handoff.RoleSource, Passed: true, RepoKey: "git:repo", Commit: "abc123", TreeSHA: "tree123",
 	})
 	if err != nil {
 		t.Fatalf("report: %v", err)
 	}
 	if got.Status != handoff.StatusPreflighting || got.SourcePreflight != handoff.PreflightPassed ||
-		got.SourceRepoKey != "git:repo" || got.SourceCommit != "abc123" {
+		got.SourceRepoKey != "git:repo" || got.SourceCommit != "abc123" || got.SourceTreeSHA != "tree123" {
 		t.Fatalf("record = %+v", got)
 	}
 	if len(repo.events) != 1 || repo.events[0].Action != handoff.EventPreflightReport ||

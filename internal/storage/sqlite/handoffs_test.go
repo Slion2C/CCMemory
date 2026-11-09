@@ -3,12 +3,41 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"agentrepo/internal/handoff"
 )
+
+func TestHandoffTreeMigrationPreservesLegacyCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	old := openSchemaAt(t, path, 27)
+	insertLineageRow(t, old, "lin-legacy")
+	_, err := old.write.ExecContext(context.Background(), `INSERT INTO handoffs
+		(id,status,source_lineage_id,source_agent,target_agent,source_commit,created_at,updated_at)
+		VALUES ('ho-legacy','failed','lin-legacy','claude','codex','old-commit',
+		'2026-11-09T00:00:00Z','2026-11-09T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	record, err := upgraded.Handoff(context.Background(), "ho-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.SourceCommit != "old-commit" || record.SourceTreeSHA != "" {
+		t.Fatalf("migration invented or discarded source evidence: %+v", record)
+	}
+}
 
 func insertLineageRow(t *testing.T, s *Store, id string) {
 	t.Helper()
@@ -43,6 +72,7 @@ func TestHandoffRoundTrip(t *testing.T) {
 	want.SourceCWD = "/work/source"
 	want.SourceRepoKey = "git:repo"
 	want.SourceCommit = "abc123"
+	want.SourceTreeSHA = "tree123"
 	want.SourcePreflight = handoff.PreflightPassed
 	want.SourcePreflightMessage = "源工作区干净"
 	want.TargetPreflight = handoff.PreflightPassed

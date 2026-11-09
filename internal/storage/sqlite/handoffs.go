@@ -16,7 +16,7 @@ var _ handoff.Repository = (*Store)(nil)
 const handoffColumns = `
 	id, request_id, status, failure_code, failure_message, attempt,
 	source_lineage_id, source_title, source_agent, source_device_id, source_cwd,
-	source_repo_key, source_commit, source_preflight, source_preflight_message,
+	source_repo_key, source_commit, source_tree_sha, source_preflight, source_preflight_message,
 	target_preflight, target_preflight_message, source_copy_id,
 	cut_id, source_head, source_adapter_version,
 	target_lineage_id, target_agent, target_device_id, target_cwd,
@@ -47,7 +47,7 @@ const handoffUpdateSQL = `
 	UPDATE handoffs SET
 		request_id = ?, status = ?, failure_code = ?, failure_message = ?, attempt = ?,
 		source_lineage_id = ?, source_title = ?, source_agent = ?, source_device_id = ?, source_cwd = ?,
-		source_repo_key = ?, source_commit = ?, source_preflight = ?, source_preflight_message = ?,
+		source_repo_key = ?, source_commit = ?, source_tree_sha = ?, source_preflight = ?, source_preflight_message = ?,
 		target_preflight = ?, target_preflight_message = ?, source_copy_id = ?,
 		cut_id = ?, source_head = ?, source_adapter_version = ?,
 		target_lineage_id = ?, target_agent = ?, target_device_id = ?, target_cwd = ?,
@@ -224,7 +224,7 @@ func handoffArgs(record handoff.Record) []any {
 	return []any{
 		record.ID, record.RequestID, string(record.Status), string(record.FailureCode), record.FailureMessage, record.Attempt,
 		record.SourceLineageID, record.SourceTitle, record.SourceAgent, record.SourceDeviceID, record.SourceCWD,
-		record.SourceRepoKey, record.SourceCommit, string(record.SourcePreflight), record.SourcePreflightMessage,
+		record.SourceRepoKey, record.SourceCommit, record.SourceTreeSHA, string(record.SourcePreflight), record.SourcePreflightMessage,
 		string(record.TargetPreflight), record.TargetPreflightMessage, record.SourceCopyID,
 		record.CutID, record.SourceHead, record.SourceAdapterVersion,
 		target, record.TargetAgent, record.TargetDeviceID, record.TargetCwd,
@@ -254,7 +254,7 @@ func scanHandoff(row rowScanner) (handoff.Record, error) {
 	if err := row.Scan(
 		&record.ID, &record.RequestID, &status, &failureCode, &record.FailureMessage, &record.Attempt,
 		&record.SourceLineageID, &record.SourceTitle, &record.SourceAgent, &record.SourceDeviceID, &record.SourceCWD,
-		&record.SourceRepoKey, &record.SourceCommit, &sourcePreflight, &record.SourcePreflightMessage,
+		&record.SourceRepoKey, &record.SourceCommit, &record.SourceTreeSHA, &sourcePreflight, &record.SourcePreflightMessage,
 		&targetPreflight, &record.TargetPreflightMessage, &record.SourceCopyID,
 		&record.CutID, &record.SourceHead, &record.SourceAdapterVersion,
 		&targetLineage, &record.TargetAgent, &record.TargetDeviceID, &record.TargetCwd,

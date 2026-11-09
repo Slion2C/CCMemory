@@ -196,7 +196,7 @@ func TestBothPreflightsPassThenStopAndCut(t *testing.T) {
 	record := baseRecord(handoff.StatusRequested)
 	tasks := &fakeTasks{tasks: []handoffengine.Task{{Handoff: record, Roles: bothRoles()}}}
 	pre := &fakePreflight{
-		source: handoffengine.PreflightOutcome{Passed: true, RepoKey: "git:repo", Commit: "abc123"},
+		source: handoffengine.PreflightOutcome{Passed: true, RepoKey: "git:repo", Commit: "abc123", TreeSHA: "tree123"},
 		target: handoffengine.PreflightOutcome{Passed: true},
 	}
 	stopper := &fakeStopper{result: validStop()}
@@ -223,7 +223,7 @@ func TestBothPreflightsPassThenStopAndCut(t *testing.T) {
 		t.Fatalf("preflight reports = %d, want 2", len(report.preflights))
 	}
 	if report.preflights[0].Role != handoff.RoleSource || !report.preflights[0].Passed ||
-		report.preflights[0].RepoKey != "git:repo" || report.preflights[0].Commit != "abc123" {
+		report.preflights[0].RepoKey != "git:repo" || report.preflights[0].Commit != "abc123" || report.preflights[0].TreeSHA != "tree123" {
 		t.Fatalf("source report = %+v", report.preflights[0])
 	}
 	if report.preflights[1].Role != handoff.RoleTarget || !report.preflights[1].Passed {

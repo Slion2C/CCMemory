@@ -81,6 +81,7 @@ type RepoWorkspace struct {
 	CommonDir    string    `json:"commonDir"`
 	RemoteURL    string    `json:"remoteUrl"`
 	HeadSHA      string    `json:"headSha"`
+	TreeSHA      string    `json:"treeSha,omitempty"`
 	Clean        bool      `json:"clean"`
 	StatusKnown  bool      `json:"statusKnown"`
 	IsGit        bool      `json:"isGit"`

@@ -165,6 +165,7 @@ func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.
 		StatusKnown: workspace.StatusKnown,
 		Clean:       workspace.Clean,
 		HeadSHA:     workspace.HeadSHA,
+		TreeSHA:     workspace.TreeSHA,
 		RepoKey:     workspace.RepoKey,
 	}); !ok {
 		return outcome, nil
@@ -201,11 +202,11 @@ func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.
 	if outcome := h.adapters.ProbeSource(ctx, task); !outcome.Passed {
 		return outcome, nil
 	}
-	return handoffengine.PreflightOutcome{Passed: true, RepoKey: workspace.RepoKey, Commit: workspace.HeadSHA}, nil
+	return handoffengine.PreflightOutcome{Passed: true, RepoKey: workspace.RepoKey, Commit: workspace.HeadSHA, TreeSHA: workspace.TreeSHA}, nil
 }
 
 // PreflightTarget verifies the target Agent is installed and logged in, and
-// that the target workspace is the same repository and commit and is clean.
+// that the target workspace has the same repository/code tree and is clean.
 func (h *handoffRunner) PreflightTarget(ctx context.Context, task handoffengine.Task) (handoffengine.PreflightOutcome, error) {
 	record := task.Handoff
 	if strings.TrimSpace(record.TargetCwd) == "" {
@@ -226,8 +227,9 @@ func (h *handoffRunner) PreflightTarget(ctx context.Context, task handoffengine.
 		StatusKnown: workspace.StatusKnown,
 		Clean:       workspace.Clean,
 		HeadSHA:     workspace.HeadSHA,
+		TreeSHA:     workspace.TreeSHA,
 		RepoKey:     workspace.RepoKey,
-	}, record.SourceRepoKey, record.SourceCommit); !ok {
+	}, record.SourceRepoKey, record.SourceCommit, record.SourceTreeSHA); !ok {
 		return outcome, nil
 	}
 	return handoffengine.PreflightOutcome{Passed: true}, nil

@@ -45,17 +45,30 @@ func TestUnconfirmedInputReason(t *testing.T) {
 
 func TestCheckTargetWorkspaceMatchesSource(t *testing.T) {
 	valid := handoffengine.Workspace{IsGit: true, StatusKnown: true, Clean: true, HeadSHA: "abc", RepoKey: "git:repo"}
-	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:repo", "abc"); !ok {
+	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:repo", "abc", ""); !ok {
 		t.Fatalf("matching target rejected: %+v", outcome)
 	}
-	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:other", "abc"); ok || outcome.Message == "" {
+	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:other", "abc", ""); ok || outcome.Message == "" {
 		t.Fatalf("different repository accepted: %+v", outcome)
 	}
-	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:repo", "other"); ok || outcome.Message == "" {
+	if outcome, ok := handoffengine.CheckTargetWorkspace(valid, "git:repo", "other", ""); ok || outcome.Message == "" {
 		t.Fatalf("different commit accepted: %+v", outcome)
 	}
-	if _, ok := handoffengine.CheckTargetWorkspace(valid, "", ""); !ok {
+	if _, ok := handoffengine.CheckTargetWorkspace(valid, "", "", ""); !ok {
 		t.Fatal("missing source evidence should skip comparison")
+	}
+}
+
+func TestCheckTargetWorkspaceComparesContentAcrossSnapshotCommits(t *testing.T) {
+	target := handoffengine.Workspace{IsGit: true, StatusKnown: true, Clean: true, HeadSHA: "target-snapshot", TreeSHA: "same-tree", RepoKey: "git:repo"}
+	if _, ok := handoffengine.CheckTargetWorkspace(target, "git:repo", "source-commit", "same-tree"); !ok {
+		t.Fatal("identical code rejected because snapshot commit differs")
+	}
+	for _, tree := range []string{"different-tree", ""} {
+		target.TreeSHA = tree
+		if _, ok := handoffengine.CheckTargetWorkspace(target, "git:repo", "source-commit", "same-tree"); ok {
+			t.Fatal("unverified or different code accepted")
+		}
 	}
 }
 

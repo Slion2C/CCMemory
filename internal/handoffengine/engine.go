@@ -73,6 +73,7 @@ type PreflightOutcome struct {
 	Message string
 	RepoKey string
 	Commit  string
+	TreeSHA string
 }
 
 // Preflighter verifies the local side of a handoff. Source and target are
@@ -378,6 +379,7 @@ func (e *Engine) reportSourcePreflight(ctx context.Context, task Task) (handoff.
 		Message: outcome.Message,
 		RepoKey: outcome.RepoKey,
 		Commit:  outcome.Commit,
+		TreeSHA: outcome.TreeSHA,
 	}
 	if err != nil {
 		report.Message = err.Error()

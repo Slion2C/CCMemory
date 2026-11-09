@@ -302,6 +302,7 @@ func TestPreflightRetryClearsBothResults(t *testing.T) {
 	r.SourcePreflightMessage = "旧结果"
 	r.SourceRepoKey = "git:repo"
 	r.SourceCommit = "abc123"
+	r.SourceTreeSHA = "tree123"
 	r.TargetPreflight = handoff.PreflightFailed
 	r.TargetPreflightMessage = "目标工作区脏"
 
@@ -310,7 +311,7 @@ func TestPreflightRetryClearsBothResults(t *testing.T) {
 		t.Fatalf("retry: %v", err)
 	}
 	if got.SourcePreflight != handoff.PreflightPending || got.TargetPreflight != handoff.PreflightPending ||
-		got.SourcePreflightMessage != "" || got.SourceRepoKey != "" || got.SourceCommit != "" ||
+		got.SourcePreflightMessage != "" || got.SourceRepoKey != "" || got.SourceCommit != "" || got.SourceTreeSHA != "" ||
 		got.TargetPreflightMessage != "" {
 		t.Fatalf("preflight results not cleared: %+v", got)
 	}

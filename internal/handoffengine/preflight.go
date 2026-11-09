@@ -8,6 +8,7 @@ type Workspace struct {
 	StatusKnown bool
 	Clean       bool
 	HeadSHA     string
+	TreeSHA     string
 	RepoKey     string
 }
 
@@ -31,16 +32,20 @@ func CheckWorkspace(workspace Workspace) (PreflightOutcome, bool) {
 }
 
 // CheckTargetWorkspace applies the source/target repository agreement rule on
-// top of CheckWorkspace. An empty source value means the source preflight did
-// not report it, so that comparison is skipped.
-func CheckTargetWorkspace(workspace Workspace, sourceRepoKey, sourceCommit string) (PreflightOutcome, bool) {
+// top of CheckWorkspace. Tree identity compares content across snapshot commits.
+// Legacy sources without a tree still require an identical commit.
+func CheckTargetWorkspace(workspace Workspace, sourceRepoKey, sourceCommit, sourceTree string) (PreflightOutcome, bool) {
 	if outcome, ok := CheckWorkspace(workspace); !ok {
 		return outcome, false
 	}
 	if sourceRepoKey != "" && workspace.RepoKey != sourceRepoKey {
 		return failedPreflight("目标工作区仓库与源不一致"), false
 	}
-	if sourceCommit != "" && workspace.HeadSHA != sourceCommit {
+	if sourceTree != "" {
+		if workspace.TreeSHA != sourceTree {
+			return failedPreflight("目标工作区代码内容与源不一致"), false
+		}
+	} else if sourceCommit != "" && workspace.HeadSHA != sourceCommit {
 		return failedPreflight("目标工作区提交与源不一致"), false
 	}
 	return PreflightOutcome{}, true
