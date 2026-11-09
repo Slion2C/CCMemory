@@ -54,6 +54,7 @@ internal/
 ├── handoffhub/           Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 与目标谱系/绑定端口
 ├── handoffengine/        设备侧交接编排：预检、停止、本地切点、摘要运行与目标创建；能力全部由 app 注入
 ├── handoffadapter/       设备侧 Agent 适配：共享摘要/目标创建管线、per-Agent native seam、cut/receipt 与 registry
+├── agentcatalog/         Agent 身份、配置、adapter、probe 与 handoff 工厂的唯一目录
 │
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写

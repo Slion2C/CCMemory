@@ -62,4 +62,6 @@ _Avoid_: 设备本地可编辑的摘要模板
 _Avoid_: 把交接目标显示为检查点分支
 
 **Agent handoff adapter（Agent 交接适配器）**：按源/目标 Agent 实现摘要运行与目标会话创建的设备侧适配器。共享管线（回执先行、切点恢复、注入校验、错误分级）由 `handoffadapter` 拥有，对 `handoffengine` 暴露 `Summarizer` / `TargetCreator`；每个 Agent 只实现 `SourceNative` / `TargetNative` seam，`app` 按记录中的 Agent 组装与分发。新增 Agent 只增加适配器，不改状态机、Hub 资源或 lineage 关系模型。
+
+**Agent catalogue（Agent 目录）**：Agent 身份、显示名、默认 home/env、可执行文件、transcript/state adapter、探测与 handoff 工厂的唯一编译期目录。新增 Agent 只增加一个 descriptor 文件与一条登记；app、CLI、engine 不再各自维护 Agent 名称列表。
 _Avoid_: 在 Hub 或 lineage 中写死 Agent 名称、把适配器做成全局注册表

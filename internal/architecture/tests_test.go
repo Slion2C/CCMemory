@@ -29,6 +29,9 @@ func TestProductionDependencies(t *testing.T) {
 	// import them; they may import the engine they implement but never storage,
 	// transport, the Hub use-case module or a sibling engine.
 	adapterModules := map[string]bool{"handoffadapter": true}
+	// The Agent catalogue is a closed compile-time directory. app and the CLI
+	// may read it; engines get narrow ports instead and never import it.
+	catalogModules := map[string]bool{"agentcatalog": true}
 	// The legacy execution presentation is quarantined to these compatibility
 	// files until its HTTP window closes.
 	legacyExecutionFiles := map[string]bool{
@@ -122,12 +125,21 @@ func TestProductionDependencies(t *testing.T) {
 				}
 				// Adapter modules are assembled by app only and stay free of
 				// storage, transport, the Hub use-case module and sibling engines.
-				if len(dp) > 1 && dp[0] == "internal" && adapterModules[dp[1]] && pkg != "internal/app" {
+				if len(dp) > 1 && dp[0] == "internal" && adapterModules[dp[1]] && pkg != "internal/app" && pkg != "internal/agentcatalog" {
 					bad = true
 				}
 				if len(parts) > 1 && parts[0] == "internal" && adapterModules[parts[1]] {
 					bad = bad || dep == "internal/app" || peripheral(dep) || dep == "internal/handoffhub" ||
 						dep == "internal/runnerengine" || dep == "internal/checkpointengine"
+				}
+				// Only the composition root and the CLI may read the Agent catalogue.
+				if len(dp) > 1 && dp[0] == "internal" && catalogModules[dp[1]] && pkg != "internal/app" && pkg != "cmd/agentrepo" {
+					bad = true
+				}
+				if len(parts) > 1 && parts[0] == "internal" && catalogModules[parts[1]] {
+					bad = bad || dep == "internal/app" || peripheral(dep) || dep == "internal/handoffhub" ||
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine" ||
+						dep == "internal/handoffengine"
 				}
 				// The handoff engine gets every external capability through an
 				// app-injected port: no storage, transport or sibling engine.
