@@ -284,11 +284,11 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		if r.State != "stop_unknown" {
 			continue
 		}
-		if hasWorkspaceCheckpoint(state) && p.Observed == nil {
-			// An observed copy is current even when an older runtime left a
-			// workspace checkpoint. The observed path upgrades that copy; a
-			// non-observed start would need to restore the checkpoint and is
-			// refused while the old process is unproven.
+		if hasWorkspaceCheckpoint(state) && p.Observed == nil && !localNativeCopy(state, q.Runtime, copyID) {
+			// An observed or locally bound copy is current even when an older
+			// runtime left a workspace checkpoint. A non-local start would need
+			// to restore the checkpoint and is refused while the old process is
+			// unproven.
 			return Decision{}, true, ErrConflict
 		}
 		if r.Runtime == q.Runtime && r.CopyID == copyID && p.Observed != nil {

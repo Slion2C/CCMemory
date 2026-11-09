@@ -402,7 +402,8 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			if run.AbortIntegration == "pending" {
 				return ErrConflict
 			}
-			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) && !observedStart(state, device) {
+			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) &&
+				!observedStart(state, device) && state.DeviceCopies[device] == "" {
 				return ErrConflict
 			}
 			if run.State == "stop_unknown" && !recovery {

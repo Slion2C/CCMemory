@@ -283,12 +283,22 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			home = c.HomeID
 		}
 	}
+	observed := state.Lease != nil && state.Lease.Mode == "observed" &&
+		state.Lease.Runtime == run.Runtime && state.Lease.CopyID == state.DeviceCopies[run.Runtime.DeviceID]
 	for _, previous := range state.Runs {
 		if previous.ID == run.ID {
 			continue
 		}
 		switch previous.State {
-		case "pending", "starting", "initializing", "running", "stopping", "stop_unknown":
+		case "pending", "starting", "initializing", "running", "stopping":
+			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
+		case "stop_unknown":
+			// A local resume or an observed copy is current even when an older
+			// runtime left an unknown run. The old process is not this runtime;
+			// the local copy is the binding authority.
+			if observed || (resumeLocal != nil && previous.Runtime != run.Runtime) {
+				continue
+			}
 			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
 		}
 	}
