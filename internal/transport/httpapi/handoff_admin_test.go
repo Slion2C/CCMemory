@@ -32,7 +32,7 @@ type handoffTestTargets struct {
 	store *sqlite.Store
 }
 
-func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.Caller, source, target, head string) error {
+func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.Caller, source, target, targetAgent, head string) error {
 	// The handoffs table has a foreign key to protocol_lineages, so the fake
 	// creator must produce the row the real lineage service would create.
 	return f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
@@ -40,7 +40,7 @@ func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.C
 			return nil
 		}
 		return tx.PutState(lineage.State{
-			ID: target, RepoKey: "git:example/repo", Title: "目标会话", Agent: "codex",
+			ID: target, RepoKey: "git:example/repo", Title: "目标会话", Agent: targetAgent,
 			HistoryHead: lineage.EmptyHead(), Runs: map[string]lineage.Run{},
 			Checkpoints: map[string]lineage.Checkpoint{}, IssuedClaims: map[string]lineage.Claim{},
 			Parent: &lineage.Parent{Kind: lineage.ParentKindHandoff, LineageID: source, Head: lineage.Head{Hash: head}},
@@ -239,9 +239,9 @@ func TestHandoffCreateValidatesInput(t *testing.T) {
 	srv, _ := newHandoffServer(t)
 	cookie := loginAdmin(t, srv)
 	for name, body := range map[string]map[string]any{
-		"relative cwd":      handoffCreateBody("lin-source", "dev-target", "work/repo", "codex", "req-1"),
-		"unsupported agent": handoffCreateBody("lin-source", "dev-target", "/work/repo", "claude", "req-1"),
-		"missing device":    handoffCreateBody("lin-source", "", "/work/repo", "codex", "req-1"),
+		"relative cwd":   handoffCreateBody("lin-source", "dev-target", "work/repo", "codex", "req-1"),
+		"unknown agent":  handoffCreateBody("lin-source", "dev-target", "/work/repo", "mystery", "req-1"),
+		"missing device": handoffCreateBody("lin-source", "", "/work/repo", "codex", "req-1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			res := hubCall(t, srv, http.MethodPost, "/api/hub/handoffs", "",

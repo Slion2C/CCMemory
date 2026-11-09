@@ -189,8 +189,8 @@ func (r *recordingUploader) UploadHandoffSummary(_ context.Context, token, id st
 	return r.digest, nil
 }
 
-func newSummarizer(fixture summaryFixture, bin string, upload *recordingUploader) *handoffSummarizer {
-	return &handoffSummarizer{
+func newSummarizer(fixture summaryFixture, bin string, upload *recordingUploader) *claudeSummarizer {
+	return &claudeSummarizer{
 		dataDir: fixture.dataDir, claudeBin: bin,
 		engine: agentstate.New(claude.State{}), upload: upload,
 		token: func() (string, bool) { return "ard_test", true },

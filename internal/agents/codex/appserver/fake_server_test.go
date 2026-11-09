@@ -281,6 +281,13 @@ func (s *fakeStore) turnStart(params json.RawMessage, mode string, enc *json.Enc
 			},
 		}}
 	}
+	if mode == "assistant-reply" || mode == "assistant-no-completion" {
+		turn.Items = append(turn.Items, fakeItem{
+			Type:    "agentMessage",
+			ID:      turnID + "-assistant",
+			Content: []fakeContent{{Type: "output_text", Text: envOr("AGENTREPO_FAKE_ASSISTANT_TEXT", "assistant answer")}},
+		})
+	}
 	thread.Turns = append(thread.Turns, turn)
 	s.save()
 	threadID := thread.ID
@@ -294,7 +301,7 @@ func (s *fakeStore) turnStart(params json.RawMessage, mode string, enc *json.Enc
 			"params": map[string]any{"threadId": threadID, "turn": turnPayload(turn)},
 		})
 		switch mode {
-		case "no-completion":
+		case "no-completion", "assistant-no-completion":
 			return
 		case "flood-output":
 			_ = enc.Encode(map[string]any{
@@ -439,6 +446,7 @@ func testLauncher(t *testing.T, stateDir, version, mode string) func(ctx context
 			"AGENTREPO_FAKE_STATE="+stateDir,
 			"AGENTREPO_FAKE_VERSION="+version,
 			"AGENTREPO_FAKE_MODE="+mode,
+			"AGENTREPO_FAKE_ASSISTANT_TEXT="+os.Getenv("AGENTREPO_FAKE_ASSISTANT_TEXT"),
 		)
 		return cmd, nil
 	}

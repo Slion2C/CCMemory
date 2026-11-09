@@ -17,7 +17,7 @@ type handoffTargetLineage struct {
 	protocol *lineage.Service
 }
 
-func (h handoffTargetLineage) CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error {
+func (h handoffTargetLineage) CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, targetAgent, expectedSourceHead string) error {
 	if h.protocol == nil {
 		return errors.New("Hub 未配置交接谱系服务")
 	}
@@ -26,7 +26,7 @@ func (h handoffTargetLineage) CreateHandoffTarget(ctx context.Context, caller ha
 		DeviceID:  caller.DeviceID,
 		Admin:     caller.Admin,
 		Repos:     caller.Repos,
-	}, sourceLineageID, targetLineageID, expectedSourceHead)
+	}, sourceLineageID, targetLineageID, targetAgent, expectedSourceHead)
 	return mapHandoffLineageError(err)
 }
 

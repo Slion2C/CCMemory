@@ -20,7 +20,7 @@ import (
 // handoff. app implements it through the lineage authority; the Hub service
 // never writes protocol_lineages itself.
 type TargetLineageCreator interface {
-	CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error
+	CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, targetAgent, expectedSourceHead string) error
 }
 
 // TargetBinder binds a target device's native copy to the target lineage and
@@ -92,10 +92,13 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 		}
 		return handoff.Record{}, fmt.Errorf("无法确认源会话：%w", err)
 	}
-	// v1 is Claude → Codex. Reject an unsupported source before any record or
-	// source stop exists, instead of stopping it and failing during the summary.
-	if source.Agent != "claude" {
-		return handoff.Record{}, fmt.Errorf("%w：首版源 Agent 仅支持 Claude，当前 %q", handoff.ErrInvalidRequest, source.Agent)
+	// Reject an unsupported direction before any record or source stop exists,
+	// instead of stopping it and failing during the summary.
+	if !supportedHandoffAgent(source.Agent) {
+		return handoff.Record{}, fmt.Errorf("%w：不支持的源 Agent %q", handoff.ErrInvalidRequest, source.Agent)
+	}
+	if source.Agent == in.TargetAgent {
+		return handoff.Record{}, fmt.Errorf("%w：源与目标 Agent 不能相同（%s）", handoff.ErrInvalidRequest, source.Agent)
 	}
 	if in.RequestID != "" {
 		existing, ok, lookupErr := s.repo.HandoffByRequest(ctx, in.RequestID)
@@ -324,7 +327,7 @@ func (s *Service) Confirm(ctx context.Context, caller handoff.Caller, id string)
 		if s.targets == nil {
 			return handoff.Record{}, errors.New("Hub 未配置目标谱系创建能力")
 		}
-		if err := s.targets.CreateHandoffTarget(ctx, caller, record.SourceLineageID, record.TargetLineageID, record.SourceHead); err != nil {
+		if err := s.targets.CreateHandoffTarget(ctx, caller, record.SourceLineageID, record.TargetLineageID, record.TargetAgent, record.SourceHead); err != nil {
 			return handoff.Record{}, err
 		}
 		now := s.now().UTC()
@@ -427,8 +430,8 @@ func normalizeCreate(in handoff.CreateRequest) (handoff.CreateRequest, error) {
 	if !handoff.ValidText(in.TargetDeviceID, 128) {
 		return in, fmt.Errorf("%w：目标设备无效", handoff.ErrInvalidRequest)
 	}
-	if in.TargetAgent != "codex" {
-		return in, fmt.Errorf("%w：首版目标 Agent 仅支持 Codex", handoff.ErrInvalidRequest)
+	if !supportedHandoffAgent(in.TargetAgent) {
+		return in, fmt.Errorf("%w：不支持的目标 Agent %q", handoff.ErrInvalidRequest, in.TargetAgent)
 	}
 	if in.TargetCwd == "" || len(in.TargetCwd) > 4096 || !absolutePath(in.TargetCwd) || handoff.HasControl(in.TargetCwd) {
 		return in, fmt.Errorf("%w：目标工作目录必须是绝对路径", handoff.ErrInvalidRequest)
@@ -484,6 +487,12 @@ func differingTarget(record handoff.Record, in handoff.CreateRequest) string {
 	default:
 		return ""
 	}
+}
+
+// supportedHandoffAgent accepts the Agents both directions of this release can
+// hand off between.
+func supportedHandoffAgent(agent string) bool {
+	return agent == "claude" || agent == "codex"
 }
 
 func randomID(prefix string) string {

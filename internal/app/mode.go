@@ -640,19 +640,35 @@ func runRunner(ctx context.Context, cfg Config) error {
 
 	device := &handoffRunner{
 		dataDir: cfg.DataDir, client: transport,
-		engine: cfg.recoveryEngine(), codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
-		stop: handoffStop, ready: runnerReady,
+		engine: cfg.recoveryEngine(),
+		stop:   handoffStop, ready: runnerReady,
 	}
-	summarizer := &handoffSummarizer{
-		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin,
+	claudeSummary := &claudeSummarizer{
+		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome,
 		engine: cfg.recoveryEngine(), upload: transport, token: device.token,
 	}
+	codexSummary := &codexSummarizer{
+		dataDir: cfg.DataDir, codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
+		engine: cfg.recoveryEngine(), upload: transport, token: device.token,
+	}
+	codexTarget := &codexTargetCreator{
+		dataDir: cfg.DataDir, codexBin: cfg.CodexBin, codexHome: cfg.CodexHome,
+		engine: cfg.recoveryEngine(), token: device.token, summary: device.summaryContent,
+	}
+	claudeTarget := &claudeTargetCreator{
+		dataDir: cfg.DataDir, claudeBin: cfg.ClaudeBin, claudeHome: cfg.ClaudeHome,
+		token: device.token, summary: device.summaryContent,
+	}
+	device.adapters = newHandoffAdapters(
+		[]sourceAdapter{claudeSummary, codexSummary},
+		[]targetAdapter{codexTarget, claudeTarget},
+	)
 	handoffEngine := handoffengine.New(handoffengine.Options{
 		Tasks:     device,
 		Preflight: device,
 		Stop:      device,
 		Snapshot:  &handoffSnapshotter{dataDir: cfg.DataDir, engine: cfg.recoveryEngine()},
-		Summarize: summarizer,
+		Summarize: device,
 		Target:    device,
 		Report:    device,
 	})

@@ -11,19 +11,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
-	"agentrepo/internal/agents/codex"
-	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -32,32 +26,34 @@ import (
 // client, managed-session stop and local native state. It is the only place
 // where those capabilities meet; handoffengine sees ports only.
 type handoffRunner struct {
-	dataDir   string
-	client    *hubclient.ControlClient
-	engine    *agentstate.Engine
-	codexBin  string
-	codexHome string
-	stop      *runnerengine.HandoffBridge
-	// targetMu serializes the irreversible target-session creation with its
-	// local receipt, so two polls cannot both call thread/start.
-	targetMu sync.Mutex
+	dataDir string
+	client  *hubclient.ControlClient
+	engine  *agentstate.Engine
+	stop    *runnerengine.HandoffBridge
+	// adapters dispatches summaries and target creation by Agent. It is the
+	// only Agent lookup in the device path.
+	adapters *handoffAdapters
 	// ready closes after the Runner completed its first protocol step and
 	// bound the stop capability. Before that, assignments are not actionable.
 	ready <-chan struct{}
-	// summary, newCodex and probeTarget are test seams. Production leaves them
-	// nil and uses the Hub client, the real app-server client and the native
-	// state engine's Agent probe.
-	summary     func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
-	newCodex    func() (handoffTargetCodex, error)
-	probeTarget func(ctx context.Context, agent, bin, home string) (agentstate.Target, error)
+	// summary is a test seam. Production leaves it nil and uses the Hub client.
+	summary func(ctx context.Context, token, id string) (handoff.SummaryContent, error)
 }
 
-// handoffTargetCodex is the app-server surface target preflight and creation
-// need. Probe verifies the installed CLI version and protocol before any stop;
-// Create is the irreversible target-session creation.
-type handoffTargetCodex interface {
-	Probe(ctx context.Context, cwd string) (appserver.Capabilities, error)
-	Create(ctx context.Context, req appserver.CreateRequest) (appserver.CreateResult, error)
+// Summarize delegates to the source Agent's summary adapter.
+func (h *handoffRunner) Summarize(ctx context.Context, task handoffengine.Task) (handoff.Summary, error) {
+	if h.adapters == nil {
+		return handoff.Summary{}, errors.New("交接摘要适配器未配置")
+	}
+	return h.adapters.Summarize(ctx, task)
+}
+
+// CreateTarget delegates to the target Agent's creation adapter.
+func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Task) (handoffengine.TargetCreation, error) {
+	if h.adapters == nil {
+		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标 Agent 适配器未配置", handoffengine.ErrTargetUnavailable)
+	}
+	return h.adapters.CreateTarget(ctx, task)
 }
 
 func (h *handoffRunner) isReady() bool {
@@ -149,240 +145,11 @@ func (h *handoffRunner) ReportTarget(ctx context.Context, task handoffengine.Tas
 	return record, err
 }
 
-// CreateTarget creates the Codex target session through the app-server and
-// reads its native transcript. When the handoff already recorded a thread (a
-// previous bind failed), it reads that same thread instead of creating a
-// second session.
-func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Task) (handoffengine.TargetCreation, error) {
-	record := task.Handoff
-	if record.TargetAgent != "codex" {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：首版仅支持 Codex 目标", handoffengine.ErrTargetUnavailable)
-	}
-	// The native thread is irreversible. Serialize this path so two polls can
-	// never both observe no receipt and call thread/start.
-	h.targetMu.Lock()
-	defer h.targetMu.Unlock()
-	token, ok := h.token()
-	if !ok {
-		return handoffengine.TargetCreation{}, handoffengine.ErrNotReady
-	}
-	home, err := canonicalCodexHome(h.codexHome)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法确定 Codex home：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	content, err := h.summaryContent(ctx, token, record.ID)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法下载摘要：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	message := handoff.InjectionMessage(record, content.Body)
-	// The Hub only learns the thread after target_report. If a previous attempt
-	// created the thread but the report was lost, resume the local receipt
-	// rather than creating a second native session.
-	if record.TargetThreadID == "" {
-		receipt, found, receiptErr := loadTargetReceipt(h.dataDir, record)
-		if receiptErr != nil {
-			return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
-				Proof: handoff.TargetCreateProofUnknown,
-				Err:   receiptErr,
-			}
-		}
-		if found {
-			if receipt.NativePath == "" {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, "",
-					errors.New("本地目标会话记录缺少原生路径，拒绝重新创建"))
-			}
-			cwd := receipt.CWD
-			if cwd == "" {
-				cwd = record.TargetCwd
-			}
-			creation, readErr := h.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
-			if readErr != nil {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
-			}
-			creation.TurnStatus = receipt.TurnStatus
-			creation.FirstTurnCompleted = receipt.FirstTurnCompleted
-			creation.Recovered = true
-			return creation, nil
-		}
-	}
-	if record.TargetThreadID != "" {
-		creation, err := h.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
-		if err != nil {
-			return handoffengine.TargetCreation{}, targetBindError(record.TargetThreadID, record.TargetNativePath, err)
-		}
-		return creation, nil
-	}
-	client, err := h.codexClient()
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	result, err := client.Create(ctx, appserver.CreateRequest{CWD: record.TargetCwd, Message: message})
-	receiptResult := result
-	if receiptResult.ThreadID == "" {
-		var createErr *appserver.CreateError
-		if errors.As(err, &createErr) {
-			receiptResult.ThreadID = createErr.ThreadID
-		}
-	}
-	if receiptResult.ThreadID != "" {
-		// Persist before the report. If the report is lost, the next poll must
-		// resume this thread, not create another one.
-		if saveErr := saveTargetReceipt(h.dataDir, record, receiptResult); saveErr != nil {
-			return handoffengine.TargetCreation{}, targetBindError(receiptResult.ThreadID, receiptResult.NativePath,
-				fmt.Errorf("无法本地记录目标会话身份：%w", saveErr))
-		}
-	}
-	if err != nil {
-		return handoffengine.TargetCreation{}, mapTargetCreateError(result, err)
-	}
-	if result.ThreadID == "" || result.NativePath == "" || !result.Recovered {
-		if result.ThreadID != "" {
-			return handoffengine.TargetCreation{}, targetBindError(result.ThreadID, result.NativePath,
-				fmt.Errorf("%w：目标会话未证明可恢复，拒绝上报绑定", handoffengine.ErrTargetBindFailed))
-		}
-		return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
-			Proof: handoff.TargetCreateProofUnknown,
-			Err:   errors.New("目标会话未证明可恢复，且没有可复用的线程身份"),
-		}
-	}
-	creation, err := h.readTargetTranscript(ctx, result.ThreadID, result.NativePath, record.TargetCwd, message, home)
-	if err != nil {
-		return handoffengine.TargetCreation{}, targetBindError(result.ThreadID, result.NativePath, err)
-	}
-	// Record how the read-only first turn actually ended. A timeout or failed
-	// turn is still recoverable when the injected message is durable, which is
-	// why Recovered and TurnStatus are evidence rather than pass/fail flags.
-	creation.TurnStatus = result.TurnStatus
-	creation.FirstTurnCompleted = result.FirstTurnCompleted
-	creation.Recovered = result.Recovered
-	return creation, nil
-}
-
-// mapTargetCreateError turns an app-server creation error into the proof the
-// Hub needs. A returned thread identity always means the thread exists; only a
-// failure before thread/start is telemetry-free enough to prove nothing
-// started, and a thread/start error without an identity is unknown because the
-// server may have created the thread before the response was lost.
-func mapTargetCreateError(result appserver.CreateResult, err error) error {
-	threadID := result.ThreadID
-	nativePath := result.NativePath
-	var createErr *appserver.CreateError
-	if errors.As(err, &createErr) {
-		if createErr.ThreadID != "" {
-			threadID = createErr.ThreadID
-		}
-		if threadID != "" {
-			return targetBindError(threadID, nativePath, err)
-		}
-		proof := handoff.TargetCreateProofUnknown
-		switch createErr.Phase {
-		case "validate", "start", "initialize":
-			proof = handoff.TargetCreateProofNotStarted
-		}
-		if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
-			return &handoffengine.TargetCreateError{
-				Proof: proof,
-				Err:   fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err),
-			}
-		}
-		return &handoffengine.TargetCreateError{Proof: proof, Err: err}
-	}
-	if errors.Is(err, appserver.ErrUnsupported) || errors.Is(err, appserver.ErrStart) {
-		return &handoffengine.TargetCreateError{
-			Proof: handoff.TargetCreateProofNotStarted,
-			Err:   fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, err),
-		}
-	}
-	return &handoffengine.TargetCreateError{Proof: handoff.TargetCreateProofUnknown, Err: err}
-}
-
-func targetBindError(threadID, nativePath string, err error) error {
-	return &handoffengine.TargetCreateError{
-		Proof:          handoff.TargetCreateProofThreadExists,
-		TargetIdentity: handoff.TargetIdentity{ThreadID: threadID, NativePath: nativePath},
-		Err:            err,
-	}
-}
-
-// readTargetTranscript parses the new native session with the Codex adapter and
-// returns the redacted platform lines the Hub imports.
-func (h *handoffRunner) readTargetTranscript(ctx context.Context, threadID, nativePath, cwd, message, home string) (handoffengine.TargetCreation, error) {
-	path, err := filepath.Abs(nativePath)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：原生会话路径无效：%v", handoffengine.ErrTargetBindFailed, err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法读取目标原生会话：%v", handoffengine.ErrTargetBindFailed, err)
-	}
-	defer file.Close()
-	transcript, err := lineage.ReadTranscript(ctx, file, codex.Transcript{})
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标会话历史无法解析：%v", handoffengine.ErrTargetBindFailed, err)
-	}
-	if len(transcript.Lines) == 0 || len(transcript.Heads) == 0 {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标会话没有历史", handoffengine.ErrTargetBindFailed)
-	}
-	instance, err := fileidentity.ID(path)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法读取目标文件实例：%v", handoffengine.ErrTargetBindFailed, err)
-	}
-	// Discovery keys the copy by the native session id in session_meta. Use
-	// that id when it is readable so the bound copy is matched rather than
-	// imported a second time.
-	nativeID := threadID
-	if stat, statErr := file.Stat(); statErr == nil {
-		if info, _, inspectErr := (codex.Transcript{}).Inspect(path, stat.Size()); inspectErr == nil && info.ID != "" {
-			nativeID = info.ID
-		}
-	}
-	// The app-server proves this on create, but a retried bind reads an existing
-	// thread without it. Derive the first user message from the same transcript
-	// the Hub will import so a thread without the injection can never be bound.
-	first, ok := handoff.FirstUserMessage(transcript.Lines)
-	if !ok || first != redact.Text(message) {
-		return handoffengine.TargetCreation{}, errors.New("目标会话首条用户消息不是注入消息")
-	}
-	return handoffengine.TargetCreation{
-		TargetIdentity: handoff.TargetIdentity{
-			ThreadID:       threadID,
-			NativeKey:      sessions.Key("codex", nativeID),
-			NativePath:     path,
-			HomeID:         home,
-			FileInstanceID: instance,
-			CWD:            cwd,
-		},
-		InjectedMessage: message,
-		Lines:           transcript.Lines,
-		Head:            transcript.Heads[len(transcript.Heads)-1],
-		Recovered:       true,
-	}, nil
-}
-
 func (h *handoffRunner) summaryContent(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
 	if h.summary != nil {
 		return h.summary(ctx, token, id)
 	}
 	return h.client.HandoffSummary(ctx, token, id)
-}
-
-func (h *handoffRunner) codexClient() (handoffTargetCodex, error) {
-	if h.newCodex != nil {
-		return h.newCodex()
-	}
-	return appserver.New(appserver.Config{Binary: h.codexBin, Home: h.codexHome, Env: os.Environ()})
-}
-
-func canonicalCodexHome(explicit string) (string, error) {
-	home, err := codex.State{}.ResolveHome(explicit)
-	if err != nil {
-		return "", err
-	}
-	home, err = filepath.EvalSymlinks(home)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(home)
 }
 
 // PreflightSource verifies the source workspace, normalized repository, commit
@@ -425,6 +192,15 @@ func (h *handoffRunner) PreflightSource(ctx context.Context, task handoffengine.
 	if reason := handoffengine.UnconfirmedInputReason(inputs, record.SourceLineageID); reason != "" {
 		return failedPreflight(reason), nil
 	}
+	// Verify the source Agent's summary capability before the source session is
+	// stopped. An unknown source Agent also fails here, before any destructive
+	// step.
+	if h.adapters == nil {
+		return failedPreflight("源 Agent 摘要适配器未配置"), nil
+	}
+	if outcome := h.adapters.ProbeSource(ctx, task); !outcome.Passed {
+		return outcome, nil
+	}
 	return handoffengine.PreflightOutcome{Passed: true, RepoKey: workspace.RepoKey, Commit: workspace.HeadSHA}, nil
 }
 
@@ -435,37 +211,14 @@ func (h *handoffRunner) PreflightTarget(ctx context.Context, task handoffengine.
 	if strings.TrimSpace(record.TargetCwd) == "" {
 		return failedPreflight("目标工作目录为空"), nil
 	}
-	// v1 is Claude → Codex. Any other target is rejected at request time; this
-	// guard keeps a stale record from reaching the wrong Agent path.
-	if record.TargetAgent != "codex" {
-		return failedPreflight("不支持的目标 Agent：" + record.TargetAgent), nil
+	// Verify the target Agent's capability before the source is stopped. An
+	// unknown target Agent fails here instead of reaching the irreversible
+	// creation with a stale record.
+	if h.adapters == nil {
+		return failedPreflight("目标 Agent 适配器未配置"), nil
 	}
-	probe := h.probeTarget
-	if probe == nil {
-		probe = h.engine.ProbeTargetFor
-	}
-	target, err := probe(ctx, record.TargetAgent, h.codexBin, h.codexHome)
-	if err != nil {
-		return handoffengine.PreflightOutcome{}, err
-	}
-	if target.AgentVersion == "" {
-		return failedPreflight("目标 Agent 未安装或版本不可读"), nil
-	}
-	if !target.AuthReady {
-		message := strings.TrimSpace(target.AuthDetail)
-		if message == "" {
-			message = "目标 Agent 未登录"
-		}
-		return failedPreflight(message), nil
-	}
-	// Probe the running app-server before any source stop. A protocol or
-	// version mismatch must fail preflight, not the irreversible creation.
-	client, err := h.codexClient()
-	if err != nil {
-		return failedPreflight("无法启动 Codex app-server 能力探测：" + err.Error()), nil
-	}
-	if _, err := client.Probe(ctx, record.TargetCwd); err != nil {
-		return failedPreflight("目标 Codex 版本或 app-server 协议不受支持：" + err.Error()), nil
+	if outcome := h.adapters.ProbeTarget(ctx, task); !outcome.Passed {
+		return outcome, nil
 	}
 	workspace := gitmeta.ProbeDirectory(ctx, record.TargetDeviceID, record.TargetCwd)
 	if outcome, ok := handoffengine.CheckTargetWorkspace(handoffengine.Workspace{

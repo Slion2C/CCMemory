@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agents/codex/appserver"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
@@ -110,18 +111,26 @@ func targetRecordForApp(t *testing.T, dataDir string) handoff.Record {
 	}
 }
 
-func newTargetRunner(t *testing.T, dataDir, home string, codex *fakeTargetCodex, body string) *handoffRunner {
+func newTargetRunner(t *testing.T, dataDir, home string, fake *fakeTargetCodex, body string) (*handoffRunner, *codexTargetCreator) {
 	t.Helper()
 	if err := runner.Save(dataDir, runner.Identity{DeviceID: "device-target", Token: "token-1"}); err != nil {
 		t.Fatal(err)
 	}
-	return &handoffRunner{
-		dataDir: dataDir, codexHome: home,
+	device := &handoffRunner{
+		dataDir: dataDir,
 		summary: func(context.Context, string, string) (handoff.SummaryContent, error) {
 			return handoff.SummaryContent{Body: body}, nil
 		},
-		newCodex: func() (handoffTargetCodex, error) { return codex, nil },
 	}
+	creator := &codexTargetCreator{
+		dataDir: dataDir, codexHome: home,
+		engine:   agentstate.New(codex.State{}),
+		token:    device.token,
+		summary:  device.summaryContent,
+		newCodex: func() (handoffTargetCodex, error) { return fake, nil },
+	}
+	device.adapters = newHandoffAdapters(nil, []targetAdapter{creator})
+	return device, creator
 }
 
 func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
@@ -137,7 +146,7 @@ func TestCreateTargetInjectsSummaryProvenanceAndReadsTranscript(t *testing.T) {
 		write:  native,
 		lines:  lines,
 	}
-	device := newTargetRunner(t, dataDir, home, codex, body)
+	device, _ := newTargetRunner(t, dataDir, home, codex, body)
 
 	creation, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if err != nil {
@@ -181,7 +190,7 @@ func TestCreateTargetReusesRecordedThreadWithoutCreating(t *testing.T) {
 		t.Fatal(err)
 	}
 	codex := &fakeTargetCodex{result: appserver.CreateResult{ThreadID: "wrong", NativePath: "wrong"}}
-	device := newTargetRunner(t, dataDir, home, codex, body)
+	device, _ := newTargetRunner(t, dataDir, home, codex, body)
 
 	creation, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if err != nil {
@@ -232,7 +241,7 @@ func TestCreateTargetMapsCreateErrorProofAndIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			record := targetRecordForApp(t, dataDir)
 			codex := &fakeTargetCodex{result: tc.result, err: tc.err}
-			device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+			device, _ := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
 			_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 			var typed *handoffengine.TargetCreateError
 			if !errors.As(err, &typed) {
@@ -253,7 +262,7 @@ func TestCreateTargetMapsMissingNativeFileToBindFailure(t *testing.T) {
 	record := targetRecordForApp(t, dataDir)
 	record.TargetThreadID = "thread-1"
 	record.TargetNativePath = filepath.Join(dataDir, "missing.jsonl")
-	device := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, "body")
+	device, _ := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, "body")
 	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if !errors.Is(err, handoffengine.ErrTargetBindFailed) {
 		t.Fatalf("err = %v, want ErrTargetBindFailed", err)
@@ -274,7 +283,7 @@ func TestCreateTargetRejectsThreadWithoutInjection(t *testing.T) {
 	if err := os.WriteFile(native, []byte(strings.Join(lines, "")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	device := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, body)
+	device, _ := newTargetRunner(t, dataDir, t.TempDir(), &fakeTargetCodex{}, body)
 	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	var typed *handoffengine.TargetCreateError
 	if !errors.As(err, &typed) {
@@ -289,8 +298,8 @@ func TestPreflightTargetProbesAppServerBeforeStopping(t *testing.T) {
 	dataDir := t.TempDir()
 	record := targetRecordForApp(t, dataDir)
 	codex := &fakeTargetCodex{probeErr: errors.New("版本不在支持范围")}
-	device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
-	device.probeTarget = func(context.Context, string, string, string) (agentstate.Target, error) {
+	device, creator := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+	creator.probeTarget = func(context.Context, string, string, string) (agentstate.Target, error) {
 		return agentstate.Target{AgentVersion: "0.166.0", AuthReady: true}, nil
 	}
 	outcome, err := device.PreflightTarget(context.Background(), handoffengine.Task{Handoff: record})
