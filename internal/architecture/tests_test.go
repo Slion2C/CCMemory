@@ -25,6 +25,10 @@ func TestProductionDependencies(t *testing.T) {
 	// Orchestration engines may see core, agents, storage and transport, but only
 	// the composition root may import them, and they never import each other.
 	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true, "handoffengine": true}
+	// Adapter modules implement engine ports with concrete Agents. Only app may
+	// import them; they may import the engine they implement but never storage,
+	// transport, the Hub use-case module or a sibling engine.
+	adapterModules := map[string]bool{"handoffadapter": true}
 	// The legacy execution presentation is quarantined to these compatibility
 	// files until its HTTP window closes.
 	legacyExecutionFiles := map[string]bool{
@@ -107,12 +111,23 @@ func TestProductionDependencies(t *testing.T) {
 					bad = bad || legacy[dp[1]]
 				}
 				// Only the composition root may import an orchestration engine.
+				// An adapter module may import the one engine it implements.
 				// Engines never import each other or app.
-				if len(dp) > 1 && dp[0] == "internal" && orchestration[dp[1]] && pkg != "internal/app" {
+				if len(dp) > 1 && dp[0] == "internal" && orchestration[dp[1]] && pkg != "internal/app" &&
+					!(len(parts) > 1 && adapterModules[parts[1]] && dp[1] == "handoffengine") {
 					bad = true
 				}
 				if len(parts) > 1 && parts[0] == "internal" && orchestration[parts[1]] && dep == "internal/app" {
 					bad = true
+				}
+				// Adapter modules are assembled by app only and stay free of
+				// storage, transport, the Hub use-case module and sibling engines.
+				if len(dp) > 1 && dp[0] == "internal" && adapterModules[dp[1]] && pkg != "internal/app" {
+					bad = true
+				}
+				if len(parts) > 1 && parts[0] == "internal" && adapterModules[parts[1]] {
+					bad = bad || dep == "internal/app" || peripheral(dep) || dep == "internal/handoffhub" ||
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine"
 				}
 				// The handoff engine gets every external capability through an
 				// app-injected port: no storage, transport or sibling engine.

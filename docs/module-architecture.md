@@ -80,6 +80,7 @@ flowchart TB
 | `handoff` | 跨 Agent 交接的纯状态机、记录类型、摘要结构校验与失败码 | `Decide*` / `ValidateSummary` | 规划（ADR-0006） |
 | `handoffhub` | Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 复核与目标谱系/绑定端口 | `New` / `NewDevice` | 规划（ADR-0006） |
 | `handoffengine` | 源端预检/停止/摘要与目标端创建/绑定的设备侧编排 | `New` / `Run` | 规划（ADR-0006） |
+| `handoffadapter` | 跨 Agent 交接的设备侧共享管线与 per-Agent native seam：摘要、目标创建、cut/receipt 存储、Agent registry | `Source` / `Target` / `Registry` | `app/handoff_*` |
 | `app` | 组合根 | `Run(Config)` | `app/mode.go`、`resources.go` |
 | `protocol/live` | Hub 与 Runner 共用的 live 线格式 | 纯类型与常量 | 消灭 `lineage/live.go` 与 `livesync` 的手工镜像 |
 
@@ -92,7 +93,7 @@ flowchart TB
 1. `kernel` 不引用任何 `internal/` 包（除标准库）。
 2. domain 模块（`auth`、`devices`、`catalog`、`access`、`content`、`lineage`、`workspace`、`execution`、`live`、`terminal`、`handoff`、`handoffhub`）不得引用 `app`、`runnerengine`、`checkpointengine`、`handoffengine`、`storage/*`、`transport/*`、`agents/*`。`handoffhub` 只组合 `handoff` 与 app 注入的端口（记录、源会话解析、摘要 CAS、目标谱系创建/绑定），不打开存储或 HTTP。
 3. `storage/*`、`transport/*`、`agents/*` 只能引用它们实现的 port 与 `kernel`/`protocol/*`，不得引用 `app` 或 engine。
-4. `runnerengine`、`checkpointengine`、`handoffengine` 可以引用 domain 模块，但不得互相 import；`runnerengine` 需要的 Checkpoint 能力、`handoffengine` 需要的停止与上报能力由 app 注入 consumer-side port。
+4. `runnerengine`、`checkpointengine`、`handoffengine` 可以引用 domain 模块，但不得互相 import；`runnerengine` 需要的 Checkpoint 能力、`handoffengine` 需要的停止与上报能力由 app 注入 consumer-side port。`handoffadapter` 只能被 `app` import；它可以引用 `handoffengine`、`agents/*`、domain 与 `platform`，但不得引用 `storage/*`、`transport/*`、`handoffhub` 或兄弟 engine。
 5. `app` 可以引用所有层，是唯一构造具体 adapter 的地方。
 6. 不允许循环依赖；`protocol/live` 不得引用 domain 模块。
 7. 新包名不得落入 legacy 名单（`service`、`repository`、`handler`、`mode`、`model`、`adapters`）。
