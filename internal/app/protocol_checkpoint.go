@@ -320,7 +320,8 @@ func verifyCodeBindingContext(ctx context.Context, dataDir string, cp lineage.Ch
 	if err := json.Unmarshal(rawManifest, &m); err != nil {
 		return lineage.ErrConflict
 	}
-	if m.CheckpointID != cp.ID || m.SnapshotSHA != c.SnapshotSHA || m.TreeSHA != c.TreeSHA ||
+	if (m.CheckpointID != "" && m.CheckpointID != cp.ID) ||
+		m.SnapshotSHA != c.SnapshotSHA || m.TreeSHA != c.TreeSHA ||
 		m.BundleSHA256 != c.BundleSHA256 || m.SourceHEAD != c.SourceHEAD || m.ExcludeRules != c.ExcludeRules {
 		return lineage.ErrConflict
 	}

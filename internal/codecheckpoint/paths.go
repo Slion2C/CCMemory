@@ -201,10 +201,21 @@ func validateIdentifier(kind, s string) error {
 	return nil
 }
 
-// refNameFor builds the hidden ref name. It stays under RefPrefix by construction.
+// refNameFor builds the legacy checkpoint-scoped ref name.
 func refNameFor(sessionKey, checkpointID string) string {
 	if sessionKey == "" {
 		return RefPrefix + checkpointID
 	}
 	return RefPrefix + sessionKey + "/" + checkpointID
+}
+
+// snapshotRefName is the content-addressed ref for one snapshot. Equal trees
+// share one bundle and one manifest even when they belong to different
+// checkpoints.
+func snapshotRefName(snapshotSHA string) string {
+	return RefPrefix + "snapshots/" + snapshotSHA
+}
+
+func snapshotBundleName(snapshotSHA string) string {
+	return snapshotSHA + bundleSuffix
 }

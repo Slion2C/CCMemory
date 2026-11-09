@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"time"
 )
 
 // captureHooks lets tests run a change at a known point in the capture. It is nil in
@@ -74,13 +73,9 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		return Package{}, err
 	}
 	id := req.CheckpointID
-	ref := refNameFor(req.SessionKey, id)
-	bundlePath := filepath.Join(outDir, id+bundleSuffix)
 	manifestPath := filepath.Join(outDir, id+manifestSuffix)
-	for _, p := range []string{bundlePath, manifestPath} {
-		if _, err := os.Lstat(p); err == nil {
-			return Package{}, fmt.Errorf("%w: %s already exists", ErrInvalidRequest, filepath.Base(p))
-		}
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return Package{}, fmt.Errorf("%w: %s already exists", ErrInvalidRequest, filepath.Base(manifestPath))
 	}
 
 	if err := runGuard(ctx, req.Guard); err != nil {
@@ -162,11 +157,14 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 	tree := strings.TrimSpace(string(treeOut))
 	commitOut, err := runGit(ctx, gitOptions{Dir: repo, IndexFile: index, Env: identityEnv()},
-		"commit-tree", tree, "-m", "agentrepo code checkpoint "+id)
+		"commit-tree", tree, "-m", "agentrepo code checkpoint")
 	if err != nil {
 		return Package{}, err
 	}
 	commit := strings.TrimSpace(string(commitOut))
+	ref := snapshotRefName(commit)
+	bundleFile := snapshotBundleName(commit)
+	bundlePath := filepath.Join(outDir, bundleFile)
 	if _, err := runGit(ctx, gitOptions{Dir: repo}, "update-ref", ref, commit, zeroSHA1); err != nil {
 		return Package{}, err
 	}
@@ -182,13 +180,11 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	m := Manifest{
 		Schema:               SchemaV1,
 		Mode:                 ModeCodeContent,
-		CheckpointID:         id,
-		SessionKey:           req.SessionKey,
 		RefName:              ref,
 		SourceHEAD:           before.head,
 		SnapshotSHA:          commit,
 		TreeSHA:              tree,
-		BundleFile:           id + bundleSuffix,
+		BundleFile:           bundleFile,
 		BundleSHA256:         bundleSum,
 		Deleted:              pl.deleted,
 		Excluded:             pl.excluded,
@@ -196,7 +192,6 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		ExcludeRules:         builtinRules,
 		GlobalExcludesSHA256: excludesSHA,
 		Limits:               limits,
-		CreatedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, f := range pl.files {
 		m.Files = append(m.Files, FileEntry{Path: f.rel, Mode: f.mode, Size: f.size, SHA256: f.sha256, GitBlob: f.blob})
@@ -249,17 +244,35 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 
 	// Publish. The bundle goes first and the manifest last, so a visible manifest always has
-	// its bundle beside it.
-	for _, p := range []string{bundlePath, manifestPath} {
-		if _, err := os.Lstat(p); err == nil {
-			return Package{}, fmt.Errorf("%w: %s appeared during capture", ErrInvalidRequest, filepath.Base(p))
-		}
+	// its bundle beside it. A snapshot-addressed bundle already on disk must be the same
+	// bytes; equal trees reuse it instead of writing a second copy.
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return Package{}, fmt.Errorf("%w: %s appeared during capture", ErrInvalidRequest, filepath.Base(manifestPath))
 	}
-	if err := os.Rename(bundleTmp, bundlePath); err != nil {
+	createdBundle := false
+	if _, err := os.Lstat(bundlePath); err == nil {
+		sum, err := fileSHA256(bundlePath)
+		if err != nil {
+			return Package{}, err
+		}
+		if sum != bundleSum {
+			return Package{}, fmt.Errorf("%w: %s exists with different content", ErrInvalidRequest, filepath.Base(bundlePath))
+		}
+		if err := os.Remove(bundleTmp); err != nil {
+			return Package{}, err
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Rename(bundleTmp, bundlePath); err != nil {
+			return Package{}, err
+		}
+		createdBundle = true
+	} else {
 		return Package{}, err
 	}
 	if err := os.Rename(manifestTmp, manifestPath); err != nil {
-		_ = os.Remove(bundlePath)
+		if createdBundle {
+			_ = os.Remove(bundlePath)
+		}
 		return Package{}, err
 	}
 	return Package{Manifest: m, BundlePath: bundlePath, ManifestPath: manifestPath}, nil

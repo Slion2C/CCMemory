@@ -47,10 +47,11 @@ func codeRestoreRoot(dataDir, checkpointID string) string {
 // checkBindingAgainstManifest checks the full code binding against the manifest it
 // names, before anything is restored. Every field the manifest records must agree. The
 // adapter version is not recorded in the manifest, so it cannot be checked here.
-func checkBindingAgainstManifest(c *lineage.CodeBinding, m codecheckpoint.Manifest) error {
-	switch {
-	case c.CheckpointID != m.CheckpointID:
+func checkBindingAgainstManifest(c *lineage.CodeBinding, m codecheckpoint.Manifest, checkpointID string) error {
+	if c.CheckpointID != checkpointID || (m.CheckpointID != "" && c.CheckpointID != m.CheckpointID) {
 		return fmt.Errorf("%w: 绑定的检查点与清单不符", errCodeRestore)
+	}
+	switch {
 	case c.SnapshotSHA != m.SnapshotSHA:
 		return fmt.Errorf("%w: 快照提交与清单不符", errCodeRestore)
 	case c.TreeSHA != m.TreeSHA:
@@ -76,7 +77,9 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 	if err != nil {
 		return Attempt{}, fmt.Errorf("%w: 清单无法解析：%v", errCodeRestore, err)
 	}
-	if m.CheckpointID != checkpointID {
+	if m.CheckpointID != "" && m.CheckpointID != checkpointID {
+		// Legacy manifests are checkpoint-scoped. Snapshot-addressed manifests
+		// have no checkpoint ID and may be shared by several checkpoints.
 		return Attempt{}, fmt.Errorf("%w: 清单属于另一个检查点", errCodeRestore)
 	}
 	if checkpointID == "" || checkpointID == "." || checkpointID == ".." || filepath.Base(checkpointID) != checkpointID || strings.ContainsAny(checkpointID, `/\\:`) {
@@ -259,7 +262,7 @@ func restoreCodeWorktree(ctx context.Context, dataDir string, client *hubclient.
 	if err != nil {
 		return Attempt{}, fmt.Errorf("%w: 清单无法解析：%v", errCodeRestore, err)
 	}
-	if err := checkBindingAgainstManifest(c, m); err != nil {
+	if err := checkBindingAgainstManifest(c, m, cp.ID); err != nil {
 		return Attempt{}, err
 	}
 	return restoreCodeFiles(ctx, dataDir, cp.ID, manifestPath, bundlePath)
@@ -296,7 +299,7 @@ func RestoreBound(ctx context.Context, download func(context.Context, string, st
 	if err != nil {
 		return err
 	}
-	if err := checkBindingAgainstManifest(c, m); err != nil {
+	if err := checkBindingAgainstManifest(c, m, cp.ID); err != nil {
 		return err
 	}
 	verifiedBundle := filepath.Join(scratch, m.BundleFile)
