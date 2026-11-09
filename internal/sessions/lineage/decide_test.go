@@ -370,6 +370,31 @@ func TestDecideReserveAllowsHandoffTargetWithoutCheckpoint(t *testing.T) {
 	}
 }
 
+func TestDecideReserveAllowsObservedStartAcrossStaleStopUnknown(t *testing.T) {
+	rt := Runtime{DeviceID: "A", ID: "new-runtime"}
+	old := Runtime{DeviceID: "A", ID: "old-runtime"}
+	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
+	head := Head{Offset: 10, Records: 2, Hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	claim := Claim{LeaseID: "lease", Epoch: 1, Runtime: rt, CopyID: c.ID}
+	state := State{
+		ID: "lin", RepoKey: "git:repo", HistoryHead: head,
+		Lease:        &Lease{Claim: claim, Mode: "observed", Base: head},
+		DeviceCopies: map[string]string{"A": c.ID},
+		Runs: map[string]Run{
+			"old": {ID: "old", Runtime: old, State: "stop_unknown"},
+			"run": {ID: "run", Runtime: rt, State: "pending", Origin: "hub"},
+		},
+		CurrentRun:  "run",
+		Checkpoints: map[string]Checkpoint{"cp": {ID: "cp", Workspace: &sessions.WorkspaceCheckpoint{}}},
+	}
+	q := Request{Action: "start.reserve", RunID: "run", ReservationID: "res", Runtime: rt, Copy: c, ExpectedHead: head, Claim: claim, RecoveryConfirmed: true}
+	in := ReserveInputs{Caller: Caller{Principal: "a", Admin: true}, AllowRecovery: func(string) bool { return true }, Now: time.Now(), Bound: c, BoundOK: true}
+	d, handled, err := DecideReserve(state, q, in)
+	if err != nil || !handled || d.State.Reservation == nil || d.State.Reservation.Observed == nil {
+		t.Fatalf("observed reserve = %+v, %v", d.State, err)
+	}
+}
+
 func TestActivateHandoffTargetWithoutCheckpoint(t *testing.T) {
 	rt := Runtime{DeviceID: "A"}
 	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}

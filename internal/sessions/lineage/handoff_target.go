@@ -159,6 +159,17 @@ func localNativeCopy(state State, runtime Runtime, copyID string) bool {
 	return copyID != "" && state.DeviceCopies[runtime.DeviceID] == copyID
 }
 
+// observedStart reports whether the starting device currently observes the
+// session's bound copy. An observation is stronger than a stale stop_unknown
+// run from an older runtime: the observer holds the current native copy, so a
+// workspace checkpoint from that older attempt must not block the upgrade.
+func observedStart(state State, device string) bool {
+	lease := state.Lease
+	return lease != nil && lease.Mode == "observed" &&
+		lease.Runtime.DeviceID == device &&
+		state.DeviceCopies[device] == lease.CopyID
+}
+
 // validateHandoffParent proves an existing target still names a real source
 // cut. It is used by both create and bind idempotency. The source may have
 // advanced after the cut was frozen, so compare against the recorded cut head,
