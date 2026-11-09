@@ -32,6 +32,10 @@ type Client struct {
 	ClaudeHome      string
 	RedactText      func(string) string
 	Heartbeat       time.Duration
+	// ScanReport refreshes the Hub's listening candidates after a directory
+	// scan. The closure is supplied by the composition root because the
+	// candidate builder lives in runnerengine, not in this core package.
+	ScanReport func(ctx context.Context, token, deviceID, runtimeID string) error
 }
 
 // Run blocks until ctx is cancelled or the hub rejects the device credentials.
@@ -329,6 +333,11 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 			}
 			if err := step(); err != nil {
 				return err
+			}
+			if c.ScanReport != nil {
+				if err := c.ScanReport(ctx, id.Token, id.DeviceID, runtimeID); err != nil {
+					log.Printf("Runner 目录候选上报失败：%v", err)
+				}
 			}
 			if err := syncer.send(ctx, conn, true); err != nil {
 				return err

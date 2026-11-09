@@ -23,6 +23,70 @@ import (
 	"agentrepo/internal/transport/hubclient"
 )
 
+// buildListening converts discovered native sessions into Hub candidate rows.
+// The managed-run Prepare path and a plain directory scan share it, so a new
+// native session appears in the import picker even when no run is pending.
+func buildListening(deviceID string, items []sessions.Session, copies []lineage.Copy) ([]lineage.Listening, map[string]sessions.Session) {
+	in := []lineage.Listening{}
+	byID := map[string]sessions.Session{}
+	for _, item := range items {
+		id, err := runner.CandidateID(deviceID, item)
+		if err != nil {
+			continue
+		}
+		byID[id] = item
+		listening := lineage.Listening{ID: id, NativeKey: item.Key, RepoKey: item.RepoKey, Title: redact.Text(item.Title), Agent: item.Agent, CWD: item.CWD, UpdatedAt: item.Updated}
+		for _, c := range copies {
+			if c.DeviceID != deviceID {
+				continue
+			}
+			if c.ID == id || (c.HomeID != "" && runner.PhysicalCopyID(deviceID, c.HomeID, c.FileInstanceID, c.NativeKey) == id) {
+				if c.LineageID != "" {
+					listening.CopyID = c.ID
+				}
+			}
+		}
+		in = append(in, listening)
+	}
+	return in, byID
+}
+
+type listeningSource interface {
+	Snapshot(ctx context.Context, device string) ([]sessions.Session, []sessions.RepoWorkspace, error)
+}
+
+type listeningTransport interface {
+	ProtocolSnapshot(ctx context.Context, token string) (lineage.Snapshot, error)
+	ListeningInventory(ctx context.Context, token string, in []lineage.Listening, rt lineage.Runtime) (lineage.Inventory, error)
+}
+
+// ReportListeningInventory refreshes the Hub candidate table after a directory
+// scan. Without this, a newly created native session stays in the device
+// directory but never appears in the import picker until a managed run happens
+// to prepare it.
+func ReportListeningInventory(ctx context.Context, source listeningSource, transport listeningTransport, token string, rt lineage.Runtime) error {
+	snap, err := transport.ProtocolSnapshot(ctx, token)
+	if err != nil {
+		return err
+	}
+	// The snapshot runtime is the Hub's current protocol authority. Use it for
+	// the replace guard instead of a possibly stale local runtime.
+	deviceID := snap.Runtime.DeviceID
+	if deviceID == "" {
+		deviceID = rt.DeviceID
+	}
+	if deviceID == "" {
+		return errors.New("Hub 快照没有设备运行权，无法刷新候选")
+	}
+	items, _, err := source.Snapshot(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	in, _ := buildListening(deviceID, items, snap.Copies)
+	_, err = transport.ListeningInventory(ctx, token, in, snap.Runtime)
+	return err
+}
+
 func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, transport *hubclient.ControlClient, x *runner.Executor, schedule func(func(context.Context))) {
 	p.OnActivated = x.ResetStream
 	p.ObservationBudget = 100 * time.Millisecond
@@ -60,27 +124,7 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 		schedule(func(job context.Context) {
 			_ = maintainCheckpointWorkspaces(job, cfg.DataDir, transport, token, rt, snap.States, spaces, auditAfter)
 		})
-		in := []lineage.Listening{}
-		byID := map[string]sessions.Session{}
-		for _, item := range items {
-			id, e := runner.CandidateID(rt.DeviceID, item)
-			if e != nil {
-				continue
-			}
-			byID[id] = item
-			listening := lineage.Listening{ID: id, NativeKey: item.Key, RepoKey: item.RepoKey, Title: redact.Text(item.Title), Agent: item.Agent, CWD: item.CWD, UpdatedAt: item.Updated}
-			for _, c := range snap.Copies {
-				if c.DeviceID != rt.DeviceID {
-					continue
-				}
-				if c.ID == id || (c.HomeID != "" && runner.PhysicalCopyID(rt.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey) == id) {
-					if c.LineageID != "" {
-						listening.CopyID = c.ID
-					}
-				}
-			}
-			in = append(in, listening)
-		}
+		in, byID := buildListening(rt.DeviceID, items, snap.Copies)
 		var inventory lineage.Inventory
 		revision := source.ScanRevision()
 		if revision != reportedRevision {

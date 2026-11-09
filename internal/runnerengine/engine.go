@@ -11,6 +11,7 @@ import (
 
 	"agentrepo/internal/platform/datalock"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 )
 
@@ -78,6 +79,13 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		Quiescence:         cfg.Quiescence,
 	}, protocolSource, cfg.Transport, cfg.Executor, cfg.Adapters)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
+	client.ScanReport = func(ctx context.Context, token, deviceID, runtimeID string) error {
+		rt := client.Protocol.Runtime()
+		if rt.DeviceID == "" {
+			rt = lineage.Runtime{DeviceID: deviceID, ID: runtimeID, MachineID: deviceID}
+		}
+		return ReportListeningInventory(ctx, protocolSource, cfg.Transport, token, rt)
+	}
 	if cfg.Handoff != nil {
 		cfg.Handoff.bind(client.Protocol.StopForHandoff)
 		defer cfg.Handoff.unbind()
