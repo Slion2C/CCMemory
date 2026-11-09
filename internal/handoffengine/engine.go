@@ -131,11 +131,10 @@ type TargetCreation struct {
 	Recovered          bool
 }
 
-// TargetCreator creates the Codex session for a confirmed handoff. It is
-// implemented by app with the Codex app-server and transcript adapter; the
-// engine owns no Agent or lineage code. When the handoff already recorded a
-// thread, the implementation must read that native session instead of creating
-// a second one.
+// TargetCreator creates the target Agent's native session for a confirmed
+// handoff. It is implemented by app's per-Agent target adapters; the engine
+// owns no Agent or lineage code. When the handoff already recorded a native
+// session, the implementation must read it instead of creating a second one.
 type TargetCreator interface {
 	CreateTarget(ctx context.Context, task Task) (TargetCreation, error)
 }

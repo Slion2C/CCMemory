@@ -35,7 +35,7 @@ func TestCreateTargetReusesLocalReceiptAfterLostReport(t *testing.T) {
 		write: native,
 		lines: lines,
 	}
-	device := newTargetRunner(t, dataDir, home, codex, body)
+	device, _ := newTargetRunner(t, dataDir, home, codex, body)
 
 	first, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	if err != nil {
@@ -71,7 +71,7 @@ func TestCreateTargetPersistsThreadBeforeBindFailure(t *testing.T) {
 		result: appserver.CreateResult{ThreadID: "thread-1", NativePath: native},
 		err:    &appserver.CreateError{Phase: "verify", ThreadID: "thread-1", Err: errors.New("注入消息缺失")},
 	}
-	device := newTargetRunner(t, dataDir, home, codex, body)
+	device, _ := newTargetRunner(t, dataDir, home, codex, body)
 
 	if _, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record}); !bindFailure(err, "thread-1") {
 		t.Fatalf("first bind err = %v, want thread-existing bind failure", err)
@@ -95,7 +95,7 @@ func TestCreateTargetDoesNotRecreateThreadWithoutNativePath(t *testing.T) {
 		result: appserver.CreateResult{ThreadID: "thread-1"},
 		err:    &appserver.CreateError{Phase: "verify", ThreadID: "thread-1", Err: errors.New("注入消息缺失")},
 	}
-	device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+	device, _ := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
 
 	if _, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record}); !bindFailure(err, "thread-1") {
 		t.Fatalf("first bind err = %v, want thread-existing bind failure", err)
@@ -119,7 +119,7 @@ func TestCreateTargetRefusesCorruptLocalReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	codex := &fakeTargetCodex{result: appserver.CreateResult{ThreadID: "thread-1", NativePath: filepath.Join(dataDir, "x.jsonl")}}
-	device := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
+	device, _ := newTargetRunner(t, dataDir, t.TempDir(), codex, "body")
 
 	_, err := device.CreateTarget(context.Background(), handoffengine.Task{Handoff: record})
 	var typed *handoffengine.TargetCreateError

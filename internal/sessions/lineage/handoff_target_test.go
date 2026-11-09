@@ -29,7 +29,7 @@ func TestDecideHandoffTargetCreatesEmptyChildOfSourceHead(t *testing.T) {
 	source := handoffSourceState()
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 
-	target, err := DecideHandoffTarget(source, "lin-target", handoffSourceHash, now)
+	target, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, now)
 	if err != nil {
 		t.Fatalf("decide: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestDecideHandoffTargetUsesStoppedRunCutAfterSourceAdvanced(t *testing.T) {
 		Evidence: &Evidence{FinalHistory: cut},
 	}
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-	target, err := DecideHandoffTarget(source, "lin-target", cut.Hash, now)
+	target, err := DecideHandoffTarget(source, "lin-target", "codex", cut.Hash, now)
 	if err != nil {
 		t.Fatalf("decide after source advanced: %v", err)
 	}
@@ -85,11 +85,31 @@ func TestDecideHandoffTargetUsesStoppedRunCutAfterSourceAdvanced(t *testing.T) {
 
 func TestDecideHandoffTargetRejectsHeadThatDoesNotMatchSource(t *testing.T) {
 	source := handoffSourceState()
-	_, err := DecideHandoffTarget(source, "lin-target", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", time.Now())
+	_, err := DecideHandoffTarget(source, "lin-target", "codex", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", time.Now())
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v, want ErrConflict", err)
 	}
-	if _, err := DecideHandoffTarget(source, "lin-source", handoffSourceHash, time.Now()); !errors.Is(err, ErrConflict) {
+	if _, err := DecideHandoffTarget(source, "lin-source", "codex", handoffSourceHash, time.Now()); !errors.Is(err, ErrConflict) {
 		t.Fatalf("same id err = %v", err)
+	}
+}
+
+func TestDecideHandoffTargetSupportsEitherDirectionAndRejectsSameAgent(t *testing.T) {
+	source := handoffSourceState()
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+
+	source.Agent = "codex"
+	target, err := DecideHandoffTarget(source, "lin-target", "claude", handoffSourceHash, now)
+	if err != nil {
+		t.Fatalf("codex to claude: %v", err)
+	}
+	if target.Agent != "claude" || target.Title != "实现交接（Codex → Claude）" {
+		t.Fatalf("target = %+v", target)
+	}
+	if _, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same agent err = %v", err)
+	}
+	if _, err := DecideHandoffTarget(source, "lin-target", "mystery", handoffSourceHash, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unknown agent err = %v", err)
 	}
 }

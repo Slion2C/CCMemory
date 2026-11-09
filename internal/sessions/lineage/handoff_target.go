@@ -6,9 +6,30 @@ import (
 	"time"
 )
 
-// HandoffTitleSuffix marks the new lineage as the target side of a Claude to
-// Codex handoff. The source title is kept so the relationship reads naturally.
-const HandoffTitleSuffix = "（Claude → Codex）"
+// HandoffTitleSuffix marks the new lineage as the target side of a handoff.
+// The source title is kept so the relationship reads naturally. Unknown Agent
+// names fall back to the raw value instead of pretending a known direction.
+func HandoffTitleSuffix(sourceAgent, targetAgent string) string {
+	return "（" + handoffAgentDisplay(sourceAgent) + " → " + handoffAgentDisplay(targetAgent) + "）"
+}
+
+// handoffAgentDisplay is the user-facing name recorded in the title. The
+// protocol keeps the raw Agent id (claude/codex); only the title localizes it.
+func handoffAgentDisplay(agent string) string {
+	switch agent {
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	default:
+		return agent
+	}
+}
+
+// validHandoffAgent accepts the Agents this release can hand off between.
+func validHandoffAgent(agent string) bool {
+	return agent == "claude" || agent == "codex"
+}
 
 // HandoffTargetBinding is the target device's proof of one created native
 // session. Lines are redacted platform history records starting at the genesis
@@ -33,11 +54,14 @@ type HandoffTargetBinding struct {
 // source's current head, a stopped run's final head, or the active lease base.
 // The source is allowed to advance after the summary is produced; the target
 // still records the cut as its parent.
-func DecideHandoffTarget(source State, targetID, expectedSourceHead string, now time.Time) (State, error) {
+func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead string, now time.Time) (State, error) {
 	if !productID(targetID) || targetID == source.ID {
 		return State{}, ErrConflict
 	}
 	if source.HiddenBranch() {
+		return State{}, ErrConflict
+	}
+	if !validHandoffAgent(targetAgent) || targetAgent == source.Agent {
 		return State{}, ErrConflict
 	}
 	cut, ok := sourceCutHead(source, expectedSourceHead)
@@ -48,8 +72,8 @@ func DecideHandoffTarget(source State, targetID, expectedSourceHead string, now 
 	target := State{
 		ID:               targetID,
 		RepoKey:          source.RepoKey,
-		Title:            title + HandoffTitleSuffix,
-		Agent:            "codex",
+		Title:            title + HandoffTitleSuffix(source.Agent, targetAgent),
+		Agent:            targetAgent,
 		UpdatedAt:        now,
 		HistoryHead:      EmptyHead(),
 		Runs:             map[string]Run{},
@@ -87,7 +111,7 @@ func sourceCutHead(source State, expected string) (Head, bool) {
 // CreateHandoffTarget creates or returns the target lineage for a confirmed
 // handoff. A repeated confirm with the same source head is idempotent; a moved
 // source head is refused because the summary would no longer describe it.
-func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, sourceID, targetID, expectedSourceHead string) (State, error) {
+func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, sourceID, targetID, targetAgent, expectedSourceHead string) (State, error) {
 	if !caller.Admin {
 		return State{}, ErrForbidden
 	}
@@ -105,7 +129,7 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 			if err := validateHandoffParent(source, existing); err != nil {
 				return err
 			}
-			if existing.Parent.Head.Hash != expectedSourceHead {
+			if existing.Parent.Head.Hash != expectedSourceHead || existing.Agent != targetAgent {
 				return ErrConflict
 			}
 			out = existing
@@ -114,7 +138,7 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 		if !errors.Is(err, ErrMissing) {
 			return err
 		}
-		target, err := DecideHandoffTarget(source, targetID, expectedSourceHead, s.now().UTC())
+		target, err := DecideHandoffTarget(source, targetID, targetAgent, expectedSourceHead, s.now().UTC())
 		if err != nil {
 			return err
 		}
@@ -144,7 +168,9 @@ func validateHandoffParent(source, target State) error {
 	if len(target.Checkpoints) != 0 || len(target.Runs) != 0 {
 		return ErrConflict
 	}
-	if target.Agent != "codex" || target.RepoKey != source.RepoKey {
+	// The target must name a different, supported Agent. This is the only
+	// Agent rule in lineage; request-time validation happens in handoffhub.
+	if !validHandoffAgent(target.Agent) || target.Agent == source.Agent || target.RepoKey != source.RepoKey {
 		return ErrConflict
 	}
 	return nil

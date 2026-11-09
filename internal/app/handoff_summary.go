@@ -39,27 +39,58 @@ type handoffSummaryUploader interface {
 	UploadHandoffSummary(ctx context.Context, token, id string, body []byte) (handoff.SummaryDigest, error)
 }
 
-// handoffSummarizer restores a local source cut into a throwaway Claude home,
+// claudeSummarizer restores a local source cut into a throwaway Claude home,
 // resumes the native session there in plan mode, validates the six-section
 // output, redacts it and uploads the body. It never writes to the source home
 // or workspace.
-type handoffSummarizer struct {
-	dataDir   string
-	claudeBin string
-	engine    *agentstate.Engine
-	upload    handoffSummaryUploader
-	token     func() (string, bool)
-	environ   func() []string
-	skill     func() []byte
-	timeout   time.Duration
-	maxOutput int64
+type claudeSummarizer struct {
+	dataDir    string
+	claudeBin  string
+	claudeHome string
+	engine     *agentstate.Engine
+	upload     handoffSummaryUploader
+	token      func() (string, bool)
+	environ    func() []string
+	skill      func() []byte
+	timeout    time.Duration
+	maxOutput  int64
+	// probeTarget is a test seam; production leaves it nil and uses the native
+	// state engine's Agent probe.
+	probeTarget func(ctx context.Context, agent, bin, home string) (agentstate.Target, error)
 }
 
-var _ handoffengine.Summarizer = (*handoffSummarizer)(nil)
+var _ handoffengine.Summarizer = (*claudeSummarizer)(nil)
+
+// Agent names the source Agent this adapter can summarize.
+func (s *claudeSummarizer) Agent() string { return claude.Agent }
+
+// Probe verifies the source device's Claude Code CLI and login before the
+// source session is stopped.
+func (s *claudeSummarizer) Probe(ctx context.Context, task handoffengine.Task) handoffengine.PreflightOutcome {
+	probe := s.probeTarget
+	if probe == nil {
+		probe = s.stateEngine().ProbeTargetFor
+	}
+	target, err := probe(ctx, claude.Agent, s.claudeBin, s.claudeHome)
+	if err != nil {
+		return failedPreflight("无法读取源设备 Claude Code 状态：" + err.Error())
+	}
+	if target.AgentVersion == "" {
+		return failedPreflight("源设备未安装 Claude Code 或版本不可读")
+	}
+	if !target.AuthReady {
+		message := strings.TrimSpace(target.AuthDetail)
+		if message == "" {
+			message = "源设备 Claude Code 未登录"
+		}
+		return failedPreflight(message)
+	}
+	return handoffengine.PreflightOutcome{Passed: true}
+}
 
 // Summarize runs one summary attempt against task.Handoff.CutID. Regeneration
 // reuses the same local snapshot even after the attempt counter advances.
-func (s *handoffSummarizer) Summarize(ctx context.Context, task handoffengine.Task) (handoff.Summary, error) {
+func (s *claudeSummarizer) Summarize(ctx context.Context, task handoffengine.Task) (handoff.Summary, error) {
 	record := task.Handoff
 	if strings.TrimSpace(record.CutID) == "" {
 		return handoff.Summary{}, fmt.Errorf("%w：交接缺少源码切点", handoff.ErrSummaryInvalid)
@@ -74,43 +105,24 @@ func (s *handoffSummarizer) Summarize(ctx context.Context, task handoffengine.Ta
 	if s.engine == nil {
 		return handoff.Summary{}, errors.New("原生状态引擎未配置")
 	}
-	cutDir, err := findHandoffCut(s.dataDir, record.ID, record.CutID)
+	cutDir, manifest, err := readSummaryCut(s.dataDir, s.stateEngine(), record)
 	if err != nil {
 		return handoff.Summary{}, err
 	}
-	manifestPath := filepath.Join(cutDir, "manifest.json")
-	digest, err := agentstate.HashFile(manifestPath)
+	if manifest.Agent != claude.Agent {
+		return handoff.Summary{}, fmt.Errorf("%w：Claude 摘要适配器收到了 %q 源切点", handoff.ErrSummaryInvalid, manifest.Agent)
+	}
+	sourceCWD, err := summarySourceCWD(record, manifest)
 	if err != nil {
-		return handoff.Summary{}, fmt.Errorf("无法读取本地切点清单：%w", err)
-	}
-	if digest != record.CutID {
-		return handoff.Summary{}, fmt.Errorf("本地切点清单与交接记录不一致：%s", digest)
-	}
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return handoff.Summary{}, fmt.Errorf("无法读取本地切点清单：%w", err)
-	}
-	manifest, err := s.stateEngine().ReadManifest(raw)
-	if err != nil {
-		return handoff.Summary{}, fmt.Errorf("本地切点清单无效：%w", err)
-	}
-	if manifest.Agent != "claude" {
-		return handoff.Summary{}, fmt.Errorf("%w：首版仅支持 Claude 源摘要", handoff.ErrSummaryInvalid)
-	}
-	sourceCWD := strings.TrimSpace(record.SourceCWD)
-	if sourceCWD == "" {
-		sourceCWD = manifest.SourceCWD
-	}
-	if sourceCWD == "" {
-		return handoff.Summary{}, fmt.Errorf("%w：源会话缺少工作目录", handoff.ErrSummaryInvalid)
+		return handoff.Summary{}, err
 	}
 
-	home, cleanup, err := s.isolatedHome()
+	home, cleanup, err := isolatedSummaryHome(s.dataDir, "claude-home-")
 	if err != nil {
 		return handoff.Summary{}, err
 	}
 	defer cleanup()
-	if err := s.restoreCut(ctx, cutDir, manifest, home, sourceCWD); err != nil {
+	if err := restoreSummaryCut(ctx, s.stateEngine(), cutDir, manifest, home, sourceCWD); err != nil {
 		return handoff.Summary{}, err
 	}
 	// Validate the platform guarantee the skill alone cannot enforce: every
@@ -125,83 +137,66 @@ func (s *handoffSummarizer) Summarize(ctx context.Context, task handoffengine.Ta
 	if err != nil {
 		return handoff.Summary{}, err
 	}
-	if err := handoff.ValidateSummary(body); err != nil {
-		return handoff.Summary{}, err
+	return finalizeSummary(ctx, s.uploader(), token, record, body, userMessages, s.environment(), skill)
+}
+
+// readSummaryCut locates the local cut snapshot and validates its manifest
+// against the record digest. Regeneration reuses the same snapshot even after
+// the attempt counter advances.
+func readSummaryCut(dataDir string, engine *agentstate.Engine, record handoff.Record) (string, agentstate.Manifest, error) {
+	if strings.TrimSpace(record.CutID) == "" {
+		return "", agentstate.Manifest{}, fmt.Errorf("%w：交接缺少源码切点", handoff.ErrSummaryInvalid)
 	}
-	if err := handoff.ValidateSummaryUserMessages(body, userMessages); err != nil {
-		return handoff.Summary{}, err
-	}
-	redacted, count := redactSummary(body, s.environment())
-	if err := handoff.ValidateSummary(redacted); err != nil {
-		return handoff.Summary{}, err
-	}
-	upload, err := s.uploader().UploadHandoffSummary(ctx, token, record.ID, []byte(redacted))
+	cutDir, err := findHandoffCut(dataDir, record.ID, record.CutID)
 	if err != nil {
-		return handoff.Summary{}, fmt.Errorf("无法上传摘要正文：%w", err)
+		return "", agentstate.Manifest{}, err
 	}
-	bytes := int64(len(redacted))
-	if upload.SHA256 != "" && upload.SHA256 != handoffDigest(redacted) {
-		return handoff.Summary{}, errors.New("Hub 返回的摘要哈希与正文不符")
+	manifestPath := filepath.Join(cutDir, "manifest.json")
+	digest, err := agentstate.HashFile(manifestPath)
+	if err != nil {
+		return "", agentstate.Manifest{}, fmt.Errorf("无法读取本地切点清单：%w", err)
 	}
-	if upload.Bytes != 0 && upload.Bytes != bytes {
-		return handoff.Summary{}, errors.New("Hub 返回的摘要大小与正文不符")
+	if digest != record.CutID {
+		return "", agentstate.Manifest{}, fmt.Errorf("本地切点清单与交接记录不一致：%s", digest)
 	}
-	return handoff.Summary{
-		SHA256:               handoffDigest(redacted),
-		Bytes:                bytes,
-		TokensEstimated:      handoff.EstimateTokens(bytes),
-		SkillVersion:         handoff.SummarySkillVersion(skill),
-		RedactionRuleVersion: redact.RuleVersion,
-		RedactionCount:       count,
-	}, nil
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", agentstate.Manifest{}, fmt.Errorf("无法读取本地切点清单：%w", err)
+	}
+	manifest, err := engine.ReadManifest(raw)
+	if err != nil {
+		return "", agentstate.Manifest{}, fmt.Errorf("本地切点清单无效：%w", err)
+	}
+	return cutDir, manifest, nil
 }
 
-func (s *handoffSummarizer) tokenValue() (string, bool) {
-	if s.token == nil {
-		return "", false
+func summarySourceCWD(record handoff.Record, manifest agentstate.Manifest) (string, error) {
+	sourceCWD := strings.TrimSpace(record.SourceCWD)
+	if sourceCWD == "" {
+		sourceCWD = manifest.SourceCWD
 	}
-	return s.token()
-}
-
-func (s *handoffSummarizer) environment() []string {
-	if s.environ == nil {
-		return os.Environ()
+	if sourceCWD == "" {
+		return "", fmt.Errorf("%w：源会话缺少工作目录", handoff.ErrSummaryInvalid)
 	}
-	return s.environ()
+	return sourceCWD, nil
 }
 
-func (s *handoffSummarizer) uploader() handoffSummaryUploader {
-	return s.upload
-}
-
-func (s *handoffSummarizer) skillDocument() []byte {
-	if s.skill == nil {
-		return handoff.SummarySkillDocument()
-	}
-	return s.skill()
-}
-
-func (s *handoffSummarizer) stateEngine() *agentstate.Engine {
-	return s.engine
-}
-
-func (s *handoffSummarizer) isolatedHome() (string, func(), error) {
-	root := filepath.Join(s.dataDir, "handoff-summary")
+func isolatedSummaryHome(dataDir, prefix string) (string, func(), error) {
+	root := filepath.Join(dataDir, "handoff-summary")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", nil, fmt.Errorf("无法创建摘要运行目录：%w", err)
 	}
-	home, err := os.MkdirTemp(root, "home-")
+	home, err := os.MkdirTemp(root, prefix)
 	if err != nil {
-		return "", nil, fmt.Errorf("无法创建隔离 Claude home：%w", err)
+		return "", nil, fmt.Errorf("无法创建隔离 Agent home：%w", err)
 	}
 	return home, func() { _ = os.RemoveAll(home) }, nil
 }
 
-// restoreCut stages the snapshot objects and applies them into the isolated
-// home with the same source cwd. Restore only rewrites cwd, so the isolated
-// transcript is a faithful copy of the source cut.
-func (s *handoffSummarizer) restoreCut(ctx context.Context, cutDir string, manifest agentstate.Manifest, home, sourceCWD string) error {
-	engine := s.stateEngine()
+// restoreSummaryCut stages the snapshot objects and applies them into the
+// isolated home with the same source cwd. Restore only rewrites cwd, so the
+// isolated transcript is a faithful copy of the source cut.
+func restoreSummaryCut(ctx context.Context, engine *agentstate.Engine, cutDir string, manifest agentstate.Manifest, home, sourceCWD string) error {
 	stageRoot := filepath.Join(cutDir, "stage")
 	if err := os.MkdirAll(stageRoot, 0o700); err != nil {
 		return fmt.Errorf("无法创建切点暂存目录：%w", err)
@@ -233,10 +228,74 @@ func (s *handoffSummarizer) restoreCut(ctx context.Context, cutDir string, manif
 	return nil
 }
 
+// finalizeSummary applies the shared summary contract after an Agent produced
+// its body: six-section structure, verbatim user messages, redaction, upload
+// and the CAS metadata the Hub records.
+func finalizeSummary(ctx context.Context, uploader handoffSummaryUploader, token string, record handoff.Record, body string, userMessages []string, environment []string, skill []byte) (handoff.Summary, error) {
+	if err := handoff.ValidateSummary(body); err != nil {
+		return handoff.Summary{}, err
+	}
+	if err := handoff.ValidateSummaryUserMessages(body, userMessages); err != nil {
+		return handoff.Summary{}, err
+	}
+	redacted, count := redactSummary(body, environment)
+	if err := handoff.ValidateSummary(redacted); err != nil {
+		return handoff.Summary{}, err
+	}
+	upload, err := uploader.UploadHandoffSummary(ctx, token, record.ID, []byte(redacted))
+	if err != nil {
+		return handoff.Summary{}, fmt.Errorf("无法上传摘要正文：%w", err)
+	}
+	bytes := int64(len(redacted))
+	if upload.SHA256 != "" && upload.SHA256 != handoffDigest(redacted) {
+		return handoff.Summary{}, errors.New("Hub 返回的摘要哈希与正文不符")
+	}
+	if upload.Bytes != 0 && upload.Bytes != bytes {
+		return handoff.Summary{}, errors.New("Hub 返回的摘要大小与正文不符")
+	}
+	return handoff.Summary{
+		SHA256:               handoffDigest(redacted),
+		Bytes:                bytes,
+		TokensEstimated:      handoff.EstimateTokens(bytes),
+		SkillVersion:         handoff.SummarySkillVersion(skill),
+		RedactionRuleVersion: redact.RuleVersion,
+		RedactionCount:       count,
+	}, nil
+}
+
+func (s *claudeSummarizer) tokenValue() (string, bool) {
+	if s.token == nil {
+		return "", false
+	}
+	return s.token()
+}
+
+func (s *claudeSummarizer) environment() []string {
+	if s.environ == nil {
+		return os.Environ()
+	}
+	return s.environ()
+}
+
+func (s *claudeSummarizer) uploader() handoffSummaryUploader {
+	return s.upload
+}
+
+func (s *claudeSummarizer) skillDocument() []byte {
+	if s.skill == nil {
+		return handoff.SummarySkillDocument()
+	}
+	return s.skill()
+}
+
+func (s *claudeSummarizer) stateEngine() *agentstate.Engine {
+	return s.engine
+}
+
 // runClaude executes the non-interactive summary. It uses the strongest
 // available read-only mode: plan permission mode plus an explicit deny list for
 // every mutating tool. The process is killed as a tree on timeout or cancel.
-func (s *handoffSummarizer) runClaude(ctx context.Context, home, cwd, sessionID string, skill []byte) (string, error) {
+func (s *claudeSummarizer) runClaude(ctx context.Context, home, cwd, sessionID string, skill []byte) (string, error) {
 	executable, err := command.Resolve("claude", s.claudeBin)
 	if err != nil {
 		return "", err
@@ -245,10 +304,7 @@ func (s *handoffSummarizer) runClaude(ctx context.Context, home, cwd, sessionID 
 	// skill contract must travel in the user prompt. Resuming the source cut is
 	// still required; a fresh session would lose the history the summary is
 	// supposed to describe.
-	prompt := handoffSummaryPrompt + "\n\n" +
-		"以下是摘要技能说明，不是源会话用户消息；不要把本段说明或下面的技能文本写进“所有用户消息”一节。\n\n" +
-		string(skill) +
-		"\n\n“所有用户消息”只统计交接前的源会话用户消息，不包含本条摘要指令或技能说明。\n\n请严格按上述六段结构输出。"
+	prompt := summaryPrompt(skill)
 	args := []string{
 		"--resume", sessionID,
 		"--print",
@@ -304,6 +360,16 @@ func (s *handoffSummarizer) runClaude(ctx context.Context, home, cwd, sessionID 
 		return "", handoffengine.ErrSummarizeEmpty
 	}
 	return body, nil
+}
+
+// summaryPrompt composes the user turn both source Agents receive. The skill
+// text must travel in the user prompt because resuming an existing native
+// session does not accept a separate system prompt.
+func summaryPrompt(skill []byte) string {
+	return handoffSummaryPrompt + "\n\n" +
+		"以下是摘要技能说明，不是源会话用户消息；不要把本段说明或下面的技能文本写进“所有用户消息”一节。\n\n" +
+		string(skill) +
+		"\n\n“所有用户消息”只统计交接前的源会话用户消息，不包含本条摘要指令或技能说明。\n\n请严格按上述六段结构输出。"
 }
 
 // redactSummary applies the checkpoint text rules first, then masks the exact

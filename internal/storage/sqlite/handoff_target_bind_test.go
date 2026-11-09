@@ -49,7 +49,7 @@ func TestHandoffTargetCreateAndBindThroughLineageService(t *testing.T) {
 	}
 	putHandoffSource(t, f.store, ctx, sourceHead)
 
-	target, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", sourceHead.Hash)
+	target, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", "codex", sourceHead.Hash)
 	if err != nil {
 		t.Fatalf("create target: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestHandoffTargetCreateAndBindThroughLineageService(t *testing.T) {
 	}
 
 	// Repeating confirm with the same head is idempotent.
-	again, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", sourceHead.Hash)
+	again, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", "codex", sourceHead.Hash)
 	if err != nil || again.ID != target.ID || again.Parent == nil || again.Parent.Head != target.Parent.Head ||
 		again.Title != target.Title || again.Agent != target.Agent || again.HistoryHead != target.HistoryHead {
 		t.Fatalf("repeat create = %+v, %v", again, err)
@@ -165,7 +165,7 @@ func TestHandoffBindRejectsMovedSourceHead(t *testing.T) {
 	ctx := context.Background()
 	sourceHead, _ := lineage.Advance(lineage.EmptyHead(), []string{"{\"messages\":[]}\n"})
 	putHandoffSource(t, f.store, ctx, sourceHead)
-	if _, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", sourceHead.Hash); err != nil {
+	if _, err := f.svc.CreateHandoffTarget(ctx, handoffAdminCaller(), "lin-source", "lin-target", "codex", sourceHead.Hash); err != nil {
 		t.Fatal(err)
 	}
 	moved, _ := lineage.Advance(sourceHead, []string{"{\"messages\":[]}\n"})

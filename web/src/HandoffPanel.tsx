@@ -18,6 +18,7 @@ import {
   listHandoffs,
   regenerateHandoff,
   retryHandoff,
+  type Agent,
   type DeviceInfo,
   type Handoff,
   type HandoffStatus,
@@ -27,9 +28,23 @@ import {
 /** A native session location that can suggest an absolute target cwd. */
 type CwdCandidate = { deviceId: string; cwd: string; present: boolean };
 
+/**
+ * Target Agent options for one source. A handoff must change Agent, so a known
+ * source only offers the other side; an unknown source offers both and lets the
+ * Hub reject a same-Agent request.
+ */
+export function targetAgentOptions(sourceAgent?: string): Agent[] {
+  const source = (sourceAgent ?? "").toLowerCase();
+  if (source === "claude") return ["codex"];
+  if (source === "codex") return ["claude"];
+  return ["codex", "claude"];
+}
+
 type Props = {
   admin: boolean;
   sessionId: string;
+  /** Source session Agent; narrows the target Agent choices. */
+  sourceAgent?: string;
   /** Project the source session belongs to, used to narrow target workspaces. */
   projectId?: string;
   devices: DeviceInfo[];
@@ -81,6 +96,7 @@ const describe = (cause: unknown): string =>
 export default function HandoffPanel({
   admin,
   sessionId,
+  sourceAgent,
   projectId = "",
   devices,
   candidates,
@@ -95,7 +111,8 @@ export default function HandoffPanel({
   const [cwd, setCwd] = useState("");
   const [cwdMode, setCwdMode] = useState<"workspace" | "custom">("custom");
   const [workspaceId, setWorkspaceId] = useState("");
-  const [agent, setAgent] = useState("codex");
+  const targetOptions = useMemo(() => targetAgentOptions(sourceAgent), [sourceAgent]);
+  const [agent, setAgent] = useState<Agent>(() => targetAgentOptions(sourceAgent)[0]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const requestRef = useRef<string | null>(null);
@@ -169,6 +186,13 @@ export default function HandoffPanel({
       cancelled = true;
     };
   }, [current?.id, current?.status]);
+
+  useEffect(() => {
+    // Keep the selection valid when the source session (and its Agent) changes.
+    setAgent((current) =>
+      targetOptions.includes(current) ? current : targetOptions[0],
+    );
+  }, [targetOptions]);
 
   const workspaceOptions = useMemo(
     () =>
@@ -358,8 +382,8 @@ export default function HandoffPanel({
       </div>
       <p className="panel-hint">
         在目标设备上创建一个属于其他 Agent
-        的新会话。摘要生成后可在此预览全文、重新生成；确认后目标设备会创建 Codex
-        会话并回填历史。
+        的新会话。摘要生成后可在此预览全文、重新生成；确认后目标设备会创建目标
+        Agent 会话并回填历史。
       </p>
 
       {current && (
@@ -485,13 +509,16 @@ export default function HandoffPanel({
                 disabled={busy}
                 onClick={() => void confirm()}
               >
-                {busy ? "正在创建目标会话…" : "确认并创建 Codex 会话"}
+                {busy
+                  ? "正在创建目标会话…"
+                  : `确认并创建 ${agentName(agent)} 会话`}
               </button>
             </div>
           )}
           {current.status === "target_creating" && (
             <p className="panel-hint" role="status" data-testid="handoff-target-progress">
-              目标设备正在创建 Codex 会话、验证注入消息并绑定历史…
+              目标设备正在创建{" "}
+              {agentName(current.targetAgent)} 会话、验证注入消息并绑定历史…
             </p>
           )}
           {current.status === "ready" && current.targetLineageId && (
@@ -566,11 +593,15 @@ export default function HandoffPanel({
               value={agent}
               onChange={(event) => {
                 requestRef.current = null;
-                setAgent(event.target.value);
+                setAgent(event.target.value as Agent);
               }}
-              disabled={busy}
+              disabled={busy || targetOptions.length < 2}
             >
-              <option value="codex">Codex</option>
+              {targetOptions.map((option) => (
+                <option key={option} value={option}>
+                  {agentName(option)}
+                </option>
+              ))}
             </select>
           </label>
           <label>

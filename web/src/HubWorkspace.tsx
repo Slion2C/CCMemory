@@ -1255,6 +1255,7 @@ export default function HubWorkspace({
                 <HandoffPanel
                   admin={admin}
                   sessionId={v.id}
+                  sourceAgent={v.agent}
                   projectId={v.state.projectId ?? ""}
                   devices={devices}
                   candidates={candidates}

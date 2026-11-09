@@ -265,6 +265,11 @@ func FirstUserMessage(lines []string) (string, bool) {
 	return "", false
 }
 
+// IsPlatformPreamble reports whether text is platform metadata rather than a
+// genuine user message. Source summary validation uses it to exclude synthetic
+// environment and command records from the "all user messages" check.
+func IsPlatformPreamble(text string) bool { return platformPreamble(text) }
+
 // platformPreamble reports whether text is platform metadata injected before
 // the first genuine user message. Codex app-server writes an
 // <environment_context> user record before the handoff injection; that record

@@ -14,8 +14,8 @@ type fakeTargets struct {
 	err   error
 }
 
-func (f *fakeTargets) CreateHandoffTarget(_ context.Context, _ handoff.Caller, source, target, head string) error {
-	f.calls = append(f.calls, source+">"+target+"@"+head)
+func (f *fakeTargets) CreateHandoffTarget(_ context.Context, _ handoff.Caller, source, target, targetAgent, head string) error {
+	f.calls = append(f.calls, source+">"+target+":"+targetAgent+"@"+head)
 	return f.err
 }
 
@@ -53,7 +53,7 @@ func TestConfirmCreatesTargetLineageAndMovesToTargetCreating(t *testing.T) {
 	if got.Status != handoff.StatusTargetCreating || got.TargetLineageID != "lin-"+record.ID {
 		t.Fatalf("record = %+v", got)
 	}
-	if len(targets.calls) != 1 || targets.calls[0] != "lin-source>lin-"+record.ID+"@"+testHead {
+	if len(targets.calls) != 1 || targets.calls[0] != "lin-source>lin-"+record.ID+":"+record.TargetAgent+"@"+testHead {
 		t.Fatalf("target calls = %+v", targets.calls)
 	}
 	if len(repo.events) != 1 || repo.events[0].Action != handoff.EventConfirmed ||

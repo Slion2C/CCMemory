@@ -237,13 +237,13 @@ func TestCreateRequiresAdmin(t *testing.T) {
 
 func TestCreateValidatesFields(t *testing.T) {
 	cases := map[string]func(*handoff.CreateRequest){
-		"missing source":    func(q *handoff.CreateRequest) { q.SourceLineageID = "" },
-		"missing device":    func(q *handoff.CreateRequest) { q.TargetDeviceID = "" },
-		"missing cwd":       func(q *handoff.CreateRequest) { q.TargetCwd = "" },
-		"relative cwd":      func(q *handoff.CreateRequest) { q.TargetCwd = "work/repo" },
-		"unsupported agent": func(q *handoff.CreateRequest) { q.TargetAgent = "claude" },
-		"unknown agent":     func(q *handoff.CreateRequest) { q.TargetAgent = "mystery" },
-		"long request id":   func(q *handoff.CreateRequest) { q.RequestID = string(make([]byte, 200)) },
+		"missing source":  func(q *handoff.CreateRequest) { q.SourceLineageID = "" },
+		"missing device":  func(q *handoff.CreateRequest) { q.TargetDeviceID = "" },
+		"missing cwd":     func(q *handoff.CreateRequest) { q.TargetCwd = "" },
+		"relative cwd":    func(q *handoff.CreateRequest) { q.TargetCwd = "work/repo" },
+		"unknown agent":   func(q *handoff.CreateRequest) { q.TargetAgent = "mystery" },
+		"same as source":  func(q *handoff.CreateRequest) { q.TargetAgent = "claude" },
+		"long request id": func(q *handoff.CreateRequest) { q.RequestID = string(make([]byte, 200)) },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -503,10 +503,32 @@ func TestGetAndListBySource(t *testing.T) {
 	}
 }
 
-func TestCreateRejectsUnsupportedSourceAgent(t *testing.T) {
+func TestCreateRejectsUnsupportedSourceAgentAndSameDirection(t *testing.T) {
 	service, _, sources := newService(t)
+	sources.sources["lin-source"] = handoff.Source{LineageID: "lin-source", Agent: "mystery", DeviceID: "dev-source"}
+	if _, err := service.Create(context.Background(), admin, validRequest()); !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("unknown source err = %v", err)
+	}
+
 	sources.sources["lin-source"] = handoff.Source{LineageID: "lin-source", Agent: "codex", DeviceID: "dev-source"}
 	if _, err := service.Create(context.Background(), admin, validRequest()); !errors.Is(err, handoff.ErrInvalidRequest) {
-		t.Fatalf("non-Claude source err = %v", err)
+		t.Fatalf("source == target err = %v", err)
+	}
+}
+
+func TestCreateSupportsCodexToClaude(t *testing.T) {
+	service, repo, sources := newService(t)
+	sources.sources["lin-source"] = handoff.Source{LineageID: "lin-source", Agent: "codex", DeviceID: "dev-source"}
+	request := validRequest()
+	request.TargetAgent = "claude"
+	record, err := service.Create(context.Background(), admin, request)
+	if err != nil {
+		t.Fatalf("codex to claude: %v", err)
+	}
+	if record.SourceAgent != "codex" || record.TargetAgent != "claude" {
+		t.Fatalf("record = %+v", record)
+	}
+	if len(repo.records) != 1 {
+		t.Fatalf("records = %d", len(repo.records))
 	}
 }
