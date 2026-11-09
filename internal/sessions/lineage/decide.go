@@ -272,7 +272,9 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 		claim := next.Lease.Claim
 		p.Observed = &claim
-	} else if state.HistoryHead != EmptyHead() {
+	} else if state.HistoryHead != EmptyHead() && !isHandoffTarget(state) {
+		// A handoff target starts from its bound native copy; it has no
+		// checkpoint covering the imported first history window.
 		if err := CheckRestoreCheckpoint(&next, q.CheckpointID); err != nil {
 			return Decision{}, true, err
 		}

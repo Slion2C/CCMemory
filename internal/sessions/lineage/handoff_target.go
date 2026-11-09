@@ -151,6 +151,13 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 	return out, err
 }
 
+// isHandoffTarget reports whether the lineage was created by a cross-agent
+// handoff. Its bound native copy, not a checkpoint, materializes HistoryHead,
+// so start reservation and activation must not demand a covering checkpoint.
+func isHandoffTarget(state State) bool {
+	return state.Parent != nil && state.Parent.Kind == ParentKindHandoff
+}
+
 // validateHandoffParent proves an existing target still names a real source
 // cut. It is used by both create and bind idempotency. The source may have
 // advanced after the cut was frozen, so compare against the recorded cut head,
