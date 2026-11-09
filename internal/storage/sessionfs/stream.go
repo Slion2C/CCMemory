@@ -125,6 +125,9 @@ type streamSource struct {
 	offset     int64
 	headHash   string
 	headLen    int64
+	anchorHash string
+	anchorEnd  int64
+	observed   os.FileInfo
 	started    bool
 	lastChange time.Time
 	closed     bool
@@ -204,20 +207,45 @@ func (s *streamSource) open(event string) (sessions.StreamFrame, error) {
 		return sessions.StreamFrame{}, sessions.ErrStaleCursor
 	}
 	s.offset = read.NextOffset
-	// The head window is fixed at open time. Hashing "the first 512 bytes of
-	// the current size" would change on every append to a short file and turn
-	// each new record into a spurious reset.
-	if s.headLen == 0 {
-		s.headLen = size
-		if s.headLen > headHashBytes {
-			s.headLen = headHashBytes
-		}
-		s.headHash, err = s.prefixHash()
-		if err != nil {
-			return sessions.StreamFrame{}, err
-		}
+	if err := s.captureSource(); err != nil {
+		return sessions.StreamFrame{}, err
 	}
 	return frame, nil
+}
+
+// captureSource fixes both a head window and a suffix of the consumed prefix.
+// The suffix detects a rewind that preserves session metadata at the head.
+func (s *streamSource) captureSource() error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return err
+	}
+	s.observed = info
+	if s.headLen == 0 && info.Size() > 0 {
+		s.headLen = min(info.Size(), int64(headHashBytes))
+		s.headHash, err = s.prefixHash()
+		if err != nil {
+			return err
+		}
+	}
+	s.anchorEnd = s.offset
+	s.anchorHash, err = s.rangeHash(max(0, s.offset-int64(headHashBytes)), s.offset)
+	return err
+}
+
+func (s *streamSource) rangeHash(start, end int64) (string, error) {
+	file, err := os.Open(s.path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	buffer := make([]byte, end-start)
+	n, err := file.ReadAt(buffer, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	sum := sha256.Sum256(buffer[:n])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // prefixHash hashes exactly the fixed head window captured at open time.
@@ -259,18 +287,32 @@ func (s *streamSource) windowStart() (int64, int64, error) {
 		return 0, 0, err
 	}
 	defer file.Close()
-	buffer := make([]byte, 64<<10)
-	n, err := file.ReadAt(buffer, start)
-	if err != nil && !errors.Is(err, io.EOF) {
+	// A window exactly on a record boundary must keep that first record.
+	var previous [1]byte
+	if _, err := file.ReadAt(previous[:], start-1); err != nil {
 		return 0, 0, err
 	}
-	index := bytes.IndexByte(buffer[:n], '\n')
-	if index < 0 {
-		// The tail window is entirely inside one record; start after it so the
-		// stream never decodes half a record.
-		return size, size, nil
+	if previous[0] == '\n' {
+		return start, size, nil
 	}
-	return start + int64(index) + 1, size, nil
+	buffer := make([]byte, 64<<10)
+	for position := start; position < size; {
+		n, err := file.ReadAt(buffer[:min(int64(len(buffer)), size-position)], position)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, 0, err
+		}
+		if index := bytes.IndexByte(buffer[:n], '\n'); index >= 0 {
+			return position + int64(index) + 1, size, nil
+		}
+		if n == 0 {
+			return 0, 0, sessions.ErrStaleCursor
+		}
+		position += int64(n)
+	}
+	// The window contains only an unfinished record. Retain its actual start
+	// rather than EOF: when its newline arrives it must be decoded as a whole.
+	recordStart, err := lineStartBefore(file, start)
+	return recordStart, size, err
 }
 
 // poll reads records written since the last frame.
@@ -278,6 +320,24 @@ func (s *streamSource) poll() (sessions.StreamFrame, bool, error) {
 	if s.offset < 0 {
 		frame, err := s.open("backlog")
 		return frame, true, err
+	}
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return sessions.StreamFrame{}, false, err
+	}
+	if s.observed != nil && (!os.SameFile(s.observed, info) || info.Size() < s.observed.Size()) {
+		return s.reopen("原生会话文件已被替换或截断，已重建视图")
+	}
+	current, err := s.prefixHash()
+	if err != nil {
+		return sessions.StreamFrame{}, false, err
+	}
+	anchor, err := s.rangeHash(max(0, s.anchorEnd-int64(headHashBytes)), s.anchorEnd)
+	if err != nil {
+		return sessions.StreamFrame{}, false, err
+	}
+	if (s.headHash != "" && current != s.headHash) || (s.anchorHash != "" && anchor != s.anchorHash) {
+		return s.reopen("原生会话文件已被重写，已重建视图")
 	}
 	read, err := ReadIncrementalLines(s.path, s.offset)
 	if err != nil {
@@ -289,20 +349,17 @@ func (s *streamSource) poll() (sessions.StreamFrame, bool, error) {
 	if read.Reset {
 		return s.reopen("原生会话文件已被截断，已重建视图")
 	}
-	current, err := s.prefixHash()
-	if err != nil {
-		return sessions.StreamFrame{}, false, err
-	}
-	if s.headHash != "" && current != s.headHash {
-		// The file was rewritten in place (for example by /rewind): every
-		// offset after this point is meaningless, so the window is rebuilt.
-		return s.reopen("原生会话文件已被重写，已重建视图")
-	}
 	if len(read.Lines) == 0 {
-		return sessions.StreamFrame{}, false, nil
+		// Empty/half-written files still establish a head and an observed size;
+		// otherwise streams opened on an empty file never detect later rewrites.
+		s.offset = read.NextOffset
+		return sessions.StreamFrame{}, false, s.captureSource()
 	}
 	messages, _ := DecodeIncremental(s.adapter, read.Lines)
 	s.offset = read.NextOffset
+	if err := s.captureSource(); err != nil {
+		return sessions.StreamFrame{}, false, err
+	}
 	s.lastChange = time.Now()
 	return sessions.StreamFrame{
 		Event:        "append",

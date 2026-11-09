@@ -11,16 +11,20 @@ import (
 )
 
 var (
-	privateKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	tokenRE      = regexp.MustCompile(`(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|arp_[A-Za-z0-9_-]{20,}|ard_[A-Za-z0-9_-]{20,})`)
-	authRE       = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;]+`)
-	assignmentRE = regexp.MustCompile(`(?i)((?:\b|["'])[A-Za-z_][A-Za-z0-9_-]*["']?)(\s*[:=]\s*["']?)([^\s"',;]+)`)
+	privateKeyRE     = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	privateKeyTailRE = regexp.MustCompile(`^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	tokenRE          = regexp.MustCompile(`(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|arp_[A-Za-z0-9_-]{20,}|ard_[A-Za-z0-9_-]{20,})`)
+	authRE           = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;]+`)
+	assignmentRE     = regexp.MustCompile(`(?i)((?:\b|["'])[A-Za-z_][A-Za-z0-9_-]*["']?)(\s*[:=]\s*["']?)([^\s"',;]+)`)
 )
 
 // Text replaces private-key blocks, common service tokens, authorization
 // headers and secret-like key/value assignments in a stable order.
 func Text(value string) string {
+	// Adapters can already have clipped a diff preview. A missing END must
+	// therefore redact through EOF; an orphan END redacts the preceding tail.
 	value = privateKeyRE.ReplaceAllString(value, "[REDACTED:PRIVATE_KEY]")
+	value = privateKeyTailRE.ReplaceAllString(value, "[REDACTED:PRIVATE_KEY]")
 	value = tokenRE.ReplaceAllString(value, "[REDACTED:TOKEN]")
 	value = authRE.ReplaceAllString(value, `${1}[REDACTED:AUTH]`)
 	value = assignmentRE.ReplaceAllStringFunc(value, func(match string) string {
@@ -107,6 +111,8 @@ func Structured(value *sessions.StructuredMeta) *sessions.StructuredMeta {
 		return nil
 	}
 	copied := *value
+	copied.CallID = Text(copied.CallID)
+	copied.ToolName = Text(copied.ToolName)
 	copied.Summary = Text(copied.Summary)
 	if value.Files != nil {
 		copied.Files = make([]sessions.DiffFileSummary, len(value.Files))
@@ -119,7 +125,7 @@ func Structured(value *sessions.StructuredMeta) *sessions.StructuredMeta {
 	if value.Plan != nil {
 		copied.Plan = make([]sessions.PlanStep, len(value.Plan))
 		for i, step := range value.Plan {
-			copied.Plan[i] = sessions.PlanStep{Step: Text(step.Step), Status: step.Status}
+			copied.Plan[i] = sessions.PlanStep{Step: Text(step.Step), Status: Text(step.Status)}
 		}
 	}
 	if value.Questions != nil {

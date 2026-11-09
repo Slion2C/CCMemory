@@ -4,9 +4,9 @@
 
 ## 定位
 
-对话视图是**同一会话的第二种渲染**，不是第二个 Agent 会话。终端 `__terminal` worker 独占 PTY
-和原生会话文件，Agent 进程、权限、模型与工具配置都不变；对话视图只读取 Agent 自己写入的原生
-JSONL，并把输入写回同一个 PTY。因此两个视图不可能出现内容漂移，关闭对话视图也不影响终端。
+对话视图是**同一会话的第二种渲染**，不是第二个 Agent 会话。终端 `__terminal` worker 持有 PTY，
+Agent 写入原生会话文件；Agent 进程、权限、模型与工具配置都不变。对话视图读取原生
+JSONL，并把输入写回绑定的 PTY。关闭对话视图不影响终端。
 
 与多数远程 Agent 客户端的差别：这里不做 ACP 之类的协议桥，也不复制会话。支持一个 Agent 意味
 着为它写一份 transcript 解析器，而不是等它实现客户端协议。
@@ -56,7 +56,9 @@ Claude/Codex TUI ──写──▶ 原生 JSONL
 1. launch 必须是 `running`；
 2. `kind=prompt` 时，若派生活动态是 `awaiting_approval`，返回 409 并提示切到终端；
 3. `kind=prompt` 用 Bracketed Paste 包裹并过滤控制字符后追加 `\r`；`kind=interrupt` 只写 `0x03`；
-4. 由 worker 现有的 `inputMu` + SHA-256 幂等去重保证重试不重发。
+4. worker 在 `inputMu` 下校验 GUI 写入与网页终端输入权互斥；需先关闭终端的网页输入；
+5. SHA-256 幂等去重保证同一 ID 重试不重发，输入结果未知时前端沿用原 ID；
+6. `sessionKey` 校验对话与 PTY 的绑定；可选 `expectedHeadHash` 不匹配则拒绝发送。
 
 审批类交互**绝不**由 GUI 代答：TUI 选择器的状态只存在于终端内存屏幕里，盲发 `y\r` 可能误授权。
 
@@ -64,8 +66,10 @@ Claude/Codex TUI ──写──▶ 原生 JSONL
 
 `DeriveTurnState` 只根据记录的闭合情况推断 `idle` / `thinking` / `running_tool` /
 `awaiting_approval`，读的是文件尾部 64 KiB。`GET /api/status` 用它填充 `launches[].activity`，
-并在新会话还没写 transcript 时按 `(agent, cwd, mtime >= created)` 把 launch 绑定到原生会话
-（`nativeSessionId`）。`transcriptPath` 只在服务端使用，不进入响应。
+并在启动前保存已有原生会话 ID 的快照。新建 `new-*` launch 只匹配同 `(agent, home, cwd)`、
+启动后更新且不在快照中的唯一候选；多候选或缺少启动快照时保持未绑定，不按最新 mtime 猜测。
+绑定持久保存为独立记录，worker 原始锁不变；前端只向精确匹配的会话开放输入。
+`transcriptPath` 只在服务端使用，不进入响应。
 
 ## 低带宽投影
 
@@ -74,7 +78,11 @@ Claude/Codex TUI ──写──▶ 原生 JSONL
 
 - 无结构元数据的记录仍只投影 user/assistant 文本（未知工具输出永不上传）；
 - 有结构元数据的记录投影为卡片：`callId`、工具名、≤ 200 B 摘要、≤ 20 行预览；
-- `tool_result` 保留首尾各 256 B，超出即 `bodyOmitted=true`。
+- `tool_result` 保留首尾各约 256 B，超出即 `bodyOmitted=true`；
+- 所有正文和元数据先脱敏再裁剪；不完整私钥块也隐藏；
+- 每个结构化消息按 JSON 序列化后的总大小限制到 2 KiB，含转义开销。多工具调用保留各自
+  的关联信息，进一步省略的预览、计划或问题选项带 `bodyOmitted`；规范历史批次也将 `Meta`
+  的序列化大小计入发送端和接收端限额。
 
 ## 未实现
 

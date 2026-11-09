@@ -24,19 +24,26 @@ type Launch struct {
 	// TranscriptPath is server-internal. It is never sent to a scoped caller.
 	TranscriptPath    string    `json:"-"`
 	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
+	// Discovery snapshot stays private. It excludes pre-existing sessions from
+	// the fallback for a newly started CLI, even when those files keep growing.
+	Home            string   `json:"-"`
+	DiscoveryReady  bool     `json:"-"`
+	KnownSessionIDs []string `json:"-"`
 }
 
 // Spec is the launch registry record written by the service at
 // <data-dir>/launches/<id>.json and read by the worker.
 type Spec struct {
-	ID         string   `json:"id"`
-	Key        string   `json:"key"`
-	Agent      string   `json:"agent"`
-	SessionID  string   `json:"sessionId"`
-	CWD        string   `json:"cwd"`
-	Home       string   `json:"home"`
-	Executable string   `json:"executable"`
-	Args       []string `json:"args"`
+	ID              string   `json:"id"`
+	Key             string   `json:"key"`
+	Agent           string   `json:"agent"`
+	SessionID       string   `json:"sessionId"`
+	CWD             string   `json:"cwd"`
+	Home            string   `json:"home"`
+	Executable      string   `json:"executable"`
+	Args            []string `json:"args"`
+	DiscoveryReady  bool     `json:"discoveryReady,omitempty"`
+	KnownSessionIDs []string `json:"knownSessionIds,omitempty"`
 	// Writable is the protocol-level browser-input switch. It is false unless a
 	// browser explicitly enables it; both the service proxy and the worker drop
 	// browser input while it stays false.
@@ -55,6 +62,15 @@ type State struct {
 	Error   string    `json:"error,omitempty"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
+	// Activity is the Agent-reported turn state from launch-scoped hooks. It is
+	// authoritative while fresh; the service falls back to transcript inference
+	// only when no hook has reported.
+	Activity          string    `json:"activity,omitempty"`
+	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
+	// NativeSessionID and TranscriptPath come from a SessionStart hook and let
+	// the service bind a new launch without guessing from directory mtimes.
+	NativeSessionID string `json:"nativeSessionId,omitempty"`
+	TranscriptPath  string `json:"transcriptPath,omitempty"`
 }
 
 // LaunchError marks a launch failure with a message that is safe and useful to

@@ -634,12 +634,20 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
 		Streams:      sessionfs.Streamer{Adapters: agents.Transcripts()},
+		Activity:     sessionfs.Streamer{Adapters: agents.Transcripts()},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
 		Events:       svc.Service,
 	}
 	if terminals != nil {
+		terminals.SnapshotNative = func() ([]sessions.Session, error) {
+			if _, _, err := svc.Service.Refresh(); err != nil {
+				return nil, err
+			}
+			items, _, err := svc.Service.List()
+			return items, err
+		}
 		app.Terminal = terminals
 	}
 	if cfg.Kind == Hub {

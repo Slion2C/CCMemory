@@ -36,6 +36,7 @@ type GUIInputRequest struct {
 	Kind             string `json:"kind"`
 	Text             string `json:"text,omitempty"`
 	ExpectedHeadHash string `json:"expectedHeadHash,omitempty"`
+	SessionKey       string `json:"sessionKey,omitempty"`
 }
 
 // terminalInput writes one GUI-originated keystroke sequence into the launch's
@@ -67,6 +68,10 @@ func (s *Server) terminalInput(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "找不到终端启动记录，请刷新后重试")
 		return
 	}
+	if body.SessionKey != "" && (launch.Key != body.SessionKey || strings.HasPrefix(launch.Key, "new-")) {
+		fail(w, http.StatusConflict, "对话与终端尚未绑定到同一个原生会话，请切到终端确认")
+		return
+	}
 	if launch.Status != terminal.StatusRunning {
 		fail(w, http.StatusConflict, "终端尚未就绪或已退出，请重新打开会话")
 		return
@@ -84,7 +89,29 @@ func (s *Server) terminalInput(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, "输入内容过长，请分批发送")
 			return
 		}
-		if state := s.launchActivity(launch); state == sessions.TurnAwaitingApproval {
+		if launch.Key == "" || strings.HasPrefix(launch.Key, "new-") {
+			fail(w, http.StatusConflict, "原生会话尚未绑定，请先在终端中操作")
+			return
+		}
+		if body.ExpectedHeadHash != "" {
+			session, found, err := s.directory().Get(launch.Key)
+			if err != nil || !found || s.Streams == nil {
+				fail(w, http.StatusConflict, "无法校验当前原生会话，请重新打开对话")
+				return
+			}
+			stream, err := s.Streams.OpenStream(session, 1)
+			if err != nil {
+				fail(w, http.StatusConflict, "无法校验当前原生会话")
+				return
+			}
+			frame, ready, err := stream.Next(r.Context())
+			_ = stream.Close()
+			if err != nil || !ready || frame.FileHeadHash != body.ExpectedHeadHash {
+				fail(w, http.StatusConflict, "原生会话已变化，请刷新后重试")
+				return
+			}
+		}
+		if state := s.launchActivity(launch); state == sessions.TurnAwaitingApproval || state == sessions.TurnAwaitingInput {
 			// The fence the whole design depends on: a permission prompt is a
 			// TUI selector whose state lives only in the terminal's screen.
 			fail(w, http.StatusConflict, "Agent 正在等待终端权限确认，请切到终端处理或先中断当前回合")
@@ -120,7 +147,7 @@ func (s *Server) launchByID(id string) (terminal.Launch, bool) {
 	if s.Terminal == nil || id == "" {
 		return terminal.Launch{}, false
 	}
-	for _, launch := range s.Terminal.States() {
+	for _, launch := range s.bindLaunches(nil, s.Terminal.States()) {
 		if launch.ID == id {
 			return launch, true
 		}
@@ -175,7 +202,11 @@ func stripControlBytes(text string) string {
 // worker keeps the only PTY handle and its own write lock; this call never
 // touches the Agent process directly.
 func postWorkerInput(ctx context.Context, endpoint terminal.WorkerEndpoint, id, text string) error {
-	body, err := json.Marshal(map[string]string{"id": id, "text": text})
+	body, err := json.Marshal(struct {
+		ID      string `json:"id"`
+		Text    string `json:"text"`
+		Managed bool   `json:"managed"`
+	}{id, text, true})
 	if err != nil {
 		return err
 	}
@@ -191,11 +222,14 @@ func postWorkerInput(ctx context.Context, endpoint terminal.WorkerEndpoint, id, 
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 	if resp.StatusCode == http.StatusConflict {
+		if message := strings.TrimSpace(string(detail)); message != "" {
+			return fmt.Errorf("%s", message)
+		}
 		return fmt.Errorf("终端正忙或输入结果未知（HTTP %d）", resp.StatusCode)
 	}
 	return fmt.Errorf("终端拒绝了输入（HTTP %d）", resp.StatusCode)

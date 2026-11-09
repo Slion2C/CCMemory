@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { CornerDownLeft, Square, Terminal } from "lucide-react";
 import {
   ApiError,
@@ -9,6 +9,7 @@ import {
 
 type Props = {
   launch?: Launch;
+  sessionKey?: string;
   activity?: TurnState;
   /** Switch the panel to the terminal tab, where the TUI owns the keyboard. */
   onSwitchToTerminal: () => void;
@@ -42,38 +43,59 @@ function activityLabel(activity?: TurnState): string {
  * text as one bracketed paste and the TUI submits it. A launch that is not
  * running is read-only and points at the terminal instead.
  */
-export default function ChatComposer({ launch, activity, onSwitchToTerminal }: Props) {
+export default function ChatComposer({ launch, sessionKey, activity, onSwitchToTerminal }: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const running = launch?.status === "running";
+  const running = launch?.status === "running" && Boolean(sessionKey) && launch.key === sessionKey;
   const blocked = activity === "awaiting_approval";
+  // Keep the receipt across network/ambiguous failures. Retrying the same
+  // action must not create a second delivery when the first response was lost.
+  const pending = useRef(new Map<string, string>());
+  const inFlight = useRef(false);
+  const receipt = (kind: string, value = "") => {
+    const key = JSON.stringify([launch?.id, kind, value]);
+    let id = pending.current.get(key);
+    if (!id) {
+      id = newID();
+      pending.current.set(key, id);
+    }
+    return { key, id };
+  };
 
   const send = async () => {
-    if (!launch || busy || !running || blocked) return;
+    if (!launch || inFlight.current || !running || blocked) return;
     const value = text.trim();
     if (!value) return;
+    const delivery = receipt("prompt", value);
+    inFlight.current = true;
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: newID(), kind: "prompt", text: value });
+      await sendTerminalInput(launch.id, { id: delivery.id, kind: "prompt", text: value, sessionKey });
+      pending.current.delete(delivery.key);
       setText("");
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "发送失败，请重试");
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
 
   const interrupt = async () => {
-    if (!launch || busy || !running) return;
+    if (!launch || inFlight.current || !running) return;
+    const delivery = receipt("interrupt");
+    inFlight.current = true;
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: newID(), kind: "interrupt" });
+      await sendTerminalInput(launch.id, { id: delivery.id, kind: "interrupt", sessionKey });
+      pending.current.delete(delivery.key);
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "中断失败，请重试");
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
@@ -125,6 +147,7 @@ export default function ChatComposer({ launch, activity, onSwitchToTerminal }: P
           disabled={busy || blocked}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
               void send();

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Play, ShieldCheck, X } from "lucide-react";
-import { ApiError, agentName, type Launch, type Session } from "./api";
+import { ApiError, api, agentName, type Launch, type Session } from "./api";
 import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
@@ -38,7 +38,7 @@ type Props = {
 export default function SessionPanel({
   remote = false,
   admin = false,
-  session,
+  session: selectedSession,
   launch: bare,
   launches,
   onClose,
@@ -51,13 +51,31 @@ export default function SessionPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const [boundSession, setBoundSession] = useState<Session>();
   const discovered = useMemo(() => {
-    if (session) return pickSessionLaunch(launches, session);
+    if (selectedSession) return pickSessionLaunch(launches, selectedSession);
     if (!bare) return undefined;
     return launches.find((item) => item.id === bare.id) ?? bare;
-  }, [launches, session, bare]);
+  }, [launches, selectedSession, bare]);
   const launch = mergeLaunch(local, discovered);
-  const target = session?.key ?? bare?.id ?? "";
+  const session = selectedSession ?? (boundSession?.key === launch?.key ? boundSession : undefined);
+  const chatLaunch = session && launch?.key === session.key && launch.agent === session.agent &&
+    (!launch.nativeSessionId || launch.nativeSessionId === session.id) ? launch : undefined;
+  const target = selectedSession?.key ?? bare?.id ?? "";
+
+  // A bare /api/new launch acquires a catalog identity after its first native
+  // record. Resolve exactly that key; never infer a conversation from cwd.
+  useEffect(() => {
+    setBoundSession(undefined);
+    if (selectedSession || remote || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
+    const controller = new AbortController();
+    void api<{ sessions: Session[] }>(`/sessions?q=${encodeURIComponent(launch.nativeSessionId)}`, "GET", undefined,
+      { signal: controller.signal }).then((result) => {
+        if (!controller.signal.aborted) setBoundSession(result.sessions.find((item) =>
+          item.key === launch.key && item.id === launch.nativeSessionId));
+      }).catch(() => { /* A later catalog refresh can retry discovery. */ });
+    return () => controller.abort();
+  }, [selectedSession, remote, launch?.key, launch?.nativeSessionId]);
 
   // A new target starts on the terminal tab; panel-local action state must not
   // leak from the previous session.
@@ -176,7 +194,7 @@ export default function SessionPanel({
         >
           终端
         </button>
-        {session && (
+        {session && !remote && (
           <button
             type="button"
             role="tab"
@@ -207,7 +225,7 @@ export default function SessionPanel({
         )}
       </div>
 
-      {session && chatMounted && (
+      {session && !remote && chatMounted && (
         <div
           className={tab === "chat" ? "panel-chat" : "panel-chat hidden"}
           id="panel-chat"
@@ -217,8 +235,9 @@ export default function SessionPanel({
         >
           <ChatView
             session={session}
-            launch={launch}
-            activity={launch?.activity}
+            launch={chatLaunch}
+            activity={chatLaunch?.activity}
+            active={tab === "chat"}
             onSwitchToTerminal={() => setTab("terminal")}
           />
         </div>

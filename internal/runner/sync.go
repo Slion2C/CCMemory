@@ -336,10 +336,11 @@ func historyPayloadFits(messages []sessions.SyncedMessage, warnings []sessions.W
 	}
 	textBytes := 0
 	for _, message := range messages {
-		if len(message.Text) > sessions.MaxHistoryBodyBytes || textBytes > sessions.MaxHistoryBodyBytes-len(message.Text) {
+		payload, err := json.Marshal(message)
+		if err != nil || len(payload) > sessions.MaxHistoryBodyBytes || textBytes > sessions.MaxHistoryBodyBytes-len(payload) {
 			return false
 		}
-		textBytes += len(message.Text)
+		textBytes += len(payload)
 	}
 	warningBytes := 0
 	for _, warning := range warnings {
@@ -354,10 +355,12 @@ func historyPayloadFits(messages []sessions.SyncedMessage, warnings []sessions.W
 
 func fitHistoryPayload(messages []sessions.SyncedMessage, warnings []sessions.WarningDetail) ([]sessions.SyncedMessage, []sessions.WarningDetail) {
 	for i := range messages {
-		if len(messages[i].Text) > sessions.MaxHistoryBodyBytes {
+		payload, err := json.Marshal(messages[i])
+		if err != nil || len(payload) > sessions.MaxHistoryBodyBytes {
 			messages[i].Role = "tool"
 			messages[i].Kind = "oversized"
 			messages[i].Text = "[超大记录已省略]"
+			messages[i].Meta = nil
 		}
 	}
 	for i := range warnings {

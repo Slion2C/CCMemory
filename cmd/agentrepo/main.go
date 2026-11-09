@@ -19,6 +19,14 @@ func main() {
 }
 
 func runApplication(args []string) int {
+	// Internal hook reporter: `agentrepo __hook [agent]`. The Agent invokes it
+	// from a launch-scoped hook; it reads one payload on stdin and must never
+	// fail the Agent, so its error is deliberately ignored.
+	if len(args) >= 1 && args[0] == "__hook" {
+		_ = worker.RunHook(args[1:])
+		return 0
+	}
+
 	// Internal worker entry: `agentrepo __terminal <launch-spec>`. The service
 	// starts this in its own native console; it is not a user-facing command.
 	if len(args) >= 1 && args[0] == "__terminal" {

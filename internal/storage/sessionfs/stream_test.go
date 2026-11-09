@@ -186,3 +186,82 @@ func TestStreamReportsRunningToolFromTail(t *testing.T) {
 		t.Fatalf("tool block = %+v", frame.Messages[1].Meta)
 	}
 }
+
+func TestStreamWindowSkipsEntireLargeRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	large := claudeTurn(strings.Repeat("x", 300<<10))
+	latest := claudeTurn("latest")
+	if err := os.WriteFile(path, []byte(large+latest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	frame := nextFrame(t, openStream(t, path))
+	if len(frame.Messages) != 1 || frame.Messages[0].Text != "latest" || frame.StartOffset != int64(len(large)) {
+		t.Fatalf("window = %+v", frame)
+	}
+}
+
+func TestStreamWindowPreservesUnfinishedRecordStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	first := claudeTurn("older")
+	complete := claudeTurn(strings.Repeat("x", 300<<10))
+	partial := strings.TrimSuffix(complete, "\n")
+	if err := os.WriteFile(path, []byte(first+partial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path)
+	frame := nextFrame(t, source)
+	if len(frame.Messages) != 0 || frame.NextOffset != int64(len(first)) {
+		t.Fatalf("unfinished cursor = %+v", frame)
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString("\n")
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame = nextFrame(t, source)
+	if frame.Event != "append" || len(frame.Messages) != 1 || len(frame.Messages[0].Text) != 300<<10 {
+		t.Fatalf("completed window messages=%d cursor=%d", len(frame.Messages), frame.NextOffset)
+	}
+}
+
+func TestStreamEmptyInitialFileStillDetectsRewrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path)
+	nextFrame(t, source)
+	if err := os.WriteFile(path, []byte(claudeTurn("first")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if frame := nextFrame(t, source); frame.Event != "append" {
+		t.Fatalf("first append = %+v", frame)
+	}
+	if err := os.WriteFile(path, []byte(claudeTurn("other")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if frame := nextFrame(t, source); frame.Event != "reset" || frame.Messages[0].Text != "other" {
+		t.Fatalf("rewrite = %+v", frame)
+	}
+}
+
+func TestStreamRewindPreservingHeadResets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	head := claudeTurn(strings.Repeat("h", 1024))
+	if err := os.WriteFile(path, []byte(head+claudeTurn("before")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path)
+	nextFrame(t, source)
+	if err := os.WriteFile(path, []byte(head+claudeTurn("after!")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	frame := nextFrame(t, source)
+	if frame.Event != "reset" || frame.Messages[len(frame.Messages)-1].Text != "after!" {
+		t.Fatalf("rewind = %+v", frame)
+	}
+}

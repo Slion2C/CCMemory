@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/redact"
 )
 
 // ReadLimits bounds one projection read.
@@ -166,11 +168,11 @@ func readOneRecord(ctx context.Context, br *bufio.Reader, headBytes int, prefix 
 // Bounds for one projected block. A tool card is metadata plus a short excerpt;
 // it must never turn a 200 KiB tool result into bandwidth.
 const (
-	projectionTextBytes    = 1 << 10
-	projectionResultBytes  = 512
-	projectionSummaryBytes = 200
-	projectionPreviewLines = 20
-	projectionBlocks       = 32
+	projectionTextBytes          = 1 << 10
+	projectionResultBytes        = 512
+	projectionSummaryBytes       = 200
+	projectionPreviewLines       = 20
+	maxStructuredProjectionBytes = 2 << 10
 )
 
 // compactForProjection is the low-bandwidth view of one decoded record.
@@ -183,11 +185,10 @@ const (
 // canonical history or the terminal on demand.
 func compactForProjection(in []sessions.Message) []sessions.SyncedMessage {
 	var out []sessions.SyncedMessage
-	budget := 0
-	for _, m := range in {
-		if len(out) >= projectionBlocks {
-			break
-		}
+	for _, raw := range in {
+		// App decoders deliberately return raw messages. Redact the complete
+		// body and metadata before any clipping can remove secret delimiters.
+		m := redact.Message(raw)
 		if m.Meta == nil {
 			if (m.Role == "user" || m.Role == "assistant") && m.Text != "" {
 				out = append(out, sessions.SyncedMessage{Role: m.Role, Kind: "text", Text: m.Text, Timestamp: m.Time})
@@ -201,18 +202,19 @@ func compactForProjection(in []sessions.Message) []sessions.SyncedMessage {
 			// The metadata already carries the whole payload.
 		case sessions.BlockToolResult:
 			entry.Kind = "tool_result"
-			entry.Text, meta.BodyOmitted = clampResult(m.Text)
+			var omitted bool
+			entry.Text, omitted = clampResult(m.Text)
+			meta.BodyOmitted = meta.BodyOmitted || omitted
 		case sessions.BlockSystemNotice:
 			entry.Kind = "notice"
 			entry.Text = clampText(m.Text, projectionSummaryBytes)
 		default:
 			entry.Text = clampText(m.Text, projectionTextBytes)
 		}
-		budget += len(entry.Text)
-		if budget > 2*projectionTextBytes && len(out) > 0 {
-			break
+		if entry.Text != m.Text && m.Meta.Kind != sessions.BlockPlan && m.Meta.Kind != sessions.BlockQuestion {
+			meta.BodyOmitted = true
 		}
-		out = append(out, entry)
+		out = append(out, fitStructuredProjection(entry))
 	}
 	return out
 }
@@ -220,11 +222,12 @@ func compactForProjection(in []sessions.Message) []sessions.SyncedMessage {
 // compactMeta copies the metadata into the projection's bounded form.
 func compactMeta(meta *sessions.StructuredMeta) *sessions.StructuredMeta {
 	copied := &sessions.StructuredMeta{
-		Kind:     meta.Kind,
-		CallID:   clampText(meta.CallID, 128),
-		ToolName: clampText(meta.ToolName, 64),
-		Summary:  clampText(meta.Summary, projectionSummaryBytes),
-		IsError:  meta.IsError,
+		Kind:        sessions.BlockKind(clampText(string(meta.Kind), 32)),
+		CallID:      clampText(meta.CallID, 128),
+		ToolName:    clampText(meta.ToolName, 64),
+		Summary:     clampText(meta.Summary, projectionSummaryBytes),
+		IsError:     meta.IsError,
+		BodyOmitted: meta.BodyOmitted,
 	}
 	for _, file := range meta.Files {
 		if len(copied.Files) >= 8 {
@@ -261,7 +264,75 @@ func compactMeta(meta *sessions.StructuredMeta) *sessions.StructuredMeta {
 		}
 		copied.Questions = append(copied.Questions, item)
 	}
+	before, _ := json.Marshal(meta)
+	after, _ := json.Marshal(copied)
+	if string(before) != string(after) {
+		copied.BodyOmitted = true
+	}
 	return copied
+}
+
+// fitStructuredProjection enforces a wire-size limit, including JSON escaping
+// and every metadata field. It preserves one output entry per input block; the
+// envelope planner can omit an oversized record explicitly, never silently lose
+// parallel calls while advancing the raw-record cursor.
+func fitStructuredProjection(entry sessions.SyncedMessage) sessions.SyncedMessage {
+	if entry.Meta == nil {
+		return entry
+	}
+	entry.Role = clampText(entry.Role, 32)
+	entry.Kind = clampText(entry.Kind, 32)
+	entry.Timestamp = clampText(entry.Timestamp, 64)
+	meta := compactMeta(entry.Meta)
+	entry.Meta = meta
+	for {
+		raw, _ := json.Marshal(entry)
+		if len(raw) <= maxStructuredProjectionBytes {
+			return entry
+		}
+		meta.BodyOmitted = true
+		if len(entry.Text) > 128 {
+			entry.Text = clampText(entry.Text, len(entry.Text)/2)
+			continue
+		}
+		// Shrink previews first, retaining the path and change counts.
+		shrunk := false
+		for i := range meta.Files {
+			if len(meta.Files[i].Preview) > 64 {
+				meta.Files[i].Preview = clampText(meta.Files[i].Preview, len(meta.Files[i].Preview)/2)
+				shrunk = true
+			}
+		}
+		if shrunk {
+			continue
+		}
+		switch {
+		case len(meta.Files) > 1:
+			meta.Files = meta.Files[:len(meta.Files)-1]
+		case len(meta.Plan) > 1:
+			meta.Plan = meta.Plan[:len(meta.Plan)-1]
+		case len(meta.Questions) > 0:
+			last := len(meta.Questions) - 1
+			if len(meta.Questions[last].Options) > 0 {
+				meta.Questions[last].Options = meta.Questions[last].Options[:len(meta.Questions[last].Options)-1]
+			} else if last > 0 {
+				meta.Questions = meta.Questions[:last]
+			} else {
+				meta.Questions = nil
+			}
+		case entry.Text != "":
+			entry.Text = ""
+		case len(meta.Files) > 0:
+			meta.Files = nil
+		case len(meta.Plan) > 0:
+			meta.Plan = nil
+		default:
+			// Normalize presentation-only scalars too: JSON can expand each
+			// control byte sixfold. Keep the bounded correlation ID intact.
+			meta.Summary = ""
+			entry.Role, entry.Kind, entry.Timestamp = "tool", "block", ""
+		}
+	}
 }
 
 // clampResult keeps a head and a tail of a tool result so a card can show what
@@ -271,7 +342,12 @@ func clampResult(text string) (string, bool) {
 		return text, false
 	}
 	half := projectionResultBytes / 2
-	return text[:half] + "…" + text[len(text)-half:], true
+	head := clampText(text, half)
+	start := len(text) - half
+	for start < len(text) && text[start]&0xC0 == 0x80 {
+		start++
+	}
+	return head + text[start:], true
 }
 
 func clampText(text string, limit int) string {

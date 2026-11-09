@@ -29,6 +29,16 @@ func (f *fakeTerminal) States() []terminal.Launch {
 	defer f.mu.Unlock()
 	return []terminal.Launch{f.launch}
 }
+func (f *fakeTerminal) BindSession(id string, item sessions.Session) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.launch.Key, f.launch.NativeSessionID = item.Key, item.ID
+	return nil
+}
+
+func (f *fakeTerminal) BindSessionFromHook(id string, item sessions.Session) error {
+	return f.BindSession(id, item)
+}
 func (f *fakeTerminal) Acknowledge(string) error { return nil }
 func (f *fakeTerminal) Supports(string) bool     { return true }
 func (f *fakeTerminal) Endpoint(string) (terminal.WorkerEndpoint, error) {
@@ -210,13 +220,15 @@ func (d fakeDirectory) Apply(item sessions.Session) (sessions.Session, error) {
 
 func TestStatusBindsNewLaunchToNativeSession(t *testing.T) {
 	cwd := t.TempDir()
+	home := t.TempDir()
 	created := time.Now().Add(-time.Minute)
 	session := sessions.Session{
-		Key: "claude:native-1", ID: "native-1", Agent: "claude", CWD: cwd,
+		Key: "claude:native-1", ID: "native-1", Agent: "claude", CWD: cwd, Home: home,
 		File: "C:/tmp/native-1.jsonl", Updated: time.Now(),
 	}
 	term := &fakeTerminal{launch: terminal.Launch{
-		ID: "0123456789abcdef0123456789abcdef", Agent: "claude", CWD: cwd,
+		ID: "0123456789abcdef0123456789abcdef", Key: "new-claude-123", Agent: "claude", CWD: cwd,
+		Home: home, DiscoveryReady: true,
 		Status: terminal.StatusRunning, Created: created,
 	}}
 	s := &Server{

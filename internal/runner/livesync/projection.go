@@ -13,6 +13,7 @@ import (
 	"fmt"
 
 	"agentrepo/internal/sessions"
+	builtinredact "agentrepo/internal/sessions/redact"
 )
 
 const (
@@ -217,12 +218,16 @@ func (b ProjectionBatch) Marshal() ([]byte, error) {
 func redactMessages(in []sessions.SyncedMessage, redact func(string) string) []sessions.SyncedMessage {
 	out := make([]sessions.SyncedMessage, len(in))
 	copy(out, in)
-	if redact == nil {
-		return out
-	}
 	for i := range out {
-		out[i].Text = redact(out[i].Text)
-		out[i].Meta = redactMeta(out[i].Meta, redact)
+		out[i].Text = builtinredact.Text(out[i].Text)
+		out[i].Meta = builtinredact.Structured(out[i].Meta)
+		if redact != nil {
+			out[i].Text = redact(out[i].Text)
+			out[i].Meta = redactMeta(out[i].Meta, redact)
+		}
+		// Callers may supply an expanding custom redactor, or messages loaded
+		// from a durable retry. Recheck the complete serialized card here too.
+		out[i] = fitStructuredProjection(out[i])
 	}
 	return out
 }

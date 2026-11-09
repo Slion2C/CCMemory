@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ShieldAlert } from "lucide-react";
 import {
+  checkStreamAuthentication,
   sessionStreamUrl,
   type Launch,
   type Session,
@@ -9,6 +10,7 @@ import {
   type StructuredMeta,
   type TurnState,
 } from "./api";
+import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
 import ToolCard from "./ToolCard";
 
@@ -17,6 +19,7 @@ type Props = {
   launch?: Launch;
   /** Panel-level activity so the header and composer agree before a frame. */
   activity?: TurnState;
+  active?: boolean;
   onSwitchToTerminal: () => void;
 };
 
@@ -66,6 +69,7 @@ function groupMessages(messages: StreamMessage[], running: boolean): ChatItem[] 
             meta: {
               ...current.meta,
               isError: current.meta.isError || meta.isError,
+              bodyOmitted: current.meta.bodyOmitted || meta.bodyOmitted,
               files: current.meta.files?.length ? current.meta.files : meta.files,
             },
           };
@@ -100,7 +104,7 @@ function groupMessages(messages: StreamMessage[], running: boolean): ChatItem[] 
  * Agent: closing it, or switching to the terminal tab, leaves the TUI exactly
  * where it was.
  */
-export default function ChatView({ session, launch, activity, onSwitchToTerminal }: Props) {
+export default function ChatView({ session, launch, activity, active = true, onSwitchToTerminal }: Props) {
   const [messages, setMessages] = useState<StreamMessage[]>([]);
   const [turnState, setTurnState] = useState<TurnState | undefined>();
   const [connected, setConnected] = useState(false);
@@ -120,8 +124,20 @@ export default function ChatView({ session, launch, activity, onSwitchToTerminal
     setHasOlder(false);
     setFollow(true);
 
+    setConnected(false);
+    const epoch = sessionEpoch();
+    const authSignal = sessionSignal();
+    let disposed = false;
+    const current = () => !disposed && !authSignal.aborted && sessionCurrent(epoch);
     const source = new EventSource(sessionStreamUrl(session.key));
+    const stop = () => {
+      source.close();
+      setConnected(false);
+      setMessages([]);
+    };
+    authSignal.addEventListener("abort", stop, { once: true });
     const handle = (event: MessageEvent<string>) => {
+      if (!current()) return;
       let frame: StreamFrame;
       try {
         frame = JSON.parse(event.data) as StreamFrame;
@@ -129,14 +145,16 @@ export default function ChatView({ session, launch, activity, onSwitchToTerminal
         return;
       }
       if (!isBlocks(frame.messages)) return;
-      if (event.type === "reset") {
-        setMessages(frame.messages);
-        setNotice(frame.reason ?? "会话文件已重建");
-      } else {
+      if (event.type === "append") {
         setMessages((current) => [...current, ...frame.messages]);
+      } else {
+        // Each EventSource reconnect opens a new server cursor. Its backlog
+        // replaces our window; appending it would duplicate the entire chat.
+        setMessages(frame.messages);
+        setNotice(event.type === "reset" ? frame.reason ?? "会话文件已重建" : "");
+        setHasOlder(Boolean(frame.hasOlder));
       }
-      setTurnState(frame.turnState as TurnState | undefined);
-      setHasOlder(Boolean(frame.hasOlder));
+      if (frame.turnState !== undefined) setTurnState(frame.turnState as TurnState);
       setError("");
     };
     const backlog = (event: MessageEvent<string>) => {
@@ -149,21 +167,30 @@ export default function ChatView({ session, launch, activity, onSwitchToTerminal
     source.addEventListener("append", append as EventListener);
     source.addEventListener("reset", reset as EventListener);
     source.onopen = () => {
+      if (!current()) return;
       setConnected(true);
       setError("");
     };
     source.onerror = () => {
+      if (!current()) return;
       setConnected(false);
       setError("会话流已断开，正在尝试重连…");
+      void checkStreamAuthentication().then((allowed) => {
+        if (!allowed && current()) stop();
+      }).catch(() => { /* A network failure is not an authentication verdict. */ });
     };
-    return () => source.close();
+    return () => {
+      disposed = true;
+      authSignal.removeEventListener("abort", stop);
+      source.close();
+    };
   }, [session.key]);
 
   // Follow the newest message unless the reader scrolled up.
   useEffect(() => {
-    if (!follow) return;
+    if (!follow || !active) return;
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [messages, follow]);
+  }, [messages, follow, active]);
 
   const onScroll = useCallback(() => {
     const element = scrollRef.current;
@@ -259,7 +286,8 @@ export default function ChatView({ session, launch, activity, onSwitchToTerminal
       )}
 
       <ChatComposer
-        launch={launch}
+        launch={launch?.key === session.key && (!launch.nativeSessionId || launch.nativeSessionId === session.id) ? launch : undefined}
+        sessionKey={session.key}
         activity={effectiveActivity}
         onSwitchToTerminal={onSwitchToTerminal}
       />

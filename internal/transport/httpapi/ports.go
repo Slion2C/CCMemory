@@ -74,6 +74,14 @@ type TerminalService interface {
 	Endpoint(id string) (terminal.WorkerEndpoint, error)
 }
 
+// SessionBinder persists the native session a new launch turned out to be.
+// BindSessionFromHook is for a binding the Agent itself reported, which is
+// authoritative and skips the pre-launch exclusion snapshot.
+type SessionBinder interface {
+	BindSession(id string, item sessions.Session) error
+	BindSessionFromHook(id string, item sessions.Session) error
+}
+
 // ActivityReader derives turn activity from a native transcript without opening
 // a live stream. Local mode wires it; a process without it reports no activity.
 type ActivityReader interface {

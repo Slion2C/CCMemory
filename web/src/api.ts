@@ -439,6 +439,8 @@ export type TerminalInput = {
   id: string;
   kind: TerminalInputKind;
   text?: string;
+  sessionKey?: string;
+  expectedHeadHash?: string;
 };
 
 export type TerminalInputResult = { status: string; id: string; kind: string };
