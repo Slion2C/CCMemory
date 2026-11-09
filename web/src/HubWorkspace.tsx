@@ -318,6 +318,14 @@ export default function HubWorkspace({
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [scanNotice, setScanNotice] = useState("");
+  const scanNoticeTimer = useRef<number | undefined>(undefined);
+  useEffect(
+    () => () => {
+      if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
+    },
+    [],
+  );
   const reload = useCallback(
     async (current: () => boolean) => {
       try {
@@ -509,12 +517,26 @@ export default function HubWorkspace({
   };
   const refresh = async () => {
     setBusy(true);
+    setScanNotice("");
+    if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
     try {
       if (admin) {
         await api("/hub/scan", "POST", {
           deviceId: entry === "local" ? device : "",
         });
+        // The Runner scans asynchronously; give it a moment so the reload sees
+        // the new candidates instead of the previous snapshot.
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        setScanNotice(
+          "已请求 Runner 扫描；新会话会出现在候选列表，列表可能需要几秒后刷新。",
+        );
+      } else {
+        setScanNotice("已刷新。");
       }
+      scanNoticeTimer.current = window.setTimeout(
+        () => setScanNotice(""),
+        6000,
+      );
       await reload(() => true);
     } catch (e) {
       setError(failure(e));
@@ -801,14 +823,26 @@ export default function HubWorkspace({
           {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
           <button onClick={onLogout}>退出</button>
           <button
-            aria-label="刷新会话"
+            type="button"
+            aria-label="刷新会话并扫描 Runner 新会话"
+            title="刷新会话，并让 Runner 扫描本地新会话"
             disabled={busy}
             onClick={() => void refresh()}
           >
-            <RefreshCw size={16} />
+            <RefreshCw
+              size={16}
+              className={busy ? "refreshing" : ""}
+              aria-hidden
+            />
+            {busy ? "扫描中…" : "刷新/扫描"}
           </button>
         </header>
         <div className="hub-content">
+          {scanNotice && (
+            <p className="panel-hint hub-scan-notice" role="status">
+              {scanNotice}
+            </p>
+          )}
           {error && (
             <p className="banner error" role="alert">
               {error}
@@ -820,6 +854,7 @@ export default function HubWorkspace({
               <p className="panel-hint">
                 发现不等于导入。选中会话后，Runner
                 会导入并持续推送后续变化；停止监听会保留Hub 历史和本地文件。
+                新会话创建后，点击右上角“刷新/扫描”让 Runner 重新发现。
               </p>
               <label>
                 Runner
@@ -882,6 +917,7 @@ export default function HubWorkspace({
                 {!candidates.length && (
                   <p className="panel-hint">
                     Runner 接入并完成发现后，本地候选会话会显示在这里。
+                    新建会话后请点击右上角“刷新/扫描”。
                   </p>
                 )}
                 {candidates.length > 0 && !filteredCandidates.length && (
