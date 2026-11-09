@@ -5,9 +5,41 @@ import (
 	"fmt"
 	"sync"
 
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
 )
+
+// handoffAgentDisplayNames is the single supported-Agent catalogue. The Hub
+// and lineage validate against this value through the handoffAdapters methods
+// below; neither package carries its own Agent list. Adding an Agent means
+// adding its adapters and this display entry.
+var handoffAgentDisplayNames = map[string]string{
+	claude.Agent:     "Claude",
+	codex.CodexAgent: "Codex",
+}
+
+// newHandoffAgentCatalog is the Hub's view of the same catalogue. Hub mode has
+// no device adapters, but it must expose exactly the Agents a Runner can
+// implement, so it uses this registry with no adapters registered.
+func newHandoffAgentCatalog() *handoffAdapters {
+	return &handoffAdapters{}
+}
+
+// Supported reports whether agent is a handoff-capable Agent.
+func (a *handoffAdapters) Supported(agent string) bool {
+	_, ok := handoffAgentDisplayNames[agent]
+	return ok
+}
+
+// Display returns the user-facing Agent name recorded in target titles.
+func (a *handoffAdapters) Display(agent string) string {
+	if display, ok := handoffAgentDisplayNames[agent]; ok {
+		return display
+	}
+	return agent
+}
 
 // sourceAdapter summarizes one source Agent. Implementations own their Agent's
 // native format and CLI; the engine and the Hub only see Agent-neutral ports.

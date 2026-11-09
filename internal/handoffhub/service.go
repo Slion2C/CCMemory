@@ -29,6 +29,14 @@ type TargetBinder interface {
 	BindHandoffTarget(ctx context.Context, in TargetBinding) (copyID string, err error)
 }
 
+// Agents is the injected Agent catalogue. The Hub validates source and target
+// Agents through it instead of carrying a list of its own; app is the only
+// composition root that knows which Agents implement handoff adapters.
+type Agents interface {
+	Supported(agent string) bool
+	Display(agent string) string
+}
+
 // TargetBinding is the Hub's request to bind one created target session.
 type TargetBinding struct {
 	TargetLineageID string
@@ -49,6 +57,7 @@ type Options struct {
 	Targets   TargetLineageCreator
 	Binder    TargetBinder
 	Redactor  handoff.Redactor
+	Agents    Agents
 }
 
 // Service is the Hub-side handoff administrator resource.
@@ -57,6 +66,7 @@ type Service struct {
 	sources   handoff.SourceResolver
 	summaries handoff.SummaryCAS
 	targets   TargetLineageCreator
+	agents    Agents
 	now       func() time.Time
 	newID     func(prefix string) string
 }
@@ -71,7 +81,7 @@ func New(repo handoff.AdminRepository, sources handoff.SourceResolver, opts Opti
 	if newID == nil {
 		newID = randomID
 	}
-	return &Service{repo: repo, sources: sources, summaries: opts.Summaries, targets: opts.Targets, now: now, newID: newID}
+	return &Service{repo: repo, sources: sources, summaries: opts.Summaries, targets: opts.Targets, agents: opts.Agents, now: now, newID: newID}
 }
 
 // Create persists a requested handoff. A repeated request id, or a repeated
@@ -81,7 +91,7 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 	if !caller.Admin {
 		return handoff.Record{}, handoff.ErrForbidden
 	}
-	in, err := normalizeCreate(in)
+	in, err := normalizeCreate(in, s.agents)
 	if err != nil {
 		return handoff.Record{}, err
 	}
@@ -94,7 +104,7 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 	}
 	// Reject an unsupported direction before any record or source stop exists,
 	// instead of stopping it and failing during the summary.
-	if !supportedHandoffAgent(source.Agent) {
+	if s.agents == nil || !s.agents.Supported(source.Agent) {
 		return handoff.Record{}, fmt.Errorf("%w：不支持的源 Agent %q", handoff.ErrInvalidRequest, source.Agent)
 	}
 	if source.Agent == in.TargetAgent {
@@ -417,7 +427,7 @@ func summaryFromRecord(record handoff.Record) handoff.Summary {
 	}
 }
 
-func normalizeCreate(in handoff.CreateRequest) (handoff.CreateRequest, error) {
+func normalizeCreate(in handoff.CreateRequest, agents Agents) (handoff.CreateRequest, error) {
 	in.SourceLineageID = strings.TrimSpace(in.SourceLineageID)
 	in.TargetDeviceID = strings.TrimSpace(in.TargetDeviceID)
 	in.TargetCwd = strings.TrimSpace(in.TargetCwd)
@@ -430,7 +440,7 @@ func normalizeCreate(in handoff.CreateRequest) (handoff.CreateRequest, error) {
 	if !handoff.ValidText(in.TargetDeviceID, 128) {
 		return in, fmt.Errorf("%w：目标设备无效", handoff.ErrInvalidRequest)
 	}
-	if !supportedHandoffAgent(in.TargetAgent) {
+	if agents == nil || !agents.Supported(in.TargetAgent) {
 		return in, fmt.Errorf("%w：不支持的目标 Agent %q", handoff.ErrInvalidRequest, in.TargetAgent)
 	}
 	if in.TargetCwd == "" || len(in.TargetCwd) > 4096 || !absolutePath(in.TargetCwd) || handoff.HasControl(in.TargetCwd) {
@@ -487,12 +497,6 @@ func differingTarget(record handoff.Record, in handoff.CreateRequest) string {
 	default:
 		return ""
 	}
-}
-
-// supportedHandoffAgent accepts the Agents both directions of this release can
-// hand off between.
-func supportedHandoffAgent(agent string) bool {
-	return agent == "claude" || agent == "codex"
 }
 
 func randomID(prefix string) string {

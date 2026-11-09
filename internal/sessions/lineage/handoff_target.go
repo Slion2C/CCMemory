@@ -6,29 +6,35 @@ import (
 	"time"
 )
 
+// HandoffAgents is the injected Agent catalogue. lineage validates and names
+// target Agents through it; the composition root owns which Agents exist, so
+// this package never carries a hardcoded list.
+type HandoffAgents interface {
+	Supported(agent string) bool
+	Display(agent string) string
+}
+
 // HandoffTitleSuffix marks the new lineage as the target side of a handoff.
 // The source title is kept so the relationship reads naturally. Unknown Agent
 // names fall back to the raw value instead of pretending a known direction.
-func HandoffTitleSuffix(sourceAgent, targetAgent string) string {
-	return "（" + handoffAgentDisplay(sourceAgent) + " → " + handoffAgentDisplay(targetAgent) + "）"
+func HandoffTitleSuffix(sourceAgent, targetAgent string, agents HandoffAgents) string {
+	return "（" + handoffAgentDisplay(sourceAgent, agents) + " → " + handoffAgentDisplay(targetAgent, agents) + "）"
 }
 
 // handoffAgentDisplay is the user-facing name recorded in the title. The
-// protocol keeps the raw Agent id (claude/codex); only the title localizes it.
-func handoffAgentDisplay(agent string) string {
-	switch agent {
-	case "claude":
-		return "Claude"
-	case "codex":
-		return "Codex"
-	default:
-		return agent
+// protocol keeps the raw Agent id; only the title localizes it.
+func handoffAgentDisplay(agent string, agents HandoffAgents) string {
+	if agents != nil {
+		if display := agents.Display(agent); display != "" {
+			return display
+		}
 	}
+	return agent
 }
 
-// validHandoffAgent accepts the Agents this release can hand off between.
-func validHandoffAgent(agent string) bool {
-	return agent == "claude" || agent == "codex"
+// validHandoffAgent accepts the Agents the injected catalogue supports.
+func validHandoffAgent(agent string, agents HandoffAgents) bool {
+	return agents != nil && agents.Supported(agent)
 }
 
 // HandoffTargetBinding is the target device's proof of one created native
@@ -54,14 +60,14 @@ type HandoffTargetBinding struct {
 // source's current head, a stopped run's final head, or the active lease base.
 // The source is allowed to advance after the summary is produced; the target
 // still records the cut as its parent.
-func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead string, now time.Time) (State, error) {
+func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead string, agents HandoffAgents, now time.Time) (State, error) {
 	if !productID(targetID) || targetID == source.ID {
 		return State{}, ErrConflict
 	}
 	if source.HiddenBranch() {
 		return State{}, ErrConflict
 	}
-	if !validHandoffAgent(targetAgent) || targetAgent == source.Agent {
+	if !validHandoffAgent(targetAgent, agents) || targetAgent == source.Agent {
 		return State{}, ErrConflict
 	}
 	cut, ok := sourceCutHead(source, expectedSourceHead)
@@ -72,7 +78,7 @@ func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead
 	target := State{
 		ID:               targetID,
 		RepoKey:          source.RepoKey,
-		Title:            title + HandoffTitleSuffix(source.Agent, targetAgent),
+		Title:            title + HandoffTitleSuffix(source.Agent, targetAgent, agents),
 		Agent:            targetAgent,
 		UpdatedAt:        now,
 		HistoryHead:      EmptyHead(),
@@ -126,7 +132,7 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 		}
 		existing, err := tx.State(targetID)
 		if err == nil {
-			if err := validateHandoffParent(source, existing); err != nil {
+			if err := validateHandoffParent(source, existing, s.agents); err != nil {
 				return err
 			}
 			if existing.Parent.Head.Hash != expectedSourceHead || existing.Agent != targetAgent {
@@ -138,7 +144,7 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 		if !errors.Is(err, ErrMissing) {
 			return err
 		}
-		target, err := DecideHandoffTarget(source, targetID, targetAgent, expectedSourceHead, s.now().UTC())
+		target, err := DecideHandoffTarget(source, targetID, targetAgent, expectedSourceHead, s.agents, s.now().UTC())
 		if err != nil {
 			return err
 		}
@@ -151,12 +157,20 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 	return out, err
 }
 
-// localNativeCopy reports whether the starting runtime already has the bound
+// localNativeCopy reports whether the starting runtime has a current local
 // native copy for this session. Such a start can resume the copy directly and
-// does not need a checkpoint covering HistoryHead. A session started on a
-// different Runner still needs a checkpoint (or must upload one first).
+// does not need a checkpoint covering HistoryHead. A bare DeviceCopies binding
+// is not enough: it may point at a stale copy or a history-only fork. The copy
+// must be observed by this Runner, or the lineage must be a handoff target
+// whose binding imported exactly this copy's first history window.
 func localNativeCopy(state State, runtime Runtime, copyID string) bool {
-	return copyID != "" && state.DeviceCopies[runtime.DeviceID] == copyID
+	if copyID == "" || state.DeviceCopies[runtime.DeviceID] != copyID {
+		return false
+	}
+	if observedStart(state, runtime.DeviceID) {
+		return true
+	}
+	return state.Parent != nil && state.Parent.Kind == ParentKindHandoff
 }
 
 // observedStart reports whether the starting device currently observes the
@@ -174,7 +188,7 @@ func observedStart(state State, device string) bool {
 // cut. It is used by both create and bind idempotency. The source may have
 // advanced after the cut was frozen, so compare against the recorded cut head,
 // not the source's current head.
-func validateHandoffParent(source, target State) error {
+func validateHandoffParent(source, target State, agents HandoffAgents) error {
 	if target.Parent == nil || target.Parent.Kind != ParentKindHandoff ||
 		target.Parent.LineageID != source.ID || target.Parent.CheckpointID != "" ||
 		!target.Parent.Head.Valid() {
@@ -189,7 +203,7 @@ func validateHandoffParent(source, target State) error {
 	}
 	// The target must name a different, supported Agent. This is the only
 	// Agent rule in lineage; request-time validation happens in handoffhub.
-	if !validHandoffAgent(target.Agent) || target.Agent == source.Agent || target.RepoKey != source.RepoKey {
+	if !validHandoffAgent(target.Agent, agents) || target.Agent == source.Agent || target.RepoKey != source.RepoKey {
 		return ErrConflict
 	}
 	return nil
@@ -197,11 +211,11 @@ func validateHandoffParent(source, target State) error {
 
 // ValidateHandoffBinding checks everything the target device reported before
 // the transaction writes the copy, history and opening state.
-func ValidateHandoffBinding(source, target State, in HandoffTargetBinding) (Copy, Head, error) {
+func ValidateHandoffBinding(source, target State, agents HandoffAgents, in HandoffTargetBinding) (Copy, Head, error) {
 	if in.TargetLineageID != target.ID || in.SourceLineageID != "" && in.SourceLineageID != source.ID {
 		return Copy{}, Head{}, ErrConflict
 	}
-	if err := validateHandoffParent(source, target); err != nil {
+	if err := validateHandoffParent(source, target, agents); err != nil {
 		return Copy{}, Head{}, err
 	}
 	if !validID(in.CopyID) || !validID(in.DeviceID) || !validID(in.HomeID) ||
@@ -244,7 +258,7 @@ func (s *Service) BindHandoffTarget(ctx context.Context, in HandoffTargetBinding
 		if err != nil {
 			return err
 		}
-		copy, head, err := ValidateHandoffBinding(source, target, in)
+		copy, head, err := ValidateHandoffBinding(source, target, s.agents, in)
 		if err != nil {
 			return err
 		}

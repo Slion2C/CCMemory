@@ -366,7 +366,7 @@ func (m *Manager) Acknowledge(id string) error {
 	// The state file is not the authority on whether the worker is alive: a
 	// worker can still hold the session lock after writing exited/failed. Probe
 	// the lock itself so acknowledging can never release a live reservation.
-	if records.WorkerLockHeld(m.Dir, spec.SessionLockKey()) {
+	if records.WorkerLockHeld(m.Dir, spec.SessionLockKey()) || m.unattributedLegacyLock(spec) {
 		return &LaunchError{
 			Message:  "原终端仍在运行，不能解除；请先退出原生 Agent 窗口",
 			LaunchID: id,

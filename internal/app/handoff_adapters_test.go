@@ -84,6 +84,21 @@ func TestHandoffAdaptersDispatchByAgent(t *testing.T) {
 	}
 }
 
+func TestHandoffAdaptersExposeAgentCatalog(t *testing.T) {
+	registry := newHandoffAgentCatalog()
+	for agent, display := range map[string]string{"claude": "Claude", "codex": "Codex"} {
+		if !registry.Supported(agent) || registry.Display(agent) != display {
+			t.Fatalf("catalog[%s] = %t / %q", agent, registry.Supported(agent), registry.Display(agent))
+		}
+	}
+	if registry.Supported("mystery") {
+		t.Fatal("unknown Agent reported as supported")
+	}
+	if display := registry.Display("mystery"); display != "mystery" {
+		t.Fatalf("unknown display = %q", display)
+	}
+}
+
 func TestHandoffAdaptersRejectUnknownAgents(t *testing.T) {
 	registry := newHandoffAdapters(
 		[]sourceAdapter{&fakeSourceAdapter{agent: "claude"}},

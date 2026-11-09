@@ -395,7 +395,7 @@ func TestDecideReserveAllowsObservedStartAcrossStaleStopUnknown(t *testing.T) {
 	}
 }
 
-func TestDecideReserveAllowsLocalCopyAcrossStaleStopUnknown(t *testing.T) {
+func TestDecideReserveRejectsBoundCopyWithoutObservationAcrossStopUnknown(t *testing.T) {
 	rt := Runtime{DeviceID: "A", ID: "new-runtime"}
 	old := Runtime{DeviceID: "A", ID: "old-runtime"}
 	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
@@ -412,9 +412,8 @@ func TestDecideReserveAllowsLocalCopyAcrossStaleStopUnknown(t *testing.T) {
 	}
 	q := Request{Action: "start.reserve", RunID: "run", ReservationID: "res", Runtime: rt, Copy: c, ExpectedHead: head, RecoveryConfirmed: true}
 	in := ReserveInputs{Caller: Caller{Principal: "a", Admin: true}, AllowRecovery: func(string) bool { return true }, Now: time.Now(), Bound: c, BoundOK: true}
-	d, handled, err := DecideReserve(state, q, in)
-	if err != nil || !handled || d.State.Reservation == nil {
-		t.Fatalf("local copy reserve = %+v, %v", d.State, err)
+	if _, _, err := DecideReserve(state, q, in); !errors.Is(err, ErrCheckpointLag) {
+		t.Fatalf("unobserved bound copy = %v, want ErrCheckpointLag", err)
 	}
 }
 

@@ -751,15 +751,20 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
 		engine := cfg.recoveryEngine()
 		summaries := contentfs.NewSummaryStore(cfg.DataDir)
+		// The Hub has no device adapters, but it validates handoff Agents
+		// through the same composition-root catalogue a Runner uses.
+		agentCatalog := newHandoffAgentCatalog()
 		app.Protocol = lineage.New(svc.db, lineage.Options{
 			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
 			ExtraCapabilities: nativeStateCapabilities(engine),
 			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
+			HandoffAgents:     agentCatalog,
 		})
 		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},
 			Redactor:  handoffRedactor{},
+			Agents:    agentCatalog,
 		})
 		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
 			Summaries: summaries,

@@ -84,20 +84,14 @@ func (c *codexTargetCreator) Create(ctx context.Context, task handoffengine.Task
 	if !ok {
 		return handoffengine.TargetCreation{}, handoffengine.ErrNotReady
 	}
-	home, err := canonicalCodexHome(c.codexHome)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法确定 Codex home：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	content, err := c.summaryContent(ctx, token, record.ID)
-	if err != nil {
-		return handoffengine.TargetCreation{}, fmt.Errorf("%w：无法下载摘要：%v", handoffengine.ErrTargetUnavailable, err)
-	}
-	message := handoff.InjectionMessage(record, content.Body)
 	// The Hub only learns the thread after target_report. If a previous attempt
 	// created the thread but the report was lost, resume the local receipt
-	// rather than creating a second native session.
+	// rather than creating a second native session. Check it before any
+	// download or home lookup so a later failure cannot fall through to
+	// creation.
+	var receipt *handoffTargetReceipt
 	if record.TargetThreadID == "" {
-		receipt, found, receiptErr := loadTargetReceipt(c.dataDir, record)
+		loaded, found, receiptErr := loadTargetReceipt(c.dataDir, record)
 		if receiptErr != nil {
 			return handoffengine.TargetCreation{}, &handoffengine.TargetCreateError{
 				Proof: handoff.TargetCreateProofUnknown,
@@ -105,23 +99,55 @@ func (c *codexTargetCreator) Create(ctx context.Context, task handoffengine.Task
 			}
 		}
 		if found {
-			if receipt.NativePath == "" {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, "",
+			if loaded.NativePath == "" {
+				return handoffengine.TargetCreation{}, targetBindError(loaded.ThreadID, "",
 					errors.New("本地目标会话记录缺少原生路径，拒绝重新创建"))
 			}
-			cwd := receipt.CWD
-			if cwd == "" {
-				cwd = record.TargetCwd
-			}
-			creation, readErr := c.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
-			if readErr != nil {
-				return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
-			}
-			creation.TurnStatus = receipt.TurnStatus
-			creation.FirstTurnCompleted = receipt.FirstTurnCompleted
-			creation.Recovered = true
-			return creation, nil
+			receipt = loaded
 		}
+	}
+	home, homeErr := canonicalCodexHome(c.codexHome)
+	if homeErr != nil {
+		homeErr = fmt.Errorf("无法确定 Codex home：%v", homeErr)
+	}
+	content, summaryErr := c.summaryContent(ctx, token, record.ID)
+	if summaryErr != nil {
+		summaryErr = fmt.Errorf("无法下载摘要：%v", summaryErr)
+	}
+	if homeErr != nil || summaryErr != nil {
+		cause := homeErr
+		if cause == nil {
+			cause = summaryErr
+		}
+		switch {
+		case receipt != nil:
+			return handoffengine.TargetCreation{}, recoverableTargetError(
+				receipt.ThreadID, receipt.NativePath, receipt.CWD,
+				fmt.Errorf("本地已有目标会话，但无法准备绑定：%w", cause))
+		case record.TargetThreadID != "":
+			return handoffengine.TargetCreation{}, recoverableTargetError(
+				record.TargetThreadID, record.TargetNativePath, record.TargetCwd,
+				fmt.Errorf("Hub 已记录目标线程，但无法准备绑定：%w", cause))
+		case homeErr != nil:
+			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, homeErr)
+		default:
+			return handoffengine.TargetCreation{}, fmt.Errorf("%w：%v", handoffengine.ErrTargetUnavailable, summaryErr)
+		}
+	}
+	message := handoff.InjectionMessage(record, content.Body)
+	if receipt != nil {
+		cwd := receipt.CWD
+		if cwd == "" {
+			cwd = record.TargetCwd
+		}
+		creation, readErr := c.readTargetTranscript(ctx, receipt.ThreadID, receipt.NativePath, cwd, message, home)
+		if readErr != nil {
+			return handoffengine.TargetCreation{}, targetBindError(receipt.ThreadID, receipt.NativePath, readErr)
+		}
+		creation.TurnStatus = receipt.TurnStatus
+		creation.FirstTurnCompleted = receipt.FirstTurnCompleted
+		creation.Recovered = true
+		return creation, nil
 	}
 	if record.TargetThreadID != "" {
 		creation, err := c.readTargetTranscript(ctx, record.TargetThreadID, record.TargetNativePath, record.TargetCwd, message, home)
@@ -299,6 +325,26 @@ func targetBindError(threadID, nativePath string, err error) error {
 		Proof:          handoff.TargetCreateProofThreadExists,
 		TargetIdentity: handoff.TargetIdentity{ThreadID: threadID, NativePath: nativePath},
 		Err:            err,
+	}
+}
+
+// recoverableTargetError preserves a known thread identity on a failure that
+// happened before the transcript could be read. It maps to target_create_failed
+// with proof thread_exists, so the Hub records the identity and a retry binds
+// the same session instead of creating another one. The cause must not wrap
+// ErrTargetUnavailable: an unavailable report may not carry a thread identity.
+func recoverableTargetError(threadID, nativePath, cwd string, err error) error {
+	if threadID == "" {
+		return err
+	}
+	return &handoffengine.TargetCreateError{
+		Proof: handoff.TargetCreateProofThreadExists,
+		TargetIdentity: handoff.TargetIdentity{
+			ThreadID:   threadID,
+			NativePath: nativePath,
+			CWD:        cwd,
+		},
+		Err: err,
 	}
 }
 

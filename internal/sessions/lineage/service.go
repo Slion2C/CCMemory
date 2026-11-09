@@ -22,6 +22,8 @@ type Service struct {
 	// committed. Digests are captured inside the same transaction as the
 	// cascade so a concurrently created handoff cannot leak a body.
 	summaryCleanup func(context.Context, []string) error
+	// agents is the injected Agent catalogue for cross-agent handoff targets.
+	agents HandoffAgents
 }
 
 type Options struct {
@@ -39,6 +41,9 @@ type Options struct {
 	// deleted lineage. The store captures digests inside the delete transaction
 	// and this callback runs after it commits. Nil leaves bodies untouched.
 	SummaryCleanup func(ctx context.Context, digests []string) error
+	// HandoffAgents is the injected Agent catalogue used to validate and name
+	// cross-agent handoff targets. Nil rejects every handoff target.
+	HandoffAgents HandoffAgents
 }
 
 func New(store Store, opts Options) *Service {
@@ -58,7 +63,7 @@ func New(store Store, opts Options) *Service {
 	return &Service{
 		store: store, now: opts.Now, verify: opts.VerifyCheckpoint,
 		allowRecovery: opts.AllowRecovery, capabilities: capabilities,
-		summaryCleanup: opts.SummaryCleanup,
+		summaryCleanup: opts.SummaryCleanup, agents: opts.HandoffAgents,
 	}
 }
 

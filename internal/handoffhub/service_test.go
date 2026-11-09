@@ -14,6 +14,25 @@ import (
 
 var testNow = time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 
+// testHubAgents is the Agent catalogue the Hub tests inject. Production uses
+// app's adapter registry.
+type testHubAgents struct{}
+
+func (testHubAgents) Supported(agent string) bool {
+	return agent == "claude" || agent == "codex"
+}
+
+func (testHubAgents) Display(agent string) string {
+	switch agent {
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	default:
+		return agent
+	}
+}
+
 type fakeRepo struct {
 	records map[string]handoff.Record
 	events  []handoff.Event
@@ -158,7 +177,8 @@ func newService(t *testing.T) (*handoffhub.Service, *fakeRepo, *fakeSources) {
 	}}
 	next := 0
 	service := handoffhub.New(repo, sources, handoffhub.Options{
-		Now: func() time.Time { return testNow },
+		Agents: testHubAgents{},
+		Now:    func() time.Time { return testNow },
 		NewID: func(prefix string) string {
 			next++
 			return fmt.Sprintf("%s%d", prefix, next)
@@ -175,6 +195,7 @@ func newServiceWithCAS(t *testing.T, cas handoff.SummaryCAS) (*handoffhub.Servic
 	}}
 	next := 0
 	service := handoffhub.New(repo, sources, handoffhub.Options{
+		Agents:    testHubAgents{},
 		Now:       func() time.Time { return testNow },
 		Summaries: cas,
 		NewID: func(prefix string) string {

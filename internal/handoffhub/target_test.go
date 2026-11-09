@@ -270,6 +270,7 @@ func TestTargetBindFailureRetriesWithSameNativeKey(t *testing.T) {
 		t.Fatalf("first bind = %+v, %v", failed, err)
 	}
 	adminService := handoffhub.New(repo, nil, handoffhub.Options{
+		Agents:    testHubAgents{},
 		Now:       func() time.Time { return testNow },
 		Summaries: cas,
 		Targets:   &fakeTargets{},
@@ -319,7 +320,8 @@ func TestTargetCreateFailureStoresProofAndNativeIdentity(t *testing.T) {
 
 	// Retry must keep the same thread and route to bind, not create again.
 	adminService := handoffhub.New(repo, nil, handoffhub.Options{
-		Now: func() time.Time { return testNow },
+		Agents: testHubAgents{},
+		Now:    func() time.Time { return testNow },
 	})
 	retried, err := adminService.Retry(context.Background(), admin, record.ID)
 	if err != nil {
@@ -352,7 +354,10 @@ func TestTargetCreateFailureWithoutEvidenceStaysLocked(t *testing.T) {
 	if got.TargetCreateProof != handoff.TargetCreateProofUnknown || got.TargetThreadID != "" {
 		t.Fatalf("record = %+v", got)
 	}
-	adminService := handoffhub.New(repo, nil, handoffhub.Options{Now: func() time.Time { return testNow }})
+	adminService := handoffhub.New(repo, nil, handoffhub.Options{
+		Agents: testHubAgents{},
+		Now:    func() time.Time { return testNow },
+	})
 	if _, err := adminService.Retry(context.Background(), admin, record.ID); !errors.Is(err, handoff.ErrNotRetryable) {
 		t.Fatalf("locked retry err = %v", err)
 	}
@@ -375,7 +380,10 @@ func TestTargetCreateFailureProvenNotStartedRetriesCreation(t *testing.T) {
 	if _, err := service.ReportTarget(context.Background(), "dev-target", record.ID, report); err != nil {
 		t.Fatalf("report: %v", err)
 	}
-	adminService := handoffhub.New(repo, nil, handoffhub.Options{Now: func() time.Time { return testNow }})
+	adminService := handoffhub.New(repo, nil, handoffhub.Options{
+		Agents: testHubAgents{},
+		Now:    func() time.Time { return testNow },
+	})
 	retried, err := adminService.Retry(context.Background(), admin, record.ID)
 	if err != nil {
 		t.Fatalf("retry: %v", err)

@@ -249,8 +249,9 @@ func TestAcknowledgeRefusesLiveWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTerminalState(t, dataDir, launch.ID, key, terminal.StatusRunning)
+	lockKey := launchLockKey(t, dataDir, launch.ID)
 
-	lock := flock.New(filepath.Join(dataDir, "launches", key+".lock"))
+	lock := flock.New(filepath.Join(dataDir, "launches", lockKey+".lock"))
 	locked, err := lock.TryLock()
 	if err != nil || !locked {
 		t.Fatalf("hold live session lock: %v %v", locked, err)
@@ -268,7 +269,7 @@ func TestAcknowledgeRefusesLiveWorker(t *testing.T) {
 	if message := errorMessage(t, response.Body.Bytes()); !strings.Contains(message, "仍在运行") {
 		t.Fatalf("live acknowledge error = %q", message)
 	}
-	if !heldLockStillAlive(t, dataDir, key) {
+	if !heldLockStillAlive(t, dataDir, lockKey) {
 		t.Fatal("acknowledge released the live worker's lock")
 	}
 	state := serve(t, s, "GET", "/api/status", "127.0.0.1:7433", "", "", "", "")
@@ -304,8 +305,9 @@ func TestAcknowledgeRefusesRecordedExitWhileWorkerRuns(t *testing.T) {
 	// A worker can write a terminal state and still hold its session lock while
 	// it finishes console teardown.
 	writeTerminalState(t, dataDir, launch.ID, key, terminal.StatusExited)
+	lockKey := launchLockKey(t, dataDir, launch.ID)
 
-	lock := flock.New(filepath.Join(dataDir, "launches", key+".lock"))
+	lock := flock.New(filepath.Join(dataDir, "launches", lockKey+".lock"))
 	locked, err := lock.TryLock()
 	if err != nil || !locked {
 		t.Fatalf("hold live session lock: %v %v", locked, err)
@@ -324,7 +326,7 @@ func TestAcknowledgeRefusesRecordedExitWhileWorkerRuns(t *testing.T) {
 	if message := errorMessage(t, response.Body.Bytes()); !strings.Contains(message, "仍在运行") {
 		t.Fatalf("live acknowledge error = %q", message)
 	}
-	if !heldLockStillAlive(t, dataDir, key) {
+	if !heldLockStillAlive(t, dataDir, lockKey) {
 		t.Fatal("acknowledge released the live worker's lock")
 	}
 	state, err := os.ReadFile(launchStatePath(dataDir, launch.ID))
@@ -346,6 +348,19 @@ func TestAcknowledgeRefusesRecordedExitWhileWorkerRuns(t *testing.T) {
 
 // heldLockStillAlive verifies the test-held lock: a fresh probe must fail while
 // the original lock object still owns it.
+func launchLockKey(t *testing.T, dataDir, id string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "launches", id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec terminal.Spec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatal(err)
+	}
+	return spec.SessionLockKey()
+}
+
 func heldLockStillAlive(t *testing.T, dataDir, key string) bool {
 	t.Helper()
 	probe := flock.New(filepath.Join(dataDir, "launches", key+".lock"))
