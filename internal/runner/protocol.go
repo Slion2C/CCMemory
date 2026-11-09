@@ -644,6 +644,11 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			return
 		}
 		s := snap.States[index]
+		// A connect-only lineage never freezes a package, so a pending save
+		// request is not even read or answered here.
+		if s.ConnectOnly() {
+			continue
+		}
 		request := s.CheckpointRequest
 		if request != nil && request.DeviceID != "" && request.DeviceID != p.device {
 			continue
@@ -726,6 +731,11 @@ func (p *ProtocolRunner) pendingCapturePath(id, copyID string) string {
 }
 
 func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, request *lineage.CheckpointRequest) error {
+	// Connect-only sessions never freeze or publish a native package, so an
+	// explicit save request cannot turn remote control into a backup.
+	if s.ConnectOnly() {
+		return nil
+	}
 	r := ProtocolReceipt{
 		LineageID: s.ID,
 		Copy:      c,
@@ -973,6 +983,17 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 		}
 		copies[copy.ID] = copy
 	}
+	// A connect-only session keeps lease authority current but never reads or
+	// sends a record. Observation is limited to the metadata handshake, so the
+	// native file is not scanned for upload either.
+	if s.ConnectOnly() {
+		if err := p.deferredMetadata(ctx, &s, &copy); err != nil {
+			return err
+		}
+		states[s.ID] = s
+		copies[copy.ID] = copy
+		return nil
+	}
 	// The window starts at the Hub head, or at the common head when the native
 	// file diverged. Step publishes at most one window per call.
 	if async {
@@ -1005,6 +1026,11 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 // in place, so a later step can retry before the stop is acknowledged.
 func (p *ProtocolRunner) uploadWith(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript, deferBodies bool) error {
 	if s.DiscardedBranch() {
+		return nil
+	}
+	// Defence in depth: a connect-only lineage must never send record bodies, even
+	// if a caller reaches this path with a prepared transcript.
+	if s.ConnectOnly() {
 		return nil
 	}
 	if bound := s.DeviceCopies[p.device]; bound != "" && bound != c.ID {
@@ -1173,7 +1199,17 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			q.Claim = r.Claim
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
-		if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && (p.StoppedHistory != nil || p.StoppedHistoryStream != nil) {
+		// Connect-only sessions deliberately upload no history. The evidence names
+		// the Hub head the session stopped at and records that the local tail was
+		// never sent, so it can never be mistaken for a restorable final package.
+		connectOnly := state.ConnectOnly()
+		if connectOnly {
+			r.Evidence.HistoryUnsynced = true
+			r.Evidence.FinalHistory = state.HistoryHead
+			r.Evidence.CheckpointID = ""
+			r.Checkpoint = nil
+			r.PendingCheckpoint = false
+		} else if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && (p.StoppedHistory != nil || p.StoppedHistoryStream != nil) {
 			copy := r.Copy
 			if p.StoppedHistoryStream != nil {
 				if _, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.StoppedHistoryStream); err != nil {
@@ -1197,7 +1233,7 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			// Final evidence names only the exact fully acknowledged native tail.
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
-		if r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
+		if !connectOnly && r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
 			if state.Lease != nil && state.Lease.RunID == run.ID && (p.CapturedHistory != nil || p.CapturedHistoryStream != nil) {
 				copy := r.Copy
 				if p.CapturedHistoryStream != nil {

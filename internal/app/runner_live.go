@@ -343,6 +343,10 @@ func (l *liveSync) baselineCheckpoint(sourceKey string) (string, error) {
 // (lease, epoch, runtime generation, heads and batch ID) is written before each
 // send, so a replay can be checked against the authority it belongs to.
 func (l *liveSync) flushCanonical(ctx context.Context, token string, runtime lineage.Runtime, s lineage.State, c lineage.Copy, item sessions.Session, maxBatches int) error {
+	// Connect-only sessions keep the Hub history where it is.
+	if s.ConnectOnly() {
+		return nil
+	}
 	// The budget and the persisted request both live here, so the directory must exist.
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return err
@@ -627,6 +631,9 @@ func (b *liveBlobStore) PutFile(ctx context.Context, kind, path string) (string,
 // replayed byte for byte, but only under the fence it was planned with. If that
 // authority is gone, the envelope is discarded and never sent under new authority.
 func (l *liveSync) sendProjection(ctx context.Context, store livesync.ObjectStore, token string, s lineage.State, c lineage.Copy, item sessions.Session, size int64) error {
+	if s.ConnectOnly() {
+		return nil
+	}
 	ps := livesync.ProjectionStore{Dir: l.dir}
 	sourceKey := s.ID
 	state, err := ps.LoadState(sourceKey)
@@ -954,6 +961,10 @@ func (l *liveSync) uploadDependencies(ctx context.Context, store livesync.Object
 // needs a new one, nothing automatic happens unless the operator enabled
 // bootstrap. Dependency-only changes move the closure without moving the cursor.
 func (l *liveSync) sendDelta(ctx context.Context, token string, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	// Connect-only sessions never upload native ranges or dependency objects.
+	if s.ConnectOnly() {
+		return nil
+	}
 	// The fence and expected head are read from the Hub now, after any canonical
 	// flush in this tick, so they match what the Hub will compare.
 	cur, err := l.currentLease(ctx, token, s, c)

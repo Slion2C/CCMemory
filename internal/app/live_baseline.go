@@ -363,6 +363,10 @@ func (l *liveSync) removeBaselineTask(lineageID string) error {
 // captureBaselineTask resumes the lineage's task when one exists. Otherwise it
 // captures and freezes a new candidate, then drives it.
 func (l *liveSync) captureBaselineTask(ctx context.Context, token string, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	// A connect-only session never captures or publishes a full native baseline.
+	if s.ConnectOnly() {
+		return nil
+	}
 	t, ok, err := l.loadBaselineTask(s.ID)
 	if err != nil {
 		return err

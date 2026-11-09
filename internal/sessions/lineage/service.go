@@ -41,9 +41,9 @@ func New(store Store, opts Options) *Service {
 	if opts.AllowRecovery == nil {
 		opts.AllowRecovery = func(string) bool { return true }
 	}
-	capabilities := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
+	capabilities := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, CapabilityConnectOnly}
 	for _, capability := range normalizeExtraCapabilities(opts.ExtraCapabilities) {
-		if capability == CapabilityLivePrefixFence || capability == CapabilityLiveQuotaStatus {
+		if capability == CapabilityLivePrefixFence || capability == CapabilityLiveQuotaStatus || capability == CapabilityConnectOnly {
 			continue
 		}
 		capabilities = append(capabilities, capability)
@@ -332,7 +332,9 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
 		return s.replacementAction(ctx, caller, q)
 	}
-	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" {
+	// A session policy change is an operator decision, not a device action: the
+	// authenticated administrator may change it without presenting a runtime.
+	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" && q.Action != "session.policy" {
 		return Result{}, ErrForbidden
 	}
 	hash := HashRequest(q)
@@ -350,7 +352,8 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			}
 			// Old runtimes may archive evidence for their own Run; they cannot
 			// mutate any current authority. All other actions require generation.
-			if q.Action != "archive.stale" {
+			// A session policy change names no runtime, so it is exempt.
+			if q.Action != "archive.stale" && q.Action != "session.policy" {
 				if err := currentRuntime(tx, q.Runtime); err != nil {
 					return err
 				}
@@ -850,9 +853,18 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	if q.Action == "run.fail" {
 		return runFail(state, q, now)
 	}
+	if q.Action == "session.policy" {
+		return setTransportPolicy(state, caller, q, now)
+	}
 	c, err := boundCopy(tx, state, q)
 	if err != nil {
 		return Result{}, err
+	}
+	// A connect-only lineage accepts control actions only. Content uploads are
+	// refused here as well as in the Runner, so a stale outbox, an old client or a
+	// forged request cannot turn remote control into a silent backup.
+	if state.ConnectOnly() && connectOnlyContentAction(q.Action) {
+		return Result{}, ErrTransportPolicy
 	}
 	switch q.Action {
 	case "run.stop":
@@ -869,6 +881,11 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	case "observer.register", "reconcile":
 		if bound := state.DeviceCopies[q.Runtime.DeviceID]; bound != "" && bound != c.ID {
 			return Result{}, ErrFenced
+		}
+		// Registration and heartbeat stay available to connect-only sessions. Only
+		// the record bodies are refused.
+		if state.ConnectOnly() && len(q.Lines) > 0 {
+			return Result{}, ErrTransportPolicy
 		}
 		return reconcile(tx, state, q, now)
 	case "observer.heartbeat":
@@ -1055,10 +1072,14 @@ func (s *Service) reserve(tx Transaction, caller Caller, state *State, copy Copy
 		}
 	}
 	state.Reservation = p
+	// Freeze the policy into the Run. A later session-policy change cannot alter
+	// what this Run already started under.
+	policy := NormalizeTransportPolicy(state.TransportPolicy)
 	if exists {
 		run.State, run.CopyID, run.SessionAcquired = "starting", copy.ID, "unknown"
+		run.TransportPolicy = policy
 	} else {
-		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: copy.ID, State: "starting", SessionAcquired: "unknown"}
+		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: copy.ID, State: "starting", SessionAcquired: "unknown", TransportPolicy: policy}
 	}
 	state.Runs[q.RunID] = run
 	state.CurrentRun = q.RunID
@@ -1424,7 +1445,14 @@ func stop(tx Transaction, state *State, q Request) (Result, error) {
 	if r.Evidence != nil {
 		return Result{}, ErrConflict
 	}
-	if !p.FinalHistory.Valid() {
+	// A connect-only Run uploaded no history, so it cannot name a local final
+	// head. Its evidence names the Hub head it stopped at and carries no
+	// checkpoint; such evidence never satisfies handoff, restore or recoverability.
+	if p.HistoryUnsynced {
+		if p.CheckpointID != "" || p.FinalHistory != state.HistoryHead {
+			return Result{}, ErrConflict
+		}
+	} else if !p.FinalHistory.Valid() {
 		return Result{}, ErrConflict
 	}
 	if p.CheckpointID != "" {

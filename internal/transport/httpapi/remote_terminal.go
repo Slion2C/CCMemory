@@ -33,6 +33,9 @@ type remoteRun struct {
 	ring    []byte
 	total   int64
 	size    []byte
+	// demand reports that this Runner gates output on browser subscription, so
+	// the Hub must tell it when the first viewer arrives and the last one leaves.
+	demand bool
 }
 
 func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocket.Conn, func(), error) {
@@ -101,6 +104,45 @@ func (s *Server) remoteAllowed(e sessions.ExecutionView, p auth.AuthPrincipal) b
 	return false
 }
 
+// terminalDemand reports whether this Runner gates terminal output on browser
+// subscription. It is a capability, not a permission: a Hub that does not see it
+// keeps the historical behaviour of buffering whatever the Runner sends.
+func (s *Server) terminalDemand(ctx context.Context, deviceID string) bool {
+	if s.Devices == nil || deviceID == "" {
+		return false
+	}
+	list, err := s.Devices.List(ctx)
+	if err != nil {
+		return false
+	}
+	for _, device := range list {
+		if device.ID == deviceID {
+			return device.Capabilities.TerminalDemand
+		}
+	}
+	return false
+}
+
+// setTerminalDemand tells a demand-capable Runner whether a browser is watching.
+// The write happens outside relayMu so a slow peer cannot stall other handlers.
+func (s *Server) setTerminalDemand(rr *remoteRun, active bool) {
+	if rr == nil || !rr.demand {
+		return
+	}
+	s.relayMu.Lock()
+	up := rr.up
+	if s.relays[rr.claim.SessionKey] != rr {
+		up = nil
+	}
+	s.relayMu.Unlock()
+	if up == nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = remoteWrite(writeCtx, up, remoteFrame{websocket.MessageText, wire.EncodeDemandFrame(active)})
+}
+
 func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	if p.DeviceID == "" || s.Executions == nil {
@@ -146,7 +188,10 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	if err != nil || current.Fence(claim, false) != nil {
 		return
 	}
-	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30)}
+	// Only a Runner that advertises demand gating may receive demand frames: an
+	// older Runner would forward an unknown text frame into its terminal input.
+	demand := s.terminalDemand(queryCtx, p.DeviceID)
+	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30), demand: demand}
 	s.relayMu.Lock()
 	if s.relays == nil {
 		s.relays = map[string]*remoteRun{}
@@ -169,7 +214,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 			c.conn.CloseNow()
 		}
 	}()
-	if remoteWrite(ctx, conn, remoteFrame{websocket.MessageText, []byte(`{"type":"ready"}`)}) != nil {
+	if remoteWrite(ctx, conn, remoteFrame{websocket.MessageText, wire.EncodeRelayReady(demand, false)}) != nil {
 		return
 	}
 	done := make(chan struct{})
@@ -207,8 +252,8 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		if kind == websocket.MessageBinary {
 			rr.total += int64(len(data))
 			rr.ring = append(rr.ring, data...)
-			if len(rr.ring) > wire.ReplayLimit {
-				rr.ring = append([]byte(nil), rr.ring[len(rr.ring)-wire.ReplayLimit:]...)
+			if len(rr.ring) > wire.RemoteReplayLimit {
+				rr.ring = append([]byte(nil), rr.ring[len(rr.ring)-wire.RemoteReplayLimit:]...)
 			}
 		} else {
 			rr.size = append([]byte(nil), data...)
@@ -268,6 +313,7 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		s.relayMu.Unlock()
 		return
 	}
+	first := len(rr.clients) == 0
 	rr.clients[watcher] = true
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(false, false)})
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, rr.size})
@@ -276,10 +322,25 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		remoteEnqueue(watcher, remoteFrame{websocket.MessageBinary, append([]byte(nil), rr.ring...)})
 	}
 	s.relayMu.Unlock()
+	// The first viewer asks the Runner to start sending; without a viewer the
+	// terminal output stays on the machine that owns the process.
+	if first {
+		s.setTerminalDemand(rr, true)
+	}
 	defer func() {
 		s.relayMu.Lock()
 		delete(rr.clients, watcher)
+		last := len(rr.clients) == 0
+		if last {
+			// The Hub is a relay, not an archive. Drop buffered output once nobody
+			// is watching, but keep the byte counter so a later replay reports the
+			// gap instead of pretending it saw everything.
+			rr.ring = nil
+		}
 		s.relayMu.Unlock()
+		if last {
+			s.setTerminalDemand(rr, false)
+		}
 		e, err := s.Executions.Get(context.Background(), rr.claim.SessionKey)
 		if err == nil && e.InputHolder == watcher.id {
 			s.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputVersion: e.InputVersion})

@@ -57,6 +57,12 @@ const CapabilityLivePrefixFence = "live-prefix-fence/v1"
 // An older Hub rejects the code, so a runner downgrades it to "unknown" first.
 const CapabilityLiveQuotaStatus = "live-quota-status/v1"
 
+// CapabilityConnectOnly is advertised in Snapshot when this Hub enforces the
+// connect-only transport policy. A Runner enables the policy only after seeing
+// it; a peer without the capability refuses the policy instead of silently
+// falling back to uploading history.
+const CapabilityConnectOnly = "connect-only/v1"
+
 // LiveFenceModePrefix is an opt-in live.publish fence. Its ExpectedHead is the
 // canonical head the batch was planned at. That head may be older than the tip,
 // as long as it is still a canonical record of the same lineage.

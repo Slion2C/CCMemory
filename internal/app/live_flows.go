@@ -59,6 +59,11 @@ func (t *liveTurn) failProjection(err error) {
 // metadata. A nil turn with a nil error means the lease names no known copy. A turn
 // returned together with an error must still be finished.
 func (l *liveSync) observeTurn(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) (*liveTurn, error) {
+	// A connect-only session is remote control only. There is nothing to upload,
+	// so the worker does not even open the native file for a sync decision.
+	if s.ConnectOnly() {
+		return nil, nil
+	}
 	if err := os.MkdirAll(filepath.Join(l.dir, "deltas"), 0o700); err != nil {
 		return nil, &liveSourceError{err}
 	}
