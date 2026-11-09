@@ -1,0 +1,183 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"agentrepo/internal/sessions"
+)
+
+// approvalServer wires a real execution view and the SQLite-backed approval store
+// so the handlers run their production permission checks.
+func approvalServer(t *testing.T) (*Server, string, string) {
+	t.Helper()
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	t.Cleanup(cleanup)
+	srv.Executions = sessions.NewExecutions(st)
+	srv.Approvals = st
+	token := pairBlobDevice(t, srv, "dev_approval01", []string{"*"})
+	control := dialRunner(t, srv, token)
+	t.Cleanup(func() { control.CloseNow() })
+	r := sessions.RunView{ID: "approval-run", DeviceID: "dev_approval01", RuntimeID: "rt-dev_approval01", NativeKey: "claude:approval"}
+	e, err := srv.Executions.Apply(context.Background(), "approval", sessions.ExecutionRequest{Action: "start", Run: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := e.Runs[r.ID].Claim(e.Key)
+	if _, err = srv.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "running", Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+	return srv, token, loginAdmin(t, srv)
+}
+
+func approvalBody(revision int64, expires time.Time) map[string]any {
+	return map[string]any{
+		"id": "approval-1", "revision": revision, "action": "command",
+		"title": "运行 npm test", "detail": "npm test -- --runInBand",
+		"reason": "需要执行测试", "options": []string{"allow_once", "deny"},
+		"expiresAt": expires.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func TestApprovalRequiresExplicitHumanDecision(t *testing.T) {
+	srv, deviceToken, admin := approvalServer(t)
+	expires := time.Now().UTC().Add(5 * time.Minute)
+
+	// The Runner creates the prompt. Identity fields come from the run, not the body.
+	rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, approvalBody(1, expires)), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	var created sessions.ApprovalRequest
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.State != sessions.ApprovalPending || created.DeviceID != "dev_approval01" || created.Digest == "" {
+		t.Fatalf("created = %+v", created)
+	}
+
+	// The device that owns the Run may not answer its own prompt.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", deviceToken,
+		mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once"}), "", nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("device decision = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// A browser sees the same prompt.
+	rec = hubCall(t, srv, http.MethodGet, "/api/hub/executions/approval/approvals", "", "", "", headerCookie(admin))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list = %d %s", rec.Code, rec.Body.String())
+	}
+	var listing struct {
+		Approvals []sessions.ApprovalRequest `json:"approvals"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listing); err != nil {
+		t.Fatal(err)
+	}
+	if len(listing.Approvals) != 1 || listing.Approvals[0].State != sessions.ApprovalPending {
+		t.Fatalf("listing = %+v", listing.Approvals)
+	}
+
+	// A stale revision is refused, so a decision cannot apply to a changed prompt.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "",
+		mustJSON(t, map[string]any{"revision": 2, "decision": "allow_once"}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale revision = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// The admin answers, and the answer is recorded once.
+	decide := mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once", "digest": created.Digest})
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "", decide, "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("decide = %d %s", rec.Code, rec.Body.String())
+	}
+	var decided sessions.ApprovalRequest
+	if err := json.Unmarshal(rec.Body.Bytes(), &decided); err != nil {
+		t.Fatal(err)
+	}
+	if decided.State != sessions.ApprovalDecided || decided.Decision != sessions.DecisionAllowOnce || decided.DecidedBy == "" {
+		t.Fatalf("decided = %+v", decided)
+	}
+
+	// A repeated identical decision is idempotent.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "", decide, "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("repeat decide = %d %s", rec.Code, rec.Body.String())
+	}
+	// A different decision conflicts.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "",
+		mustJSON(t, map[string]any{"revision": 1, "decision": "deny"}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflicting decision = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// The Hub cannot confirm on the phone's behalf; only the owning Runner can.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/confirm", "",
+		mustJSON(t, map[string]any{"decision": "allow_once", "consumed": true}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("browser confirm = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/confirm", deviceToken,
+		mustJSON(t, map[string]any{"decision": "allow_once", "consumed": true}), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("runner confirm = %d %s", rec.Code, rec.Body.String())
+	}
+	var confirmed sessions.ApprovalRequest
+	if err := json.Unmarshal(rec.Body.Bytes(), &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if confirmed.State != sessions.ApprovalConfirmed || confirmed.ConfirmedAt == nil {
+		t.Fatalf("confirmed = %+v", confirmed)
+	}
+}
+
+func TestApprovalRejectsChangedDigestAndForeignSession(t *testing.T) {
+	srv, deviceToken, admin := approvalServer(t)
+	expires := time.Now().UTC().Add(5 * time.Minute)
+	rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, approvalBody(1, expires)), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create = %d", rec.Code)
+	}
+	// A digest for another prompt is refused before any decision is stored.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "",
+		mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once", "digest": strings64ForTest()}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("changed digest = %d %s", rec.Code, rec.Body.String())
+	}
+	// The prompt cannot be answered through another session's route.
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/other/approvals/approval-1/decision", "",
+		mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once"}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("foreign session answered the prompt: %s", rec.Body.String())
+	}
+}
+
+func TestApprovalExpiredIsRefused(t *testing.T) {
+	srv, deviceToken, admin := approvalServer(t)
+	expires := time.Now().UTC().Add(2 * time.Second)
+	rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, approvalBody(1, expires)), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	// A prompt that is already past its deadline cannot be created.
+	past := approvalBody(2, time.Now().UTC().Add(-time.Minute))
+	past["id"] = "approval-old"
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, past), "", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expired create = %d %s", rec.Code, rec.Body.String())
+	}
+	// Let the first prompt expire and refuse its decision.
+	time.Sleep(2100 * time.Millisecond)
+	rec = hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals/approval-1/decision", "",
+		mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once"}), "http://127.0.0.1:7433", headerCookie(admin))
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expired decision = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func strings64ForTest() string {
+	return "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

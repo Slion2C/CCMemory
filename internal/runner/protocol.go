@@ -105,13 +105,21 @@ type ProtocolRunner struct {
 	Selection          map[string]string
 	DiscoverNew        func(context.Context, ProtocolReceipt) (sessions.Session, bool, error)
 
-	Dir        string
-	Transport  ProtocolTransport
-	Source     WorkspaceSource
-	Adapters   map[string]sessions.TranscriptAdapter
-	Acquire    func(context.Context, sessions.RunView) (AcquiredProcess, error)
-	BeforeStop func(context.Context, string, ProtocolReceipt) error
-	Active     func(context.Context, string, ProtocolReceipt, ManagedProcess) error
+	Dir       string
+	Transport ProtocolTransport
+	// Approvals and ApprovalAdapter are both nil unless the composition root
+	// wires an Agent adapter that can prove a blocked permission prompt. Without
+	// an adapter every prompt is answered in the terminal.
+	Approvals       ApprovalTransport
+	ApprovalAdapter ApprovalAdapter
+	// SessionPolicy is the transport policy stamped on lineages this Runner
+	// creates. Empty means the historical sync policy.
+	SessionPolicy string
+	Source        WorkspaceSource
+	Adapters      map[string]sessions.TranscriptAdapter
+	Acquire       func(context.Context, sessions.RunView) (AcquiredProcess, error)
+	BeforeStop    func(context.Context, string, ProtocolReceipt) error
+	Active        func(context.Context, string, ProtocolReceipt, ManagedProcess) error
 	// Capture freezes native objects locally; Publish performs network IO later.
 	// The capture mode is "quiesced" after a managed stop and "live" for a
 	// snapshot of a session whose process the Runner does not own.
@@ -492,6 +500,11 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	// Capture and checkpoint upload never run on the Step path. They are scheduled
 	// with this tick's token and snapshot, and a background worker runs them.
 	p.scheduleCapture(token, snap)
+	// Structured approvals are optional and never block the Run: a failed round
+	// only delays a prompt.
+	if err := p.syncApprovals(ctx, token, snap); err != nil {
+		log.Printf("Runner 审批同步未完成：%v", err)
+	}
 	if p.Live != nil {
 		// Live must not block: it only records the latest snapshot for a background worker.
 		p.Live(token, snap)
@@ -965,7 +978,7 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 	}
 	s, exists := states[copy.LineageID]
 	if !exists {
-		res, err := p.action(ctx, lineage.Request{Action: "lineage.create", LineageID: copy.LineageID, RepoKey: item.RepoKey})
+		res, err := p.action(ctx, lineage.Request{Action: "lineage.create", LineageID: copy.LineageID, RepoKey: item.RepoKey, TransportPolicy: p.SessionPolicy})
 		if err != nil {
 			return err
 		}

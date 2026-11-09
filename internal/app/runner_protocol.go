@@ -119,6 +119,7 @@ func captureBinding(manifestSHA, cutHash string, cutOffset int64) string {
 
 func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
 	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters, NativeReadAsync: cfg.DeltaInterval > 0}
+	p.SessionPolicy = cfg.SessionPolicy
 	p.Active = x.MaintainManaged
 	p.StoppedHistoryStream = stoppedCheckpointStream(cfg, source, adapters)
 	p.CapturedHistoryStream = capturedCheckpointStream(cfg, adapters)

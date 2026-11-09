@@ -123,6 +123,11 @@ type Config struct {
 	// new one after a rewrite, automatically. Off by default: without it the
 	// operator must save a full checkpoint, and live capture waits for it.
 	LiveBootstrap bool
+	// SessionPolicy is the transport policy stamped on lineages this Runner
+	// creates. "connect-only" keeps the session to live remote control: no
+	// history, projection, delta or checkpoint ever leaves the machine. Empty
+	// means the historical sync policy.
+	SessionPolicy string
 	// RecoveryVerificationEnabled lets hub mode issue recovery verification
 	// challenges. It is false by default and only hub mode reads it. Admin key
 	// and profile management does not depend on this switch.
@@ -655,6 +660,10 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
+		// Structured approvals relay a bounded prompt and exactly one human
+		// decision. The store is the only owner of that state; the Runner confirms
+		// separately whether the Agent consumed the answer.
+		app.Approvals = svc.db
 		// The store resolves accepted recovery evidence only while this switch
 		// is on. Set it before the first protocol read in Hub mode, and set it
 		// explicitly even when false so a future default cannot turn it on.

@@ -370,7 +370,20 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 				if !validID(q.RepoKey) || (!strings.HasPrefix(q.RepoKey, "git:") && !strings.HasPrefix(q.RepoKey, "local:")) {
 					return ErrConflict
 				}
+				// A new lineage may start connect-only, which is how an operator
+				// keeps a remote-control-only session from ever uploading content.
+				// An unknown policy is refused rather than silently downgraded.
+				policy := NormalizeTransportPolicy(q.TransportPolicy)
+				if !ValidTransportPolicy(policy) {
+					return ErrConflict
+				}
 				state = State{ID: q.LineageID, RepoKey: q.RepoKey, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+				if policy != TransportPolicySync {
+					stamp := now.UTC()
+					state.TransportPolicy = policy
+					state.TransportPolicyVersion = TransportPolicyVersion
+					state.TransportPolicyUpdatedAt = &stamp
+				}
 			} else if err != nil {
 				return err
 			}
