@@ -38,7 +38,7 @@ func Start(executable string, args, env []string) (*Job, error) {
 		Pdeathsig:                  syscall.SIGKILL,
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("无法建立 Linux user/PID namespace 进程树监督（检查 user namespace 与容器 seccomp 权限）：%w", err)
+		return nil, &NotCreatedError{Err: fmt.Errorf("无法建立 Linux user/PID namespace 进程树监督（检查 user namespace 与容器 seccomp 权限）：%w", err)}
 	}
 	j := &Job{cmd: cmd, done: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(j.done) }()

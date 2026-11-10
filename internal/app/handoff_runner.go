@@ -29,6 +29,7 @@ type handoffRunner struct {
 	client  *hubclient.ControlClient
 	engine  *agentstate.Engine
 	stop    *runnerengine.HandoffBridge
+	source  *runnerengine.Source
 	// adapters dispatches summaries and target creation by Agent. It is the
 	// only Agent lookup in the device path.
 	adapters *handoffadapter.Registry
@@ -55,7 +56,17 @@ func (h *handoffRunner) CreateTarget(ctx context.Context, task handoffengine.Tas
 	if h.adapters == nil {
 		return handoffengine.TargetCreation{}, fmt.Errorf("%w：目标 Agent 适配器未配置", handoffengine.ErrTargetUnavailable)
 	}
-	return h.adapters.CreateTarget(ctx, task)
+	created, err := h.adapters.CreateTarget(ctx, task)
+	if err == nil && h.source != nil {
+		// Register this explicit creation before reporting readiness to the Hub.
+		// Discovery otherwise runs only on reconnect or an explicit refresh, so
+		// an immediate start would miss the bound copy and demand a checkpoint.
+		h.source.Remember(sessions.Session{
+			Key: created.NativeKey, ID: created.ThreadID, Agent: task.Handoff.TargetAgent,
+			File: created.NativePath, Home: created.HomeID, CWD: created.CWD,
+		})
+	}
+	return created, err
 }
 
 func (h *handoffRunner) isReady() bool {

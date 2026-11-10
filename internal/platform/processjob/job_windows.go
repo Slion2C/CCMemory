@@ -26,24 +26,24 @@ type Job struct {
 func Start(executable string, args, env []string) (*Job, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, &NotCreatedError{Err: err}
 	}
 	j := &Job{handle: job}
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		j.Close()
-		return nil, err
+		return nil, &NotCreatedError{Err: err}
 	}
 	app, err := windows.UTF16PtrFromString(executable)
 	if err != nil {
 		j.Close()
-		return nil, err
+		return nil, &NotCreatedError{Err: err}
 	}
 	line, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{executable}, args...)))
 	if err != nil {
 		j.Close()
-		return nil, err
+		return nil, &NotCreatedError{Err: err}
 	}
 	environment := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
 	si := windows.StartupInfo{}
@@ -52,7 +52,7 @@ func Start(executable string, args, env []string) (*Job, error) {
 	err = windows.CreateProcess(app, line, nil, nil, false, windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT, &environment[0], nil, &si, &pi)
 	if err != nil {
 		j.Close()
-		return nil, err
+		return nil, &NotCreatedError{Err: err}
 	}
 	defer windows.CloseHandle(pi.Thread)
 	j.root = pi.Process

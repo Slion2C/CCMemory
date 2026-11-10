@@ -90,6 +90,14 @@ Runner 固定对象保存在 `runner/checkpoint-objects/`；恢复目标位于 `
 
 ## 同设备原生续跑
 
-历史已同步但观察租约已释放时，页面的本地启动先写入 `pending` Run，等待所属 Runner 验证文件实例及完整历史头；它不创建启动许可、不授予 managed lease。Runner 读到同一 Copy 与 Hub 历史完全一致后取得 observed lease，再通过 `start.reserve` / `lease.upgrade` 推进。文件缺失、被替换或历史不一致时不启动；所属 runtime 退出后，尚未消费的 pending Run 转为 `not_started`，允许重试。
+历史已同步但观察租约已释放时，页面的本地启动先写入 `pending` Run，等待所属 Runner 验证文件实例及完整历史头；它不创建启动许可、不授予 managed lease。当前维护设备可重新取得 observed lease，再通过 `start.reserve` / `lease.upgrade` 推进；其他设备通过覆盖当前历史的检查点准备和 `start.reserve` / `lease.activate` 接续。文件缺失、被替换或历史不一致时不直接启动；所属 runtime 退出后，尚未消费的 pending Run 转为 `not_started`，允许重试。
+
+### 维护设备与租约（2026-11-10）
+
+Lineage 持久保存 `maintenanceDeviceId`，与限时的 Lease 和 Runtime 身份分开。首次导入时由观察者建立归属；之后只有成功授予 managed lease 才转移维护责任。`pending`、准备启动、启动失败以及旧 Run 的迟到停止证据都不转移归属。
+
+受管运行的停止证据被接受时，在同一事务内将本设备的 managed lease 降为 observed，清除其 Run 引用，保留上传 claim 以接收最终检查点。A 停止后由 A 继续观察；B 真正激活后责任转到 B，B 停止后由 B 继续观察。B 的启动准备期间 A 可以让出临时租约，但维护归属仍保留到激活成功；准备失败后 A 可重新取得观察租约。
+
+租约过期、Runner 离线、Runtime 更换和 Hub 重启均不清除维护设备。即使其他设备的历史完全一致，也不能仅靠监听接管主历史；非维护设备新增内容仍隔离为待处理分歧。原设备重连后可用新的 Runtime 重新申请观察租约。旧数据缺少该字段时，优先从最高执行 epoch 的 Run 恢复归属；没有执行记录时使用已有租约的设备。
 
 这条路径只用于本机现有 Copy 的续跑。跨设备恢复仍要求 verified checkpoint 覆盖当前历史头；底层无 observed lease 的非空历史启动规则保持不变。

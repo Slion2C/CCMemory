@@ -34,6 +34,9 @@ _Avoid_: 用 Lease 表示进程、把 pending Run 当作已启动进程
 **Writer lease（写租约）**：某 runtime 对指定 lineage 的限时上传授权。observed 表示监听和推送更新的责任，managed（前端称执行租约）表示已接管的受管运行；两者都可上传。
 _Avoid_: 执行唯一证明
 
+**Maintaining device（维护设备）**：负责持续观察并推进会话历史的设备。首次导入建立归属，此后随成功的受管执行转移；停止执行或暂时离线不改变归属。
+_Avoid_: 将临时租约过期等同于维护责任转移
+
 **Handoff（同 Agent 接力）**：上层对停止源 Run、固定检查点、恢复目标 copy、启动目标 Run 等操作的编排，不是独立实体。底层协议只描述这些操作涉及的事实与条件。跨 Agent 的场景见 Cross-agent handoff，它不是同一流程的参数化。
 _Avoid_: Handoff 实体、底层接力状态机、将 Transfer 与 Handoff 当成两次不同交接
 

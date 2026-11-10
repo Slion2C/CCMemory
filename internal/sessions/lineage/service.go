@@ -548,6 +548,8 @@ func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
 
 // Expire applies clock/runtime fences without claiming that a process stopped.
 func Expire(tx StateRuntimeTx, state *State, now time.Time) error {
+	// Persist legacy ownership before dropping an expired runtime or lease.
+	state.MaintenanceDeviceID = state.MaintenanceDevice()
 	for id, run := range state.Runs {
 		if run.State != "pending" || run.Runtime.Generation == 0 {
 			continue
@@ -568,7 +570,7 @@ func Expire(tx StateRuntimeTx, state *State, now time.Time) error {
 		if err != nil && !errors.Is(err, ErrFenced) {
 			return err
 		}
-		if !now.Before(l.ExpiresAt) || err != nil {
+		if !now.Before(l.ExpiresAt) || err != nil || (l.Mode == "observed" && !state.CanObserve(l.Runtime.DeviceID)) {
 			if r, ok := state.Runs[l.RunID]; ok && r.State != "stopped" {
 				r.State = "stop_unknown"
 				state.Runs[r.ID] = r
@@ -634,6 +636,10 @@ func prefix(tx HistoryTx, id string, head Head) (bool, error) {
 }
 
 func grant(state *State, q Request, mode string, now time.Time) {
+	state.MaintenanceDeviceID = state.MaintenanceDevice()
+	if mode == "managed" || state.MaintenanceDeviceID == "" {
+		state.MaintenanceDeviceID = q.Runtime.DeviceID
+	}
 	state.Epoch++
 	state.Lease = &Lease{Claim: Claim{LeaseID: newID(), Epoch: state.Epoch, Runtime: q.Runtime, CopyID: q.Copy.ID}, Mode: mode, Base: state.HistoryHead, ExpiresAt: now.Add(leaseDuration)}
 	state.IssuedClaims[state.Lease.LeaseID] = state.Lease.Claim

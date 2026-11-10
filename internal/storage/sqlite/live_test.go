@@ -303,9 +303,9 @@ func TestLivePublishOldLeaseCannotReplayUnderNewLease(t *testing.T) {
 	f.stage(q)
 	f.apply(q)
 
-	// The lease expires, and another runtime takes it.
+	// The lease expires, and the maintainer reacquires a new fenced epoch.
 	f.clock.Add(120)
-	takeover := f.q("observer.register", f.b)
+	takeover := f.q("observer.register", f.a)
 	takeover.WantLease = true
 	if got := f.apply(takeover); got.State.Lease == nil || got.State.Lease.Epoch <= claim.Epoch {
 		t.Fatalf("takeover did not issue a new epoch: %+v", got.State.Lease)

@@ -650,6 +650,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	device := &handoffRunner{
 		dataDir: cfg.DataDir, client: transport,
 		engine: cfg.recoveryEngine(),
+		source: source,
 		stop:   handoffStop, ready: runnerReady,
 	}
 	device.adapters = cfg.agentCatalog().Handoff(agentcatalog.HandoffDeps{

@@ -284,13 +284,8 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		if r.State != "stop_unknown" {
 			continue
 		}
-		if hasWorkspaceCheckpoint(state) && p.Observed == nil && !localNativeCopy(state, q.Runtime, copyID) {
-			// An observed or locally bound copy is current even when an older
-			// runtime left a workspace checkpoint. A non-local start would need
-			// to restore the checkpoint and is refused while the old process is
-			// unproven.
-			return Decision{}, true, ErrConflict
-		}
+		// Coverage was checked above. An unproven old process requires explicit
+		// recovery and repository policy approval, including workspace restores.
 		if r.Runtime == q.Runtime && r.CopyID == copyID && p.Observed != nil {
 			continue
 		}
@@ -632,10 +627,21 @@ func DecideCheckpointPut(state State, q Request, bound Copy, headAt func(int64) 
 	cp.Archived = owns(&next, q) != nil
 	sameObserver := next.Lease != nil && next.Lease.Mode == "observed" && next.Lease.Runtime == cp.Claim.Runtime && next.Lease.CopyID == bound.ID
 	idleFinal := (next.Lease == nil && next.Epoch == cp.Claim.Epoch) || sameObserver
-	if cp.Archived && idleFinal && next.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
-		r := next.Runs[next.CurrentRun]
-		if r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == bound.ID && r.Evidence.FinalHistory == cp.CoversThrough && next.HistoryHead == cp.CoversThrough {
-			cp.Archived = false
+	for _, run := range next.Runs {
+		if run.Epoch > cp.Claim.Epoch {
+			idleFinal = false // a later successful execution supersedes this final package
+			break
+		}
+	}
+	if cp.Archived && idleFinal && next.MaintenanceDevice() == cp.Claim.Runtime.DeviceID && next.IssuedClaims[cp.Claim.LeaseID] == cp.Claim {
+		// A pending/failed attempt can replace CurrentRun before the previous
+		// executor's final checkpoint arrives. Bind to that proven epoch, not
+		// the most recent start intent. A new executor still fences this path.
+		for _, r := range next.Runs {
+			if r.Epoch == cp.Claim.Epoch && r.State == "stopped" && r.Evidence != nil && r.Runtime == cp.Claim.Runtime && r.CopyID == bound.ID && r.Evidence.FinalHistory == cp.CoversThrough && next.HistoryHead == cp.CoversThrough {
+				cp.Archived = false
+				break
+			}
 		}
 	}
 	if !cp.Archived {
@@ -713,7 +719,11 @@ func DecideStop(state State, q Request) (Decision, bool, error) {
 	}
 	next.Runs[r.ID] = r
 	if active {
-		next.Lease = nil
+		// Keep the same upload claim for late final-checkpoint reports, but
+		// atomically end managed execution and retain observation on this device.
+		next.Lease.Mode, next.Lease.RunID = "observed", ""
+		next.Lease.Base = next.HistoryHead
+		next.MaintenanceDeviceID = r.Runtime.DeviceID
 	}
 	if next.Reservation != nil && next.Reservation.RunID == r.ID {
 		next.Reservation = nil
@@ -841,7 +851,7 @@ func reconcileAt(state *State, headAt func(int64) (Head, error), q Request, now 
 	if q.Base == state.HistoryHead && local != q.Base {
 		result.Content = "adopt"
 	}
-	if q.WantLease && (result.Content == "synced" || result.Content == "adopt") {
+	if q.WantLease && state.CanObserve(q.Runtime.DeviceID) && (result.Content == "synced" || result.Content == "adopt") {
 		grant(state, q, "observed", now)
 		result.Authority = "claim"
 	}

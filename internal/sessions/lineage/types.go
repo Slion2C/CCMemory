@@ -263,6 +263,10 @@ type State struct {
 	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder       string                 `json:"inputHolder,omitempty"`
+
+	// MaintenanceDeviceID survives lease expiry and runtime replacement. Only
+	// successful managed activation transfers an established responsibility.
+	MaintenanceDeviceID string `json:"maintenanceDeviceId,omitempty"`
 }
 
 // Listening is a Runner-discovered native session. Discovery never imports it:

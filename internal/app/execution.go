@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -73,6 +74,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
+			var creationErr error
 			attempted := false
 			manager.Open = func(self, path string) error {
 				attempted = true
@@ -84,6 +86,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				}
 				var err error
 				job, err = processjob.Start(self, []string{"__terminal", path}, append(env, "AGENTREPO_WORKER_STDIO=1"))
+				creationErr = err
 				return err
 			}
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
@@ -91,7 +94,8 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				if job != nil {
 					return nil, (runnerengine.NewProcess(job, manager, launch.ID)).StartFailure(err)
 				}
-				if !attempted {
+				var notCreated *processjob.NotCreatedError
+				if !attempted || errors.As(creationErr, &notCreated) {
 					return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 				}
 				return nil, err

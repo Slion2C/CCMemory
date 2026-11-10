@@ -2,6 +2,7 @@ package lineage
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -417,6 +418,69 @@ func TestDecideReserveRejectsBoundCopyWithoutObservationAcrossStopUnknown(t *tes
 	}
 }
 
+func TestWorkspaceRecoveryRequiresCoverageConfirmationAndPolicy(t *testing.T) {
+	rt := Runtime{DeviceID: "B", ID: "runtime-b", Generation: 1}
+	c := Copy{ID: "copy-b", DeviceID: "B", LineageID: "lin"}
+	head := EmptyHead()
+	head, _ = Advance(head, []string{"{}\n"})
+	state := State{ID: "lin", RepoKey: "git:repo", HistoryHead: head, MaintenanceDeviceID: "A",
+		Runs:                 map[string]Run{"old": {ID: "old", Runtime: Runtime{DeviceID: "A"}, State: "stop_unknown"}},
+		Checkpoints:          map[string]Checkpoint{"cp": {ID: "cp", Recoverability: "partial", CoversThrough: head, Workspace: &sessions.WorkspaceCheckpoint{}}},
+		RestorableCheckpoint: "cp", Restorable: true}
+	for _, tc := range []struct {
+		name                       string
+		admin, confirm, allow, lag bool
+		want                       error
+	}{
+		{"confirmed", true, true, true, false, nil},
+		{"unconfirmed", true, false, true, false, ErrRecoveryConfirmation},
+		{"not_admin", false, true, true, false, ErrRecoveryConfirmation},
+		{"policy_forbidden", true, true, false, false, ErrForbidden},
+		{"lagging", true, true, true, true, ErrCheckpointLag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state
+			if tc.lag {
+				s.HistoryHead, _ = Advance(head, []string{"[]\n"})
+			}
+			q := Request{Action: "start.reserve", RunID: "run-b", ReservationID: "reservation", Runtime: rt, Copy: c, ExpectedHead: s.HistoryHead, CheckpointID: "cp", RecoveryConfirmed: tc.confirm}
+			d, _, err := DecideReserve(s, q, ReserveInputs{Caller: Caller{Admin: tc.admin}, AllowRecovery: func(string) bool { return tc.allow }, Now: time.Now(), Bound: c, BoundOK: true})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v want %v", err, tc.want)
+			}
+			if err == nil && (d.State.MaintenanceDeviceID != "A" || d.State.Lease != nil || d.State.Runs["old"].State != "stop_unknown") {
+				t.Fatal("reservation transferred ownership or invented stop evidence")
+			}
+		})
+	}
+}
+
+func TestActivationRechecksHeadIncludingOpenFork(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		t.Run(fmt.Sprintf("open_%t", open), func(t *testing.T) {
+			rt := Runtime{DeviceID: "B", ID: "runtime-b", Generation: 1}
+			c := Copy{ID: "copy-b", DeviceID: "B", LineageID: "lin"}
+			lines := make([]string, 120)
+			for i := range lines {
+				lines[i] = "{}\n"
+			}
+			head, _ := Advance(EmptyHead(), lines)
+			state := State{ID: "lin", Open: open, HistoryHead: head, MaintenanceDeviceID: "A", IssuedClaims: map[string]Claim{},
+				Runs:        map[string]Run{"b": {ID: "b", Runtime: rt, CopyID: c.ID, State: "starting"}},
+				Reservation: &Reservation{ID: "res", RunID: "b", Runtime: rt, CopyID: c.ID, ExpectedHead: head, CheckpointID: "cp"},
+				Checkpoints: map[string]Checkpoint{"cp": {ID: "cp", Recoverability: "partial", CoversThrough: head}}, RestorableCheckpoint: "cp", Restorable: true}
+			state.HistoryHead, _ = Advance(head, []string{"[]\n"})
+			q := Request{Action: "lease.activate", Runtime: rt, Copy: c, RunID: "b", ReservationID: "res", SessionAcquired: "yes", ProcessHandle: "native-b"}
+			if _, err := activate(&state, q, time.Now()); !errors.Is(err, ErrCheckpointLag) {
+				t.Fatalf("H121/C120 activation: %v", err)
+			}
+			if state.HistoryHead.Records != 121 || state.Lease != nil || state.MaintenanceDeviceID != "A" {
+				t.Fatal("rejection mutated history or ownership")
+			}
+		})
+	}
+}
+
 func TestActivateHandoffTargetWithoutCheckpoint(t *testing.T) {
 	rt := Runtime{DeviceID: "A"}
 	c := Copy{ID: "copy", DeviceID: "A", LineageID: "lin"}
@@ -528,7 +592,7 @@ func TestDecideStopEvidence(t *testing.T) {
 	}
 	q := Request{Action: "stop.evidence", RunID: "run", Runtime: rt, Copy: c, Claim: claim, Evidence: &Evidence{ID: "e", RunID: "run", Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: EmptyHead()}}
 	d, handled, err := DecideStop(state, q)
-	if err != nil || !handled || d.State.Lease != nil || d.State.Runs["run"].State != "stopped" || d.Result.Archived {
+	if err != nil || !handled || d.State.Lease == nil || d.State.Lease.Mode != "observed" || d.State.Lease.RunID != "" || d.State.Lease.Claim != claim || d.State.MaintenanceDeviceID != "A" || d.State.Runs["run"].State != "stopped" || d.Result.Archived {
 		t.Fatalf("stop = %+v, %v", d, err)
 	}
 	if state.Lease == nil || state.Runs["run"].State != "running" {

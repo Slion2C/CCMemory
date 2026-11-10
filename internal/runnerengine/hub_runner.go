@@ -339,6 +339,12 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		case "pending", "starting", "initializing", "running", "stopping":
 			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
 		case "stop_unknown":
+			// Confirmed cross-device recovery prepares this device's isolated
+			// native home/workspace, without changing the unknown source process.
+			// Hub checks policy before issuing the intent and again at reserve.
+			if run.RecoveryConfirmed && previous.Runtime.DeviceID != run.Runtime.DeviceID {
+				continue
+			}
 			// A local resume or an observed copy is current even when an older
 			// runtime left an unknown run. The old process is not this runtime;
 			// the local copy is the binding authority.

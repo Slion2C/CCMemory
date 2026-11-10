@@ -306,7 +306,7 @@ func TestLivePrefixFenceKeepsLeaseEpochAndRuntimeFences(t *testing.T) {
 	// A takeover fences the old lease: a replay with a new request ID and the same
 	// request ID both fail, because the owner check runs before the receipt lookup.
 	f.clock.Add(120)
-	takeover := f.q("observer.register", f.b)
+	takeover := f.q("observer.register", f.a)
 	takeover.WantLease = true
 	// The canonical head has moved, so the takeover must name the tip it observes.
 	takeover.Base, takeover.LocalHead = f.state().HistoryHead, f.state().HistoryHead
