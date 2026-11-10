@@ -4,10 +4,10 @@
 package workspace
 
 import (
+	"agentrepo/internal/platform/pathidentity"
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -44,23 +44,16 @@ func StableID(prefix, value string) string {
 	return prefix + hex.EncodeToString(sum[:16])
 }
 
-func PathKey(path string) string {
-	path = strings.ReplaceAll(path, "\\", "/")
-	if len(path) > 1 && path[1] == ':' || strings.HasPrefix(path, "//") {
-		path = strings.ToLower(path)
-	}
-	return strings.TrimRight(path, "/")
-}
+// PathKey keeps the historical name; the rule lives in platform/pathidentity.
+func PathKey(path string) string { return pathidentity.Workspace(path) }
 
-// RegisterWorkspace returns the existing catalog entry for the same device and
-// path, or adds one and makes it the project default when none is set.
 func RegisterWorkspace(c *WorkspaceCatalog, p Project, device, path string, now time.Time) ProjectWorkspace {
 	for _, w := range c.Workspaces {
-		if w.DeviceID == device && PathKey(w.Path) == PathKey(path) {
+		if w.DeviceID == device && pathidentity.Workspace(w.Path) == pathidentity.Workspace(path) {
 			return w
 		}
 	}
-	w := ProjectWorkspace{ID: StableID("workspace-", device+"\x00"+PathKey(path)), ProjectID: p.ID, DeviceID: device, Path: path, Kind: "repository", Status: "pending", CreatedAt: now}
+	w := ProjectWorkspace{ID: StableID("workspace-", device+"\x00"+pathidentity.Workspace(path)), ProjectID: p.ID, DeviceID: device, Path: path, Kind: "repository", Status: "pending", CreatedAt: now}
 	c.Workspaces[w.ID] = w
 	if p.Defaults == nil {
 		p.Defaults = map[string]string{}

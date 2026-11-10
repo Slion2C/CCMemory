@@ -1,12 +1,11 @@
 package appserver
 
 import (
+	"agentrepo/internal/platform/pathidentity"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -76,10 +75,10 @@ func (c *Client) Create(ctx context.Context, req CreateRequest) (CreateResult, e
 	}
 	result := CreateResult{
 		ThreadID:   threadID,
-		NativePath: normalizeNativePath(start.Thread.Path),
+		NativePath: pathidentity.NormalizeNative(start.Thread.Path),
 		Version:    start.Thread.CLIVersion,
 	}
-	if !samePath(threadCWD(start), absCWD) {
+	if !pathidentity.SameNative(threadCWD(start), absCWD) {
 		_ = first.Close()
 		return result, &CreateError{Phase: "thread/start", ThreadID: threadID, Err: &ProtocolError{
 			Reason: "thread/start 返回了不同的工作目录",
@@ -174,7 +173,7 @@ func (c *Client) verifyRecovery(ctx context.Context, threadID, cwd, message stri
 	if resume.Thread.ID != threadID {
 		return "", &RecoveryError{ThreadID: threadID, Detail: "thread/resume 返回了不同的线程 ID：" + resume.Thread.ID}
 	}
-	if !samePath(threadCWD(resume), cwd) {
+	if !pathidentity.SameNative(threadCWD(resume), cwd) {
 		return "", &RecoveryError{ThreadID: threadID, Detail: fmt.Sprintf("thread/resume 返回了不同的工作目录：%s", threadCWD(resume))}
 	}
 	if !approvalNever(resume.ApprovalPolicy) || resume.Sandbox.Type != "readOnly" {
@@ -183,12 +182,12 @@ func (c *Client) verifyRecovery(ctx context.Context, threadID, cwd, message stri
 
 	found, err := second.historyContainsFirstUserMessage(ctx, threadID, message)
 	if err != nil {
-		return normalizeNativePath(resume.Thread.Path), &RecoveryError{ThreadID: threadID, Detail: "无法读取目标会话历史", Cause: err}
+		return pathidentity.NormalizeNative(resume.Thread.Path), &RecoveryError{ThreadID: threadID, Detail: "无法读取目标会话历史", Cause: err}
 	}
 	if !found {
-		return normalizeNativePath(resume.Thread.Path), &InjectionMissingError{ThreadID: threadID, Detail: "目标会话历史中第一条用户消息不是注入消息"}
+		return pathidentity.NormalizeNative(resume.Thread.Path), &InjectionMissingError{ThreadID: threadID, Detail: "目标会话历史中第一条用户消息不是注入消息"}
 	}
-	return normalizeNativePath(resume.Thread.Path), nil
+	return pathidentity.NormalizeNative(resume.Thread.Path), nil
 }
 
 func (p *process) historyContainsFirstUserMessage(ctx context.Context, threadID, message string) (bool, error) {
@@ -362,32 +361,4 @@ func recoveryPathOr(primary, fallback string) string {
 		return primary
 	}
 	return fallback
-}
-
-func normalizeNativePath(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
-	if runtime.GOOS == "windows" {
-		switch {
-		case strings.HasPrefix(path, `\\?\UNC\`):
-			path = `\\` + path[len(`\\?\UNC\`):]
-		case strings.HasPrefix(path, `\\?\`):
-			path = path[len(`\\?\`):]
-		}
-	}
-	return filepath.Clean(path)
-}
-
-func samePath(a, b string) bool {
-	a = normalizeNativePath(a)
-	b = normalizeNativePath(b)
-	if a == "" || b == "" {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }

@@ -4,7 +4,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -23,16 +22,6 @@ func SafeName(id string) string {
 		clean = "handoff"
 	}
 	return clean
-}
-
-// samePath compares native paths case-insensitively on Windows.
-func samePath(a, b string) bool {
-	a = filepath.Clean(a)
-	b = filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }
 
 func copyFile(source, destination string) error {

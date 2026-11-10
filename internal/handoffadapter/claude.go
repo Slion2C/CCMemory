@@ -21,6 +21,7 @@ import (
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/platform/agenttext"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
@@ -294,7 +295,7 @@ func (n *claudeTargetNative) ReadSession(ctx context.Context, req ReadRequest) (
 	if inspectErr != nil || info.ID != req.ThreadID {
 		return handoffengine.TargetCreation{}, errors.New("目标原生会话身份与返回的会话 ID 不一致")
 	}
-	if req.CWD != "" && info.CWD != "" && !samePath(req.CWD, info.CWD) {
+	if req.CWD != "" && info.CWD != "" && !pathidentity.SameNative(req.CWD, info.CWD) {
 		return handoffengine.TargetCreation{}, errors.New("目标会话工作目录与预期不一致")
 	}
 	instance, err := fileidentity.ID(path)

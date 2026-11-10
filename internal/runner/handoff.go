@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"strings"
 
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 )
 
@@ -114,7 +113,7 @@ func (p *ProtocolRunner) handoffSession(ctx context.Context, receipt ProtocolRec
 		if copy.NativeKey != "" && item.Key != copy.NativeKey {
 			continue
 		}
-		if copy.HomeID != "" && item.Home != "" && !sameHome(item.Home, copy.HomeID) {
+		if copy.HomeID != "" && item.Home != "" && !pathidentity.SameHome(item.Home, copy.HomeID) {
 			continue
 		}
 		if item.File == "" || item.Agent == "" || item.ID == "" {
@@ -123,13 +122,4 @@ func (p *ProtocolRunner) handoffSession(ctx context.Context, receipt ProtocolRec
 		return item, nil
 	}
 	return sessions.Session{}, fmt.Errorf("%w：找不到原生会话文件", ErrHandoffNotManaged)
-}
-
-func sameHome(left, right string) bool {
-	if strings.EqualFold(filepath.Clean(left), filepath.Clean(right)) {
-		return true
-	}
-	l, lerr := filepath.EvalSymlinks(left)
-	r, rerr := filepath.EvalSymlinks(right)
-	return lerr == nil && rerr == nil && strings.EqualFold(l, r)
 }

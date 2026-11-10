@@ -3,10 +3,8 @@ package terminal
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"path/filepath"
-	"runtime"
-	"strings"
 
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/terminal/internal/records"
 )
 
@@ -21,26 +19,12 @@ func nativeCopyLockKey(spec Spec) string {
 	if id == "" {
 		id = newSessionKey(spec.Agent, spec.CWD)
 	}
-	sum := sha256.Sum256([]byte(spec.Agent + "\x00" + id + "\x00" + canonicalNativeHome(spec.Home)))
+	sum := sha256.Sum256([]byte(spec.Agent + "\x00" + id + "\x00" + pathidentity.CanonicalHome(spec.Home)))
 	return "copy-" + hex.EncodeToString(sum[:])
 }
 
-func canonicalNativeHome(home string) string {
-	if absolute, err := filepath.Abs(home); err == nil {
-		home = absolute
-	}
-	if resolved, err := filepath.EvalSymlinks(home); err == nil {
-		home = resolved
-	}
-	home = filepath.Clean(home)
-	if runtime.GOOS == "windows" {
-		home = strings.ToLower(home)
-	}
-	return home
-}
-
 func differentNativeHomes(a, b Spec) bool {
-	return a.Home != "" && b.Home != "" && canonicalNativeHome(a.Home) != canonicalNativeHome(b.Home)
+	return a.Home != "" && b.Home != "" && pathidentity.CanonicalHome(a.Home) != pathidentity.CanonicalHome(b.Home)
 }
 
 func sameNativeCopy(a, b Spec) bool {
