@@ -952,6 +952,22 @@ func (p *ProtocolRunner) storeStoppedCheckpoint(ctx context.Context, r *Protocol
 	return p.confirmCheckpoint(ctx, r.LineageID, *r.Checkpoint, result, true)
 }
 
+// homeLockDir is where the per-home observation lock lives. It deliberately
+// stays out of the Agent home: that directory belongs to the Agent, and on
+// Windows it can inherit deny ACEs from Agent sandboxes, which made every
+// observation fail with "Access is denied" while the Hub run stayed pending.
+// A stable hash of the home keeps one lock per home without leaking the path.
+func (p *ProtocolRunner) homeLockDir(home string) string {
+	root := p.Dir
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "agentrepo-observer-locks")
+	} else {
+		root = filepath.Join(root, "observer-locks")
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(home)))
+	return filepath.Join(root, hex.EncodeToString(sum[:8]))
+}
+
 // observe runs one copy's observation with the read mode of this Runner. With
 // NativeReadAsync it applies only finished reads and never waits for a native file.
 func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy) error {
@@ -971,7 +987,7 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 		return err
 	}
 	if p.homeLocks[home] == nil {
-		lock, err := datalock.Acquire(filepath.Join(home, ".agentrepo-runner"))
+		lock, err := datalock.Acquire(p.homeLockDir(home))
 		if err != nil {
 			return err
 		}
