@@ -38,10 +38,11 @@ const (
 	maxCompanionBytes int64 = 64 << 20
 	// maxDependencyUpdatesPerDelta bounds the companion updates in one delta manifest.
 	maxDependencyUpdatesPerDelta = 256
-	// liveTick is how often the worker looks at leases. Projection is due after
-	// its own quiet period, so this only bounds reaction time; a finished
-	// preparation wakes the worker immediately instead of waiting for the tick.
-	liveTick = time.Second
+	// liveTick is how often the worker looks at leases. Projection is due on the
+	// observation right after a change, so this is the sampling interval that
+	// bounds how late a new record can be noticed. A finished preparation wakes
+	// the worker sooner than the tick.
+	liveTick = 500 * time.Millisecond
 	// liveBudgetWindow is the window of the persisted upload budget.
 	liveBudgetWindow = time.Hour
 )

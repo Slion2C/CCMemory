@@ -15,9 +15,9 @@ func TestProjectionDebounceFollowsManagedActivity(t *testing.T) {
 	worker := newSchedWorker(t.TempDir(), 1<<20, clock)
 	dirty := &sourceTrack{projChanged: schedT0, projDirty: schedT0}
 
-	active := &liveTurn{now: schedT0.Add(1500 * time.Millisecond), tr: dirty, active: true}
+	active := &liveTurn{now: schedT0.Add(time.Millisecond), tr: dirty, active: true}
 	if !worker.projectionDue(active) {
-		t.Fatal("active run waited for the background quiet period")
+		t.Fatal("active run waited for a quiet period")
 	}
 
 	observed := &liveTurn{now: schedT0.Add(1500 * time.Millisecond), tr: dirty}
