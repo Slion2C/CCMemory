@@ -138,26 +138,23 @@ export default function ChatComposer({
         <span className={`chat-activity ${activity ?? "idle"}`} data-testid="chat-activity">
           {statusLabel ?? activityLabel(activity)}
         </span>
-        <div className="chat-composer-actions">
-          {showTerminalSwitch && (
-            <button type="button" className="chat-terminal-link" onClick={onSwitchToTerminal}>
-              <Terminal size={13} aria-hidden />
-              终端
-            </button>
-          )}
-          {(showInterrupt || activity === "running_tool" || activity === "thinking") && (
-            <button
-              type="button"
-              className="chat-interrupt"
-              data-testid="chat-interrupt"
-              disabled={busy}
-              onClick={() => void interrupt()}
-            >
-              <Square size={13} aria-hidden />
-              中断
-            </button>
-          )}
-        </div>
+        {showTerminalSwitch && (
+          <button type="button" onClick={onSwitchToTerminal} data-testid="chat-open-terminal">
+            <Terminal size={15} aria-hidden />切到终端
+          </button>
+        )}
+        {(showInterrupt || activity === "running_tool" || activity === "thinking") && (
+          <button
+            type="button"
+            className="chat-interrupt"
+            data-testid="chat-interrupt"
+            disabled={busy}
+            onClick={() => void interrupt()}
+          >
+            <Square size={13} aria-hidden />
+            中断
+          </button>
+        )}
       </div>
       {blocked && (
         <p className="chat-fence" role="alert" data-testid="chat-fence">

@@ -171,7 +171,8 @@ test("对话视图渲染消息、工具卡片与任务清单，终端保持连�
   // Messages come from the transcript stream, not from the terminal screen.
   await expect(page.getByTestId("chat-message").first()).toContainText("把按钮改成圆角");
 
-  // A tool call and its result are one card, with the record-level patch.
+  // A tool call and its result become one card inside the execution details.
+  await page.getByTestId("chat-execution-group").locator("summary").first().click();
   const tool = page.getByTestId("chat-tool").first();
   await expect(tool).toContainText("Edit");
   await tool.locator(".chat-card-head").click();

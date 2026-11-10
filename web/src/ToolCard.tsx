@@ -16,6 +16,7 @@ type Props = {
   text?: string;
   /** A tool result has not arrived yet: the call is still running. */
   pending?: boolean;
+  resultKnown?: boolean;
 };
 
 function countLabel(additions?: number, deletions?: number): string {
@@ -27,7 +28,8 @@ function countLabel(additions?: number, deletions?: number): string {
 
 function planIcon(status: string) {
   if (status === "completed") return <CircleCheck size={14} aria-hidden />;
-  if (status === "in_progress") return <LoaderCircle size={14} className="spin" aria-hidden />;
+  if (status === "in_progress")
+    return <LoaderCircle size={14} className="spin" aria-hidden />;
   return <Circle size={14} aria-hidden />;
 }
 
@@ -43,8 +45,14 @@ function planLabel(status: string): string {
  * permission request. It never offers to answer a terminal prompt; an approval
  * card points back at the terminal, because that state lives only on screen.
  */
-export default function ToolCard({ meta, text, pending = false }: Props) {
+export default function ToolCard({
+  meta,
+  text,
+  pending = false,
+  resultKnown = false,
+}: Props) {
   const [open, setOpen] = useState(false);
+  const expanded = open || !!meta.isError;
   const body = text ?? "";
   const expandable = body !== "" || (meta.files?.length ?? 0) > 0;
   const title = meta.toolName || "工具";
@@ -88,20 +96,30 @@ export default function ToolCard({ meta, text, pending = false }: Props) {
             )}
           </div>
         ))}
-        <p className="chat-card-note">在终端中回答这个问题；对话视图不会代你选择。</p>
+        <p className="chat-card-note">
+          在终端中回答这个问题；对话视图不会代你选择。
+        </p>
       </section>
     );
   }
 
   if (meta.kind === "approval_request") {
     return (
-      <section className="chat-card approval" data-testid="chat-approval" role="status">
+      <section
+        className="chat-card approval"
+        data-testid="chat-approval"
+        role="status"
+      >
         <header>
           <ShieldAlert size={15} aria-hidden />
-          <strong>等待终端确认</strong>
+          <strong>审批记录</strong>
         </header>
-        <p className="chat-card-summary">{meta.summary ?? "Agent 请求执行一项需要确认的操作。"}</p>
-        <p className="chat-card-note">请在终端中确认；这里不会代发按键，避免误授权。</p>
+        <p className="chat-card-summary">
+          {meta.summary ?? "Agent 请求执行一项需要确认的操作。"}
+        </p>
+        <p className="chat-card-note">
+          这是已记录的审批事件；当前是否仍需确认，以终端和实时状态为准。
+        </p>
       </section>
     );
   }
@@ -115,26 +133,39 @@ export default function ToolCard({ meta, text, pending = false }: Props) {
       <button
         type="button"
         className="chat-card-head"
-        aria-expanded={open}
+        aria-expanded={expanded}
         onClick={() => expandable && setOpen((value) => !value)}
       >
         <SquareTerminal size={15} aria-hidden />
         <span className="chat-card-tool">{title}</span>
         <code className="chat-card-summary">{meta.summary ?? ""}</code>
-        {pending && !meta.isError && <span className="chat-card-state running">运行中</span>}
+        {pending && !meta.isError && (
+          <span className="chat-card-state running">运行中</span>
+        )}
+        {!pending && !meta.isError && (
+          <span className="chat-card-state">
+            {resultKnown ? "已完成" : "结果未同步"}
+          </span>
+        )}
         {meta.isError && <span className="chat-card-state failed">失败</span>}
-        {meta.bodyOmitted && <span className="chat-card-state omitted">长输出已省略</span>}
+        {meta.bodyOmitted && (
+          <span className="chat-card-state omitted">长输出已省略</span>
+        )}
       </button>
-      {open && (
+      {expanded && (
         <div className="chat-card-body">
           {(meta.files ?? []).map((file) => (
             <div key={file.path} className="chat-diff">
               <div className="chat-diff-head">
                 <FileDiff size={14} aria-hidden />
                 <code>{file.path}</code>
-                <span className="chat-diff-count">{countLabel(file.additions, file.deletions)}</span>
+                <span className="chat-diff-count">
+                  {countLabel(file.additions, file.deletions)}
+                </span>
               </div>
-              {file.preview && <pre className="chat-diff-body">{file.preview}</pre>}
+              {file.preview && (
+                <pre className="chat-diff-body">{file.preview}</pre>
+              )}
             </div>
           ))}
           {body && <pre className="chat-card-text">{body}</pre>}

@@ -1,19 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, ShieldAlert } from "lucide-react";
 import {
   checkStreamAuthentication,
+  agentName,
   sessionStreamUrl,
   type Launch,
   type Session,
   type StreamFrame,
   type StreamMessage,
-  type StructuredMeta,
   type TurnState,
 } from "./api";
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
-import ToolCard from "./ToolCard";
-import { groupMessages, roleLabels } from "./chatItems";
+import ConversationMessages from "./ConversationMessages";
 
 type Props = {
   session: Session;
@@ -139,7 +138,6 @@ export default function ChatView({ session, launch, activity, active = true, onS
   }, []);
 
   const running = turnState === "running_tool" || turnState === "thinking";
-  const items = useMemo(() => groupMessages(toMessages(messages), running), [messages, running]);
   const effectiveActivity = turnState ?? activity;
   const awaitingApproval = effectiveActivity === "awaiting_approval";
 
@@ -152,43 +150,12 @@ export default function ChatView({ session, launch, activity, active = true, onS
           </p>
         )}
         {notice && <p className="chat-notice">{notice}</p>}
-        {items.length === 0 ? (
+        {messages.length === 0 ? (
           <p className="chat-empty" data-testid="chat-empty">
             {connected ? "等待 Agent 的第一条输出…" : "正在连接会话流…"}
           </p>
         ) : (
-          items.map((item, index) => {
-            if (item.kind === "notice") {
-              return (
-                <p key={index} className="chat-divider" data-testid="chat-notice">
-                  {item.text}
-                </p>
-              );
-            }
-            if (item.kind === "tool") {
-              return (
-                <ToolCard
-                  key={item.meta.callId ?? `tool-${index}`}
-                  meta={item.meta}
-                  text={item.text}
-                  pending={item.pending}
-                />
-              );
-            }
-            return (
-              <article
-                key={index}
-                className={`chat-message ${item.role}`}
-                data-testid="chat-message"
-              >
-                <header>
-                  <span className="chat-role">{roleLabels[item.role] ?? item.role}</span>
-                  {item.time && <time className="chat-time">{item.time.slice(11, 16)}</time>}
-                </header>
-                <p className="chat-text">{item.text}</p>
-              </article>
-            );
-          })
+          <ConversationMessages messages={toMessages(messages)} agentName={agentName(session.agent)} running={running} />
         )}
         <div ref={endRef} />
       </div>

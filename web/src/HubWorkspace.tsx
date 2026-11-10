@@ -1294,6 +1294,8 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
+              <details className="hub-chat-session-details" open={tab !== "chat"}>
+                <summary hidden={tab !== "chat"}>会话管理与恢复详情</summary>
               {admin && (
                 <HandoffPanel
                   admin={admin}
@@ -1595,6 +1597,7 @@ export default function HubWorkspace({
                   )}
                 </section>
               )}
+              </details>
               {tab === "history" ? (
                 <SessionHistory
                   id={v.id}
@@ -1604,6 +1607,7 @@ export default function HubWorkspace({
                 <HubChatView
                   key={v.state.lineageId}
                   lineageId={v.state.lineageId}
+                  agent={v.agent}
                   run={run}
                   runnerOnline={devices.find((device) => device.id === run?.runtime.deviceId)?.online ?? !admin}
                   onSwitchToTerminal={() => setTab("terminal")}
