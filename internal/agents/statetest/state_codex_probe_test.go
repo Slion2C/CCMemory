@@ -38,7 +38,7 @@ func TestCodexProbeTargetUsesCodexHomeAndLoginStatus(t *testing.T) {
 		}
 	}
 	t.Setenv("FAKE_AUTH", "")
-	t.Setenv("FAKE_VERSION", "codex-cli 0.167.0")
+	t.Setenv("FAKE_VERSION", "codex-cli 0.168.0")
 	authMarker := filepath.Join(t.TempDir(), "auth-marker")
 	t.Setenv("FAKE_AUTH_MARKER", authMarker)
 	target, err = testStateEngine().ProbeTargetFor(context.Background(), codex.CodexAgent, bin, home)

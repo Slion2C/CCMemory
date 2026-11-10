@@ -149,7 +149,7 @@ func TestCodexExportRejectsIncompleteOrDependentRollouts(t *testing.T) {
 		{"identity", func(s string) string {
 			return strings.ReplaceAll(s, testSessionID, "ffffffff-1111-4222-8333-444455556666")
 		}, agentstate.ErrSessionMismatch},
-		{"writer version", func(s string) string { return strings.Replace(s, "0.166.0", "0.167.0", 1) }, agentstate.ErrCLIVersionUnsupported},
+		{"writer version", func(s string) string { return strings.Replace(s, "0.166.0", "0.168.0", 1) }, agentstate.ErrCLIVersionUnsupported},
 		{"history base", func(s string) string {
 			return strings.Replace(s, `"originator":`, `"history_base":{"thread_id":"ffffffff-1111-4222-8333-444455556666","end_ordinal_exclusive":8,"end_byte_offset":1024},"originator":`, 1)
 		}, codex.ErrCodexDependency},

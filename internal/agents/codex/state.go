@@ -17,7 +17,12 @@ import (
 const (
 	CodexAgent         = "codex"
 	CodexMinCLIVersion = "0.163.0"
-	CodexMaxCLIVersion = "0.167.0"
+	// CodexMaxCLIVersion is the exclusive upper bound: AgentState treats the
+	// range as [min, max). Keeping it equal to the newest supported release
+	// (0.167.0) rejected that release itself, so a 0.167.0 CLI was reported as
+	// "written by an unsupported Agent CLI version" and its transcript could
+	// never be observed or uploaded.
+	CodexMaxCLIVersion = "0.168.0"
 )
 
 // ErrCodexDependency blocks incomplete or unsupported native dependencies.
