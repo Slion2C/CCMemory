@@ -5,10 +5,22 @@
 package pathidentity
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
+
+// SameExisting compares filesystem identity, including Windows short-path
+// aliases. Both paths must exist; spelling alone is never proof of identity.
+func SameExisting(a, b string) bool {
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
+}
 
 // NormalizeNative removes Windows long-path prefixes and cleans a native path.
 func NormalizeNative(path string) string {

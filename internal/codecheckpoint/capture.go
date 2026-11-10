@@ -326,6 +326,13 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 	if err := rejectLinkChain(abs); err != nil {
 		return "", err
 	}
+	resolved, err := resolveExistingParent(abs)
+	if err != nil {
+		return "", err
+	}
+	if safefs.WithinOrEqual(root, resolved) {
+		return "", fmt.Errorf("%w: output dir lies inside the source tree", ErrInvalidRequest)
+	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return "", err
 	}
@@ -355,6 +362,24 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 		}
 	}
 	return abs, nil
+}
+
+// Resolve aliases before containment checks, even if the final directories do
+// not exist yet. Callers reject links before using this for write destinations.
+func resolveExistingParent(path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return real, nil
+	}
+	parent := filepath.Dir(path)
+	if !os.IsNotExist(err) || parent == path {
+		return "", err
+	}
+	real, err = resolveExistingParent(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, filepath.Base(path)), nil
 }
 
 // rejectLinkChain checks every existing component of p from the volume root down. A

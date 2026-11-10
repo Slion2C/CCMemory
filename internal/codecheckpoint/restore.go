@@ -168,7 +168,11 @@ func freshWorktreePath(ctx context.Context, target, p string) (string, error) {
 	if fi, err := os.Lstat(parent); err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("%w: worktree parent must be an existing directory", ErrInvalidRequest)
 	}
-	if safefs.WithinOrEqual(target, wt) {
+	real, err := resolveExistingParent(wt)
+	if err != nil {
+		return "", err
+	}
+	if safefs.WithinOrEqual(target, real) {
 		return "", fmt.Errorf("%w: worktree path lies inside the target repository", ErrInvalidRequest)
 	}
 	gitDirOut, err := runGit(ctx, gitOptions{Dir: target}, "rev-parse", "--path-format=absolute", "--git-dir")
@@ -180,7 +184,11 @@ func freshWorktreePath(ctx context.Context, target, p string) (string, error) {
 		return "", err
 	}
 	for _, g := range []string{strings.TrimSpace(string(gitDirOut)), strings.TrimSpace(string(commonOut))} {
-		if safefs.WithinOrEqual(g, wt) {
+		canonical, err := filepath.EvalSymlinks(g)
+		if err != nil {
+			return "", err
+		}
+		if safefs.WithinOrEqual(canonical, real) {
 			return "", fmt.Errorf("%w: worktree path lies inside the target git directory", ErrInvalidRequest)
 		}
 	}

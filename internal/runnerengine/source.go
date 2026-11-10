@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
@@ -130,7 +131,10 @@ func (s *Source) Remember(item sessions.Session) {
 	defer d.mu.Unlock()
 	put := func(items []sessions.Session, item sessions.Session) []sessions.Session {
 		for i := range items {
-			if items[i].File == item.File {
+			// Match the catalog's one-session-per-home rule. A restore can move
+			// the same UUID to another project directory (including a Windows
+			// long-path spelling), while retaining the old native file on disk.
+			if items[i].File == item.File || (items[i].Key == item.Key && pathidentity.SameExisting(items[i].Home, item.Home)) {
 				items[i] = item
 				return items
 			}

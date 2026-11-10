@@ -12,6 +12,7 @@ import (
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -545,7 +546,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...).Refresh()
 	var item sessions.Session
 	for _, v := range restored {
-		if v.ID == manifest.NativeSessionID && filepath.Clean(v.CWD) == filepath.Clean(target.CWD) {
+		if v.ID == manifest.NativeSessionID && pathidentity.SameExisting(v.CWD, target.CWD) {
 			item = v
 			break
 		}

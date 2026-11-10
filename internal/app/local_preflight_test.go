@@ -24,7 +24,11 @@ func localPreflightManager(t *testing.T) (*terminal.Manager, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, t.TempDir(), t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, t.TempDir(), home
 }
 
 func assertNoPreflightArtifacts(t *testing.T, m *terminal.Manager) {

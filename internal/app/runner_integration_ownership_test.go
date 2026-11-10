@@ -4,6 +4,7 @@ package app
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -94,7 +95,13 @@ func runDivergenceFork(t *testing.T, bins integrationBinaries) {
 			}
 			original := f.requireLease(f.session, mode, f.a.id)
 			marker := "divergent-b-" + mode
-			f.fake("append", "claude", bCopy.HomeID, f.b.cwd, integrationNativeID, marker)
+			// Restore uses the resolved workspace path for Claude's project
+			// directory. Write into that copy even when TEMP uses an 8.3 alias.
+			cwd, err := filepath.EvalSymlinks(f.b.cwd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.fake("append", "claude", bCopy.HomeID, cwd, integrationNativeID, marker)
 			var branch lineage.CheckpointBranchView
 			f.until("B divergent upload appears as pending branch", func() bool {
 				v := f.view(f.session)

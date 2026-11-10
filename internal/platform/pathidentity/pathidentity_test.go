@@ -44,6 +44,38 @@ func TestSameHomeResolvesSymlinks(t *testing.T) {
 	}
 }
 
+func TestSameExistingRequiresPhysicalIdentity(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "Real")
+	other := filepath.Join(root, "other")
+	for _, path := range []string{real, other} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missing := filepath.Join(root, "missing")
+	if pathidentity.SameExisting(missing, missing) || pathidentity.SameExisting(real, other) {
+		t.Fatal("missing or distinct directories matched")
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil || !pathidentity.SameExisting(real, resolved) {
+		t.Fatalf("resolved spelling changed identity: %v", err)
+	}
+	lower := filepath.Join(root, "real")
+	if runtime.GOOS == "windows" {
+		if !pathidentity.SameExisting(real, lower) {
+			t.Fatal("Windows case alias differed")
+		}
+	} else {
+		if err := os.Mkdir(lower, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if pathidentity.SameExisting(real, lower) {
+			t.Fatal("distinct case-sensitive directories matched")
+		}
+	}
+}
+
 func TestCanonicalHomeAndWorkspace(t *testing.T) {
 	root := t.TempDir()
 	if pathidentity.CanonicalHome(root) == "" {

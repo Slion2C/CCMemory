@@ -362,6 +362,9 @@ func TestCaptureUsesGlobalExcludesWithoutRunningHooks(t *testing.T) {
 	hooks := filepath.Join(home, "hooks")
 	marker := filepath.Join(home, "hook-ran.txt")
 	writeFile(t, home, "hooks/post-commit", "#!/bin/sh\necho ran > \""+forwardSlash(marker)+"\"\n")
+	if err := os.Chmod(filepath.Join(hooks, "post-commit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, home, ".gitconfig", "[core]\n\texcludesFile = "+forwardSlash(globalIgnore)+
 		"\n\thooksPath = "+forwardSlash(hooks)+"\n")
 

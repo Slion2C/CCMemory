@@ -285,7 +285,7 @@ func (f *runnerIntegration) startSession(id string, r *integrationRunner, reques
 		v := f.view(id)
 		run := v.State.Runs[request]
 		if run.State == "failed" || run.State == "not_started" {
-			f.t.Fatalf("run failed: %+v", run)
+			f.t.Fatalf("run failed: %+v; failure: %+v", run, run.Failure)
 		}
 		return run.State == "running" && v.State.Lease != nil && v.State.Lease.Mode == "managed" && v.State.Lease.Runtime.DeviceID == r.id
 	})
@@ -377,7 +377,9 @@ func (f *runnerIntegration) assertNative(v lineage.SessionView, r *integrationRu
 				return e
 			}
 			if strings.Contains(string(raw), marker) {
-				if filepath.Clean(info.CWD) != filepath.Clean(r.cwd) {
+				actual, actualErr := os.Stat(info.CWD)
+				wanted, wantedErr := os.Stat(r.cwd)
+				if actualErr != nil || wantedErr != nil || !os.SameFile(actual, wanted) {
 					f.t.Fatalf("native cwd %q, want %q", info.CWD, r.cwd)
 				}
 				found = true

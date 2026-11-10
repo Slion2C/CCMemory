@@ -71,14 +71,21 @@ func TestLocalLongPathsCaptureAndIntegrate(t *testing.T) {
 					t.Fatal(err)
 				}
 				pushGit(t, deep, "init")
-				pushGit(t, deep, "config", "core.longpaths", "false")
+				// A short TEMP alias can expand beyond MAX_PATH even for the
+				// fixture's object filenames. Seed with long paths enabled, then
+				// disable them before exercising the production pin operations.
+				pushGit(t, deep, "config", "core.longpaths", "true")
 				head := commitFile(t, deep, "a", "base")
+				pushGit(t, deep, "config", "core.longpaths", "false")
 				manifest := strings.Repeat("c", 64)
 				if err := Pin(ctx, deep, manifest, head); err != nil {
 					t.Fatal(err)
 				}
 				if err := ReleasePin(ctx, deep, manifest, head); err != nil {
 					t.Fatal(err)
+				}
+				if got := pushGit(t, deep, "config", "--local", "--get", "core.longpaths"); got != "false" {
+					t.Fatalf("pin persisted option: %s", got)
 				}
 				if err := ReleasePin(ctx, deep, manifest, head); err != nil {
 					t.Fatal(err)
