@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,9 @@ type remoteWatcher struct {
 	conn  *websocket.Conn
 	queue chan remoteFrame
 	ctx   context.Context
+	// remoteOnly marks a controller that asked for remote-control-only use, such
+	// as a phone. While it stays attached, the session is not backed up.
+	remoteOnly bool
 }
 type remoteRun struct {
 	claim   sessions.RunClaim
@@ -87,6 +91,41 @@ func remoteEnqueue(c *remoteWatcher, f remoteFrame) {
 		c.conn.CloseNow()
 	}
 }
+
+// remoteOnlyRequested reads the controller's own declaration that this attachment
+// is remote-control-only. A browser cannot set a header on a WebSocket dial, so
+// the flag travels as a query parameter or as the persisted per-browser cookie set
+// by /api/client-policy. It only ever reduces what the Hub stores for the session,
+// so it is a preference rather than a privilege.
+func remoteOnlyRequested(r *http.Request) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("remoteOnly"))) {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	}
+	return remoteOnlyClient(r)
+}
+
+// RemoteControlActive reports whether a remote-control-only controller is
+// attached to this session. The lineage service consults it on every content
+// write: while a phone is controlling the session, backups are paused. The answer
+// comes from live attachments, so it clears itself when that client leaves.
+func (s *Server) RemoteControlActive(key string) bool {
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	rr := s.relays[key]
+	if rr == nil {
+		return false
+	}
+	for watcher := range rr.clients {
+		if watcher.remoteOnly {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) remoteAllowed(e sessions.ExecutionView, p auth.AuthPrincipal) bool {
 	if p.Admin {
 		return true
@@ -323,7 +362,7 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(guard.Context())
 	defer cancel()
 	queryCtx := context.WithoutCancel(r.Context())
-	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32), ctx: ctx}
+	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32), ctx: ctx, remoteOnly: remoteOnlyRequested(r)}
 	s.relayMu.Lock()
 	if s.relays[e.Key] != rr {
 		s.relayMu.Unlock()

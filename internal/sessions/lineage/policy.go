@@ -28,6 +28,19 @@ const (
 // answer: retrying the same request cannot succeed without changing the session.
 var ErrTransportPolicy = errors.New("transport_policy_refused")
 
+// ErrRemoteControl means a remote-only controller is currently attached to this
+// session, so content uploads are paused for as long as it stays attached. It is
+// transient: the same request succeeds once the controller detaches. Callers must
+// keep their pending work instead of discarding it.
+var ErrRemoteControl = errors.New("remote_control_active")
+
+// remoteControlPaused reports whether an attached remote-only controller is
+// suppressing content uploads for this lineage. A nil hook means the deployment
+// does not track controllers, so nothing is suppressed.
+func (s *Service) remoteControlPaused(lineageID string) bool {
+	return s.remoteControl != nil && s.remoteControl(lineageID)
+}
+
 // NormalizeTransportPolicy maps the empty value, which every pre-policy record
 // carries, to the historical sync policy.
 func NormalizeTransportPolicy(policy string) string {

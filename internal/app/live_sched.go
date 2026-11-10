@@ -74,13 +74,48 @@ func (l *liveSync) pendingDeltaTasks(lineageID string) bool {
 
 func (l *liveSync) flows() []liveFlow {
 	return []liveFlow{
-		{channel: "canonical", backlog: l.canonicalBacklog, run: func(ctx context.Context, t *liveTurn) error { return l.stepCanonical(ctx, t, 1) }},
-		{channel: "delta", backlog: l.deltaBacklog, run: l.runDeltaUnit},
-		{channel: "projection", backlog: l.projectionBacklog, run: l.stepProjection},
+		{channel: "canonical", backlog: l.canonicalBacklog, run: func(ctx context.Context, t *liveTurn) error {
+			return l.noteRemoteControl(t, l.stepCanonical(ctx, t, 1))
+		}},
+		{channel: "delta", backlog: l.deltaBacklog, run: func(ctx context.Context, t *liveTurn) error {
+			return l.noteRemoteControl(t, l.runDeltaUnit(ctx, t))
+		}},
+		{channel: "projection", backlog: l.projectionBacklog, run: func(ctx context.Context, t *liveTurn) error {
+			return l.noteRemoteControl(t, l.stepProjection(ctx, t))
+		}},
 	}
 }
 
+// remoteControlPause bounds how long this worker stops preparing uploads after the
+// Hub refused them because a remote-only controller is attached. The refusal is
+// transient, so the pending task stays: the next pass after the window retries it.
+const remoteControlPause = 2 * time.Minute
+
+// noteRemoteControl turns a transient remote-control refusal into a quiet skip
+// and holds this lineage off for a short window. Returning errUnitYield keeps the
+// pass from being logged as a failure while the phone is simply attached.
+func (l *liveSync) noteRemoteControl(t *liveTurn, err error) error {
+	if err == nil || !errors.Is(err, lineage.ErrRemoteControl) {
+		return err
+	}
+	if t != nil && t.tr != nil {
+		t.tr.remotePauseUntil = t.now.Add(remoteControlPause)
+	}
+	return errUnitYield
+}
+
+// remotePaused reports whether a remote-only controller recently suppressed this
+// lineage's uploads.
+func (t *liveTurn) remotePaused() bool {
+	return t.tr != nil && t.tr.remotePauseUntil.After(t.now)
+}
+
 func (l *liveSync) canonicalBacklog(t *liveTurn) bool {
+	// A remote-only controller has paused backups for this session. Pending work
+	// stays on disk and resumes when that controller disconnects.
+	if t.remotePaused() {
+		return false
+	}
 	// Old immutable live outboxes still require an exact canonical head.
 	// Finish them before our own next canonical request; new prefix-fenced
 	// batches need no barrier and remain fully interleavable.
@@ -92,11 +127,17 @@ func (l *liveSync) canonicalBacklog(t *liveTurn) bool {
 }
 
 func (l *liveSync) deltaBacklog(t *liveTurn) bool {
+	if t.remotePaused() {
+		return false
+	}
 	return l.pendingBaselineTask(t.s.ID) || l.pendingDeltaTasks(t.s.ID) ||
 		(t.canonDone && l.deltaDB.Due(t.now, t.tr.deltaChanged, t.tr.deltaDirty))
 }
 
 func (l *liveSync) projectionBacklog(t *liveTurn) bool {
+	if t.remotePaused() {
+		return false
+	}
 	pending, err := (livesync.ProjectionStore{Dir: l.dir}).HasPending(t.s.ID)
 	return err != nil || pending || l.projDB.Due(t.now, t.tr.projChanged, t.tr.projDirty)
 }

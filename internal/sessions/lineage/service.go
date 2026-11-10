@@ -16,6 +16,9 @@ type Service struct {
 	now           func() time.Time
 	verify        CheckpointVerifier
 	allowRecovery func(string) bool
+	// remoteControl reports whether a remote-only controller is attached to a
+	// lineage right now. It is a transient live fact, not stored policy.
+	remoteControl func(lineageID string) bool
 	// capabilities is the complete Snapshot list: the built-in live behavior
 	// first, then the validated extras this process actually implements.
 	capabilities []string
@@ -26,6 +29,12 @@ type Options struct {
 	VerifyCheckpoint CheckpointVerifier
 	// A deployment can prohibit unproven recovery for selected repositories.
 	AllowRecovery func(repoKey string) bool
+	// RemoteControl reports that a remote-only controller is currently attached to
+	// this lineage. While it returns true, content uploads are refused with
+	// ErrRemoteControl so the session is not backed up from a phone. The answer
+	// must be cheap and side-effect free: it is consulted on every content write.
+	// Nil means the deployment does not track controllers, so nothing is paused.
+	RemoteControl func(lineageID string) bool
 	// ExtraCapabilities names optional behavior implemented by the composition
 	// root, such as a native-state engine that can read a v2 attachment closure.
 	// Names are opaque here: core validates only their portable plain-ID shape,
@@ -48,7 +57,7 @@ func New(store Store, opts Options) *Service {
 		}
 		capabilities = append(capabilities, capability)
 	}
-	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery, capabilities: capabilities}
+	return &Service{store: store, now: opts.Now, verify: opts.VerifyCheckpoint, allowRecovery: opts.AllowRecovery, remoteControl: opts.RemoteControl, capabilities: capabilities}
 }
 
 const (
@@ -878,6 +887,13 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 	// forged request cannot turn remote control into a silent backup.
 	if state.ConnectOnly() && connectOnlyContentAction(q.Action) {
 		return Result{}, ErrTransportPolicy
+	}
+	// A remote-only controller (typically a phone) pauses backups for as long as
+	// it stays attached. The decision belongs to the controller, so it is a live
+	// fact rather than stored session policy: the computer side resumes uploads
+	// as soon as the phone disconnects.
+	if connectOnlyContentAction(q.Action) && s.remoteControlPaused(state.ID) {
+		return Result{}, ErrRemoteControl
 	}
 	switch q.Action {
 	case "run.stop":

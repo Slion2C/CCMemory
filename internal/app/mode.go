@@ -669,7 +669,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// explicitly even when false so a future default cannot turn it on.
 		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
 		engine := cfg.recoveryEngine()
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
+		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine), RemoteControl: app.RemoteControlActive})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and

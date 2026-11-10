@@ -229,6 +229,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
 	mux.HandleFunc("GET /api/hub/executions/{key}/relay", s.remoteRelay)
 	mux.HandleFunc("GET /api/hub/executions/{key}/terminal", s.remoteTerminal)
+	mux.HandleFunc("GET /api/client-policy", s.clientPolicy)
+	mux.HandleFunc("POST /api/client-policy", s.clientPolicy)
 	mux.HandleFunc("POST /api/hub/executions/{key}/approvals", s.approvalCreate)
 	mux.HandleFunc("GET /api/hub/executions/{key}/approvals", s.approvalList)
 	mux.HandleFunc("POST /api/hub/executions/{key}/approvals/{id}/decision", s.approvalDecision)
