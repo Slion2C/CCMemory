@@ -23,7 +23,7 @@ type Service struct {
 	// cascade so a concurrently created handoff cannot leak a body.
 	summaryCleanup func(context.Context, []string) error
 	// agents is the injected Agent catalogue for cross-agent handoff targets.
-	agents HandoffAgents
+	agents AgentLookup
 }
 
 type Options struct {
@@ -43,7 +43,7 @@ type Options struct {
 	SummaryCleanup func(ctx context.Context, digests []string) error
 	// HandoffAgents is the injected Agent catalogue used to validate and name
 	// cross-agent handoff targets. Nil rejects every handoff target.
-	HandoffAgents HandoffAgents
+	HandoffAgents AgentLookup
 }
 
 func New(store Store, opts Options) *Service {
@@ -861,7 +861,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			func(id string) (State, error) { return tx.State(id) },
 			func(id string) (Copy, error) { return tx.Copy(id) },
 			func(records int64) (Head, error) { return tx.HeadAt(state.ID, records) },
-			rows)
+			rows, s.agents)
 		if handled {
 			if err != nil {
 				return Result{}, err

@@ -194,6 +194,22 @@ func (c *Catalog) Transcripts() []sessions.TranscriptAdapter {
 // descriptor's state adapter.
 func (c *Catalog) StateEngine() *agentstate.Engine { return c.state }
 
+// Adapters returns every descriptor's state adapter, for callers that need a
+// different engine policy (for example the opt-in attachment closure).
+func (c *Catalog) Adapters() []agentstate.Adapter {
+	out := make([]agentstate.Adapter, 0, len(c.agents))
+	for _, agent := range c.agents {
+		out = append(out, agent.State())
+	}
+	return out
+}
+
+// StateEngineWithAttachments builds the opt-in v2 state engine with the same
+// Agent set.
+func (c *Catalog) StateEngineWithAttachments(policy agentstate.AttachmentPolicy) (*agentstate.Engine, error) {
+	return agentstate.NewWithAttachmentPolicy(policy, c.Adapters()...)
+}
+
 // Executable returns one Agent's configured binary, or "".
 func (c *Catalog) Executable(name string) string { return c.config.Get(name).Bin }
 

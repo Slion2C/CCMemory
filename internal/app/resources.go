@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
@@ -77,7 +77,7 @@ func openResourcesWithUploadPolicy(dir string, roots []sessions.Root, local, rea
 func newResources(dir string, st *sqlite.Store, blobs *content.Blobs, roots []sessions.Root, local, readOnly bool) *resources {
 	var source sessions.Source = sqlite.Source{Store: st, DeviceID: st.DeviceID()}
 	if local {
-		source = sessionfs.Source{Catalog: sessionfs.New(roots, agents.Transcripts()...), Directory: sqlite.Source{Store: st, DeviceID: st.DeviceID(), LocalOnly: true}}
+		source = sessionfs.Source{Catalog: sessionfs.New(roots, agentcatalog.Default().Transcripts()...), Directory: sqlite.Source{Store: st, DeviceID: st.DeviceID(), LocalOnly: true}}
 	}
 	var deviceHub *devices.Devices
 	if !local && !readOnly {
@@ -88,7 +88,7 @@ func newResources(dir string, st *sqlite.Store, blobs *content.Blobs, roots []se
 		support.Online = deviceHub.Online
 		support.Refreshed = deviceHub.BroadcastRefresh
 	}
-	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agentcatalog.Default().Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	r := &resources{Service: svc, db: st, blobs: blobs, devices: deviceHub}
 	if !readOnly {
 		r.startRunCleanup()

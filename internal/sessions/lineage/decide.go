@@ -446,7 +446,7 @@ func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, hea
 
 // DecideFork creates a child lineage and re-binds the physical copy. stateAt
 // and copyAt are read closures; every mutation is returned as an effect.
-func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time, stateAt func(string) (State, error), copyAt func(string) (Copy, error), headAt func(int64) (Head, error), listening []Listening) (Decision, bool, error) {
+func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time, stateAt func(string) (State, error), copyAt func(string) (Copy, error), headAt func(int64) (Head, error), listening []Listening, agents AgentLookup) (Decision, bool, error) {
 	if q.Action != "fork.create" && q.Action != "branch.capture" {
 		return Decision{}, false, nil
 	}
@@ -500,7 +500,7 @@ func DecideFork(state State, q Request, copy Copy, caller Caller, now time.Time,
 	if err := inheritForkMetadataAt(&parent, stateAt); err != nil {
 		return Decision{}, true, err
 	}
-	title, agent := sessionMetadata(parent)
+	title, agent := sessionMetadata(parent, agents)
 	child := State{ID: q.ForkID, RepoKey: parent.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{Kind: ParentKindFork, LineageID: parent.ID, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: q.HistoryGap, Open: true}
 	if q.Action == "branch.capture" || !caller.Admin {
 		child.Branch = &CheckpointBranch{Status: "pending", DeviceID: copy.DeviceID, CreatedAt: now}

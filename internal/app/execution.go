@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/platform/processjob"
@@ -40,7 +40,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if r.Agent != "" {
 				roots = []sessions.Root{{Agent: r.Agent, Home: r.Home}}
 			}
-			items, _ := sessionfs.New(roots, agents.Transcripts()...).Refresh()
+			items, _ := sessionfs.New(roots, agentcatalog.Default().Transcripts()...).Refresh()
 			for _, item := range items {
 				if item.Key == r.NativeKey {
 					return item, nil

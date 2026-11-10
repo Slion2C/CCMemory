@@ -571,6 +571,13 @@ func (testLineageHandoffAgents) Supported(agent string) bool {
 	return agent == "claude" || agent == "codex"
 }
 
+func (testLineageHandoffAgents) InferAgent(id string) string {
+	if strings.Contains(id, "claude") {
+		return "claude"
+	}
+	return "codex"
+}
+
 func (testLineageHandoffAgents) Display(agent string) string {
 	switch agent {
 	case "claude":

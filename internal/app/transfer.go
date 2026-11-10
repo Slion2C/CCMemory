@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -114,7 +114,7 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 			}
 			err = engine.ApplyRestore(ctx, plan)
 			if err == nil && t.Target.RuntimeGeneration > 0 {
-				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, agents.Transcripts()...).Refresh()
+				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, agentcatalog.Default().Transcripts()...).Refresh()
 				for _, item := range items {
 					if item.Key == t.Target.NativeKey {
 						if known, ok := source.(interface{ Remember(sessions.Session) }); ok {

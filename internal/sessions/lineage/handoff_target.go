@@ -6,24 +6,25 @@ import (
 	"time"
 )
 
-// HandoffAgents is the injected Agent catalogue. lineage validates and names
+// AgentLookup is the injected Agent catalogue. lineage validates and names
 // target Agents through it; the composition root owns which Agents exist, so
 // this package never carries a hardcoded list.
-type HandoffAgents interface {
+type AgentLookup interface {
 	Supported(agent string) bool
 	Display(agent string) string
+	InferAgent(id string) string
 }
 
 // HandoffTitleSuffix marks the new lineage as the target side of a handoff.
 // The source title is kept so the relationship reads naturally. Unknown Agent
 // names fall back to the raw value instead of pretending a known direction.
-func HandoffTitleSuffix(sourceAgent, targetAgent string, agents HandoffAgents) string {
+func HandoffTitleSuffix(sourceAgent, targetAgent string, agents AgentLookup) string {
 	return "（" + handoffAgentDisplay(sourceAgent, agents) + " → " + handoffAgentDisplay(targetAgent, agents) + "）"
 }
 
 // handoffAgentDisplay is the user-facing name recorded in the title. The
 // protocol keeps the raw Agent id; only the title localizes it.
-func handoffAgentDisplay(agent string, agents HandoffAgents) string {
+func handoffAgentDisplay(agent string, agents AgentLookup) string {
 	if agents != nil {
 		if display := agents.Display(agent); display != "" {
 			return display
@@ -33,7 +34,7 @@ func handoffAgentDisplay(agent string, agents HandoffAgents) string {
 }
 
 // validHandoffAgent accepts the Agents the injected catalogue supports.
-func validHandoffAgent(agent string, agents HandoffAgents) bool {
+func validHandoffAgent(agent string, agents AgentLookup) bool {
 	return agents != nil && agents.Supported(agent)
 }
 
@@ -60,7 +61,7 @@ type HandoffTargetBinding struct {
 // source's current head, a stopped run's final head, or the active lease base.
 // The source is allowed to advance after the summary is produced; the target
 // still records the cut as its parent.
-func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead string, agents HandoffAgents, now time.Time) (State, error) {
+func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead string, agents AgentLookup, now time.Time) (State, error) {
 	if !productID(targetID) || targetID == source.ID {
 		return State{}, ErrConflict
 	}
@@ -74,7 +75,7 @@ func DecideHandoffTarget(source State, targetID, targetAgent, expectedSourceHead
 	if !ValidHash(expectedSourceHead) || !ok {
 		return State{}, ErrConflict
 	}
-	title, _ := sessionMetadata(source)
+	title, _ := sessionMetadata(source, agents)
 	target := State{
 		ID:               targetID,
 		RepoKey:          source.RepoKey,
@@ -188,7 +189,7 @@ func observedStart(state State, device string) bool {
 // cut. It is used by both create and bind idempotency. The source may have
 // advanced after the cut was frozen, so compare against the recorded cut head,
 // not the source's current head.
-func validateHandoffParent(source, target State, agents HandoffAgents) error {
+func validateHandoffParent(source, target State, agents AgentLookup) error {
 	if target.Parent == nil || target.Parent.Kind != ParentKindHandoff ||
 		target.Parent.LineageID != source.ID || target.Parent.CheckpointID != "" ||
 		!target.Parent.Head.Valid() {
@@ -211,7 +212,7 @@ func validateHandoffParent(source, target State, agents HandoffAgents) error {
 
 // ValidateHandoffBinding checks everything the target device reported before
 // the transaction writes the copy, history and opening state.
-func ValidateHandoffBinding(source, target State, agents HandoffAgents, in HandoffTargetBinding) (Copy, Head, error) {
+func ValidateHandoffBinding(source, target State, agents AgentLookup, in HandoffTargetBinding) (Copy, Head, error) {
 	if in.TargetLineageID != target.ID || in.SourceLineageID != "" && in.SourceLineageID != source.ID {
 		return Copy{}, Head{}, ErrConflict
 	}
