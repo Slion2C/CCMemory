@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )

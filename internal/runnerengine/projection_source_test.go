@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/platform/fileidentity"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 // projectionSourceOK must reject a same-size middle rewrite, a truncate-and-regrow,

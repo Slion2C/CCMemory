@@ -13,7 +13,7 @@ import (
 	"agentrepo/internal/agentstate"
 	app "agentrepo/internal/app"
 	"agentrepo/internal/content"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func parseArgs(args []string) (app.Config, error) {

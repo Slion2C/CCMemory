@@ -7,8 +7,8 @@ import (
 	"fmt"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/safefs"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -110,7 +110,7 @@ func (l *LiveSync) putBaseline(ctx context.Context, token string, t *baselineTas
 	if err := l.chargeLive(int64(len(t.Put))); err != nil {
 		return err
 	}
-	result, err := l.protocol.Transport.ProtocolAction(ctx, token, q)
+	result, err := l.protocol.Send(ctx, token, q)
 	if err != nil {
 		return l.baselinePutFailed(ctx, token, t, item, err)
 	}

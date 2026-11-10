@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 type liveSourceError struct{ err error }

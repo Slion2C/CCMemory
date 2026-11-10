@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

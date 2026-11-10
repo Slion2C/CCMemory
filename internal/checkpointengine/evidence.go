@@ -10,7 +10,7 @@ import (
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/content"
 	"agentrepo/internal/platform/safefs"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

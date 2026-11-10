@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func TestProjectionCapacityChangeKeepsPendingPublishImmutable(t *testing.T) {

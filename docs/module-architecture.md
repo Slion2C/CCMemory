@@ -2,7 +2,7 @@
 
 状态：目标设计（2026-11-06）。对应 [ADR-0005](adr/0005-capability-modules.md)。当前目录见 [directory-structure.md](directory-structure.md)；Phase A 的拆分细节见 [app-orchestration.md](app-orchestration.md)。
 
-实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；`lineage` 的所有协议动作已迁入纯决策模块（见 [lineage-decision.md](lineage-decision.md)），历史链原语已进入 `kernel/history`，项目与工作区类型及纯规则已进入 `workspace`，目录/历史/属性用例已进入 `catalog`（类型仍由 `sessions` 提供）。Phase B–E 的 legacy 兼容窗口仍未结束；`access` 已成为独立授权模块，`execution` 已承载 legacy execution/handoff 状态机（仍待改为 lineage 读投影），`protocol/live` 已共享常量与 fence/cursor/dependency 类型。当前 `app` 只保留组合、local 胶水、Hub maintenance/backup/verify、legacy executor adapter、CLI，非测试代码约 1565 行。
+实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；`lineage` 的所有协议动作已迁入纯决策模块（见 [lineage-decision.md](lineage-decision.md)），历史链原语已进入 `kernel/history`，项目与工作区类型及纯规则已进入 `workspace`，目录/历史/属性用例已进入 `catalog`（类型仍由 `sessions` 提供）。Phase B–E 的 legacy 兼容窗口仍未结束；`access` 已成为独立授权模块，`execution` 已承载 legacy execution/handoff 状态机（仍待改为 lineage 读投影），`protocol/live` 已共享常量与 fence/cursor/dependency 类型。`internal/live` 已承接原 `runner/livesync` 的纯规划，live 的协议写入也统一走 `ProtocolRunner.Send`；runnerengine 中的 live 编排仍待迁移。
 
 ## 1. 判定标准
 
@@ -74,7 +74,7 @@ flowchart TB
 | `workspace` | 项目目录、默认工作区、会话绑定、Git 探测与合并 | `Catalog` / `Bind` / `Integrate` | `lineage/projects.go`、`gitmeta`、`app/project_workspaces.go` |
 | `execution` | Run 生命周期读模型、Handoff 读模型、stop evidence 展示 | `View` / `HandoffView`（写入仍经 lineage） | legacy `sessions/execution.go`、`transfer.go` 转投影 |
 | `checkpointengine` | 设备端原生 + 代码检查点生命周期 | `Capture` / `Publish` / `Restore` / `Retire` / `Reclaim` | `app/code_*`、`agentstate`、`codecheckpoint`、`gitcheckpoint` 的编排 |
-| `live` | 投影 / 增量规划、诊断 | `Plan` / `Diagnostics` | `runner/livesync`、`lineage/live.go` 的规划部分、`app/runner_live.go` 纯规划 |
+| `live` | 投影 / 增量规划、诊断 | `Plan` / `Diagnostics` | `internal/live`（原 `runner/livesync`）、`lineage/live.go` 的规划部分 |
 | `terminal` | 启动登记、会话锁、PTY | `Manager` | 现有 `terminal` |
 | `runnerengine` | 设备侧一条 Runner 生命周期 | `New` / `Run` / `Close` | `app/runner_*` |
 | `handoff` | 跨 Agent 交接的纯状态机、记录类型、摘要结构校验与失败码 | `Decide*` / `ValidateSummary` | 规划（ADR-0006） |

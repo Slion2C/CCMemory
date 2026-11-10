@@ -10,7 +10,7 @@ import (
 	"os"
 	"sort"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

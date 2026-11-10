@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

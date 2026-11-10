@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/checkpointengine"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func TestProjectionCapacityPlanningSplitsStampedRequests(t *testing.T) {

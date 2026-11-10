@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
@@ -470,7 +470,7 @@ func (l *LiveSync) replayCanonical(ctx context.Context, token string, runtime li
 	if err := l.chargeLive(int64(len(raw))); err != nil {
 		return err
 	}
-	res, err := l.protocol.Transport.ProtocolAction(ctx, token, q)
+	res, err := l.protocol.Send(ctx, token, q)
 	if errors.Is(err, lineage.ErrConflict) {
 		// The head moved on without this batch. The task no longer describes the chain.
 		return os.Remove(path)

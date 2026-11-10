@@ -12,7 +12,7 @@ import (
 
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/safefs"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func statusFor(t *testing.T, l *LiveSync, id string) liveStatus {

@@ -13,7 +13,7 @@ import (
 
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/datalock"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

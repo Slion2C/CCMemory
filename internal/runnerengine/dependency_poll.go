@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"agentrepo/internal/agentstate"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 )
 

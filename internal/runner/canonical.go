@@ -156,7 +156,7 @@ func (p *ProtocolRunner) FlushCanonical(ctx context.Context, token string, runti
 				return err
 			}
 		}
-		res, err := p.Transport.ProtocolAction(ctx, token, q)
+		res, err := p.Send(ctx, token, q)
 		if err != nil {
 			return err
 		}

@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/transport/hubclient"
 )
 

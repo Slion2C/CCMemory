@@ -3,7 +3,7 @@ package runner
 import (
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/processjob"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"context"

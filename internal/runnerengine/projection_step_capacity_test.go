@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func TestScheduledProjectionFitsPacketsRatherThanWholeCycle(t *testing.T) {

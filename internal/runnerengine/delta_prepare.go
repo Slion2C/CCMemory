@@ -12,7 +12,7 @@ import (
 	"sort"
 
 	"agentrepo/internal/platform/safefs"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 var errDeltaPreparationLimit = errors.New("delta_dependency_preparation_limit")

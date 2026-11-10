@@ -14,7 +14,7 @@ import (
 
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

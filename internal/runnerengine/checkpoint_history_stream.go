@@ -11,7 +11,7 @@ import (
 	"agentrepo/internal/runner"
 
 	"agentrepo/internal/content"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

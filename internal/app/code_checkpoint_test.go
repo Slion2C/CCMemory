@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/checkpointengine"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 // makeGitRepo creates a Git worktree with one committed file and returns its top level.

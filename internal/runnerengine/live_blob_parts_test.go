@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"agentrepo/internal/content"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/transport/hubclient"
 )
 
