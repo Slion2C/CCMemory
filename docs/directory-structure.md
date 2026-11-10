@@ -102,6 +102,28 @@ internal/
 - 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。
 - 每个含测试的包都保留 `tests_test.go`，用 `make tests-entry` 补齐，`make tests-entry-check` 检查是否存在。脚本生成的是 `package` 骨架；`architecture/tests_test.go` 同时承载依赖检查。
 
+### 双 Runner 集成测试
+
+这套测试留在 `internal/app`，通过真实组装入口运行 Hub/Runner，只替换 Agent 可执行文件。文件使用 `runnerintegration` build tag；入口只登记场景和执行顺序，场景不承担公共环境搭建。
+
+| 文件（`internal/app/` 下） | 职责 |
+| --- | --- |
+| `runner_integration_test.go` | 唯一入口、场景名称和顺序；Worker/fake 二进制只编译一次 |
+| `runner_integration_lifecycle_test.go` | 配对、监听、启动停止、恢复、跨 Agent 交接 |
+| `runner_integration_ownership_test.go` | 维护归属、重连、原维护端分叉、两种租约下的分歧 |
+| `runner_integration_recovery_test.go` | 准备失败、停止尾部、检查点覆盖、激活 ACK 丢失 |
+| `runner_integration_resilience_test.go` | 离线停止、迟到证据、Hub 断连、输入期间崩溃 |
+| `runner_integration_fixture_test.go` | 隔离环境、进程生命周期、API/终端操作与公共断言 |
+| `runner_integration_faults_test.go` | HTTP 故障代理：提交前阻塞、提交后丢 ACK、断网 |
+
+fake CLI 位于 `tests/runner-integration/fake-agent/`。新增行为放入相应场景文件并在唯一入口登记，子场景按行为命名，不使用递增编号；仅一个场景使用的步骤留在场景内。细粒度协议规则仍放在 `sessions/lineage`，SQLite 持久化行为放在 `storage/sqlite`。
+
+运行全套使用 `make test-runner-integration`。例如只检查崩溃后的输入归属：
+
+```sh
+go test -tags=runnerintegration -count=1 -timeout=5m ./internal/app -run '^TestRunnerIntegration$/^input_crash$'
+```
+
 ## 前端 `web/`
 
 ```text

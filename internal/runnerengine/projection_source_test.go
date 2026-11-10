@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/live"
+	"agentrepo/internal/platform/fileidentity"
 )
 
 // projectionSourceOK must reject a same-size middle rewrite, a truncate-and-regrow,

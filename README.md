@@ -51,6 +51,18 @@ make build                     # 构建前端与 bin/agentrepo.exe
 make check                     # go vet + go test + Playwright（默认使用本机 Chrome）
 ```
 
+[CI](.github/workflows/ci.yml) 在 PR、推送到 `main` / `integration/cross-agent-handoff`、合并队列及手动触发时运行：Linux 静态检查（Go 格式、vet、架构依赖、测试入口文件）、前端逻辑单测与构建、Linux / Windows 全量 Go 测试，以及 Linux race 检查。Go / Node 版本共用 `scripts/release/toolchain.json`；前端在 `web/` 下运行 `npm ci`、`npm test` 和 `npm run build`。此工作流不包含 Playwright、真实 Agent 验收或发布。
+
+双 Runner 集成测试独立运行 `make test-runner-integration`，也可直接运行 `go test -tags=runnerintegration -count=1 -timeout=15m -v ./internal/app -run '^TestRunnerIntegration$'`。CI 的 `runner-integration (Windows)` 检查执行这套测试并保存 JSON 测试日志。需要 Git 和 Go，无须安装或登录 Codex/Claude；Linux 还需要允许创建 user/PID namespace，缺失能力会失败而不是跳过。
+
+测试的入口、场景分组和辅助代码位置见[双 Runner 测试结构](docs/directory-structure.md#双-runner-集成测试)。子场景使用行为名称，例如 `TestRunnerIntegration/input_crash/before_pty_write`，可直接用 `-run` 单独运行。
+
+这套测试使用真实 Hub/Runner 组装入口、HTTP/WebSocket、SQLite/CAS 和 Worker/PTY 子进程，各 Runner 的身份、home、工作区及数据目录独立，Git 远端也是临时本地仓库。仅 Agent 可执行文件为 fake，不注入恢复验证器或直接写 Hub 数据库。覆盖配对重连、导入监听、启动输入停止、自然结束后执行租约转观察租约再由 B 恢复、A 持有两种租约时 B 的分歧上传与创建分支会话，以及 A Codex → B Claude 摘要确认和续跑。测试不调用模型，不代表真实 CLI 兼容性、浏览器 UI 或跨物理设备验收。
+
+维护归属回归保持 A、B 历史完全一致，验证最后执行设备停止后继续观察、另一端仅重连不能接管、启动失败不转移归属，以及双方轮流执行后的离线重连。协议测试另覆盖租约过期、Hub 数据库重新打开和旧停止证据；规则见[维护设备与租约](docs/m1.1/execution-protocol-framework.md#维护设备与租约2026-11-10)。
+
+故障场景按 `1 → 2 → 4 → 6 → 7 → 3 → 8 → 5 → 9` 建立：维护归属与 Hub 重启；工作区/下载/进程创建失败；停止尾部、历史 ACK 丢失和检查点延迟；原维护端自用增量分叉；H120/C100 与采集期间 head 推进；激活提交后 ACK 丢失；离线停止与证据重放；Hub 断连期间本地继续运行；输入预约/PTY 写入后 Runner 崩溃。网络故障由测试代理在真实请求提交前后注入，崩溃场景直接终止独立 Runner 进程，其他场景在测试进程内运行 Hub/Runner。fake 的启动和输入日志独立验证进程数及投递次数；未确认输入保持绑定原 Run，不表示任务完成。
+
 `local` 模式没有登录认证，**不得通过反向代理或任何方式暴露到网络**。PATH 中的 `codex` / `claude` 是 npm 包装器时，用 `--codex-bin` / `--claude-bin` 指定可执行入口；完整参数见 `agentrepo --help`。
 
 多设备或手机访问请使用 [Tailscale 部署说明](docs/deployment.md)：支持云服务器共享 Hub，或电脑同机 Hub + Runner（不需要每位用户拥有云服务器或公网 IP）。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。

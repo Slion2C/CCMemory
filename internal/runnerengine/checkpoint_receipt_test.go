@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/runner"
 	"agentrepo/internal/live"
+	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions/lineage"
 )
 

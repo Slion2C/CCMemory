@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - integration/cross-agent-handoff
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Go version
+        id: toolchain
+        shell: python
+        run: |
+          import json, os
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"go={policy['go']}\n")
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+          cache-dependency-path: go.sum
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Check architecture boundaries
+        run: go test -count=1 -timeout=5m ./internal/architecture
+      - name: Check test entry files
+        run: bash scripts/ensure-tests-entry.sh --check
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Node version
+        id: toolchain
+        shell: python
+        working-directory: .
+        run: |
+          import json, os
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"node={policy['node']}\n")
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ steps.toolchain.outputs.node }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run frontend logic tests
+        run: npm test
+      - name: Typecheck and build frontend
+        run: npm run build
+
+  go-test:
+    name: go-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Go version
+        id: toolchain
+        shell: python
+        run: |
+          import json, os
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"go={policy['go']}\n")
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+          cache-dependency-path: go.sum
+      - name: Run all Go tests
+        run: go test -count=1 -timeout=15m ./...
+
+  go-race:
+    name: go-race
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Go version
+        id: toolchain
+        shell: python
+        run: |
+          import json, os
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"go={policy['go']}\n")
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+          cache-dependency-path: go.sum
+      - name: Run all Go tests with the race detector
+        run: go test -race -count=1 -timeout=20m ./...
+
+  runner-integration:
+    name: runner-integration (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Go version
+        id: toolchain
+        shell: python
+        run: |
+          import json, os
+          with open('scripts/release/toolchain.json', encoding='utf-8') as source:
+              policy = json.load(source)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"go={policy['go']}\n")
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+          cache-dependency-path: go.sum
+      - name: Run real Hub and two Runners with fake Agents
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force work/runner-integration | Out-Null
+          go test -tags=runnerintegration -count=1 -timeout=15m -json ./internal/app -run '^TestRunnerIntegration$' 2>&1 | Tee-Object -FilePath work/runner-integration/results.jsonl
+          exit $LASTEXITCODE
+      - name: Upload integration results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runner-integration-windows-${{ github.run_attempt }}
+          path: work/runner-integration/results.jsonl
+          if-no-files-found: warn
+          retention-days: 7
