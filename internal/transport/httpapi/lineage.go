@@ -140,6 +140,12 @@ func protocolError(w http.ResponseWriter, err error) {
 		code = lineage.ErrRecoveryConfirmation.Error()
 	case errors.Is(err, lineage.ErrUnsupported):
 		status, code = http.StatusNotImplemented, lineage.ErrUnsupported.Error()
+	case errors.Is(err, lineage.ErrTransportPolicy):
+		code = lineage.ErrTransportPolicy.Error()
+	case errors.Is(err, lineage.ErrRemoteControl):
+		// Transient: a remote-only controller is attached. The Runner keeps its
+		// pending work and retries once that controller detaches.
+		code = lineage.ErrRemoteControl.Error()
 	case errors.Is(err, lineage.ErrConflict):
 	default:
 		status, code = http.StatusInternalServerError, "protocol_storage_error"

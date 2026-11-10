@@ -38,9 +38,13 @@ type Server struct {
 	relays          map[string]*remoteRun
 	remoteSockets   map[*websocket.Conn]bool
 	Executions      *sessions.Executions
-	Protocol        *lineage.Service
-	Recovery        *lineage.RecoveryService
-	StateEngine     *agentstate.Engine
+	// Approvals stores structured Agent permission prompts. It is nil when the
+	// Hub has no approval-capable store, and every approval route then answers
+	// 404 rather than pretending the feature exists.
+	Approvals   ApprovalService
+	Protocol    *lineage.Service
+	Recovery    *lineage.RecoveryService
+	StateEngine *agentstate.Engine
 	// NativeStateCapabilities names optional native-state behavior this process
 	// implements. app sets it from the engine it actually built; a v1 engine
 	// leaves it empty so an unsupported manifest is rejected explicitly.
@@ -233,6 +237,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
 	mux.HandleFunc("GET /api/hub/executions/{key}/relay", s.remoteRelay)
 	mux.HandleFunc("GET /api/hub/executions/{key}/terminal", s.remoteTerminal)
+	mux.HandleFunc("GET /api/client-policy", s.clientPolicy)
+	mux.HandleFunc("POST /api/client-policy", s.clientPolicy)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals", s.approvalCreate)
+	mux.HandleFunc("GET /api/hub/executions/{key}/approvals", s.approvalList)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals/{id}/decision", s.approvalDecision)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals/{id}/confirm", s.approvalConfirm)
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)

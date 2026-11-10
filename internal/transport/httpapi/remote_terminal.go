@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"agentrepo/internal/auth"
 	wire "agentrepo/internal/protocol/terminal"
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/sessions/lineage"
 	"github.com/coder/websocket"
 )
 
@@ -25,6 +27,9 @@ type remoteWatcher struct {
 	conn  *websocket.Conn
 	queue chan remoteFrame
 	ctx   context.Context
+	// remoteOnly marks a controller that asked for remote-control-only use, such
+	// as a phone. While it stays attached, the session is not backed up.
+	remoteOnly bool
 }
 type remoteRun struct {
 	claim   sessions.RunClaim
@@ -36,6 +41,9 @@ type remoteRun struct {
 	// demand reports that this Runner gates output on browser subscription, so
 	// the Hub must tell it when the first viewer arrives and the last one leaves.
 	demand bool
+	// upWriteMu serializes Hub-to-Runner writes. Two browsers can attach on
+	// different goroutines, and a websocket permits only one concurrent writer.
+	upWriteMu sync.Mutex
 }
 
 func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocket.Conn, func(), error) {
@@ -83,6 +91,41 @@ func remoteEnqueue(c *remoteWatcher, f remoteFrame) {
 		c.conn.CloseNow()
 	}
 }
+
+// remoteOnlyRequested reads the controller's own declaration that this attachment
+// is remote-control-only. A browser cannot set a header on a WebSocket dial, so
+// the flag travels as a query parameter or as the persisted per-browser cookie set
+// by /api/client-policy. It only ever reduces what the Hub stores for the session,
+// so it is a preference rather than a privilege.
+func remoteOnlyRequested(r *http.Request) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("remoteOnly"))) {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	}
+	return remoteOnlyClient(r)
+}
+
+// RemoteControlActive reports whether a remote-control-only controller is
+// attached to this session. The lineage service consults it on every content
+// write: while a phone is controlling the session, backups are paused. The answer
+// comes from live attachments, so it clears itself when that client leaves.
+func (s *Server) RemoteControlActive(key string) bool {
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	rr := s.relays[key]
+	if rr == nil {
+		return false
+	}
+	for watcher := range rr.clients {
+		if watcher.remoteOnly {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) remoteAllowed(e sessions.ExecutionView, p auth.AuthPrincipal) bool {
 	if p.Admin {
 		return true
@@ -138,6 +181,8 @@ func (s *Server) setTerminalDemand(rr *remoteRun, active bool) {
 	if up == nil {
 		return
 	}
+	rr.upWriteMu.Lock()
+	defer rr.upWriteMu.Unlock()
 	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = remoteWrite(writeCtx, up, remoteFrame{websocket.MessageText, wire.EncodeDemandFrame(active)})
@@ -188,9 +233,19 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	if err != nil || current.Fence(claim, false) != nil {
 		return
 	}
+	// Only a connect-only session stops streaming when nobody is watching. A sync
+	// session keeps the historical behaviour, so output that arrived before the
+	// first viewer is still replayable from the Hub buffer.
+	connectOnly := false
+	if s.Protocol != nil {
+		caller := lineage.Caller{Principal: p.ID, DeviceID: p.DeviceID, Admin: p.Admin, Repos: p.AllowedRepos}
+		if state, stateErr := s.Protocol.Get(queryCtx, caller, e.Key); stateErr == nil {
+			connectOnly = state.ConnectOnly()
+		}
+	}
 	// Only a Runner that advertises demand gating may receive demand frames: an
 	// older Runner would forward an unknown text frame into its terminal input.
-	demand := s.terminalDemand(queryCtx, p.DeviceID)
+	demand := connectOnly && s.terminalDemand(queryCtx, p.DeviceID)
 	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30), demand: demand}
 	s.relayMu.Lock()
 	if s.relays == nil {
@@ -307,7 +362,7 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(guard.Context())
 	defer cancel()
 	queryCtx := context.WithoutCancel(r.Context())
-	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32), ctx: ctx}
+	watcher := &remoteWatcher{id: hex.EncodeToString(random), conn: conn, queue: make(chan remoteFrame, 32), ctx: ctx, remoteOnly: remoteOnlyRequested(r)}
 	s.relayMu.Lock()
 	if s.relays[e.Key] != rr {
 		s.relayMu.Unlock()

@@ -144,6 +144,10 @@ type sourceTrack struct {
 	dependencyNext        time.Time
 	dependencyFingerprint string
 	dependencySampled     bool
+	// remotePauseUntil holds off uploads while a remote-only controller (a phone)
+	// is attached to this session, so the computer does not keep preparing work
+	// the Hub will refuse. Pending tasks are kept, never discarded.
+	remotePauseUntil time.Time
 }
 
 // newLiveSync wires the worker to the protocol runner's capture and publish hooks.
