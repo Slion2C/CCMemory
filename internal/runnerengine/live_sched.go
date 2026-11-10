@@ -205,12 +205,11 @@ func (l *LiveSync) leasedStates(snap lineage.Snapshot) []lineage.State {
 }
 
 func (l *LiveSync) tick(ctx context.Context) {
-	l.mu.Lock()
-	token, snap, ok := l.token, l.snap, l.hasSnap
-	l.mu.Unlock()
-	if !ok || ctx.Err() != nil {
+	offer := l.offer.Get()
+	if !offer.Valid || ctx.Err() != nil {
 		return
 	}
+	token, snap := offer.Token, offer.Snapshot
 	now := l.now()
 	states := l.leasedStates(snap)
 	turns := make([]*liveTurn, 0, len(states))

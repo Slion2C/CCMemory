@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"time"
 
-	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/live"
+	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -51,9 +51,7 @@ func diagnosticChannel(c liveChannelStatus) lineage.LiveChannelDiagnostic {
 // quotaStatusAdvertised reads the capability learned from the latest snapshot.
 // Before any snapshot, the answer is no, so the safe fixed code is used.
 func (l *LiveSync) quotaStatusAdvertised() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.liveQuotaStatus
+	return l.offer.QuotaStatus()
 }
 
 // downgradeQuotaCode turns the quota code into the generic fixed code for a Hub

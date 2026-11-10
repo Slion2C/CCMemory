@@ -119,17 +119,10 @@ type LiveSync struct {
 	preparations          *livePreparations
 	preparationCloseError error
 
-	mu      sync.Mutex
-	token   string
-	snap    lineage.Snapshot
-	hasSnap bool
-	// Guarded by mu; only NEW live outboxes opt in after Hub advertisement.
-	livePrefixFence bool
-	// Guarded by mu. A new diagnostic may carry the quota code only when the Hub
-	// advertised CapabilityLiveQuotaStatus. Pending outboxes are never rewritten.
-	liveQuotaStatus bool
-	track           map[string]*sourceTrack
-	done            chan struct{}
+	mu    sync.Mutex
+	offer livesync.OfferStore
+	track map[string]*sourceTrack
+	done  chan struct{}
 
 	// lastPause holds, per lineage, the pause reason already logged. A tick that repeats
 	// the same reason stays quiet so a persistent condition does not bury the log.
@@ -184,11 +177,7 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 
 // Offer records the latest snapshot. It never blocks.
 func (l *LiveSync) Offer(token string, snap lineage.Snapshot) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.token, l.snap, l.hasSnap = token, snap, true
-	l.livePrefixFence = supportsLivePrefixFence(snap)
-	l.liveQuotaStatus = supportsLiveQuotaStatus(snap)
+	l.offer.Set(token, snap)
 }
 
 // Done closes when Run returns.
