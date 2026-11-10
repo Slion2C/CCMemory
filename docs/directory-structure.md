@@ -2,6 +2,8 @@
 
 说明仓库各目录和 Go 包的职责，以及运行时数据目录的布局。包之间允许和禁止的依赖由 `internal/architecture/tests_test.go` 强制检查，新增 import 前先看该测试。
 
+本文描述**当前**目录。目标模块结构（能力模块与读写分离）见 [module-architecture.md](module-architecture.md)；Phase A 的 app 拆分见 [app-orchestration.md](app-orchestration.md)。
+
 ## 顶层
 
 ```text
@@ -26,10 +28,17 @@ AgentRepo/
 ```text
 internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
+├── kernel/               共享值类型：Session、Root、仓库/历史/警告类型
+├── kernel/history/       协议历史链原语：Head、EmptyHead、ValidHash、Advance
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
-│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容
+│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容；纯决策见 [lineage-decision.md](lineage-decision.md)
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
+├── workspace/            项目与工作区目录类型、稳定身份与纯规则；事务仍由 lineage 持有
+├── catalog/              会话目录、历史分页、属性与遗留注释导入；类型仍由 sessions 提供
+├── access/               仓库、项目、会话的授权决策；content/devices/httpapi 直接调用
+├── execution/            legacy execution/handoff 状态机与读写适配；兼容窗口内的独立模块
+│   └── projection/       ExecutionView 读投影：只读 lineage 事实与操作 journal
 ├── auth/                 管理员口令、浏览器会话与访问令牌、仓库访问范围
 ├── devices/              设备配对码（arp_）、设备令牌（ard_）、撤销与设备工作区快照
 ├── content/              内容寻址对象：分片上传、哈希校验、发布与引用
@@ -39,9 +48,17 @@ internal/
 │   └── internal/records/ Manager / Worker 共用的落盘记录、原子占位与会话锁
 ├── runner/               设备端客户端：配对、控制连接、能力上报、工作区同步
 │
+├── runnerengine/         设备侧编排：Source、Process、ProtocolRunner、Hub start、live sync、恢复与 runner-stop
+├── checkpointengine/     设备端 Checkpoint 生命周期：采集、发布、恢复、退役、回收
+├── handoff/              跨 Agent 交接纯状态机、失败码/重试计划、摘要结构与注入消息；不接触存储与 Agent
+├── handoffhub/           Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 与目标谱系/绑定端口
+├── handoffengine/        设备侧交接编排：预检、停止、本地切点、摘要运行与目标创建；能力全部由 app 注入
+├── handoffadapter/       设备侧 Agent 适配：共享摘要/目标创建管线、per-Agent native seam、cut/receipt 与 registry
+│
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
 │   ├── codex/            Codex rollout 解析、history_base 链、状态导出与偏移重写
+│   │   └── appserver/    app-server 客户端：能力探测、目标 thread 创建与 resume 可恢复性验证
 │   ├── command/          定位 Agent 真实可执行入口（处理 Windows 上的 npm 包装器）
 │   └── internal/transcript/ 两个适配器共用的 JSONL 扫描与文本提取
 │
@@ -58,10 +75,12 @@ internal/
 │
 ├── protocol/
 │   ├── hub/              Hub 与 Runner 之间的控制帧和配对消息
+│   ├── live/             Hub 与 Runner 共用的 live kind, schema, fence, cursor 与 dependency
 │   └── terminal/         网页终端 WebSocket 帧协议（前端 web/src/protocol.ts 与之对应）
 │
 ├── platform/
 │   ├── atomicfile/       原子写文件
+│   ├── safefs/           文件冻结、有界读取、哈希、路径包含与明文路径规则
 │   ├── datalock/         数据目录进程锁（server.lock）
 │   └── processjob/       Windows 受管进程树创建、终止与活跃进程归零核验
 │
@@ -70,11 +89,12 @@ internal/
     └── legacyjson/       旧版 metadata.json 格式，用于兼容性测试
 ```
 
-`internal/sessions` 的类型关系与职责边界见 [sessions-package.md](sessions-package.md)。
+`internal/sessions` 现在保留兼容别名与仓库身份规则；目标模块划分见 [module-architecture.md](module-architecture.md)。
 
 依赖规则要点：
 
 - 核心层（`sessions`、`auth`、`devices`、`content`、`agentstate`、`terminal`、`runner`）不得引用 `app`、`transport`、`storage`、`terminal/worker`、`agents`（`agents/command` 除外），也不得直接使用 `database/sql`、`net/http`、WebSocket 或 SQLite。
+- Orchestration（`runnerengine`、`checkpointengine`）是设备侧工作流，可以引用 core、agents、storage 与 transport；只有 `app` 可以引用它们，且它们不得互相 import。规则由 `architecture/tests_test.go` 强制，目标职责见 [module-architecture.md](module-architecture.md)。
 - `storage` 不引用 `transport` 和 `agents`；`transport` 不引用 `storage`，所需能力由 `app` 注入。
 - `protocol`、`platform` 只放通信格式和底层工具，不引用 `app`、`transport`、`storage`。
 - 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。
@@ -111,7 +131,6 @@ docs/
 ├── architecture.md         总体目标架构（含尚未实现的部分）
 ├── technology-stack.md     技术栈选择与验证门槛
 ├── directory-structure.md  本文档
-├── sessions-package.md     internal/sessions 的类型关系与职责边界
 ├── execution-protocol.md   总体协议说明：结论、术语、不变量与状态模型
 ├── adr/                    架构决策记录
 │   ├── 0001-first-agent-combination.md
@@ -133,7 +152,11 @@ docs/
 ├── hub/
 │   ├── agentrepo.db        SQLite 元数据（local 模式也使用）
 │   ├── objects/<sha256 前两位>/<sha256>   内容寻址对象
+│   ├── handoff-summaries/<sha256 前两位>/<sha256>  跨 Agent 交接摘要正文 CAS（与 blob CAS 分离）
 │   └── uploads/            进行中的分片上传
+├── handoff-cuts/<handoffId>-<attempt>/   源设备本地原生快照：cut.json、manifest.json 与 objects/；不上传 Hub
+├── handoff-summary/home-*/               隔离摘要运行的临时 Agent home（Claude/Codex），每次运行结束删除
+├── handoff-targets/<handoffId>-<attempt>.json  目标创建不可逆操作的本地回执，防止上报丢失后重复创建原生会话
 ├── launches/
 │   ├── <id>.json           启动登记与 Worker 启动参数
 │   ├── <id>.state          Worker 写入的运行状态
@@ -162,4 +185,4 @@ docs/
 
 ## Hub 会话补充
 
-Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/app/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/runnerengine/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。

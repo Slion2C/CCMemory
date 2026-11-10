@@ -12,7 +12,7 @@ func TestUntrustedHTTPSOriginIsRejectedBeforeCreatingOrMigratingData(t *testing.
 	directory := filepath.Join(t.TempDir(), "must-not-be-created")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // A regression must not leave this test waiting on a running server.
-	err := Run(ctx, Config{Kind: Hub, DataDir: directory, PublicOrigins: []string{"https://hub.example.test"}})
+	err := Run(ctx, Config{Kind: Hub, DataDir: directory, HubConfig: HubConfig{PublicOrigins: []string{"https://hub.example.test"}}})
 	if err == nil {
 		t.Fatal("HTTPS deployment did not require explicit same-host Serve trust")
 	}

@@ -62,6 +62,7 @@ import (
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )
@@ -481,14 +482,14 @@ func phase9StageRecoveryTarget(t *testing.T, ctx context.Context, hubURL, hubDir
 }
 
 // phase9ManagedTargetHome mirrors hub_runner's managed target home for a Hub
-// start: <data-dir>/runner/homes/<managedDirectoryKey(runID)>/<agent>. The
+// start: <data-dir>/runner/homes/<runnerengine.ManagedDirectoryKey(runID)>/<agent>. The
 // protocol source scans these managed homes, so an operator-staged copy there is
 // visible to production preparation exactly as a restored copy would be.
 func phase9ManagedTargetHome(dataDir, runID, agent string) string {
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
 	}
-	return filepath.Join(dataDir, "runner", "homes", managedDirectoryKey(runID), agent)
+	return filepath.Join(dataDir, "runner", "homes", runnerengine.ManagedDirectoryKey(runID), agent)
 }
 
 // phase9WaitRecoverable waits until the production read model names the accepted

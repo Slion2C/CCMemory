@@ -22,8 +22,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions/lineage"
 )
+
+// baselineAbsentLedger aliases the engine constant used by the offline API.
+const baselineAbsentLedger = runnerengine.BaselineAbsentLedger
 
 // BaselineAdminAction selects one offline baseline task operation.
 type BaselineAdminAction string
@@ -74,7 +78,7 @@ func runBaselineAdmin(ctx context.Context, cfg Config) error {
 			req.ExpectedLedgerFingerprint != "" || req.ExpectedTaskSHA256 != "" {
 			return errors.New("列出基线任务时不能提供丢弃期望值")
 		}
-		views, err := OfflineBaselineTasks(ctx, cfg.DataDir)
+		views, err := runnerengine.OfflineBaselineTasks(ctx, cfg.DataDir)
 		if err != nil {
 			return err
 		}
@@ -83,7 +87,7 @@ func runBaselineAdmin(ctx context.Context, cfg Config) error {
 		if err := validateBaselineAdminDiscard(req); err != nil {
 			return err
 		}
-		result, err := OfflineDiscardBaselineTask(ctx, cfg.DataDir,
+		result, err := runnerengine.OfflineDiscardBaselineTask(ctx, cfg.DataDir,
 			req.LineageID, req.ExpectedCheckpointID,
 			req.ExpectedLedgerFingerprint, req.ExpectedTaskSHA256)
 		if err != nil {

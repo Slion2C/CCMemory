@@ -22,7 +22,7 @@ import (
 // real Hub. Landing on the Hub is not claimed by this test.
 func TestCodeUploadFailureKeepsNativeCheckpointPartial(t *testing.T) {
 	ctx := context.Background()
-	cp, dataDir := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
+	cp, dataDir := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, makeGitRepo(t))
 	if cp.Code == nil || cp.Recoverability != "verified" {
 		t.Fatalf("fixture must carry code evidence: recoverability=%q code=%v", cp.Recoverability, cp.Code)
 	}

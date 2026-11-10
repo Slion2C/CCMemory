@@ -1,6 +1,7 @@
 package agentstate
 
 import (
+	"agentrepo/internal/platform/safefs"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -127,7 +128,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	if err != nil {
 		return plan, err
 	}
-	if projectDir == target.Home || !WithinDir(target.Home, projectDir) {
+	if projectDir == target.Home || !safefs.WithinOrEqual(target.Home, projectDir) {
 		return plan, fmt.Errorf("%w：目标根目录越界：%s", ErrUnsafePath, projectDir)
 	}
 	attachmentRewrites, err := AttachmentRewritesFor(manifest, projectDir)
@@ -145,7 +146,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 		}
 	}
 	for _, root := range preparation.TargetRoots {
-		if root == target.Home || !WithinDir(target.Home, root) {
+		if root == target.Home || !safefs.WithinOrEqual(target.Home, root) {
 			return plan, fmt.Errorf("%w：附加目标根目录越界", ErrUnsafePath)
 		}
 	}
@@ -164,9 +165,9 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 			}
 			dst = filepath.Join(target.Home, filepath.FromSlash(rel))
 		}
-		contained := WithinDir(projectDir, dst)
+		contained := safefs.WithinOrEqual(projectDir, dst)
 		for _, root := range preparation.TargetRoots {
-			contained = contained || WithinDir(root, dst)
+			contained = contained || safefs.WithinOrEqual(root, dst)
 		}
 		if !contained {
 			return plan, fmt.Errorf("%w：目标路径越界：%s", ErrUnsafePath, dst)
@@ -176,7 +177,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 		if !ok {
 			return plan, fmt.Errorf("%w：清单文件未暂存：%s", ErrInvalidManifest, mf.Path)
 		}
-		if !WithinDir(staged.Root, source) {
+		if !safefs.WithinOrEqual(staged.Root, source) {
 			return plan, fmt.Errorf("%w：暂存文件越界：%s", ErrUnsafePath, source)
 		}
 		info, err := os.Lstat(source)
@@ -297,11 +298,11 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	// Every directory from the adapter's target root up to (not including) the
 	// home is checked, so a symlink swapped in for an intermediate root such as
 	// projects/ is rejected before MkdirAll follows it.
-	for dir := projectDir; dir != target.Home && WithinDir(target.Home, dir); dir = filepath.Dir(dir) {
+	for dir := projectDir; dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
 		dirs[dir] = true
 	}
 	for _, f := range planned {
-		for dir := filepath.Dir(f.Dst); !dirs[dir] && dir != target.Home && WithinDir(target.Home, dir); dir = filepath.Dir(dir) {
+		for dir := filepath.Dir(f.Dst); !dirs[dir] && dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
 			dirs[dir] = true
 		}
 	}
@@ -394,7 +395,7 @@ func verifyStagedFiles(m Manifest, staged Staged) error {
 		if !ok {
 			return ManifestError("清单文件未暂存：%s", f.Path)
 		}
-		if !WithinDir(staged.Root, path) {
+		if !safefs.WithinOrEqual(staged.Root, path) {
 			return fmt.Errorf("%w：暂存路径越界", ErrUnsafePath)
 		}
 		info, err := os.Lstat(path)

@@ -9,17 +9,17 @@ import (
 	"sync"
 
 	"agentrepo/internal/agents"
+	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 )
 
 type resources struct {
-	*sessions.Service
+	*catalog.Service
 	db      *sqlite.Store
 	blobs   *content.Blobs
 	devices *devices.Devices
@@ -65,7 +65,7 @@ func openResourcesWithUploadPolicy(dir string, roots []sessions.Root, local, rea
 	if policy != nil {
 		resolved = *policy
 	}
-	blobs, err := content.NewBlobsWithPolicy(st, contentfs.New(dir), resolved)
+	blobs, err := content.NewBlobsWithPolicy(st, dir, resolved)
 	if err != nil {
 		// Nothing has been started yet, so closing the database is the only cleanup.
 		_ = st.Close()
@@ -88,7 +88,7 @@ func newResources(dir string, st *sqlite.Store, blobs *content.Blobs, roots []se
 		support.Online = deviceHub.Online
 		support.Refreshed = deviceHub.BroadcastRefresh
 	}
-	svc := sessions.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	r := &resources{Service: svc, db: st, blobs: blobs, devices: deviceHub}
 	if !readOnly {
 		r.startRunCleanup()

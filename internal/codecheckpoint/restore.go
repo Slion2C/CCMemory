@@ -1,6 +1,7 @@
 package codecheckpoint
 
 import (
+	"agentrepo/internal/platform/safefs"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -167,7 +168,7 @@ func freshWorktreePath(ctx context.Context, target, p string) (string, error) {
 	if fi, err := os.Lstat(parent); err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("%w: worktree parent must be an existing directory", ErrInvalidRequest)
 	}
-	if pathInside(target, wt) {
+	if safefs.WithinOrEqual(target, wt) {
 		return "", fmt.Errorf("%w: worktree path lies inside the target repository", ErrInvalidRequest)
 	}
 	gitDirOut, err := runGit(ctx, gitOptions{Dir: target}, "rev-parse", "--path-format=absolute", "--git-dir")
@@ -179,7 +180,7 @@ func freshWorktreePath(ctx context.Context, target, p string) (string, error) {
 		return "", err
 	}
 	for _, g := range []string{strings.TrimSpace(string(gitDirOut)), strings.TrimSpace(string(commonOut))} {
-		if pathInside(g, wt) {
+		if safefs.WithinOrEqual(g, wt) {
 			return "", fmt.Errorf("%w: worktree path lies inside the target git directory", ErrInvalidRequest)
 		}
 	}

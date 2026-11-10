@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"agentrepo/internal/execution/projection"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -583,7 +584,7 @@ func TestRecoveryGateHandoffRequiresExactCheckpointAndTarget(t *testing.T) {
 	}
 	source, target := makeRuns(evidence)
 	state.Runs = map[string]lineage.Run{source.ID: source, target.ID: target}
-	if !handoffReady(state, "source", target, g.f.ca) {
+	if !projection.HandoffReady(state, "source", target, g.f.ca) {
 		t.Fatal("a complete stopped source with accepted target proof was not ready")
 	}
 
@@ -595,7 +596,7 @@ func TestRecoveryGateHandoffRequiresExactCheckpointAndTarget(t *testing.T) {
 		source.Evidence = &p
 		runs[source.ID] = source
 		next.Runs = runs
-		return handoffReady(next, "source", target, g.f.ca)
+		return projection.HandoffReady(next, "source", target, g.f.ca)
 	}
 	if bypass(func(p *lineage.Evidence, _ *lineage.State) { p.CheckpointID = "other-checkpoint" }) {
 		t.Fatal("evidence for another checkpoint was ready")
@@ -613,12 +614,12 @@ func TestRecoveryGateHandoffRequiresExactCheckpointAndTarget(t *testing.T) {
 		t.Fatal("evidence for another final history was ready")
 	}
 	// The signed evidence names device a / copy-a; handoff to another copy is not ready.
-	if handoffReady(state, "source", target, g.f.cb) {
+	if projection.HandoffReady(state, "source", target, g.f.cb) {
 		t.Fatal("a handoff to an unsigned copy was ready")
 	}
 	otherTarget := target
 	otherTarget.CopyID = "copy-elsewhere"
-	if handoffReady(state, "source", otherTarget, g.f.cb) {
+	if projection.HandoffReady(state, "source", otherTarget, g.f.cb) {
 		t.Fatal("a handoff to an unsigned runtime/copy was ready")
 	}
 }

@@ -18,14 +18,14 @@ import (
 //   - The data-directory lock (<data-dir>/server.lock) allows exactly one
 //     service per data directory. app takes it before opening SQLite and
 //     releases it after shutdown and database close.
-//   - The per-session lock (<data-dir>/launches/<key>.lock) is owned by the
+//   - The per-copy lock (<data-dir>/launches/<lockKey>.lock) is owned by the
 //     worker for its whole lifetime. The service only probes it and never holds
 //     or releases a live worker's lock.
 //
 // Atomic reservation closes the TOCTOU window in the old implementation, where
 // Launch probed and released the lock before writing the spec: N concurrent
-// opens of one key could each pass. The service now creates
-// <data-dir>/launches/<key>.reserve with O_EXCL (under its mutex, and with the
+// opens of one native copy could each pass. The service now creates
+// <data-dir>/launches/<lockKey>.reserve with O_EXCL (under its mutex, and with the
 // data-directory lock excluding a second service), writes the launch ID into it,
 // and only then writes the spec and starts the worker.
 const (
@@ -49,7 +49,7 @@ const (
 // permanently unacknowledgeable and unopenable.
 func (m *Manager) observedLaunch(spec Spec, state State, stateExists bool) Launch {
 	launch := launchFromSpec(spec, state)
-	live := records.WorkerLockHeld(m.Dir, spec.Key)
+	live := records.WorkerLockHeld(m.Dir, spec.SessionLockKey())
 	switch {
 	case !stateExists:
 		// No worker report yet. A fresh spec may still be starting; an old one
@@ -187,14 +187,14 @@ func capLaunchHistory(out []Launch) []Launch {
 	return kept
 }
 
-// blockingLaunch scans every launch record for key and returns the one that
+// blockingLaunch scans every launch record for the native copy and returns the one that
 // must block a new open. Records whose worker reported a terminal state are
 // history and never block. Caller holds m.mu.
-func (m *Manager) blockingLaunch(key string) (Launch, bool) {
+func (m *Manager) blockingLaunch(spec Spec) (Launch, bool) {
 	var newest Launch
 	found := false
 	for _, record := range m.launchRecords() {
-		if record.spec.Key != key || !isLiveStatus(record.launch.Status) {
+		if !sameNativeCopy(record.spec, spec) || !isLiveStatus(record.launch.Status) {
 			continue
 		}
 		if !found || record.launch.Created.After(newest.Created) {
@@ -220,7 +220,7 @@ func (m *Manager) blockingCWDLaunch(spec Spec) (Launch, bool) {
 	found := false
 	for _, record := range m.launchRecords() {
 		other := record.spec
-		if other.Key == spec.Key || other.Agent != spec.Agent || !sameCWD(other.CWD, spec.CWD) {
+		if other.Agent != spec.Agent || !sameCWD(other.CWD, spec.CWD) || differentNativeHomes(other, spec) {
 			continue
 		}
 		if !isLiveStatus(record.launch.Status) {
@@ -258,7 +258,12 @@ func trimJSONSuffix(name string) string {
 
 // claimSession is the ticket #12 atomic reservation. Caller holds m.mu.
 func (m *Manager) claimSession(spec Spec) error {
-	key, id, created := spec.Key, spec.ID, spec.Created
+	// Keep validating the public catalog key even though home-scoped locks no
+	// longer use it as their file name.
+	if _, err := records.ReservationPath(m.Dir, spec.Key); err != nil {
+		return err
+	}
+	key, id, created := spec.SessionLockKey(), spec.ID, spec.Created
 	reservePath, err := records.ReservationPath(m.Dir, key)
 	if err != nil {
 		return err
@@ -266,7 +271,7 @@ func (m *Manager) claimSession(spec Spec) error {
 
 	// Existing registry records block first: this also covers launches written
 	// before reservations existed and records seeded by hand.
-	if blocking, ok := m.blockingLaunch(key); ok {
+	if blocking, ok := m.blockingLaunch(spec); ok {
 		return conflictFor(blocking, "此会话已在 AgentRepo 中打开，未重复启动")
 	}
 	// A different key can still address the same native session: a new-session
@@ -280,7 +285,7 @@ func (m *Manager) claimSession(spec Spec) error {
 		return conflictFor(blocking, "该目录中已有由 AgentRepo 新建的会话终端正在运行；请先关闭或退出那个终端，再继续此会话")
 	}
 	// A live worker with no readable record still owns the key.
-	if records.WorkerLockHeld(m.Dir, key) {
+	if records.WorkerLockHeld(m.Dir, key) || m.unattributedLegacyLock(spec) {
 		return Launchf("此会话已在 AgentRepo 终端中运行，未重复启动；请先退出原终端或确认其状态")
 	}
 
@@ -361,7 +366,7 @@ func (m *Manager) Acknowledge(id string) error {
 	// The state file is not the authority on whether the worker is alive: a
 	// worker can still hold the session lock after writing exited/failed. Probe
 	// the lock itself so acknowledging can never release a live reservation.
-	if records.WorkerLockHeld(m.Dir, spec.Key) {
+	if records.WorkerLockHeld(m.Dir, spec.SessionLockKey()) || m.unattributedLegacyLock(spec) {
 		return &LaunchError{
 			Message:  "原终端仍在运行，不能解除；请先退出原生 Agent 窗口",
 			LaunchID: id,
@@ -392,7 +397,7 @@ func (m *Manager) Acknowledge(id string) error {
 	if err := records.Write(records.StatePathFor(specPath), cleared); err != nil {
 		return fmt.Errorf("无法更新终端状态：%w", err)
 	}
-	if reservePath, err := records.ReservationPath(m.Dir, spec.Key); err == nil {
+	if reservePath, err := records.ReservationPath(m.Dir, spec.SessionLockKey()); err == nil {
 		if existing, exists, readErr := records.ReadReservation(reservePath); readErr == nil && exists && existing.ID == id {
 			if removeErr := os.Remove(reservePath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return fmt.Errorf("无法解除会话启动预留：%w", removeErr)

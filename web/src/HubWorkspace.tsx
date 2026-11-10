@@ -35,6 +35,7 @@ import {
   type RecoveryTarget,
 } from "./recoveryCheckpoint";
 import CheckpointBranches from "./CheckpointBranches";
+import HandoffPanel from "./HandoffPanel";
 import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 type Runtime = { deviceId: string; runtimeId: string; generation: number };
 type Failure = { reason: string; processState: string; message?: string };
@@ -94,7 +95,7 @@ type State = {
   recoverableCheckpoint?: string;
   recovery?: RecoveryMap;
   historyGap?: boolean;
-  parent?: { lineageId: string };
+  parent?: { lineageId: string; kind?: string };
   checkpoints?: Record<string, Checkpoint>;
   checkpointRequest?: {
     stage?: string;
@@ -175,10 +176,16 @@ const states: Record<string, string> = {
 function repoGroupKey(key: string) {
   return key.startsWith("local:hub:") ? "hub:new" : key || "";
 }
+function isForkParent(parent?: { kind?: string }): boolean {
+  return !!parent && parent.kind !== "handoff";
+}
 function sessionTitle(v: View) {
-  return v.state.parent
+  return isForkParent(v.state.parent)
     ? `分支 · ${v.title.replace(/（分支）$/, "")}`
     : v.title;
+}
+function parentKindLabel(parent: { kind?: string }): string {
+  return parent.kind === "handoff" ? "交接" : "分支";
 }
 function orderSessionFamily(items: View[]) {
   const byId = new Map(items.map((v) => [v.id, v]));
@@ -189,10 +196,18 @@ function orderSessionFamily(items: View[]) {
     visited.add(v.id);
     ordered.push(v);
     for (const child of items)
-      if (child.state.parent?.lineageId === v.id) visit(child);
+      if (
+        isForkParent(child.state.parent) &&
+        child.state.parent?.lineageId === v.id
+      )
+        visit(child);
   };
   for (const v of items)
-    if (!byId.has(v.state.parent?.lineageId ?? "")) visit(v);
+    if (
+      !byId.has(v.state.parent?.lineageId ?? "") ||
+      !isForkParent(v.state.parent)
+    )
+      visit(v);
   for (const v of items) visit(v);
   return ordered;
 }
@@ -224,7 +239,7 @@ function repositoryGroups(views: View[]) {
     if (!key.startsWith("local:")) continue;
     // Prefer the source session's directory name over a restored fork's path.
     const source =
-      group.items.find((v) => !v.state.parent && v.workspace?.cwd) ??
+      group.items.find((v) => !isForkParent(v.state.parent) && v.workspace?.cwd) ??
       group.items.find((v) => v.workspace?.cwd);
     group.label =
       source?.workspace?.repoName ||
@@ -259,7 +274,7 @@ const failure = (e: unknown) => {
   return text.includes("checkpoint_unverified")
     ? "上次启动被旧版恢复校验阻止，可以重新尝试恢复。"
     : text.includes("checkpoint_lag")
-      ? "恢复检查点尚未覆盖云端最新历史，请在源 Runner 保存最新检查点。"
+      ? "该 Runner 没有此会话的本地原生副本；请先上传覆盖当前历史头的检查点，或选择持有该副本的 Runner。"
       : text.includes("recovery_confirmation_required")
         ? "旧运行尚无停止证明，需要显式确认异常恢复。"
         : text.includes("fenced")
@@ -303,6 +318,14 @@ export default function HubWorkspace({
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [scanNotice, setScanNotice] = useState("");
+  const scanNoticeTimer = useRef<number | undefined>(undefined);
+  useEffect(
+    () => () => {
+      if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
+    },
+    [],
+  );
   const reload = useCallback(
     async (current: () => boolean) => {
       try {
@@ -494,12 +517,26 @@ export default function HubWorkspace({
   };
   const refresh = async () => {
     setBusy(true);
+    setScanNotice("");
+    if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
     try {
       if (admin) {
         await api("/hub/scan", "POST", {
           deviceId: entry === "local" ? device : "",
         });
+        // The Runner scans asynchronously; give it a moment so the reload sees
+        // the new candidates instead of the previous snapshot.
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        setScanNotice(
+          "已请求 Runner 扫描；新会话会出现在候选列表，列表可能需要几秒后刷新。",
+        );
+      } else {
+        setScanNotice("已刷新。");
       }
+      scanNoticeTimer.current = window.setTimeout(
+        () => setScanNotice(""),
+        6000,
+      );
       await reload(() => true);
     } catch (e) {
       setError(failure(e));
@@ -735,19 +772,23 @@ export default function HubWorkspace({
                                 )?.title ?? v.state.parent.lineageId
                               }
                             >
-                              分支自：
+                              {parentKindLabel(v.state.parent)}自：
                               {views.find(
                                 (p) => p.id === v.state.parent?.lineageId,
                               )?.title ?? v.state.parent.lineageId}
                             </small>
                           ) : views.some(
-                              (c) => c.state.parent?.lineageId === v.id,
+                              (c) =>
+                                isForkParent(c.state.parent) &&
+                                c.state.parent?.lineageId === v.id,
                             ) ? (
                             <small>
                               原会话 ·{" "}
                               {
                                 views.filter(
-                                  (c) => c.state.parent?.lineageId === v.id,
+                                  (c) =>
+                                    isForkParent(c.state.parent) &&
+                                    c.state.parent?.lineageId === v.id,
                                 ).length
                               }{" "}
                               个分支
@@ -782,14 +823,26 @@ export default function HubWorkspace({
           {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
           <button onClick={onLogout}>退出</button>
           <button
-            aria-label="刷新会话"
+            type="button"
+            aria-label="刷新会话并扫描 Runner 新会话"
+            title="刷新会话，并让 Runner 扫描本地新会话"
             disabled={busy}
             onClick={() => void refresh()}
           >
-            <RefreshCw size={16} />
+            <RefreshCw
+              size={16}
+              className={busy ? "refreshing" : ""}
+              aria-hidden
+            />
+            {busy ? "扫描中…" : "刷新/扫描"}
           </button>
         </header>
         <div className="hub-content">
+          {scanNotice && (
+            <p className="panel-hint hub-scan-notice" role="status">
+              {scanNotice}
+            </p>
+          )}
           {error && (
             <p className="banner error" role="alert">
               {error}
@@ -801,6 +854,7 @@ export default function HubWorkspace({
               <p className="panel-hint">
                 发现不等于导入。选中会话后，Runner
                 会导入并持续推送后续变化；停止监听会保留Hub 历史和本地文件。
+                新会话创建后，点击右上角“刷新/扫描”让 Runner 重新发现。
               </p>
               <label>
                 Runner
@@ -863,6 +917,7 @@ export default function HubWorkspace({
                 {!candidates.length && (
                   <p className="panel-hint">
                     Runner 接入并完成发现后，本地候选会话会显示在这里。
+                    新建会话后请点击右上角“刷新/扫描”。
                   </p>
                 )}
                 {candidates.length > 0 && !filteredCandidates.length && (
@@ -933,7 +988,7 @@ export default function HubWorkspace({
               <p className="hub-id">{v.id}</p>
               {v.state.parent && (
                 <p className="hub-parent">
-                  分支来源：
+                  {parentKindLabel(v.state.parent)}来源：
                   {views.find((p) => p.id === v.state.parent?.lineageId)
                     ?.title ?? v.state.parent.lineageId}
                   {views.some((p) => p.id === v.state.parent?.lineageId) && (
@@ -1232,6 +1287,26 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
+              {admin && (
+                <HandoffPanel
+                  admin={admin}
+                  sessionId={v.id}
+                  sourceAgent={v.agent}
+                  projectId={v.state.projectId ?? ""}
+                  devices={devices}
+                  candidates={candidates}
+                  workspaces={catalog.workspaces}
+                  workspaceDefaults={
+                    v.state.projectId
+                      ? catalog.projects[v.state.projectId]?.defaults
+                      : undefined
+                  }
+                  onOpenSession={(id) => {
+                    setSelected(id);
+                    setCreating(false);
+                  }}
+                />
+              )}
               {admin &&
                 startFailure?.includes("checkpoint_lag") &&
                 !restorableId &&

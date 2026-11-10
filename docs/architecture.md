@@ -1,6 +1,6 @@
 # 总体架构
 
-状态：产品总体目标架构，包含尚未实现的能力；当前后端实现与目录边界见[后端目录与职责](backend-structure.md)。本地会话、Hub / Runner 控制连接、内容存储与原生状态引擎已落地，不代表完整跨机交接已验证。
+状态：产品总体目标架构，包含尚未实现的能力；当前后端目录见[目录结构](directory-structure.md)，目标模块边界见[目标模块架构](module-architecture.md)。本地会话、Hub / Runner 控制连接、内容存储与原生状态引擎已落地，不代表完整跨机交接已验证。
 
 领域对象与产品约束以[产品需求](requirements.md)为准；阶段范围见[里程碑](milestones.md)。以下是逻辑组件边界，不要求每个模块部署为独立服务。
 
@@ -217,7 +217,7 @@ sequenceDiagram
 
 ### 原生状态包与恢复计划（#23）
 
-流程引擎位于 `internal/agentstate`，Claude / Codex 格式实现位于 `internal/agents/claude` 与 `internal/agents/codex`。引擎使用会话类型、原子文件工具及 `agents/command` 命令解析，传输通过 `UploadFunc` / `FetchFunc` 注入，因此不绑定 Hub/Handler 授权，也不启动任何 Agent。首个锁定组合见 [ADR-0001](adr/0001-first-agent-combination.md)，本次验证范围见[重构验证记录](backend-refactor-validation.md)。
+流程引擎位于 `internal/agentstate`，Claude / Codex 格式实现位于 `internal/agents/claude` 与 `internal/agents/codex`。引擎使用会话类型、原子文件工具及 `agents/command` 命令解析，传输通过 `UploadFunc` / `FetchFunc` 注入，因此不绑定 Hub/Handler 授权，也不启动任何 Agent。首个锁定组合见 [ADR-0001](adr/0001-first-agent-combination.md)，原生探针与恢复验证范围见 [native-probe-matrix.md](m1.1/native-probe-matrix.md)。
 
 - **逻辑路径**：清单只记录 `projects/<源项目目录>/<sessionId>.jsonl` 与会话目录下的伴随文件 `projects/<源项目目录>/<sessionId>/<相对路径>`。凭据、`settings*.json` 与整份 home 不在清单内；会话目录内若出现凭据形状文件会被排除并告警。会话正文不做内容级脱敏，理由见 ADR-0001。
 - **内容寻址**：每个文件与清单本身都以 SHA-256 寻址；清单固定字段顺序、按路径排序、2 空格缩进并带末尾换行，其哈希 `ManifestSHA256` 供 #24 绑定检查点。

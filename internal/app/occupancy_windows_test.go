@@ -37,7 +37,7 @@ func TestAcquireOccupiedCodexHashedNativeKey(t *testing.T) {
 		started = true
 		return nil, errors.New("unexpected start")
 	}}
-	p := runnerProtocol(Config{CodexHome: t.TempDir()}, fixedSource{items: []sessions.Session{item}}, nil, x, nil)
+	p := runnerProtocol(Config{AgentConfig: AgentConfig{CodexHome: t.TempDir()}}, fixedSource{items: []sessions.Session{item}}, nil, x, nil)
 	_, err = p.Acquire(context.Background(), sessions.RunView{DeviceID: "device", NativeKey: item.Key, Home: home, Agent: "codex"})
 	var acquisition *runner.AcquisitionError
 	if !errors.As(err, &acquisition) || started {

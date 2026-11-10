@@ -43,13 +43,13 @@ type gitOptions struct {
 	Redact []string
 	// Config adds "key=value" entries as -c arguments. They override the defaults below.
 	Config []string
-	// UserConfig keeps the user's global git config readable, so the global excludes file
-	// applies. Only read-only listing and attribute commands may set it. Hooks, fsmonitor
-	// and filter overrides still apply, and the system config stays disabled.
+	// UserConfig keeps the user's global git config readable. Combined with
+	// InheritTextConfig it also keeps system config/attributes for source capture.
+	// Writes must use a private index/object store; hooks and fsmonitor stay disabled.
 	UserConfig bool
 	// InheritTextConfig omits the core.autocrlf=false override, so the repository's own
-	// line-ending config applies. Restore uses it to detect conversions that the target
-	// would cause.
+	// line-ending config applies. Capture uses it to match git add; restore uses it
+	// to detect conversions that the target would cause.
 	InheritTextConfig bool
 }
 
@@ -95,8 +95,8 @@ func noHooksDir() (string, error) {
 }
 
 // gitCommand builds a git command with the isolation flags applied to every call.
-// It disables system and global config, hooks, filters through config, background gc and
-// optional index locks. Those settings keep the source repository from being written to.
+// It isolates configuration by default and disables hooks, background gc and optional
+// index locks. Source capture opts into its Git rules with a private index/object store.
 func gitCommand(ctx context.Context, opt gitOptions, args ...string) (*exec.Cmd, error) {
 	bin, err := resolveGit()
 	if err != nil {
@@ -144,12 +144,13 @@ func gitEnv(opt gitOptions) []string {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "GIT_CONFIG_NOSYSTEM=1")
+	if !opt.UserConfig || !opt.InheritTextConfig {
+		env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1")
+	}
 	if !opt.UserConfig {
 		env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull)
 	}
 	env = append(env,
-		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
@@ -248,12 +249,16 @@ func revParse(ctx context.Context, dir, rev string) (string, error) {
 // catFileBatch streams the blobs named by ids in order. fn must read the reader to its
 // end, or catFileBatch discards the rest. The batch process is stopped on error.
 func catFileBatch(ctx context.Context, dir string, ids []string, fn func(i int, r io.Reader, size int64) error) error {
+	return catFileBatchWithOptions(ctx, gitOptions{Dir: dir}, ids, fn)
+}
+
+func catFileBatchWithOptions(ctx context.Context, opt gitOptions, ids []string, fn func(i int, r io.Reader, size int64) error) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, err := gitCommand(cctx, gitOptions{Dir: dir}, "cat-file", "--batch")
+	cmd, err := gitCommand(cctx, opt, "cat-file", "--batch")
 	if err != nil {
 		return err
 	}

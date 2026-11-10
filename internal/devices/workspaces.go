@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"agentrepo/internal/access"
 	"agentrepo/internal/sessions"
 )
 
@@ -67,7 +68,7 @@ func (d *Devices) applyWorkspaces(ctx context.Context, id string, generation uin
 		item.Hidden = false
 		items = append(items, item)
 	}
-	items = sessions.FilterSessions(items, repos)
+	items = access.FilterSessions(items, repos)
 	for _, item := range items {
 		used[item.CWD] = true
 	}

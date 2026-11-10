@@ -11,7 +11,6 @@ import (
 	"time"
 
 	. "agentrepo/internal/content"
-	"agentrepo/internal/storage/contentfs"
 	testsupport "agentrepo/internal/testsupport"
 )
 
@@ -27,7 +26,7 @@ const retentionGiB = int64(1) << 30
 func retentionBlobs(t *testing.T, policy UploadPolicy, clock *retentionClock) (*testsupport.Service, *Blobs) {
 	t.Helper()
 	svc := testsupport.OpenService(t)
-	b, err := NewBlobsWithPolicy(svc.DB, contentfs.New(svc.DataDir), policy)
+	b, err := NewBlobsWithPolicy(svc.DB, svc.DataDir, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,13 +92,13 @@ func TestUploadPolicyDefaultsAndValidation(t *testing.T) {
 		if err := p.Validate(); !errors.Is(err, ErrUploadPolicyInvalid) {
 			t.Fatalf("%s: Validate = %v", name, err)
 		}
-		if _, err := NewBlobsWithPolicy(svc.DB, contentfs.New(t.TempDir()), p); !errors.Is(err, ErrUploadPolicyInvalid) {
+		if _, err := NewBlobsWithPolicy(svc.DB, t.TempDir(), p); !errors.Is(err, ErrUploadPolicyInvalid) {
 			t.Fatalf("%s: NewBlobsWithPolicy = %v", name, err)
 		}
 	}
 
 	// NewBlobs keeps its signature and uses the default policy.
-	if got := NewBlobs(svc.DB, contentfs.New(t.TempDir())).Policy(); got != def {
+	if got := NewBlobs(svc.DB, t.TempDir()).Policy(); got != def {
 		t.Fatalf("NewBlobs policy = %+v", got)
 	}
 }
@@ -408,7 +407,7 @@ func TestPartSucceedsWhenRenewalFails(t *testing.T) {
 	clock := &retentionClock{now: start}
 	svc := testsupport.OpenService(t)
 	store := &renewFault{Store: svc.DB}
-	b, err := NewBlobsWithPolicy(store, contentfs.New(svc.DataDir), DefaultUploadPolicy())
+	b, err := NewBlobsWithPolicy(store, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +632,7 @@ func TestRunCleanupObservedReportsEveryPass(t *testing.T) {
 	clock := &retentionClock{now: start}
 	svc := testsupport.OpenService(t)
 	store := &listFault{Store: svc.DB}
-	b, err := NewBlobsWithPolicy(store, contentfs.New(svc.DataDir), DefaultUploadPolicy())
+	b, err := NewBlobsWithPolicy(store, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +696,7 @@ func TestRunCleanupFinalErrorReachesOnDone(t *testing.T) {
 	svc := testsupport.OpenService(t)
 	store := &listFault{Store: svc.DB}
 	store.fail.Store(true)
-	b, err := NewBlobsWithPolicy(store, contentfs.New(svc.DataDir), DefaultUploadPolicy())
+	b, err := NewBlobsWithPolicy(store, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,23 +736,6 @@ var (
 	errDeleteFault = errors.New("injected delete fault")
 )
 
-// removeFault replaces RemoveAll. It can fail, and it can run a hook first.
-type removeFault struct {
-	Files
-	fail     bool
-	onRemove func()
-}
-
-func (f *removeFault) RemoveAll(path string) error {
-	if f.onRemove != nil {
-		f.onRemove()
-	}
-	if f.fail {
-		return errRemoveFault
-	}
-	return nil
-}
-
 // deleteFault lets the first expired-row delete through, then fails the next.
 // It counts only while armed, so earlier Inits do not consume the count.
 type deleteFault struct {
@@ -777,7 +759,7 @@ func (f *deleteFault) DeleteExpiredBlobUpload(ctx context.Context, uploadID stri
 func seedExpiredUploads(t *testing.T, svc *testsupport.Service, clock *retentionClock) []UploadState {
 	t.Helper()
 	start := clock.now
-	b, err := NewBlobsWithPolicy(svc.DB, contentfs.New(svc.DataDir), DefaultUploadPolicy())
+	b, err := NewBlobsWithPolicy(svc.DB, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,8 +798,9 @@ func TestCleanupJoinsRemoveErrorWithCancellation(t *testing.T) {
 	states := seedExpiredUploads(t, svc, clock)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	files := &removeFault{Files: contentfs.New(svc.DataDir), fail: true, onRemove: cancel}
-	b, err := NewBlobsWithPolicy(svc.DB, files, DefaultUploadPolicy())
+	restore := SetRemoveAllForTest(func(string) error { cancel(); return errRemoveFault })
+	t.Cleanup(restore)
+	b, err := NewBlobsWithPolicy(svc.DB, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,8 +825,9 @@ func TestCleanupJoinsRemoveErrorWithStoreError(t *testing.T) {
 	states := seedExpiredUploads(t, svc, clock)
 
 	store := &deleteFault{Store: svc.DB, armed: true}
-	files := &removeFault{Files: contentfs.New(svc.DataDir), fail: true}
-	b, err := NewBlobsWithPolicy(store, files, DefaultUploadPolicy())
+	restore := SetRemoveAllForTest(func(string) error { return errRemoveFault })
+	t.Cleanup(restore)
+	b, err := NewBlobsWithPolicy(store, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -869,8 +853,9 @@ func TestCleanupPureCancelStaysUnwrapped(t *testing.T) {
 	seedExpiredUploads(t, svc, clock)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	files := &removeFault{Files: contentfs.New(svc.DataDir), onRemove: cancel}
-	b, err := NewBlobsWithPolicy(svc.DB, files, DefaultUploadPolicy())
+	restore := SetRemoveAllForTest(func(string) error { cancel(); return nil })
+	t.Cleanup(restore)
+	b, err := NewBlobsWithPolicy(svc.DB, svc.DataDir, DefaultUploadPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}

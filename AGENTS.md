@@ -1,6 +1,6 @@
 # AgentRepo
 
-Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/adr/`.
+Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/cross-agent-handoff.md` (design only), `docs/adr/`.
 
 ## Architecture
 
@@ -23,7 +23,12 @@ Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): 
 
 `internal/architecture/tests_test.go` fails on forbidden imports and cycles across all build tags. Check it before adding an import.
 
+Target module boundaries (capability modules + read models) are recorded in `docs/module-architecture.md`; the five-slice composition-root migration is in `docs/app-orchestration.md`. The architecture test enforces the current tree; new module rules are added as each phase lands.
+
 - **Core** (`sessions`, `auth`, `devices`, `content`, `agentstate`, `terminal`, `runner`): business logic and interfaces (e.g. `sessions.TranscriptAdapter`). Must not import `app`, `transport/*`, `storage/*`, `terminal/worker`, `agents/*` (except `agents/command`), `database/sql`, `net/http`, websocket or sqlite.
+- **Orchestration** (`runnerengine`, `checkpointengine`): device-side workflows that may span core, agents, storage and transport. Only `app` may import them, and they never import each other. See `docs/module-architecture.md`.
+- **Agent handoff adapter** (`handoffadapter`): the shared summary and target-creation pipelines plus the per-Agent native seam. Only `app` may import it; it may import `handoffengine` and `agents/*`, but never storage, transport or a sibling engine. See ADR-0006.
+- **Capability modules** (`kernel`, `access`, `catalog`, `execution`, `workspace`): kernel holds shared value types and imports nothing; access owns repository/project/session authorization; catalog owns directory/history/attribute use cases; execution owns the legacy handoff state machine and its read projection; workspace owns project/workspace values and pure rules. `sessions` keeps compatibility aliases and repository identity rules.
 - **Agents** (`internal/agents/{claude,codex}`): native formats, layout, state export, cwd rewriting. Factory helpers in `internal/agents/adapters.go` supply explicit adapter instances; there is no global registry.
 - **Storage** (`storage/{sqlite,sessionfs,contentfs,gitmeta}`): must not import transport or agents.
 - Repository identity and alias rules live in `sessions`; `storage/gitmeta` performs read-only Git probes. `app` injects the probe into local and Runner scans.

@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
@@ -24,7 +26,7 @@ import (
 
 func TestCheckpointRejectsStructuredCredentials(t *testing.T) {
 	for _, raw := range []string{`{"api_key":2345}`, `{"password":{"cleartext":"abc"}}`} {
-		if _, _, err := redactRecord([]byte(raw)); err == nil {
+		if _, _, err := checkpointengine.RedactRecord([]byte(raw)); err == nil {
 			t.Fatal("unsafe credential passed redaction")
 		}
 	}
@@ -53,11 +55,11 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err = os.WriteFile(file, append(record, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
-	source := &runnerSource{dir: data, roots: []sessions.Root{{Agent: "claude", Home: home}}}
+	source := &runnerengine.Source{Dir: data, Roots: []sessions.Root{{Agent: "claude", Home: home}}}
 	if err = source.Scan(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	p := runnerProtocol(Config{DataDir: data, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
+	p := runnerProtocol(Config{DataDir: data, RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, source, nil, &runner.Executor{}, map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}})
 	canonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +77,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if cp.Workspace == nil || cp.Workspace.Redactions == 0 {
 		t.Fatal("missing workspace or redaction")
 	}
-	ref := workspaceRef(r.LineageID, cp.ID)
+	ref := runnerengine.WorkspaceRef(r.LineageID, cp.ID)
 	if err = gitcheckpoint.Publish(ctx, cwd, cp.Workspace.Remote, ref, cp.Workspace.Commit); err != nil {
 		t.Fatal(err)
 	}

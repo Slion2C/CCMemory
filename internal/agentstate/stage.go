@@ -1,6 +1,7 @@
 package agentstate
 
 import (
+	"agentrepo/internal/platform/safefs"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -51,7 +52,7 @@ func (e *Engine) Stage(ctx context.Context, manifest Manifest, root string, fetc
 			return Staged{}, err
 		}
 		dest := filepath.Join(dir, filepath.FromSlash(f.Path))
-		if !WithinDir(dir, dest) {
+		if !safefs.WithinOrEqual(dir, dest) {
 			return Staged{}, fmt.Errorf("%w：暂存路径越界：%s", ErrUnsafePath, f.Path)
 		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
@@ -91,16 +92,4 @@ func HashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
-}
-
-func WithinDir(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !filepath.IsAbs(rel) && !startsWithParent(rel)
-}
-
-func startsWithParent(rel string) bool {
-	return len(rel) >= 3 && rel[:3] == ".."+string(filepath.Separator)
 }

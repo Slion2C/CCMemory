@@ -70,7 +70,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), AdminPassword: hubPassword, Assets: testAssets()})
+	hub := start(t, ctx, Config{Kind: Hub, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}})
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	cookie := loginAdmin(t, addr)
@@ -138,7 +138,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		if workspace && spec.name == "A" && !real {
 			interval = 3 * time.Second
 		}
-		runnerConfig := Config{Kind: Runner, CheckpointInterval: interval, DataDir: t.TempDir(), HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}, RefreshInterval: 100 * time.Millisecond}
+		runnerConfig := Config{Kind: Runner, DataDir: t.TempDir(), RefreshInterval: 100 * time.Millisecond, AgentConfig: AgentConfig{ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing")}, RunnerConfig: RunnerConfig{CheckpointInterval: interval, HubURL: "http://" + addr, PairToken: pair.Token, DeviceName: spec.name, WorkerExecutable: worker, stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}
 		if real {
 			runnerConfig.stateEngine = nil
 			runnerConfig.resumeProbe = nil
@@ -515,7 +515,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hubDir := t.TempDir()
-	hub := start(t, ctx, Config{Kind: Hub, DataDir: hubDir, AdminPassword: hubPassword, Assets: testAssets(), RecoveryVerificationEnabled: true})
+	hub := start(t, ctx, Config{Kind: Hub, DataDir: hubDir, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword, RecoveryVerificationEnabled: true}})
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	hubURL := "http://" + addr
@@ -548,7 +548,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		// Test-only fixtures: protocol flow with a simulated CLI. The production
 		// recovery engine and Hub checkpoint verifier stay installed, so the final
 		// package is a real partial checkpoint with a real code binding.
-		p := start(t, rc, Config{Kind: Runner, DataDir: spec.data, HubURL: hubURL, PairToken: pair.Token, DeviceName: spec.name, ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: worker, RefreshInterval: 100 * time.Millisecond})
+		p := start(t, rc, Config{Kind: Runner, DataDir: spec.data, RefreshInterval: 100 * time.Millisecond, AgentConfig: AgentConfig{ClaudeHome: spec.home, ClaudeBin: fake, CodexBin: filepath.Join(dir, "missing")}, RunnerConfig: RunnerConfig{HubURL: hubURL, PairToken: pair.Token, DeviceName: spec.name, WorkerExecutable: worker}})
 		stops = append(stops, stop)
 		defer func() { stop(); p.wait(t) }()
 	}

@@ -6,42 +6,40 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"strings"
 	"unicode/utf8"
 
-	"agentrepo/internal/sessions"
+	protolive "agentrepo/internal/protocol/live"
 )
 
 // Live uploads are low-bandwidth evidence: a redacted projection of messages
 // and raw event deltas. Both kinds are stored as items with their own heads.
 // Neither kind advances HistoryHead, proves recoverability, or yields READY.
 const (
-	KindProjection = "projection"
-	KindDelta      = "delta"
+	KindProjection = protolive.KindProjection
+	KindDelta      = protolive.KindDelta
 
-	AuthorityHistoryOnly = "history-only"
-	AuthorityPartial     = "partial"
+	AuthorityHistoryOnly = protolive.AuthorityHistoryOnly
+	AuthorityPartial     = protolive.AuthorityPartial
 
-	// These mirror the Runner's envelope contract. The Hub validates bytes it
-	// receives; it never imports the Runner's live sync package.
-	LiveProjectionSchema = "history-projection/v1"
-	LiveProjectionMode   = "history-only"
-	LiveDeltaSchema      = "event-delta/v1"
-	LiveDeltaMode        = "partial-live"
-	LiveDeltaRecoverable = "partial"
+	// The wire contract lives in protocol/live, shared with the Runner planner.
+	LiveProjectionSchema = protolive.ProjectionSchema
+	LiveProjectionMode   = protolive.ProjectionMode
+	LiveDeltaSchema      = protolive.DeltaSchema
+	LiveDeltaMode        = protolive.DeltaMode
+	LiveDeltaRecoverable = protolive.DeltaRecoverable
 
-	liveProjectionKind = "history-projection"
-	liveDeltaKind      = "event-delta"
-	liveDeltaScopeKind = "event-delta-scope"
-	liveDeltaDepKind   = "event-delta-dep"
+	liveProjectionKind = protolive.ProjectionCASKind
+	liveDeltaKind      = protolive.DeltaCASKind
+	liveDeltaScopeKind = protolive.DeltaScopeKind
+	liveDeltaDepKind   = protolive.DependencyKind
 
 	// MaxLiveRecords and MaxLiveRawBytes bound one projection envelope, as the
 	// Runner planner does. A single oversized record may still be sent alone.
-	MaxLiveRecords   = 256
-	MaxLiveRawBytes  = 512 * 1024
-	maxLiveScope     = 4 * 1024 * 1024
+	MaxLiveRecords   = protolive.MaxProjectionRecords
+	MaxLiveRawBytes  = protolive.MaxProjectionBytes
+	maxLiveScope     = protolive.MaxScopeBytes
 	maxLiveManifest  = 1 << 20
 	maxLivePageLimit = 256
 	maxLiveSearchLim = 128
@@ -68,7 +66,7 @@ type LiveObject struct {
 	Size   int64  `json:"size"`
 }
 
-// LivePublish is the body of a live.publish action. Manifest holds the exact
+// LivePublish is the body of a protolive.publish action. Manifest holds the exact
 // bytes of the manifest CAS object. The Hub hashes those bytes against Object
 // and checks the object row, so it needs no read access to the object store.
 type LivePublish struct {
@@ -147,14 +145,7 @@ type LiveItem struct {
 
 // LiveProjectionRecord is the JSON shape of one projected record, both in the
 // manifest and in storage.
-type LiveProjectionRecord struct {
-	RecordID  string                   `json:"recordId"`
-	Offset    int64                    `json:"offset"`
-	EndOffset int64                    `json:"endOffset"`
-	RawHash   string                   `json:"rawHash"`
-	Omitted   bool                     `json:"omitted,omitempty"`
-	Messages  []sessions.SyncedMessage `json:"messages"`
-}
+type LiveProjectionRecord = protolive.ProjectionRecord
 
 // LiveDeltaItem records the sanitized range and companion objects of one delta.
 type LiveDeltaItem struct {
@@ -168,12 +159,7 @@ type LiveDeltaItem struct {
 }
 
 // LiveDependency is one companion file uploaded with a delta.
-type LiveDependency struct {
-	Logical   string `json:"logical"`
-	RawSHA256 string `json:"rawSha256"`
-	SHA256    string `json:"sha256"`
-	Size      int64  `json:"size"`
-}
+type LiveDependency = protolive.Dependency
 
 // LivePage is one page of items of one kind, ordered by Seq.
 type LivePage struct {
@@ -193,64 +179,18 @@ type LiveSearch struct {
 
 // LiveFence is the authority a manifest was planned under. It must match the
 // current lease, epoch, runtime generation and canonical head.
-type LiveFence struct {
-	LeaseID           string `json:"leaseId"`
-	ClaimEpoch        int64  `json:"claimEpoch"`
-	RuntimeGeneration int64  `json:"runtimeGeneration"`
-	HeadRecords       int64  `json:"headRecords"`
-	HeadHash          string `json:"headHash"`
-}
+type LiveFence = protolive.Fence
 
 // LiveCursor is one projection position, matching the Runner's ProjectionHead.
-type LiveCursor struct {
-	Offset  int64  `json:"offset"`
-	Records int64  `json:"records"`
-	Head    string `json:"head"`
-}
+type LiveCursor = protolive.Cursor
 
 // LiveProjectionManifest is the projection envelope. Canonical and Recoverable
 // must be false, and Mode must be history-only.
-type LiveProjectionManifest struct {
-	Schema       string                 `json:"schema"`
-	Mode         string                 `json:"mode"`
-	Canonical    bool                   `json:"canonical"`
-	Recoverable  bool                   `json:"recoverable"`
-	BatchID      string                 `json:"batchId"`
-	SourceKey    string                 `json:"sourceKey"`
-	Generation   int64                  `json:"generation"`
-	FileHead     string                 `json:"fileHeadHash"`
-	Rebase       bool                   `json:"rebase"`
-	Identity     string                 `json:"identity,omitempty"`
-	PrefixSHA256 string                 `json:"prefixSha256,omitempty"`
-	Fence        LiveFence              `json:"fence"`
-	Start        LiveCursor             `json:"start"`
-	End          LiveCursor             `json:"end"`
-	Records      []LiveProjectionRecord `json:"records"`
-}
+type LiveProjectionManifest = protolive.ProjectionManifest
 
 // LiveDeltaManifest describes one delta. Its scope and dependency objects must
 // already be stored under this copy before the manifest is published.
-type LiveDeltaManifest struct {
-	Schema            string           `json:"schema"`
-	Mode              string           `json:"mode"`
-	Canonical         bool             `json:"canonical"`
-	Recoverable       string           `json:"recoverable"`
-	BatchID           string           `json:"batchId"`
-	LineageID         string           `json:"lineageId"`
-	CopyID            string           `json:"copyId"`
-	BaseManifest      string           `json:"baseManifest"`
-	BaseOffset        int64            `json:"baseOffset"`
-	FromOffset        int64            `json:"fromOffset"`
-	ToOffset          int64            `json:"toOffset"`
-	FromPrefix        string           `json:"fromPrefixSha256"`
-	FileHeadHash      string           `json:"fileHeadHash"`
-	RawSHA256         string           `json:"rawSha256"`
-	RawSize           int64            `json:"rawSize"`
-	ScopeSHA256       string           `json:"scopeSha256"`
-	ScopeSize         int64            `json:"scopeSize"`
-	DependencyUpdates []LiveDependency `json:"dependencyUpdates,omitempty"`
-	Fence             LiveFence        `json:"fence"`
-}
+type LiveDeltaManifest = protolive.DeltaManifest
 
 // objectRef is a CAS object that a publish depends on. The transaction
 // verifies each one against this copy's ownership before any write.
@@ -331,126 +271,6 @@ func checkBaseline(state *State, copy Copy, id, previous, manifestBase string) e
 
 // livePublish validates one batch inside the Apply transaction. It writes items
 // and the live head, or nothing. The canonical HistoryHead is never touched.
-func (s *Service) livePublish(tx Transaction, state *State, copy Copy, q Request) (Result, error) {
-	l := q.Live
-	if l == nil || !validID(l.BatchID) || !validKind(l.Kind) || !validFenceMode(l.FenceMode) {
-		return Result{}, ErrConflict
-	}
-	if l.Object.Size != int64(len(l.Manifest)) || l.Object.Size <= 0 || l.Object.Size > maxLiveManifest || !ValidHash(l.Object.SHA256) {
-		return Result{}, ErrConflict
-	}
-	if sum := sha256.Sum256(l.Manifest); hex.EncodeToString(sum[:]) != l.Object.SHA256 {
-		return Result{}, ErrConflict
-	}
-	// A baseline ID belongs only to a rebase. A delta rebase must name one: deltas
-	// are native-byte ranges. A projection rebase needs none, because the projection
-	// is history-only text and never depends on a native checkpoint.
-	if (!l.Rebase && l.BaselineCheckpointID != "") || (l.Rebase && l.BaselineCheckpointID == "" && l.Kind == KindDelta) {
-		return Result{}, ErrConflict
-	}
-	// A lost ACK can arrive after the canonical head moved on. The batch was
-	// fully validated when it was accepted, so an identical replay returns that
-	// receipt. Lease and runtime fences were already checked by Apply.
-	batch := q
-	batch.RequestID, batch.RequestHash = "", ""
-	digest := HashRequest(batch)
-	old, err := tx.LiveBatch(state.ID, l.Kind, l.BatchID)
-	if err == nil {
-		if old.Hash != digest {
-			return Result{}, ErrConflict
-		}
-		return old.Result, nil
-	}
-	if !errors.Is(err, ErrMissing) {
-		return Result{}, err
-	}
-	if state.Lease == nil {
-		return Result{}, ErrFenced
-	}
-	if q.RunID != "" {
-		run, ok := state.Runs[q.RunID]
-		if state.Lease.RunID != q.RunID || state.CurrentRun != q.RunID || !ok || run.Runtime != q.Runtime || run.CopyID != copy.ID {
-			return Result{}, ErrFenced
-		}
-		if run.State != "running" && run.State != "stopping" {
-			return Result{}, ErrConflict
-		}
-	} else if state.Lease.Mode != "observed" || state.Lease.RunID != "" {
-		return Result{}, ErrFenced
-	}
-	// The anchor is the canonical head that the manifest fence must name. Exact
-	// mode requires ExpectedHead to be the current tip. Prefix mode accepts any
-	// canonical record of this lineage, so canonical history may advance between
-	// planning and publishing. Neither mode moves the canonical head.
-	anchor := state.HistoryHead
-	if l.FenceMode == LiveFenceModePrefix {
-		member, err := prefix(tx, state.ID, q.ExpectedHead)
-		if err != nil {
-			return Result{}, err
-		}
-		if !member {
-			return Result{}, ErrConflict
-		}
-		anchor = q.ExpectedHead
-	} else if q.ExpectedHead != state.HistoryHead {
-		return Result{}, ErrConflict
-	}
-	head, err := tx.LiveHead(state.ID, copy.ID, l.Kind)
-	exists := err == nil
-	if err != nil && !errors.Is(err, ErrMissing) {
-		return Result{}, err
-	}
-	if !exists {
-		head = LiveHead{LineageID: state.ID, CopyID: copy.ID, Kind: l.Kind}
-	}
-	var next LiveHead
-	var items []LiveItem
-	var needs []objectRef
-	if l.Kind == KindProjection {
-		next, items, needs, err = projectionPublish(state, copy, l, head, exists, anchor)
-	} else {
-		next, items, needs, err = deltaPublish(state, copy, l, head, exists, anchor)
-	}
-	if err != nil {
-		return Result{}, err
-	}
-	needs = append([]objectRef{{sha: l.Object.SHA256, size: l.Object.Size, kind: manifestKind(l.Kind)}}, needs...)
-	for _, ref := range needs {
-		ok, err := tx.ObjectOwned(*state, copy, ref.sha, ref.size, ref.kind)
-		if err != nil {
-			return Result{}, err
-		}
-		if !ok {
-			// Missing, mis-sized, or owned by another copy: fail closed.
-			return Result{}, ErrConflict
-		}
-	}
-	shas := make([]string, 0, len(needs))
-	for _, ref := range needs {
-		shas = append(shas, ref.sha)
-	}
-	// Pins are written with the batch, so no accepted object can be deleted later.
-	if err := tx.PinLive(*state, l.Kind, l.BatchID, shas); err != nil {
-		return Result{}, err
-	}
-	if err := tx.AppendLive(state.ID, items); err != nil {
-		return Result{}, err
-	}
-	if err := tx.PutLiveHead(next); err != nil {
-		return Result{}, err
-	}
-	result := Result{Live: &LiveReceipt{
-		Kind: l.Kind, BatchID: l.BatchID, Authority: authorityOf(l.Kind),
-		Generation: next.Generation, Offset: next.Offset, Records: next.Records, Hash: next.Hash, Items: len(items),
-	}}
-	if err := tx.PutLiveBatch(state.ID, l.Kind, l.BatchID, Receipt{Hash: digest, Result: result}); err != nil {
-		return Result{}, err
-	}
-	return result, nil
-}
-
-// projectionPublish checks the envelope against the projection head and the
-// records it carries. Each record must continue the Runner's offset and chain.
 func projectionPublish(state *State, copy Copy, l *LivePublish, head LiveHead, exists bool, anchor Head) (LiveHead, []LiveItem, []objectRef, error) {
 	var m LiveProjectionManifest
 	if err := decodeStrict(l.Manifest, &m); err != nil {

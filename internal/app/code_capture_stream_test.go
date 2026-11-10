@@ -11,13 +11,14 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
 
 // codeCaptureFixture returns a capture request for sourceRoot. The native file is a separate
 // temporary file that the guard reads. It does not change during the test.
-func codeCaptureFixture(t *testing.T, sourceRoot, objectDir, checkpointID string) codeEvidenceInput {
+func codeCaptureFixture(t *testing.T, sourceRoot, objectDir, checkpointID string) checkpointengine.EvidenceInput {
 	t.Helper()
 	native := filepath.Join(t.TempDir(), "session.jsonl")
 	original := []byte("{\"type\":\"user\"}\n")
@@ -25,13 +26,13 @@ func codeCaptureFixture(t *testing.T, sourceRoot, objectDir, checkpointID string
 		t.Fatal(err)
 	}
 	cut := int64(len(original))
-	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, maxPrefixVerifyBytes)
+	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, checkpointengine.MaxPrefixVerifyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return codeEvidenceInput{
-		sourceRoot: sourceRoot, checkpointID: checkpointID, sessionKey: "codex-session", nativeFile: native,
-		cutOffset: cut, cutPrefix: prefix, objectDir: objectDir, adapterVersion: "test",
+	return checkpointengine.EvidenceInput{
+		SourceRoot: sourceRoot, CheckpointID: checkpointID, SessionKey: "codex-session", NativeFile: native,
+		CutOffset: cut, CutPrefix: prefix, ObjectDir: objectDir, AdapterVersion: "test",
 	}
 }
 
@@ -83,7 +84,7 @@ func TestCodeCaptureStreamOutputChecksum(t *testing.T) {
 	repo := makeGitRepo(t)
 	addCommittedFile(t, repo, "large.bin", incompressibleBytes(5<<19)) // 2.5 MiB
 	objectDir := t.TempDir()
-	binding, err := captureCodeEvidence(context.Background(), codeCaptureFixture(t, repo, objectDir, "ckpt-stream"))
+	binding, err := checkpointengine.CaptureEvidence(context.Background(), codeCaptureFixture(t, repo, objectDir, "ckpt-stream"), codeBundleAdapter{})
 	if err != nil || binding == nil {
 		t.Fatalf("capture: binding=%v err=%v", binding, err)
 	}
@@ -114,7 +115,7 @@ func TestCodeCaptureStreamOutputChecksum(t *testing.T) {
 // never repairs an existing object, so the bytes stay as they were and no binding is returned.
 func TestCodeCaptureRejectsCorruptPrivateCASObject(t *testing.T) {
 	refDir := t.TempDir()
-	ref, err := captureCodeEvidence(context.Background(), codeCaptureFixture(t, makeGitRepo(t), refDir, "ckpt-corrupt"))
+	ref, err := checkpointengine.CaptureEvidence(context.Background(), codeCaptureFixture(t, makeGitRepo(t), refDir, "ckpt-corrupt"), codeBundleAdapter{})
 	if err != nil {
 		t.Fatalf("reference capture: %v", err)
 	}
@@ -132,7 +133,7 @@ func TestCodeCaptureRejectsCorruptPrivateCASObject(t *testing.T) {
 	}
 	// A fresh repository with the same content yields the same snapshot bundle bytes, so the
 	// corrupt object sits where this capture looks for it.
-	binding, err := captureCodeEvidence(context.Background(), codeCaptureFixture(t, makeGitRepo(t), objectDir, "ckpt-corrupt"))
+	binding, err := checkpointengine.CaptureEvidence(context.Background(), codeCaptureFixture(t, makeGitRepo(t), objectDir, "ckpt-corrupt"), codeBundleAdapter{})
 	if binding != nil || err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("corrupt private object must be rejected by checksum: binding=%v err=%v (the bundle digest may not be reproducible)", binding, err)
 	}
@@ -149,7 +150,7 @@ func TestCodeCaptureCancelledReturnsNoBindingOrObjects(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	objectDir := t.TempDir()
-	binding, err := captureCodeEvidence(ctx, codeCaptureFixture(t, makeGitRepo(t), objectDir, "ckpt-cancel"))
+	binding, err := checkpointengine.CaptureEvidence(ctx, codeCaptureFixture(t, makeGitRepo(t), objectDir, "ckpt-cancel"), codeBundleAdapter{})
 	if binding != nil || err == nil {
 		t.Fatalf("cancelled capture: binding=%+v err=%v", binding, err)
 	}
@@ -174,7 +175,7 @@ func TestCodeCaptureLeavesNoTempObjectOrStagingDir(t *testing.T) {
 	t.Setenv("TMP", tmpRoot)
 	t.Setenv("TEMP", tmpRoot)
 	t.Setenv("TMPDIR", tmpRoot)
-	binding, err := captureCodeEvidence(context.Background(), fixture)
+	binding, err := checkpointengine.CaptureEvidence(context.Background(), fixture, codeBundleAdapter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,26 +195,5 @@ func TestCodeCaptureLeavesNoTempObjectOrStagingDir(t *testing.T) {
 	leftovers, err := os.ReadDir(tmpRoot)
 	if err != nil || len(leftovers) != 0 {
 		t.Fatalf("staging left %d entries under the temp root: %v", len(leftovers), err)
-	}
-}
-
-// The manifest reader accepts a file at its limit, refuses one over it, and stops when the
-// context is done.
-func TestReadCodeManifestEnforcesLimitAndContext(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "manifest.json")
-	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := readCodeManifest(context.Background(), path, 10)
-	if err != nil || string(got) != "0123456789" {
-		t.Fatalf("a file at the limit must read whole: %q %v", got, err)
-	}
-	if _, err := readCodeManifest(context.Background(), path, 9); err == nil {
-		t.Fatal("a file over the limit was read")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := readCodeManifest(ctx, path, 10); !errors.Is(err, context.Canceled) {
-		t.Fatalf("a cancelled manifest read must report context.Canceled: %v", err)
 	}
 }

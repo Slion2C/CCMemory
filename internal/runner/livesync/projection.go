@@ -6,27 +6,27 @@
 package livesync
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 
+	"agentrepo/internal/platform/safefs"
+	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions"
 )
 
 const (
 	// ProjectionSchema versions the projection envelope.
-	ProjectionSchema = "history-projection/v1"
+	ProjectionSchema = protolive.ProjectionSchema
 	// ProjectionKind is the CAS kind for projection envelopes.
-	ProjectionKind = "history-projection"
+	ProjectionKind = protolive.ProjectionCASKind
 	// ProjectionMode is fixed. A projection is for remote viewing, search and
 	// resend after a disconnect; it is never restorable.
-	ProjectionMode = "history-only"
+	ProjectionMode = protolive.ProjectionMode
 	// MaxProjectionRecords bounds one envelope so one ACK covers a bounded span.
-	MaxProjectionRecords = 256
+	MaxProjectionRecords = protolive.MaxProjectionRecords
 	// MaxProjectionBytes bounds the raw bytes covered by one envelope.
-	MaxProjectionBytes = 512 * 1024
+	MaxProjectionBytes = protolive.MaxProjectionBytes
 )
 
 var (
@@ -41,11 +41,7 @@ var (
 
 // ProjectionHead is a position in the projection of one native transcript.
 // Head chains the raw record hashes, so the same records always give the same head.
-type ProjectionHead struct {
-	Offset  int64  `json:"offset"`
-	Records int64  `json:"records"`
-	Head    string `json:"head"`
-}
+type ProjectionHead = protolive.Cursor
 
 // ProjectionState is the sender's durable position for one source. Generation
 // rises every time the source is replaced, truncated or compressed and the
@@ -83,38 +79,29 @@ type SourceRecord struct {
 }
 
 // ProjectionRecord is one record in an envelope.
-type ProjectionRecord struct {
-	RecordID  string                   `json:"recordId"`
-	Offset    int64                    `json:"offset"`
-	EndOffset int64                    `json:"endOffset"`
-	RawHash   string                   `json:"rawHash"`
-	Omitted   bool                     `json:"omitted,omitempty"`
-	Messages  []sessions.SyncedMessage `json:"messages"`
-}
+type ProjectionRecord = protolive.ProjectionRecord
 
 // ProjectionBatch is the envelope uploaded as one CAS object. The fixed fields
 // tell any reader that the object cannot advance canonical history or prove
 // recoverability.
-type ProjectionBatch struct {
-	Schema      string `json:"schema"`
-	Mode        string `json:"mode"`
-	Canonical   bool   `json:"canonical"`
-	Recoverable bool   `json:"recoverable"`
-	BatchID     string `json:"batchId"`
-	SourceKey   string `json:"sourceKey"`
-	Generation  int64  `json:"generation"`
-	FileHead    string `json:"fileHeadHash"`
-	Rebase      bool   `json:"rebase"`
-	// Identity and PrefixSHA256 describe the source at End. The caller computes
-	// them from the native bytes, so ACK can store them with the position.
-	Identity     string `json:"identity,omitempty"`
-	PrefixSHA256 string `json:"prefixSha256,omitempty"`
-	// Fence is the authority this envelope was planned under. A replay after the
-	// lease, epoch or runtime changed must be discarded, never sent.
-	Fence   Fence              `json:"fence"`
-	Start   ProjectionHead     `json:"start"`
-	End     ProjectionHead     `json:"end"`
-	Records []ProjectionRecord `json:"records"`
+type ProjectionBatch = protolive.ProjectionManifest
+
+// ApplyAck moves state to the batch end after the Hub confirmed the envelope.
+// Replaying an ACK for the same end is a no-op. An ACK that does not start at
+// the local position is rejected, so a stale batch cannot move the cursor.
+func ApplyAck(state ProjectionState, b ProjectionBatch) (ProjectionState, error) {
+	if b.Empty() {
+		return state, nil
+	}
+	if b.Generation == state.Generation && state.ProjectionHead == b.End && state.FileHeadHash == b.FileHead {
+		return state, nil
+	}
+	fromRebase := b.Rebase && state.Generation+1 == b.Generation
+	fromStart := state.Generation == b.Generation && state.ProjectionHead == b.Start
+	if !fromRebase && !fromStart {
+		return state, ErrProjectionAckMismatch
+	}
+	return ProjectionState{SourceKey: b.SourceKey, Generation: b.Generation, FileHeadHash: b.FileHead, Identity: b.Identity, PrefixSHA256: b.PrefixSHA256, ProjectionHead: b.End}, nil
 }
 
 // PlanProjection plans the next envelope after state. records are complete
@@ -188,31 +175,9 @@ func PlanProjectionChecked(state ProjectionState, fileHead string, identityOK bo
 }
 
 // Empty reports whether a planned batch has nothing to send.
-func (b ProjectionBatch) Empty() bool { return len(b.Records) == 0 && !b.Rebase }
-
-// ApplyAck moves state to the batch end after the Hub confirmed the envelope.
-// Replaying an ACK for the same end is a no-op. An ACK that does not start at
-// the local position is rejected, so a stale batch cannot move the cursor.
-func ApplyAck(state ProjectionState, b ProjectionBatch) (ProjectionState, error) {
-	if b.Empty() {
-		return state, nil
-	}
-	if b.Generation == state.Generation && state.ProjectionHead == b.End && state.FileHeadHash == b.FileHead {
-		return state, nil
-	}
-	fromRebase := b.Rebase && state.Generation+1 == b.Generation
-	fromStart := state.Generation == b.Generation && state.ProjectionHead == b.Start
-	if !fromRebase && !fromStart {
-		return state, ErrProjectionAckMismatch
-	}
-	return ProjectionState{SourceKey: b.SourceKey, Generation: b.Generation, FileHeadHash: b.FileHead, Identity: b.Identity, PrefixSHA256: b.PrefixSHA256, ProjectionHead: b.End}, nil
-}
 
 // Marshal returns the canonical bytes of an envelope. Equal batches always
 // produce equal bytes, which keeps replays byte-identical.
-func (b ProjectionBatch) Marshal() ([]byte, error) {
-	return json.Marshal(b)
-}
 
 func redactMessages(in []sessions.SyncedMessage, redact func(string) string) []sessions.SyncedMessage {
 	out := make([]sessions.SyncedMessage, len(in))
@@ -230,10 +195,7 @@ func chain(prev, rawHash string) string {
 	return sha256Hex([]byte(prev + "\n" + rawHash))
 }
 
-func sha256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
+func sha256Hex(raw []byte) string { return safefs.SHA256Hex(raw) }
 
 // digest hashes parts as a JSON array so that field boundaries are unambiguous.
 func digest(parts ...string) string {

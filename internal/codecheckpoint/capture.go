@@ -1,6 +1,7 @@
 package codecheckpoint
 
 import (
+	"agentrepo/internal/platform/safefs"
 	"bufio"
 	"bytes"
 	"context"
@@ -13,8 +14,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
-	"time"
 )
 
 // captureHooks lets tests run a change at a known point in the capture. It is nil in
@@ -74,13 +75,9 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		return Package{}, err
 	}
 	id := req.CheckpointID
-	ref := refNameFor(req.SessionKey, id)
-	bundlePath := filepath.Join(outDir, id+bundleSuffix)
 	manifestPath := filepath.Join(outDir, id+manifestSuffix)
-	for _, p := range []string{bundlePath, manifestPath} {
-		if _, err := os.Lstat(p); err == nil {
-			return Package{}, fmt.Errorf("%w: %s already exists", ErrInvalidRequest, filepath.Base(p))
-		}
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return Package{}, fmt.Errorf("%w: %s already exists", ErrInvalidRequest, filepath.Base(manifestPath))
 	}
 
 	if err := runGuard(ctx, req.Guard); err != nil {
@@ -110,20 +107,50 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 	objects := filepath.Join(repo, ".git", "objects")
 
-	// Pass 1: read each file once and store its blob from the bytes that were read.
+	// Pass 1: record raw file digests before Git reads them through its clean rules.
 	for i := range pl.files {
 		if err := ctx.Err(); err != nil {
 			return Package{}, err
 		}
 		f := &pl.files[i]
-		d, err := captureFile(objects, root, f)
+		raw, err := captureFile(objects, root, f)
 		if err != nil {
 			return Package{}, err
 		}
-		f.blob, f.sha256 = d.blob, d.sha256
+		f.sourceSHA256 = raw.sha256
 		if hooks.afterRead != nil {
 			hooks.afterRead(f.rel)
 		}
+	}
+	if err := normalizeFiles(ctx, root, objects, filepath.Join(staging, "source-index"), pl.files); err != nil {
+		if changed := recheckFiles(ctx, root, pl.files); changed != nil {
+			return Package{}, changed
+		}
+		return Package{}, err
+	}
+	// Manifest hashes describe the canonical Git blobs, not the source's checkout
+	// bytes. Keep the latter separately so normalization cannot hide concurrent edits.
+	ids := make([]string, len(pl.files))
+	for i, f := range pl.files {
+		ids[i] = f.blob
+	}
+	sourceObjects, err := gitPathOf(ctx, root, "objects")
+	if err != nil {
+		return Package{}, err
+	}
+	opt := gitOptions{Dir: repo, Env: []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + strconv.Quote(filepath.ToSlash(sourceObjects))}}
+	err = catFileBatchWithOptions(ctx, opt, ids, func(i int, r io.Reader, size int64) error {
+		if size > limits.MaxFileBytes {
+			return ErrTooLarge
+		}
+		// Git may reuse an object from the source instead of writing it again.
+		// Materialize just the selected blobs so the bundle is self-contained.
+		digest, err := storeBlob(objects, r, size, true)
+		pl.files[i].blobSize, pl.files[i].sha256 = size, digest.sha256
+		return err
+	})
+	if err != nil {
+		return Package{}, err
 	}
 
 	// Pass 2: re-check every file, then the source state.
@@ -161,12 +188,17 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		return Package{}, err
 	}
 	tree := strings.TrimSpace(string(treeOut))
+	// Checkpoint identity belongs in the manifest/ref, not the content commit.
+	// Equal trees must produce the same snapshot even across different saves.
 	commitOut, err := runGit(ctx, gitOptions{Dir: repo, IndexFile: index, Env: identityEnv()},
-		"commit-tree", tree, "-m", "agentrepo code checkpoint "+id)
+		"commit-tree", tree, "-m", "agentrepo code checkpoint")
 	if err != nil {
 		return Package{}, err
 	}
 	commit := strings.TrimSpace(string(commitOut))
+	ref := snapshotRefName(commit)
+	bundleFile := snapshotBundleName(commit)
+	bundlePath := filepath.Join(outDir, bundleFile)
 	if _, err := runGit(ctx, gitOptions{Dir: repo}, "update-ref", ref, commit, zeroSHA1); err != nil {
 		return Package{}, err
 	}
@@ -182,13 +214,11 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	m := Manifest{
 		Schema:               SchemaV1,
 		Mode:                 ModeCodeContent,
-		CheckpointID:         id,
-		SessionKey:           req.SessionKey,
 		RefName:              ref,
 		SourceHEAD:           before.head,
 		SnapshotSHA:          commit,
 		TreeSHA:              tree,
-		BundleFile:           id + bundleSuffix,
+		BundleFile:           bundleFile,
 		BundleSHA256:         bundleSum,
 		Deleted:              pl.deleted,
 		Excluded:             pl.excluded,
@@ -196,10 +226,9 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 		ExcludeRules:         builtinRules,
 		GlobalExcludesSHA256: excludesSHA,
 		Limits:               limits,
-		CreatedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, f := range pl.files {
-		m.Files = append(m.Files, FileEntry{Path: f.rel, Mode: f.mode, Size: f.size, SHA256: f.sha256, GitBlob: f.blob})
+		m.Files = append(m.Files, FileEntry{Path: f.rel, Mode: f.mode, Size: f.blobSize, SHA256: f.sha256, GitBlob: f.blob})
 	}
 	sort.Slice(m.Excluded, func(i, j int) bool { return m.Excluded[i].Path < m.Excluded[j].Path })
 	if err := validateManifest(m); err != nil {
@@ -249,17 +278,35 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 
 	// Publish. The bundle goes first and the manifest last, so a visible manifest always has
-	// its bundle beside it.
-	for _, p := range []string{bundlePath, manifestPath} {
-		if _, err := os.Lstat(p); err == nil {
-			return Package{}, fmt.Errorf("%w: %s appeared during capture", ErrInvalidRequest, filepath.Base(p))
-		}
+	// its bundle beside it. A snapshot-addressed bundle already on disk must be the same
+	// bytes; equal trees reuse it instead of writing a second copy.
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return Package{}, fmt.Errorf("%w: %s appeared during capture", ErrInvalidRequest, filepath.Base(manifestPath))
 	}
-	if err := os.Rename(bundleTmp, bundlePath); err != nil {
+	createdBundle := false
+	if _, err := os.Lstat(bundlePath); err == nil {
+		sum, err := fileSHA256(bundlePath)
+		if err != nil {
+			return Package{}, err
+		}
+		if sum != bundleSum {
+			return Package{}, fmt.Errorf("%w: %s exists with different content", ErrInvalidRequest, filepath.Base(bundlePath))
+		}
+		if err := os.Remove(bundleTmp); err != nil {
+			return Package{}, err
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Rename(bundleTmp, bundlePath); err != nil {
+			return Package{}, err
+		}
+		createdBundle = true
+	} else {
 		return Package{}, err
 	}
 	if err := os.Rename(manifestTmp, manifestPath); err != nil {
-		_ = os.Remove(bundlePath)
+		if createdBundle {
+			_ = os.Remove(bundlePath)
+		}
 		return Package{}, err
 	}
 	return Package{Manifest: m, BundlePath: bundlePath, ManifestPath: manifestPath}, nil
@@ -273,7 +320,7 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: output dir: %v", ErrInvalidRequest, err)
 	}
-	if pathInside(root, abs) {
+	if safefs.WithinOrEqual(root, abs) {
 		return "", fmt.Errorf("%w: output dir lies inside the source tree", ErrInvalidRequest)
 	}
 	if err := rejectLinkChain(abs); err != nil {
@@ -303,7 +350,7 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if pathInside(resolved, real) {
+		if safefs.WithinOrEqual(resolved, real) {
 			return "", fmt.Errorf("%w: output dir resolves inside the source or its git directory", ErrUnsafePath)
 		}
 	}
@@ -356,10 +403,10 @@ type trackedEntry struct {
 	mode string
 }
 
-// sourceOpts reads the source with the user's global config, so the user's global excludes
-// file is honored. Hooks, fsmonitor, filters and the system config are still disabled.
+// sourceOpts reads the source with its usual Git configuration and attributes.
+// Hooks and fsmonitor stay disabled; custom filter attributes are rejected before add.
 func sourceOpts(root, excludes string) gitOptions {
-	opt := gitOptions{Dir: root, UserConfig: true}
+	opt := gitOptions{Dir: root, UserConfig: true, InheritTextConfig: true}
 	if excludes != "" {
 		opt.Config = []string{"core.excludesFile=" + excludes}
 	}
@@ -543,16 +590,14 @@ func gitPathOf(ctx context.Context, root, name string) (string, error) {
 }
 
 type plannedFile struct {
-	rel     string
-	mode    string
-	size    int64
-	tracked bool
-	blob    string
-	sha256  string
-	// attrs holds the conversion attributes. check is true when the content must be
-	// checked against them during the first pass.
-	attrs attrSet
-	check bool
+	rel          string
+	mode         string
+	size         int64
+	tracked      bool
+	blob         string
+	sha256       string
+	blobSize     int64
+	sourceSHA256 string
 }
 
 type plan struct {
@@ -785,7 +830,7 @@ func recheckFiles(ctx context.Context, root string, files []plannedFile) error {
 		if err != nil {
 			return fmt.Errorf("re-hash %s: %w", f.rel, err)
 		}
-		if sum != f.sha256 {
+		if sum != f.sourceSHA256 {
 			return fmt.Errorf("%w: %s content changed during capture", ErrSourceChanged, f.rel)
 		}
 	}

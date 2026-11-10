@@ -221,11 +221,21 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	// Hash a canonical commit so retries of identical content name the same object.
-	body := fmt.Sprintf("tree %s\nparent %s\nauthor AgentRepo <checkpoint@agentrepo.local> 1 +0000\ncommitter AgentRepo <checkpoint@agentrepo.local> 1 +0000\n\nAgentRepo workspace checkpoint\n", tree, head)
-	commit, err := r.run(ctx, []byte(body), "hash-object", "-w", "-t", "commit", "--stdin")
+	headTree, err := r.run(ctx, nil, "rev-parse", head+"^{tree}")
 	if err != nil {
 		return Snapshot{}, err
+	}
+	// A restored workspace already points at its saved code snapshot. Reuse it
+	// when Git's normalized files are unchanged, rather than growing a chain of
+	// empty commits on every stop/save. Keep ancestry for actual edits so later
+	// workspace integration can still perform a three-way merge.
+	commit := head
+	if tree != headTree {
+		body := fmt.Sprintf("tree %s\nparent %s\nauthor AgentRepo <checkpoint@agentrepo.local> 1 +0000\ncommitter AgentRepo <checkpoint@agentrepo.local> 1 +0000\n\nAgentRepo workspace checkpoint\n", tree, head)
+		commit, err = r.run(ctx, []byte(body), "hash-object", "-w", "-t", "commit", "--stdin")
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	var included []string
 	if paths != "" {

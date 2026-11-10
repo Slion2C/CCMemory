@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 // conversionAttrs are the attributes that can change a file's bytes on clean or smudge.
@@ -102,9 +103,8 @@ func textActive(a attrSet, data []byte) bool {
 	return a["crlf"] == "set" || a["crlf"] == "input"
 }
 
-// classifyAttrs sets each planned file's attribute record. It refuses custom filters and
-// working-tree-encoding now, before any file is read. It marks the files whose content must
-// be checked when the first pass reads them.
+// classifyAttrs refuses custom filters and working-tree-encoding before capture.
+// Built-in text and ident conversions are delegated to Git's temporary index.
 func classifyAttrs(ctx context.Context, root string, files []plannedFile) error {
 	paths := make([]string, 0, len(files))
 	for _, f := range files {
@@ -119,42 +119,95 @@ func classifyAttrs(ctx context.Context, root string, files []plannedFile) error 
 		if problem := attrProblem(a); problem != "" {
 			return fmt.Errorf("%w: %s: %s", ErrUnsupported, files[i].rel, problem)
 		}
-		files[i].attrs = a
-		files[i].check = needsContentCheck(a)
 	}
 	return nil
 }
 
-// captureFile stores one planned file in the first pass. A file marked for a content check is
-// read into memory once, the rule runs on those bytes, and the same bytes are stored.
+// captureFile reads raw source bytes for stability checks. Canonical Git blobs are
+// selected by normalizeFiles using a disposable copy of the source index.
 func captureFile(objects, root string, f *plannedFile) (blobDigest, error) {
 	src, err := openPlanned(root, *f)
 	if err != nil {
 		return blobDigest{}, err
 	}
 	defer src.Close()
-	if !f.check {
-		d, err := storeBlob(objects, src, f.size, true)
-		if err != nil {
-			return blobDigest{}, fmt.Errorf("capture %s: %w", f.rel, err)
+	return storeBlob(objects, src, f.size, false)
+}
+
+// normalizeFiles follows git add, including its index-aware CRLF handling. Merely
+// hashing with --path is insufficient: it can renormalize already-committed CRLF
+// files that git add intentionally leaves alone. Neither the source index nor its
+// object store is written; only the selected files enter the final bundle.
+func normalizeFiles(ctx context.Context, root, objects, index string, files []plannedFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	sourceObjects, err := gitPathOf(ctx, root, "objects")
+	if err != nil {
+		return err
+	}
+	opt := sourceOpts(root, "")
+	opt.InheritTextConfig = true
+	// Keep even split-index auxiliary files out of the source Git directory.
+	opt.Config = append(opt.Config, "core.splitIndex=false")
+	// Attribute files can change while sampling. Even in that race, do not run
+	// an external filter before the final source checks reject the capture.
+	keys, err := runGit(ctx, opt, "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|smudge|process|required)$`)
+	if err != nil && exitCode(err) != 1 {
+		return err
+	}
+	for _, key := range splitNUL(keys) {
+		value := ""
+		if strings.HasSuffix(strings.ToLower(key), ".required") {
+			value = "false"
 		}
-		return d, nil
+		opt.Config = append(opt.Config, key+"="+value)
 	}
-	data, err := io.ReadAll(io.LimitReader(src, f.size+1))
+	stage, err := runGit(ctx, opt, "ls-files", "--stage", "-z")
 	if err != nil {
-		return blobDigest{}, err
+		return err
 	}
-	if int64(len(data)) != f.size {
-		return blobDigest{}, fmt.Errorf("%w: %s changed size during capture", ErrSourceChanged, f.rel)
+	opt.IndexFile = index
+	opt.Env = []string{
+		"GIT_OBJECT_DIRECTORY=" + objects,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + strconv.Quote(filepath.ToSlash(sourceObjects)),
+		"GIT_LITERAL_PATHSPECS=1",
 	}
-	if problem := contentProblem(f.attrs, data); problem != "" {
-		return blobDigest{}, fmt.Errorf("%w: %s: %s", ErrUnsupported, f.rel, problem)
+	opt.Stdin = bytes.NewReader(stage)
+	if _, err := runGit(ctx, opt, "update-index", "-z", "--index-info"); err != nil {
+		return err
 	}
-	d, err := storeBlob(objects, bytes.NewReader(data), f.size, true)
+	var paths bytes.Buffer
+	for _, f := range files {
+		paths.WriteString(f.rel)
+		paths.WriteByte(0)
+	}
+	opt.Stdin = &paths
+	if _, err := runGit(ctx, opt, "-c", "core.splitIndex=false", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		return err
+	}
+	opt.Stdin = nil
+	entries, err := runGit(ctx, opt, "ls-files", "--stage", "-z")
 	if err != nil {
-		return blobDigest{}, fmt.Errorf("capture %s: %w", f.rel, err)
+		return err
 	}
-	return d, nil
+	blobs := map[string]string{}
+	for _, entry := range splitNUL(entries) {
+		meta, path, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 || fields[2] != "0" {
+			return fmt.Errorf("%w: invalid normalized index", ErrSourceChanged)
+		}
+		blobs[path] = fields[1]
+	}
+	for i := range files {
+		blob, ok := blobs[files[i].rel]
+		if !ok {
+			return fmt.Errorf("%w: missing normalized file %s", ErrSourceChanged, files[i].rel)
+		}
+		files[i].blob = blob
+	}
+	return nil
 }
 
 // verifyRestoredClean checks a restored worktree before it is reported as clean. The worktree

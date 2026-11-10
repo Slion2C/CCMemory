@@ -2,45 +2,22 @@ package lineage
 
 import (
 	"agentrepo/internal/sessions"
+	"agentrepo/internal/workspace"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
 	"time"
 )
 
-type Project struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	RepoKeys     []string          `json:"repoKeys"`
-	Defaults     map[string]string `json:"defaults"`
-	DefaultReady map[string]bool   `json:"defaultReady,omitempty"`
-}
-type ProjectWorkspace struct {
-	ID         string    `json:"id"`
-	ProjectID  string    `json:"projectId"`
-	DeviceID   string    `json:"deviceId"`
-	Path       string    `json:"path"`
-	CommonDir  string    `json:"commonDir,omitempty"`
-	Kind       string    `json:"kind"`
-	Status     string    `json:"status"`
-	Error      string    `json:"error,omitempty"`
-	Head       string    `json:"head,omitempty"`
-	Dirty      bool      `json:"dirty"`
-	ObservedAt time.Time `json:"observedAt"`
-	CreatedAt  time.Time `json:"createdAt"`
-}
-type WorkspaceCatalog struct {
-	Projects   map[string]Project          `json:"projects"`
-	Workspaces map[string]ProjectWorkspace `json:"workspaces"`
-}
+type Project = workspace.Project
+type ProjectWorkspace = workspace.ProjectWorkspace
+type WorkspaceCatalog = workspace.WorkspaceCatalog
 
-func stableID(prefix, value string) string {
-	s := sha256.Sum256([]byte(value))
-	return prefix + hex.EncodeToString(s[:16])
-}
+var stableID = workspace.StableID
+var pathKey = workspace.PathKey
+var registerWorkspace = workspace.RegisterWorkspace
+
 func includes(values []string, value string) bool {
 	for _, v := range values {
 		if v == value {
@@ -48,13 +25,6 @@ func includes(values []string, value string) bool {
 		}
 	}
 	return false
-}
-func pathKey(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	if len(p) > 1 && p[1] == ':' || strings.HasPrefix(p, "//") {
-		p = strings.ToLower(p)
-	}
-	return strings.TrimRight(p, "/")
 }
 func catalogProject(c WorkspaceCatalog, st State) Project {
 	if p, ok := c.Projects[st.ProjectID]; ok {
@@ -88,23 +58,6 @@ func catalogProject(c WorkspaceCatalog, st State) Project {
 		}
 	}
 	return Project{ID: stableID("project-", st.RepoKey), Name: name, RepoKeys: keys, Defaults: map[string]string{}}
-}
-func registerWorkspace(c *WorkspaceCatalog, p Project, device, path string, now time.Time) ProjectWorkspace {
-	for _, w := range c.Workspaces {
-		if w.DeviceID == device && pathKey(w.Path) == pathKey(path) {
-			return w
-		}
-	}
-	w := ProjectWorkspace{ID: stableID("workspace-", device+"\x00"+pathKey(path)), ProjectID: p.ID, DeviceID: device, Path: path, Kind: "repository", Status: "pending", CreatedAt: now}
-	c.Workspaces[w.ID] = w
-	if p.Defaults == nil {
-		p.Defaults = map[string]string{}
-	}
-	if p.Defaults[device] == "" {
-		p.Defaults[device] = w.ID
-	}
-	c.Projects[p.ID] = p
-	return w
 }
 
 // migrateWorkspaceCatalog is idempotent. It does not move files or alter Git.

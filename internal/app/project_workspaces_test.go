@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"agentrepo/internal/runnerengine"
 )
 
 func TestWorkspaceRootMatchesLocalNativeSubdirectory(t *testing.T) {
@@ -13,11 +15,11 @@ func TestWorkspaceRootMatchesLocalNativeSubdirectory(t *testing.T) {
 	if err := os.MkdirAll(sub, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if !sameSessionWorkspace(context.Background(), "A", repo, sub) {
+	if !runnerengine.SameSessionWorkspace(context.Background(), "A", repo, sub) {
 		t.Fatal("canonical root must retain local native resume path for sessions in subdirectories")
 	}
 	other := repoFixture(t, "https://example.invalid/project.git")
-	if sameSessionWorkspace(context.Background(), "A", other, sub) {
+	if runnerengine.SameSessionWorkspace(context.Background(), "A", other, sub) {
 		t.Fatal("same remote is insufficient: physical workspaces differ")
 	}
 }

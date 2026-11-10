@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/runner/livesync"
 )
 
@@ -36,7 +37,7 @@ func makeGitRepo(t *testing.T) string {
 // The positive path. A Git-backed session produces a code binding, the checkpoint is
 // verified, and the production verifier accepts the binding once its objects are in CAS.
 func TestCodeEvidenceAttachedAndAcceptedByVerifier(t *testing.T) {
-	cp, dataDir := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, makeGitRepo(t))
+	cp, dataDir := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, makeGitRepo(t))
 	if cp.Recoverability != "verified" || cp.Code == nil {
 		t.Fatalf("want verified with a code binding: recoverability=%q code=%v", cp.Recoverability, cp.Code)
 	}
@@ -65,7 +66,7 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	cut := int64(len(original))
-	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, maxPrefixVerifyBytes)
+	prefix, _, err := livesync.PrefixDigest(context.Background(), native, cut, checkpointengine.MaxPrefixVerifyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,12 +76,12 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	objectDir := t.TempDir()
-	binding, err := captureCodeEvidence(context.Background(), codeEvidenceInput{
-		sourceRoot: makeGitRepo(t), checkpointID: "ckpt-abort", sessionKey: "codex-session", nativeFile: native,
-		cutOffset: cut, cutPrefix: prefix,
-		objectDir: objectDir, adapterVersion: "test",
-	})
-	if !errors.Is(err, errNativeChanged) || binding != nil {
+	binding, err := checkpointengine.CaptureEvidence(context.Background(), checkpointengine.EvidenceInput{
+		SourceRoot: makeGitRepo(t), CheckpointID: "ckpt-abort", SessionKey: "codex-session", NativeFile: native,
+		CutOffset: cut, CutPrefix: prefix,
+		ObjectDir: objectDir, AdapterVersion: "test",
+	}, codeBundleAdapter{})
+	if !errors.Is(err, checkpointengine.ErrNativeChanged) || binding != nil {
 		t.Fatalf("a native change must abort code capture: binding=%v err=%v", binding, err)
 	}
 	entries, _ := os.ReadDir(objectDir)
@@ -92,7 +93,7 @@ func TestNativeChangeAbortsCodeCaptureWithoutCodeObjects(t *testing.T) {
 // A working tree that is not a Git repository cannot be captured. The checkpoint stays
 // partial, carries no code binding, and the reason is recorded in the log.
 func TestNonGitWorkingTreeDowngradesToPartial(t *testing.T) {
-	cp, _ := captureCheckpointIn(t, Config{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}, t.TempDir())
+	cp, _ := captureCheckpointIn(t, Config{RunnerConfig: RunnerConfig{stateEngine: testVerifiedEngine(), resumeProbe: testVerifier{}}}, t.TempDir())
 	if cp.Recoverability != "partial" {
 		t.Fatalf("recoverability = %q, want partial when code cannot be captured", cp.Recoverability)
 	}

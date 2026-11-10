@@ -402,7 +402,8 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			if run.AbortIntegration == "pending" {
 				return ErrConflict
 			}
-			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) {
+			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) &&
+				!observedStart(state, device) && state.DeviceCopies[device] == "" {
 				return ErrConflict
 			}
 			if run.State == "stop_unknown" && !recovery {
@@ -578,7 +579,8 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 	if !caller.Admin {
 		return ErrForbidden
 	}
-	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+	var summaryDigests []string
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err
@@ -604,10 +606,17 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 				return err
 			}
 			for _, other := range states {
-				if !other.DiscardedBranch() && other.Parent != nil && other.Parent.LineageID == id {
-					blocked = true
-					break
+				if other.DiscardedBranch() || other.Parent == nil || other.Parent.LineageID != id {
+					continue
 				}
+				// A handoff target is not a checkpoint branch: its parent names
+				// the source for provenance only, and the target stays fully
+				// usable after the source is deleted. Only a fork child blocks.
+				if other.Parent.Kind == ParentKindHandoff {
+					continue
+				}
+				blocked = true
+				break
 			}
 		}
 		if blocked {
@@ -616,8 +625,29 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 			}
 			return ErrConflict
 		}
+		// Capture the summaries the cascade is about to orphan while the rows
+		// are still visible in this write transaction.
+		if collector, ok := tx.(handoffSummaryCollector); ok {
+			summaryDigests, err = collector.HandoffSummaryDigests(id)
+			if err != nil {
+				return err
+			}
+		}
 		return tx.DeleteState(id)
 	})
+	if err != nil {
+		return err
+	}
+	if s.summaryCleanup != nil && len(summaryDigests) > 0 {
+		return s.summaryCleanup(ctx, summaryDigests)
+	}
+	return nil
+}
+
+// handoffSummaryCollector is implemented by the storage transaction. It is an
+// optional interface so test doubles do not need to understand handoffs.
+type handoffSummaryCollector interface {
+	HandoffSummaryDigests(lineageID string) ([]string, error)
 }
 
 // ApprovedRecovery proves an exact administrator-created start intent. It never
@@ -688,7 +718,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		// The child starts with no proof context and no derived recovery hint. Its Recoverable
 		// stays false until a fresh challenge authorizes this lineage. Copying the parent's
 		// acceptance would turn an artifact copy into execution authority.
-		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead}
+		child = State{ID: id, RepoKey: state.RepoKey, Title: title + "（分支）", Agent: agent, UpdatedAt: now, HistoryHead: cp.CoversThrough, Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{cp.ID: cp}, IssuedClaims: map[string]Claim{}, Parent: &Parent{Kind: ParentKindFork, LineageID: parent, CheckpointID: cp.ID, Head: cp.CoversThrough}, HistoryGap: cp.CoversThrough != state.HistoryHead}
 		if err = tx.PutState(child); err != nil {
 			return err
 		}

@@ -730,10 +730,10 @@ func TestLaunchRefusesSecondExecutorAcrossDifferentKeys(t *testing.T) {
 	// Two resumed sessions may share a working directory: only an unbound
 	// new-session launch conflicts with a resumed one.
 	sharedCWD := t.TempDir()
-	if _, err := manager.Launch(strings.Repeat("ad", 16), "codex", testSessionID, sharedCWD, home); err != nil {
+	if _, err := manager.Launch(strings.Repeat("ad", 16), "codex", "33333333-3333-4333-8333-333333333333", sharedCWD, home); err != nil {
 		t.Fatalf("first resumed session: %v", err)
 	}
-	if _, err := manager.Launch(strings.Repeat("ac", 16), "codex", "11111111-1111-4111-8111-111111111111", sharedCWD, home); err != nil {
+	if _, err := manager.Launch(strings.Repeat("ac", 16), "codex", "22222222-2222-4222-8222-222222222222", sharedCWD, home); err != nil {
 		t.Fatalf("a second resumed session was blocked: %v", err)
 	}
 

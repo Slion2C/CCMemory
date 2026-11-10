@@ -12,6 +12,7 @@ import (
 
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
@@ -45,7 +46,7 @@ func TestHubWorkspaceRestoreUsesGitCheckpointWithLegacyRawCode(t *testing.T) {
 	cp := lineage.Checkpoint{ID: "latest", Recoverability: "partial", CoversThrough: lineage.EmptyHead(),
 		Workspace: &sessions.WorkspaceCheckpoint{Remote: "origin", RemoteURL: url, RepoKey: sessions.NormalizeRemoteURL(url), SourceLineage: "session", Commit: snapshot.Commit, Subdir: "."},
 		Code:      &lineage.CodeBinding{TreeSHA: legacy.Manifest.TreeSHA}}
-	if err := gitcheckpoint.Publish(ctx, source, "origin", workspaceRef("session", cp.ID), snapshot.Commit); err != nil {
+	if err := gitcheckpoint.Publish(ctx, source, "origin", runnerengine.WorkspaceRef("session", cp.ID), snapshot.Commit); err != nil {
 		t.Fatal(err)
 	}
 	target := repoFixture(t, url)
@@ -79,7 +80,7 @@ func TestHubWorkspaceRestoreUsesGitCheckpointWithLegacyRawCode(t *testing.T) {
 			defer server.Close()
 			state := lineage.State{ID: "session", HistoryHead: cp.CoversThrough, RestorableCheckpoint: cp.ID, Checkpoints: map[string]lineage.Checkpoint{cp.ID: selected}}
 			data := t.TempDir()
-			err := prepareHubStart(ctx, Config{DataDir: data}, nil, &runner.ProtocolRunner{}, &hubclient.ControlClient{HubURL: server.URL}, "token", state,
+			err := runnerengine.PrepareHubStart(ctx, runnerengine.Options{DataDir: data}, nil, &runner.ProtocolRunner{}, &hubclient.ControlClient{HubURL: server.URL}, "token", state,
 				lineage.Run{ID: "run", WorkspacePath: target, Runtime: lineage.Runtime{DeviceID: "B"}}, lineage.Snapshot{}, nil)
 			if reported.Load() == wrongCommit {
 				t.Fatalf("restored report = %v, wrong commit = %v, error = %v", reported.Load(), wrongCommit, err)

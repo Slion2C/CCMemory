@@ -840,3 +840,9 @@ func TestCodeBindingOnlyNeverAuthorizesVerifiedResume(t *testing.T) {
 		t.Fatalf("a sound binding must not authorize verified: %v", err)
 	}
 }
+
+// sha256Hex is the lowercase hex SHA-256 of raw, for test fixtures.
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}

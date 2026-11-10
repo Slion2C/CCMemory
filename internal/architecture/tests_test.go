@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -17,8 +18,37 @@ func TestProductionDependencies(t *testing.T) {
 	_, here, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
 	graph := map[string]map[string]bool{}
-	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true}
+	// handoffhub is the Hub-side use-case module: it composes handoff with its
+	// ports and must stay free of storage, transport and Agent implementations.
+	core := map[string]bool{"sessions": true, "auth": true, "devices": true, "content": true, "agentstate": true, "terminal": true, "runner": true, "handoff": true, "handoffhub": true}
 	legacy := map[string]bool{"service": true, "repository": true, "handler": true, "mode": true, "model": true, "atomicfile": true, "adapters": true}
+	// Orchestration engines may see core, agents, storage and transport, but only
+	// the composition root may import them, and they never import each other.
+	orchestration := map[string]bool{"runnerengine": true, "checkpointengine": true, "handoffengine": true}
+	// Adapter modules implement engine ports with concrete Agents. Only app may
+	// import them; they may import the engine they implement but never storage,
+	// transport, the Hub use-case module or a sibling engine.
+	adapterModules := map[string]bool{"handoffadapter": true}
+	// The legacy execution presentation is quarantined to these compatibility
+	// files until its HTTP window closes.
+	legacyExecutionFiles := map[string]bool{
+		"internal/app/execution.go":                      true,
+		"internal/execution/execution.go":                true,
+		"internal/execution/projection/projection.go":    true,
+		"internal/execution/input.go":                    true,
+		"internal/execution/transfer.go":                 true,
+		"internal/app/transfer.go":                       true,
+		"internal/runner/execution.go":                   true,
+		"internal/sessions/execution.go":                 true,
+		"internal/sessions/input.go":                     true,
+		"internal/sessions/transfer.go":                  true,
+		"internal/storage/sqlite/execution.go":           true,
+		"internal/storage/sqlite/execution_migration.go": true,
+		"internal/storage/sqlite/execution_view.go":      true,
+		"internal/transport/httpapi/execution.go":        true,
+		"internal/transport/httpapi/remote_terminal.go":  true,
+		"internal/transport/hubclient/execution.go":      true,
+	}
 	peripheral := func(pkg string) bool {
 		return strings.HasPrefix(pkg, "internal/transport/") || strings.HasPrefix(pkg, "internal/storage/")
 	}
@@ -54,6 +84,15 @@ func TestProductionDependencies(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			// The legacy execution presentation must not spread beyond its
+			// compatibility files while the HTTP window is open.
+			raw, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			if strings.Contains(string(raw), "ExecutionView") && !legacyExecutionFiles[rel] {
+				t.Errorf("legacy execution type used outside compatibility files: %s", rel)
+			}
 			if graph[pkg] == nil {
 				graph[pkg] = map[string]bool{}
 			}
@@ -70,6 +109,33 @@ func TestProductionDependencies(t *testing.T) {
 				dp := strings.Split(dep, "/")
 				if len(dp) > 1 && dp[0] == "internal" {
 					bad = bad || legacy[dp[1]]
+				}
+				// Only the composition root may import an orchestration engine.
+				// An adapter module may import the one engine it implements.
+				// Engines never import each other or app.
+				if len(dp) > 1 && dp[0] == "internal" && orchestration[dp[1]] && pkg != "internal/app" &&
+					!(len(parts) > 1 && adapterModules[parts[1]] && dp[1] == "handoffengine") {
+					bad = true
+				}
+				if len(parts) > 1 && parts[0] == "internal" && orchestration[parts[1]] && dep == "internal/app" {
+					bad = true
+				}
+				// Adapter modules are assembled by app only and stay free of
+				// storage, transport, the Hub use-case module and sibling engines.
+				if len(dp) > 1 && dp[0] == "internal" && adapterModules[dp[1]] && pkg != "internal/app" {
+					bad = true
+				}
+				if len(parts) > 1 && parts[0] == "internal" && adapterModules[parts[1]] {
+					bad = bad || dep == "internal/app" || peripheral(dep) || dep == "internal/handoffhub" ||
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine"
+				}
+				// The handoff engine gets every external capability through an
+				// app-injected port: no storage, transport or sibling engine.
+				if pkg == "internal/handoffengine" &&
+					(strings.HasPrefix(dep, "internal/storage/") || strings.HasPrefix(dep, "internal/transport/") ||
+						dep == "internal/runnerengine" || dep == "internal/checkpointengine" ||
+						dep == "internal/handoffhub" || dep == "internal/app") {
+					bad = true
 				}
 				if business {
 					bad = bad || dep == "internal/app" || peripheral(dep) || strings.HasPrefix(dep, "internal/terminal/worker")

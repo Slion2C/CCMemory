@@ -15,6 +15,7 @@ import (
 	"time"
 
 	auth "agentrepo/internal/auth"
+	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions"
 )
 
@@ -43,6 +44,9 @@ const (
 	cleanupInterval = 5 * time.Minute
 	maxVerifyIssues = 1000
 )
+
+// removeAll is overridable only in tests, to inject a cleanup fault.
+var removeAll = os.RemoveAll
 
 var (
 	blobHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -73,141 +77,32 @@ type BlobCaller struct {
 	SnapshotProvidedByDevice map[string]bool
 }
 
-func (c BlobCaller) snapshotProvided() bool {
-	return c.SessionsProvided || c.Sessions != nil
+func (c BlobCaller) access() sessions.BlobAccess {
+	return sessions.BlobAccess{
+		Repos: c.Repos, DeviceID: c.DeviceID, Admin: c.Admin, Local: c.Local,
+		Sessions: c.Sessions, SessionsProvided: c.SessionsProvided,
+		SnapshotProvidedByDevice: c.SnapshotProvidedByDevice,
+	}
 }
+
+func (c BlobCaller) snapshotProvided() bool { return c.access().SnapshotProvided() }
 
 func (c BlobCaller) snapshotProvidedFor(deviceID string) bool {
-	if c.SnapshotProvidedByDevice != nil {
-		return c.SnapshotProvidedByDevice[deviceID]
-	}
-	return c.snapshotProvided()
+	return c.access().SnapshotProvidedFor(deviceID)
 }
 
-func (c BlobCaller) canProject(project string) bool {
-	if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvided() {
-		// A legacy caller that has not supplied any snapshot may still use its
-		// explicit project grant. Once a complete snapshot is supplied, even
-		// an empty one, the identity must resolve through RepoKey below.
-		for _, grant := range c.Repos {
-			if !strings.HasPrefix(grant, "local:") && !strings.HasPrefix(grant, "git:") && grant == project {
-				return true
-			}
-		}
-		return false
-	}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.Project == project && item.RepoKey != "" {
-			return true
-		}
-	}
-	return false
-}
+func (c BlobCaller) canProject(project string) bool { return c.access().CanProject(project) }
 
-// canBlobSpec checks the identity that a new reference will carry. With a
-// complete snapshot, a project path must resolve to one stable repository key
-// inside the caller's grant set.
 func (c BlobCaller) canBlobSpec(spec BlobSpec) bool {
-	if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvided() {
-		return c.canProject(spec.Project)
-	}
-	_, ok := c.blobRepoKey(BlobRef{
-		Project:       spec.Project,
-		SessionKey:    spec.SessionKey,
-		OwnerDeviceID: c.DeviceID,
-	})
-	return ok
+	return c.access().CanBlobSpec(spec.Project, spec.SessionKey)
 }
 
-// canBlobRef authorizes the persisted repository identity and then applies the
-// same device/project/session boundaries as FilterSessions. A runner's device
-// boundary is checked before a wildcard grant is honored. Restricted callers
-// must also prove that the owner device has submitted a snapshot in its
-// current pairing generation; a missing repo key is legacy data and is never
-// authorized for them.
 func (c BlobCaller) canBlobRef(ref BlobRef) bool {
-	if c.Admin || c.Local {
-		return true
-	}
-	if c.DeviceID != "" && ref.OwnerDeviceID != c.DeviceID {
-		return false
-	}
-	if auth.FullAccess(c.Repos) {
-		return true
-	}
-	if !c.snapshotProvidedFor(ref.OwnerDeviceID) {
-		// A runner may finish an upload before its first workspace frame is
-		// delivered. Keep that device's own in-flight/legacy lifecycle usable;
-		// browser and other restricted callers still require the owner's current
-		// snapshot and therefore cannot use this path.
-		return c.DeviceID != "" && ref.OwnerDeviceID == c.DeviceID && c.canProject(ref.Project)
-	}
-	if ref.RepoKey == "" || ref.OwnerDeviceID == "" {
-		return false
-	}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.RepoKey != ref.RepoKey || item.Project != ref.Project {
-			continue
-		}
-		if ref.OwnerDeviceID != "" && item.DeviceID != ref.OwnerDeviceID {
-			continue
-		}
-		if ref.SessionKey != "" && !blobRefSessionMatches(item, ref.SessionKey) {
-			continue
-		}
-		if item.RepoKey != "" {
-			return true
-		}
-	}
-	return false
+	return c.access().CanBlobRef(ref.Project, ref.SessionKey, ref.OwnerDeviceID, ref.RepoKey)
 }
 
-// blobRepoKey resolves the identity for a newly created reference from the
-// complete snapshot already attached to the caller. It only considers
-// sessions inside the caller's grant set, retaining path/device boundaries.
 func (c BlobCaller) blobRepoKey(ref BlobRef) (string, bool) {
-	if !c.snapshotProvided() {
-		return "", true
-	}
-	keys := map[string]struct{}{}
-	for _, item := range sessions.FilterSessions(c.Sessions, c.Repos) {
-		if item.RepoKey == "" || item.Project != ref.Project {
-			continue
-		}
-		if ref.OwnerDeviceID != "" && item.DeviceID != ref.OwnerDeviceID {
-			continue
-		}
-		if ref.SessionKey != "" && !blobRefSessionMatches(item, ref.SessionKey) {
-			continue
-		}
-		keys[item.RepoKey] = struct{}{}
-	}
-	if len(keys) != 1 {
-		if c.Admin || c.Local || auth.FullAccess(c.Repos) {
-			return "", true
-		}
-		return "", false
-	}
-	for key := range keys {
-		return key, true
-	}
-	return "", false
-}
-
-func blobRefSessionMatches(item sessions.Session, key string) bool {
-	if item.Key == key {
-		return true
-	}
-	// Hub directory keys namespace remote sessions while blob declarations keep
-	// the runner's native session key. Accept that one representation pair only.
-	prefix := "device:" + item.DeviceID + ":"
-	return strings.HasPrefix(item.Key, prefix) && strings.TrimPrefix(item.Key, prefix) == key
+	return c.access().BlobRepoKey(ref.Project, ref.SessionKey, ref.OwnerDeviceID)
 }
 
 // BlobSpec is a client's upload declaration. OwnerDeviceID is ignored: the
@@ -279,7 +174,6 @@ type VerifyReport struct {
 // Blobs is the Hub-side content-addressed store. File work never runs inside a
 // SQLite transaction; the physical object is published before its row commits.
 type Blobs struct {
-	files      Files
 	objectsDir string
 	uploadsDir string
 	store      Store
@@ -301,26 +195,31 @@ type Blobs struct {
 	cleanupEvery time.Duration
 }
 
+// ObjectsDir is where content-addressed objects live below the data directory.
+func ObjectsDir(dir string) string { return filepath.Join(dir, "hub", "objects") }
+
+// UploadsDir is where in-progress upload parts live below the data directory.
+func UploadsDir(dir string) string { return filepath.Join(dir, "hub", "uploads") }
+
 // NewBlobs attaches a CAS to an open store under dataDir with DefaultUploadPolicy.
 // It starts no goroutines; call RunCleanup to start the managed cleanup loop.
-func NewBlobs(store Store, files Files) *Blobs {
-	return newBlobs(store, files, DefaultUploadPolicy())
+func NewBlobs(store Store, dir string) *Blobs {
+	return newBlobs(store, dir, DefaultUploadPolicy())
 }
 
 // NewBlobsWithPolicy attaches a CAS with an explicit upload retention and quota
 // policy. It returns ErrUploadPolicyInvalid for a policy that cannot be enforced.
-func NewBlobsWithPolicy(store Store, files Files, policy UploadPolicy) (*Blobs, error) {
+func NewBlobsWithPolicy(store Store, dir string, policy UploadPolicy) (*Blobs, error) {
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
-	return newBlobs(store, files, policy), nil
+	return newBlobs(store, dir, policy), nil
 }
 
-func newBlobs(store Store, files Files, policy UploadPolicy) *Blobs {
+func newBlobs(store Store, dir string, policy UploadPolicy) *Blobs {
 	return &Blobs{
-		objectsDir:   files.ObjectsDir(),
-		files:        files,
-		uploadsDir:   files.UploadsDir(),
+		objectsDir:   ObjectsDir(dir),
+		uploadsDir:   UploadsDir(dir),
 		store:        store,
 		now:          time.Now,
 		policy:       policy,
@@ -435,7 +334,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 		if !ok || object.Size != normalized.Size {
 			continue
 		}
-		if info, err := b.files.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
+		if info, err := os.Stat(b.objectPath(normalized.SHA256)); err == nil && info.Size() == object.Size {
 			if ref.Kind != normalized.Kind {
 				ref.Kind = normalized.Kind
 				ref.CreatedAt = b.now()
@@ -479,7 +378,7 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 	if reused {
 		return b.state(ctx, upload)
 	}
-	if err := b.files.MkdirAll(b.uploadDir(upload.UploadID), 0o700); err != nil {
+	if err := os.MkdirAll(b.uploadDir(upload.UploadID), 0o700); err != nil {
 		_ = b.store.DeleteBlobUpload(ctx, upload.UploadID)
 		return UploadState{}, fmt.Errorf("无法创建上传目录：%w", err)
 	}
@@ -522,10 +421,10 @@ func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller,
 	if !ok {
 		return BlobPart{}, fmt.Errorf("%w：分片序号超出范围", ErrBlobBadRequest)
 	}
-	if err := b.files.MkdirAll(b.uploadDir(uploadID), 0o700); err != nil {
+	if err := os.MkdirAll(b.uploadDir(uploadID), 0o700); err != nil {
 		return BlobPart{}, fmt.Errorf("无法创建上传目录：%w", err)
 	}
-	tmp, err := b.files.CreateTemp(b.uploadDir(uploadID), fmt.Sprintf("%d.part-*.tmp", partNo))
+	tmp, err := os.CreateTemp(b.uploadDir(uploadID), fmt.Sprintf("%d.part-*.tmp", partNo))
 	if err != nil {
 		return BlobPart{}, fmt.Errorf("无法写入分片：%w", err)
 	}
@@ -539,20 +438,20 @@ func (b *Blobs) PutPart(ctx context.Context, uploadID string, caller BlobCaller,
 		copyErr = closeErr
 	}
 	if copyErr != nil {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, fmt.Errorf("无法写入分片：%w", copyErr)
 	}
 	if written != expected {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, ErrPartSizeMismatch
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))
 	if actual != declaredSHA {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return BlobPart{}, ErrPartHashMismatch
 	}
-	if err := b.files.Replace(tmpName, b.partPath(uploadID, partNo)); err != nil {
-		_ = b.files.Remove(tmpName)
+	if err := atomicfile.Replace(tmpName, b.partPath(uploadID, partNo)); err != nil {
+		_ = os.Remove(tmpName)
 		return BlobPart{}, fmt.Errorf("无法保存分片：%w", err)
 	}
 	now := b.now()
@@ -628,7 +527,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 		if part.Size != expected {
 			return CompleteResult{}, fmt.Errorf("%w：第 %d 片", ErrPartSizeMismatch, n)
 		}
-		info, err := b.files.Stat(b.partPath(uploadID, n))
+		info, err := os.Stat(b.partPath(uploadID, n))
 		if err != nil || info.Size() != expected {
 			return CompleteResult{}, fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
 		}
@@ -638,10 +537,10 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	// exists. Reusing the object without this check would let any same-scope
 	// caller claim a known digest by uploading arbitrary same-size parts.
 	shardDir := filepath.Join(b.objectsDir, upload.SHA256[:2])
-	if err := b.files.MkdirAll(shardDir, 0o700); err != nil {
+	if err := os.MkdirAll(shardDir, 0o700); err != nil {
 		return CompleteResult{}, fmt.Errorf("无法创建内容目录：%w", err)
 	}
-	tmp, err := b.files.CreateTemp(shardDir, ".tmp-*")
+	tmp, err := os.CreateTemp(shardDir, ".tmp-*")
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("无法写入内容对象：%w", err)
 	}
@@ -665,7 +564,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		if isVerifyFailure(writeErr) {
 			b.dropUpload(ctx, uploadID)
 		}
@@ -675,17 +574,17 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	objectLock := b.objectLock(upload.SHA256)
 	objectLock.Lock()
 	deduplicated := false
-	if info, statErr := b.files.Stat(b.objectPath(upload.SHA256)); statErr == nil {
+	if info, statErr := os.Stat(b.objectPath(upload.SHA256)); statErr == nil {
 		if info.Size() != upload.Size {
 			objectLock.Unlock()
-			_ = b.files.Remove(tmpName)
+			_ = os.Remove(tmpName)
 			return CompleteResult{}, fmt.Errorf("%w：物理对象大小不一致", ErrBlobConflict)
 		}
 		deduplicated = true
-		_ = b.files.Remove(tmpName)
-	} else if renameErr := b.files.Replace(tmpName, b.objectPath(upload.SHA256)); renameErr != nil {
+		_ = os.Remove(tmpName)
+	} else if renameErr := atomicfile.Replace(tmpName, b.objectPath(upload.SHA256)); renameErr != nil {
 		objectLock.Unlock()
-		_ = b.files.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return CompleteResult{}, fmt.Errorf("无法发布内容对象：%w", renameErr)
 	}
 	objectLock.Unlock()
@@ -694,7 +593,7 @@ func (b *Blobs) Complete(ctx context.Context, uploadID string, caller BlobCaller
 	if err != nil {
 		return CompleteResult{}, err
 	}
-	_ = b.files.RemoveAll(b.uploadDir(uploadID))
+	_ = os.RemoveAll(b.uploadDir(uploadID))
 	return result, nil
 }
 
@@ -755,7 +654,7 @@ func (b *Blobs) OpenObject(ctx context.Context, sha256 string) (*os.File, BlobOb
 	if !ok {
 		return nil, BlobObject{}, ErrBlobNotFound
 	}
-	file, err := b.files.Open(b.objectPath(sha256))
+	file, err := os.Open(b.objectPath(sha256))
 	if err != nil {
 		return nil, object, ErrBlobCorrupt
 	}
@@ -865,7 +764,7 @@ func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
 			Detail: fmt.Sprintf("%s / %s / %s", ref.Project, ref.SessionKey, ref.Kind)})
 	}
 
-	entries, err := b.files.ReadDir(b.objectsDir)
+	entries, err := os.ReadDir(b.objectsDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", err)
 	}
@@ -883,7 +782,7 @@ func (b *Blobs) VerifyAll(ctx context.Context) (VerifyReport, error) {
 			add(VerifyIssue{Kind: "unexpected_entry", Path: name})
 			continue
 		}
-		files, readErr := b.files.ReadDir(filepath.Join(b.objectsDir, name))
+		files, readErr := os.ReadDir(filepath.Join(b.objectsDir, name))
 		if readErr != nil {
 			return VerifyReport{}, fmt.Errorf("无法读取内容目录：%w", readErr)
 		}
@@ -942,7 +841,7 @@ func (b *Blobs) CleanupExpired(ctx context.Context) (int, error) {
 		}
 		if deleted {
 			removed++
-			if rmErr := b.files.RemoveAll(b.uploadDir(id)); rmErr != nil {
+			if rmErr := removeAll(b.uploadDir(id)); rmErr != nil {
 				removeErr = joinCleanupErr(removeErr, fmt.Errorf("无法删除上传暂存目录：%w", rmErr))
 			}
 		}
@@ -979,7 +878,7 @@ func (b *Blobs) maybeCleanup(ctx context.Context) {
 func (b *Blobs) mergeParts(upload BlobUpload, stored map[int]BlobPart, count int, dst io.Writer, whole io.Writer, merged *int64) error {
 	buf := make([]byte, 128<<10)
 	for n := 1; n <= count; n++ {
-		part, err := b.files.Open(b.partPath(upload.UploadID, n))
+		part, err := os.Open(b.partPath(upload.UploadID, n))
 		if err != nil {
 			return fmt.Errorf("%w：缺少第 %d 片", ErrBlobIncomplete, n)
 		}
@@ -1066,7 +965,7 @@ func (b *Blobs) state(ctx context.Context, upload BlobUpload) (UploadState, erro
 	}
 	uploaded := make([]int, 0, len(parts))
 	for _, part := range parts {
-		info, err := b.files.Stat(b.partPath(upload.UploadID, part.PartNo))
+		info, err := os.Stat(b.partPath(upload.UploadID, part.PartNo))
 		if err == nil && info.Size() == part.Size {
 			uploaded = append(uploaded, part.PartNo)
 		}
@@ -1085,7 +984,7 @@ func (b *Blobs) state(ctx context.Context, upload BlobUpload) (UploadState, erro
 
 func (b *Blobs) dropUpload(ctx context.Context, uploadID string) {
 	_ = b.store.DeleteBlobUpload(ctx, uploadID)
-	_ = b.files.RemoveAll(b.uploadDir(uploadID))
+	_ = os.RemoveAll(b.uploadDir(uploadID))
 }
 
 func (b *Blobs) objectPath(sha256 string) string {
@@ -1185,7 +1084,7 @@ type fileDigest struct {
 }
 
 func (b *Blobs) hashFile(path string) (fileDigest, error) {
-	file, err := b.files.Open(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return fileDigest{}, err
 	}

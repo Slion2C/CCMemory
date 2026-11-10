@@ -29,7 +29,7 @@ func TestRunnerConfiguredAcquisitionStillRejectsAndStops(t *testing.T) {
 	process := &acquisitionProcess{}
 	x := &runner.Executor{Start: func(context.Context, sessions.RunView) (runner.ManagedProcess, error) { return process, nil }}
 	want := errors.New("native verification failed")
-	cfg := Config{SessionAcquisition: func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error) { return "", want }}
+	cfg := Config{RunnerConfig: RunnerConfig{SessionAcquisition: func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error) { return "", want }}}
 	p := runnerProtocol(cfg, nil, nil, x, nil)
 	if _, err := p.Acquire(context.Background(), sessions.RunView{ID: "checked-run"}); !errors.Is(err, want) || !process.stopped {
 		t.Fatalf("verifier bypassed or process left alive: %v", err)

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"agentrepo/internal/content"
-	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/sqlite"
 )
 
@@ -49,7 +48,7 @@ func fixtureResources(t *testing.T, readOnly bool, expired func(context.Context)
 	if err != nil {
 		t.Fatal(err)
 	}
-	blobs, err := content.NewBlobsWithPolicy(sweepStore{Store: st, expired: expired}, contentfs.New(dir), content.DefaultUploadPolicy())
+	blobs, err := content.NewBlobsWithPolicy(sweepStore{Store: st, expired: expired}, dir, content.DefaultUploadPolicy())
 	if err != nil {
 		_ = st.Close()
 		t.Fatal(err)

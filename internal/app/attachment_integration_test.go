@@ -16,6 +16,7 @@ import (
 	"agentrepo/internal/agents"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -488,7 +489,7 @@ func TestAttachmentRestoreOrdersDependenciesAndRewritesTarget(t *testing.T) {
 		t.Fatalf("last planned file = %q, want the main transcript", plan.Files[len(plan.Files)-1].Kind)
 	}
 	attachmentPlan := plan.Files[0]
-	if !agentstate.WithinDir(targetHome, attachmentPlan.Dst) {
+	if !safefs.WithinOrEqual(targetHome, attachmentPlan.Dst) {
 		t.Fatalf("attachment destination %s escaped the target home", attachmentPlan.Dst)
 	}
 	if err := cfg.engine.ApplyRestore(context.Background(), plan); err != nil {
@@ -559,7 +560,7 @@ func TestBuildRecoveryEngineValidatesPolicyBeforeUse(t *testing.T) {
 	}
 	// A test-injected engine keeps its semantics even when a policy is present.
 	injected := agents.StateEngine()
-	cfg := Config{Kind: Runner, stateEngine: injected, AttachmentPolicy: &agentstate.AttachmentPolicy{}}
+	cfg := Config{Kind: Runner, AttachmentPolicy: &agentstate.AttachmentPolicy{}, RunnerConfig: RunnerConfig{stateEngine: injected}}
 	got, err := cfg.buildRecoveryEngine()
 	if err != nil || got != injected {
 		t.Fatalf("test engine override = %v %v", got, err)

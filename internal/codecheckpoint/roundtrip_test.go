@@ -203,7 +203,7 @@ func TestCaptureRestoreRoundTrip(t *testing.T) {
 	}
 
 	// The hidden ref points at a parentless snapshot. Historical .env blobs are absent.
-	if got := testGit(t, target, "rev-parse", "refs/agentrepo/checkpoints/cp1"); got != m.SnapshotSHA {
+	if got := testGit(t, target, "rev-parse", m.RefName); got != m.SnapshotSHA {
 		t.Fatalf("hidden ref = %s, want %s", got, m.SnapshotSHA)
 	}
 	if parents := strings.Fields(testGit(t, target, "rev-list", "--parents", "-n", "1", m.SnapshotSHA)); len(parents) != 1 {

@@ -13,7 +13,7 @@ import (
 
 func TestResumeMissingClaudeReportsLaunchErrorBeforeProcessCreation(t *testing.T) {
 	item, _ := newCaptureClaude(t)
-	cfg := Config{DataDir: t.TempDir(), ClaudeBin: filepath.Join(t.TempDir(), "missing-claude")}
+	cfg := Config{DataDir: t.TempDir(), AgentConfig: AgentConfig{ClaudeBin: filepath.Join(t.TempDir(), "missing-claude")}}
 	source := fixedSource{items: []sessions.Session{item}}
 	executor, err := runnerExecutor(cfg, source, nil, "")
 	if err != nil {

@@ -177,12 +177,33 @@ func Integrate(ctx context.Context, dir, receipt, commit string) (Integration, e
 	out.StagedPatch, _ = r.run(ctx, nil, "diff", "--cached", "--binary")
 	out.WorkingPatch, _ = r.run(ctx, nil, "diff", "--binary")
 	priorMerge := mergeHead(ctx, r)
+	equalTree := false
+	if out.Before != "" {
+		beforeTree, err := r.run(ctx, nil, "rev-parse", out.Before+"^{tree}")
+		if err != nil {
+			return out, err
+		}
+		sourceTree, err := r.run(ctx, nil, "rev-parse", commit+"^{tree}")
+		if err != nil {
+			return out, err
+		}
+		equalTree = beforeTree == sourceTree
+	}
 	if err = integrationSave(receipt, out); err != nil {
 		return out, err
 	}
 	if priorMerge != "" {
 		out.Status = "refused"
 		out.Message = "工作区已有未完成的合并，来源代码尚未合入；可在会话中处理"
+	} else if equalTree {
+		// Content-only bundles intentionally have no source ancestry. Equal
+		// committed trees already contain all incoming code; merging their
+		// unrelated histories adds nothing and must not touch local edits.
+		out.Status, out.Result = "unchanged", out.Before
+		out.Message = "工作区已包含该会话的代码"
+		if _, err = r.run(ctx, nil, "update-ref", ref+"/result", out.Result); err != nil {
+			return out, err
+		}
 	} else {
 		// No editor or terminal prompts. Preserve the user's Git branch and policies.
 		args := []string{"merge", "--no-edit", "--no-overwrite-ignore", commit}

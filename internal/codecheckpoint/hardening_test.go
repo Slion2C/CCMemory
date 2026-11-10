@@ -475,18 +475,24 @@ func TestCaptureRunsGuardThreeTimesOnSuccess(t *testing.T) {
 
 // --- 6. Attribute and line-ending round trips ---
 
-func TestCaptureRejectsCRLFUnderTextEolRule(t *testing.T) {
+func TestCaptureNormalizesCRLFUnderTextEolRule(t *testing.T) {
 	repo := simpleRepo(t)
 	writeFile(t, repo, ".gitattributes", "*.txt text eol=lf\n")
 	writeFile(t, repo, "doc.txt", "one\r\ntwo\r\n")
 	testGit(t, repo, "add", "-A")
 	testGit(t, repo, "commit", "-q", "-m", "crlf under text eol=lf")
 	out := tmpDir(t)
-	_, err := Capture(context.Background(), captureReq(repo, out, "crlf1"))
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("err = %v, want ErrUnsupported", err)
+	pkg, err := Capture(context.Background(), captureReq(repo, out, "crlf1"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	outputIsEmpty(t, out)
+	if pkg.Manifest.TreeSHA != testGit(t, repo, "rev-parse", "HEAD^{tree}") {
+		t.Fatal("normalized tree differs from Git")
+	}
+	wt := restoreFresh(t, pkg)
+	if got := readString(t, filepath.Join(wt, "doc.txt")); got != "one\ntwo\n" {
+		t.Fatalf("restored content = %q", got)
+	}
 }
 
 func TestCaptureAllowsLFUnderSameRuleAndRestoresClean(t *testing.T) {
@@ -563,15 +569,22 @@ func TestCaptureNeverRunsCustomFilter(t *testing.T) {
 	outputIsEmpty(t, out)
 }
 
-func TestCaptureRejectsIdentKeyword(t *testing.T) {
+func TestCaptureNormalizesIdentKeyword(t *testing.T) {
 	repo := simpleRepo(t)
 	writeFile(t, repo, ".gitattributes", "*.go ident\n")
 	writeFile(t, repo, "v.go", "// $Id: v.go 1 $\n")
 	testGit(t, repo, "add", "-A")
 	testGit(t, repo, "commit", "-q", "-m", "ident")
-	_, err := Capture(context.Background(), captureReq(repo, tmpDir(t), "ident1"))
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("err = %v, want ErrUnsupported", err)
+	pkg, err := Capture(context.Background(), captureReq(repo, tmpDir(t), "ident1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.Manifest.TreeSHA != testGit(t, repo, "rev-parse", "HEAD^{tree}") {
+		t.Fatal("ident tree differs from Git")
+	}
+	wt := restoreFresh(t, pkg)
+	if got := readString(t, filepath.Join(wt, "v.go")); got != "// $Id$\n" {
+		t.Fatalf("restored ident = %q", got)
 	}
 }
 

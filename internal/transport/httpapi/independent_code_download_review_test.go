@@ -13,7 +13,6 @@ import (
 
 	"agentrepo/internal/content"
 	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -23,7 +22,7 @@ func TestIndependentCheckpointCodeDownloadScope(t *testing.T) {
 	data := t.TempDir()
 	srv, st, cleanup := newHistoryServer(t, data)
 	defer cleanup()
-	srv.Blobs = content.NewBlobs(st, contentfs.New(data))
+	srv.Blobs = content.NewBlobs(st, data)
 	srv.Protocol = lineage.New(st, lineage.Options{})
 	token := pairBlobDevice(t, srv, "code-device", []string{"git:host/org/repo"})
 	server := httptest.NewServer(srv.Handler())

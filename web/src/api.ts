@@ -176,6 +176,90 @@ export type AgentCapability = {
   available: boolean;
 };
 
+/** Cross-agent handoff stages. The UI only needs to know which stages are
+ * active and which still allow cancellation. */
+export type HandoffStatus =
+  | "requested"
+  | "preflighting"
+  | "stopping"
+  | "summarizing"
+  | "summary_ready"
+  | "target_creating"
+  | "ready"
+  | "failed"
+  | "cancelled";
+
+export type Handoff = {
+  id: string;
+  requestId?: string;
+  status: HandoffStatus;
+  failureCode?: string;
+  failureMessage?: string;
+  attempt: number;
+  sourceLineageId: string;
+  sourceAgent: string;
+  sourceDeviceId: string;
+  sourceCwd?: string;
+  sourceRepoKey?: string;
+  sourceCommit?: string;
+  sourceTreeSha?: string;
+  sourcePreflight?: "passed" | "failed";
+  sourcePreflightMessage?: string;
+  targetPreflight?: "passed" | "failed";
+  targetPreflightMessage?: string;
+  targetAgent: string;
+  targetDeviceId: string;
+  targetCwd: string;
+  targetLineageId?: string;
+  targetCopyId?: string;
+  targetNativeKey?: string;
+  targetThreadId?: string;
+  targetNativePath?: string;
+  /** What the target device proved when target_create_failed occurred. */
+  targetCreateProof?: "not_started" | "thread_exists" | "unknown";
+  summarySha256?: string;
+  summaryBytes?: number;
+  summaryTokensEstimated?: number;
+  skillVersion?: string;
+  redactionRuleVersion?: string;
+  redactionCount?: number;
+  /** Derived by the server from handoff.Status; the panel never re-declares
+   * the status sets. */
+  active: boolean;
+  cancellable: boolean;
+  /** Retry action from handoff.RetryPlan, or the reason it is blocked. */
+  retryLabel?: string;
+  retryBlocked?: string;
+  targetTurnStatus?: string;
+  targetRecovered?: boolean;
+  hubRedactionRuleVersion?: string;
+  hubRedactionCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  readyAt?: string;
+};
+
+/** Stored summary metadata and body returned by the administrator preview. */
+export type HandoffSummary = {
+  summary: {
+    sha256: string;
+    bytes: number;
+    tokensEstimated: number;
+    skillVersion: string;
+    redactionRuleVersion: string;
+    redactionCount: number;
+  };
+  body: string;
+};
+
+export type HandoffCreate = {
+  sourceLineageId: string;
+  targetDeviceId: string;
+  targetCwd: string;
+  targetAgent: string;
+  requestId?: string;
+};
+
 export type DeviceInfo = {
   id: string;
   name: string;
@@ -294,6 +378,58 @@ export async function api<T>(path: string, method = "GET", body?: unknown, optio
   } finally {
     signals.forEach((signal) => signal.removeEventListener("abort", abort));
   }
+}
+
+/** One Hub handoff, read by ID. */
+export function fetchHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`);
+}
+
+/** Every handoff for a source lineage, newest first. */
+export function listHandoffs(sourceLineageId: string): Promise<Handoff[]> {
+  return api<Handoff[]>(
+    `/hub/handoffs?sourceLineageId=${encodeURIComponent(sourceLineageId)}`,
+  );
+}
+
+/** Administrator create. A repeated requestId resolves to the same record. */
+export function createHandoff(input: HandoffCreate): Promise<Handoff> {
+  return api<Handoff>("/hub/handoffs", "POST", input);
+}
+
+/** Cancel through summary_ready. target_creating and later return 409. */
+export function cancelHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "cancel",
+  });
+}
+
+/** Read the stored summary body and metadata. Administrator only in this slice. */
+export function fetchHandoffSummary(id: string): Promise<HandoffSummary> {
+  return api<HandoffSummary>(
+    `/hub/handoffs/${encodeURIComponent(id)}/summary`,
+  );
+}
+
+/** Re-run the summary at the same source cut after summary_ready. */
+/** Confirm the summary and create the target lineage. Idempotent. */
+export function confirmHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "confirm",
+  });
+}
+
+/** Retry a failed handoff at the stage its failure code allows. */
+export function retryHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "retry",
+  });
+}
+
+export function regenerateHandoff(id: string): Promise<Handoff> {
+  return api<Handoff>(`/hub/handoffs/${encodeURIComponent(id)}`, "POST", {
+    action: "regenerate",
+  });
 }
 
 let streamAuthProbe: { epoch: number; promise: Promise<boolean> } | undefined;

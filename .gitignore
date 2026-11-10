@@ -7,5 +7,6 @@
 /.impeccable/review/
 /.impeccable/mocks/
 /.impeccable/build/
+/.scratch/
 *.test
 *.tsbuildinfo

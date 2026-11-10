@@ -19,8 +19,11 @@ type Launch struct {
 // Spec is the launch registry record written by the service at
 // <data-dir>/launches/<id>.json and read by the worker.
 type Spec struct {
-	ID         string   `json:"id"`
-	Key        string   `json:"key"`
+	ID  string `json:"id"`
+	Key string `json:"key"`
+	// LockKey identifies the physical native copy. Key remains the catalog key.
+	// Empty in older records, whose workers still lock Key.
+	LockKey    string   `json:"lockKey,omitempty"`
 	Agent      string   `json:"agent"`
 	SessionID  string   `json:"sessionId"`
 	CWD        string   `json:"cwd"`
@@ -32,6 +35,15 @@ type Spec struct {
 	// browser input while it stays false.
 	Writable bool      `json:"writable"`
 	Created  time.Time `json:"created"`
+}
+
+// SessionLockKey returns the persisted worker lock identity, including the
+// legacy fallback needed when inspecting workers started by older versions.
+func (s Spec) SessionLockKey() string {
+	if s.LockKey != "" {
+		return s.LockKey
+	}
+	return s.Key
 }
 
 // State is the status record written by the worker at

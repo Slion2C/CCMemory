@@ -12,6 +12,7 @@ import (
 	"runtime"
 
 	atomicfile "agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/safefs"
 )
 
 // ApplyRestore writes a verified plan into the target Claude home. It never
@@ -40,7 +41,7 @@ func (e *Engine) ApplyRestore(ctx context.Context, plan Plan) error {
 		return err
 	}
 	for _, dir := range plan.CreateDirs {
-		if !WithinDir(plan.Target.Home, dir) {
+		if !safefs.WithinOrEqual(plan.Target.Home, dir) {
 			return fmt.Errorf("%w：目录越界：%s", ErrUnsafePath, dir)
 		}
 		if err := checkDirectory(dir); err != nil {
@@ -56,7 +57,7 @@ func (e *Engine) ApplyRestore(ctx context.Context, plan Plan) error {
 		}
 		// Re-check containment here as well: Apply is the only code that
 		// writes, so it must not trust a plan object it did not build.
-		if !WithinDir(plan.Target.Home, file.Dst) {
+		if !safefs.WithinOrEqual(plan.Target.Home, file.Dst) {
 			return fmt.Errorf("%w：目标文件越界：%s", ErrUnsafePath, file.Dst)
 		}
 		if file.Skip {

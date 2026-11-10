@@ -210,7 +210,12 @@ func TestAuthMigrationInvalidatesAllLegacyCredentialsButNotRunnerTokens(t *testi
 	)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=20`); err != nil {
+	// Simulate a pre-0020 database: remove every migration at or above 20 and
+	// the tables later migrations create, so reopening applies them in order.
+	if _, err := s.write.ExecContext(ctx, `DROP TABLE handoffs`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=20`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()

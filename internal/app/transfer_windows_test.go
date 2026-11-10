@@ -75,7 +75,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hubDir := t.TempDir()
-	hub := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: hubDir, Assets: testAssets(), AdminPassword: hubPassword, RecoveryVerificationEnabled: true})
+	hub := start(t, ctx, Config{Kind: Hub, Port: 0, DataDir: hubDir, Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword, RecoveryVerificationEnabled: true}})
 	defer func() { cancel(); hub.wait(t) }()
 	addr := hub.info.Addr
 	hubURL := "http://" + addr
@@ -125,7 +125,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		// recovery engine and the production Hub checkpoint verifier are used, so
 		// the final package is a real partial checkpoint with a real code binding;
 		// no injected "verified" label or synthetic Hub verifier exists here.
-		p := start(t, runnerCtx, Config{Kind: Runner, HubURL: runnerHubURL, PairToken: pairing.Token, DeviceName: spec.name, DataDir: spec.data, ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing"), WorkerExecutable: workerBin, RefreshInterval: interval})
+		p := start(t, runnerCtx, Config{Kind: Runner, DataDir: spec.data, RefreshInterval: interval, AgentConfig: AgentConfig{ClaudeHome: spec.home, ClaudeBin: fakeBin, CodexBin: filepath.Join(dir, "missing")}, RunnerConfig: RunnerConfig{HubURL: runnerHubURL, PairToken: pairing.Token, DeviceName: spec.name, WorkerExecutable: workerBin}})
 		defer func() { stop(); p.wait(t) }()
 	}
 	var ds struct{ Devices []devices.Device }

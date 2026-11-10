@@ -23,14 +23,19 @@ import (
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
+	"agentrepo/internal/catalog"
+	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
+	"agentrepo/internal/handoffadapter"
+	"agentrepo/internal/handoffengine"
+	"agentrepo/internal/handoffhub"
 	datalock "agentrepo/internal/platform/datalock"
 	runner "agentrepo/internal/runner"
+	"agentrepo/internal/runnerengine"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
-	"agentrepo/internal/sessions/redact"
 	"agentrepo/internal/storage/contentfs"
-	"agentrepo/internal/storage/sessionfs"
+	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
@@ -64,41 +69,27 @@ type Info struct {
 }
 
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
-type Config struct {
-	// resumeProbe runs native resume in an isolated home. Production leaves it
-	// nil, which keeps every checkpoint partial. Only tests may inject one.
-	resumeProbe agentstate.ResumeProbe
-	// stateEngine replaces the production recovery engine. Only tests set it,
-	// to validate protocol flow with explicitly labelled fixtures.
-	stateEngine *agentstate.Engine
-	// engine is the validated recovery engine built once by Run. It caches the
-	// v1 default or the opt-in v2 attachment engine so every production path
-	// shares one policy. Tests that skip Run may set stateEngine instead.
-	engine *agentstate.Engine
-	// AttachmentPolicy opts this process into the v2 native attachment closure.
-	// Nil keeps the existing v1 default-deny engine. local and runner use the
-	// explicit roots and limits; hub and verify force a read-only policy with no
-	// source roots.
-	AttachmentPolicy *agentstate.AttachmentPolicy
-	// WorkerExecutable injects a real worker binary for process integration tests.
-	WorkerExecutable string
-	PruneObjects     bool
-	// SessionAcquisition overrides the temporary default of accepting worker
-	// readiness as native acquisition. A configured verifier must still succeed.
-	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
-	Kind               Kind
-	Port               int
-	DataDir            string
-	CodexHome          string
-	ClaudeHome         string
-	CodexBin           string
-	ClaudeBin          string
-	WebDir             string
-	NativeTerminal     bool
-	HiddenTerminal     bool
-	// HubURL is the runner's hub. It is dialed only when a pairing code or a
-	// saved device token is present.
-	HubURL string
+// AgentConfig is shared by local and runner modes: native homes and binaries.
+type AgentConfig struct {
+	CodexHome  string
+	ClaudeHome string
+	CodexBin   string
+	ClaudeBin  string
+}
+
+// LocalConfig is local-mode-only configuration.
+type LocalConfig struct {
+	NativeTerminal bool
+	HiddenTerminal bool
+	// BeforePersist, if set, runs inside each Refresh after the scan and
+	// before the snapshot is written. The service lock is held, so the hook
+	// must not call back into the Service. Tests use it to hold a refresh
+	// open across shutdown.
+	BeforePersist func([]sessions.Session)
+}
+
+// HubConfig is hub-mode-only configuration.
+type HubConfig struct {
 	// AdminPassword is the hub administrator password. Empty disables password
 	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
 	AdminPassword string
@@ -107,6 +98,28 @@ type Config struct {
 	PublicOrigins []string
 	// TrustTailscaleServe opts into the explicitly configured same-host HTTPS proxy.
 	TrustTailscaleServe bool
+	// RecoveryVerificationEnabled lets hub mode issue recovery verification
+	// challenges. It is false by default and only hub mode reads it. Admin key
+	// and profile management does not depend on this switch.
+	RecoveryVerificationEnabled bool
+}
+
+// RunnerConfig is runner-mode-only configuration.
+type RunnerConfig struct {
+	// resumeProbe runs native resume in an isolated home. Production leaves it
+	// nil, which keeps every checkpoint partial. Only tests may inject one.
+	resumeProbe agentstate.ResumeProbe
+	// stateEngine replaces the production recovery engine. Only tests set it,
+	// to validate protocol flow with explicitly labelled fixtures.
+	stateEngine *agentstate.Engine
+	// WorkerExecutable injects a real worker binary for process integration tests.
+	WorkerExecutable string
+	// SessionAcquisition overrides the temporary default of accepting worker
+	// readiness as native acquisition. A configured verifier must still succeed.
+	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
+	// HubURL is the runner's hub. It is dialed only when a pairing code or a
+	// saved device token is present.
+	HubURL string
 	// PairToken is a one-time arp_ code. DeviceName is the label stored for it.
 	PairToken  string
 	DeviceName string
@@ -123,21 +136,38 @@ type Config struct {
 	// new one after a rewrite, automatically. Off by default: without it the
 	// operator must save a full checkpoint, and live capture waits for it.
 	LiveBootstrap bool
-	// RecoveryVerificationEnabled lets hub mode issue recovery verification
-	// challenges. It is false by default and only hub mode reads it. Admin key
-	// and profile management does not depend on this switch.
-	RecoveryVerificationEnabled bool
-	Assets                      fs.FS
-	Ready                       func(Info)
+}
+
+// Config is the command-line input. Mode-specific fields are embedded so the
+// parser and existing call sites keep direct field access.
+type Config struct {
+	AgentConfig
+	LocalConfig
+	HubConfig
+	RunnerConfig
+
+	// engine is the validated recovery engine built once by Run. It caches the
+	// v1 default or the opt-in v2 attachment engine so every production path
+	// shares one policy. Tests that skip Run may set stateEngine instead.
+	engine *agentstate.Engine
+	// AttachmentPolicy opts this process into the v2 native attachment closure.
+	// Nil keeps the existing v1 default-deny engine. local and runner use the
+	// explicit roots and limits; hub and verify force a read-only policy with no
+	// source roots.
+	AttachmentPolicy *agentstate.AttachmentPolicy
+
+	// PruneObjects is only used by verify.
+	PruneObjects bool
+	Kind         Kind
+	Port         int
+	DataDir      string
+	WebDir       string
 	// RefreshInterval is how often local mode rescans native homes. Zero
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
 	RefreshInterval time.Duration
-	// BeforePersist, if set, runs inside each Refresh after the scan and
-	// before the snapshot is written. The service lock is held, so the hook
-	// must not call back into the Service. Tests use it to hold a refresh
-	// open across shutdown.
-	BeforePersist func([]sessions.Session)
+	Assets          fs.FS
+	Ready           func(Info)
 	// Output receives the verify report. Nil means stdout.
 	Output                    io.Writer
 	BackupPath                string
@@ -157,6 +187,70 @@ type Config struct {
 // Run blocks until ctx is cancelled or the server fails. It closes the SQLite
 // file before returning so a caller can remove the data directory, including
 // on Windows where an open database cannot be deleted.
+// recoveryEngine is the validated engine built by Run. A test-injected engine
+// still wins, so protocol-flow tests keep their explicitly labelled fixtures.
+// A Config that never went through Run falls back to the v1 engine.
+func (c Config) recoveryEngine() *agentstate.Engine {
+	if c.stateEngine != nil {
+		return c.stateEngine
+	}
+	if c.engine != nil {
+		return c.engine
+	}
+	return agents.StateEngine()
+}
+
+// buildRecoveryEngine validates the configured attachment policy and constructs
+// the one engine every production path shares. Nil policy keeps the v1 engine.
+// Hub and verify are read-only readers: they apply v2 manifests and CAS objects
+// but never receive source roots, and Export is rejected before a source path is
+// read. An invalid policy is an error, never a v1 fallback.
+func (c Config) buildRecoveryEngine() (*agentstate.Engine, error) {
+	if c.stateEngine != nil {
+		return c.stateEngine, nil
+	}
+	if c.engine != nil {
+		return c.engine, nil
+	}
+	if c.AttachmentPolicy == nil {
+		return agents.StateEngine(), nil
+	}
+	switch c.Kind {
+	case Local, Hub, Runner, Verify:
+	default:
+		return nil, fmt.Errorf("附件策略不支持此运行模式：%s", c.Kind)
+	}
+	policy := *c.AttachmentPolicy
+	// Validate every declared root before a reader discards it, so an invalid
+	// configuration never passes silently merely because that mode does not
+	// export.
+	for _, root := range policy.AllowedRoots {
+		if root == "" || !filepath.IsAbs(root) {
+			return nil, fmt.Errorf("附件根目录必须是绝对路径：%q", root)
+		}
+	}
+	if c.Kind == Hub || c.Kind == Verify {
+		// The Hub and verify only read a package. They never receive a source
+		// root, implicit or explicit, so a source path can never be opened.
+		policy.ReadOnly = true
+		policy.AllowedRoots = nil
+	}
+	if policy.MaxFileBytes > 0 && policy.MaxTotalBytes > 0 && policy.MaxFileBytes > policy.MaxTotalBytes {
+		return nil, errors.New("单文件附件上限不能超过总量上限")
+	}
+	return agents.StateEngineWithAttachments(policy)
+}
+
+// nativeStateCapabilities names the native-state behavior this process actually
+// implements. Only a real opt-in v2 engine advertises the attachment closure; a
+// v1 engine advertises nothing.
+func nativeStateCapabilities(engine *agentstate.Engine) []string {
+	if engine != nil && engine.AttachmentsEnabled() {
+		return []string{httpapi.CapabilityNativeAttachmentsV2}
+	}
+	return nil
+}
+
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Kind == "" {
 		cfg.Kind = Local
@@ -203,9 +297,15 @@ func Run(ctx context.Context, cfg Config) error {
 	case Hub:
 		return runHub(ctx, cfg)
 	case RunnerStop:
-		return stopRunner(ctx, cfg)
+		return runnerengine.StopRunner(ctx, cfg.DataDir, cfg.Output)
 	case CodeReclaim:
-		return runCodeReclaim(ctx, cfg)
+		return checkpointengine.Reclaim(ctx, checkpointengine.ReclaimOptions{
+			DataDir:            cfg.DataDir,
+			Retire:             cfg.ReclaimRetire,
+			Attempt:            cfg.ReclaimAttempt,
+			ExpectedLedgerHash: cfg.ReclaimExpectedLedgerHash,
+			Output:             cfg.Output,
+		})
 	case Verify:
 		return runVerify(ctx, cfg)
 	case Backup:
@@ -468,39 +568,9 @@ func writeReport(out io.Writer, report sqlite.BackupReport) error {
 	return err
 }
 
-func runRunner(ctx context.Context, cfg Config) (runErr error) {
+func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
-	}
-	if cfg.CheckpointInterval < 0 {
-		cfg.CheckpointInterval = 0
-	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return fmt.Errorf("无法创建数据目录：%w", err)
-	}
-	lock, err := datalock.Acquire(cfg.DataDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.Unlock(); _ = lock.Close() }()
-	ctx, cancelRunner := context.WithCancel(ctx)
-	defer cancelRunner()
-	control, err := startRunnerControl(cfg.DataDir, cancelRunner)
-	if err != nil {
-		return err
-	}
-	defer func() { runErr = errors.Join(runErr, control.finish(runErr)) }()
-	if cfg.PairToken == "" && !runner.HasToken(cfg.DataDir) {
-		log.Print("Runner 未配置配对码或设备令牌，不会连接 Hub。")
-		if cfg.Ready != nil {
-			cfg.Ready(Info{Kind: Runner})
-		}
-		<-ctx.Done()
-		log.Print("Runner 已停止")
-		return nil
-	}
-	if cfg.HubURL == "" {
-		return errors.New("缺少 Hub 地址")
 	}
 	roots := []sessions.Root{}
 	if cfg.CodexHome != "" {
@@ -513,91 +583,128 @@ func runRunner(ctx context.Context, cfg Config) (runErr error) {
 	for _, adapter := range agents.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	client := &runner.Client{
-		Source:          &runnerSource{roots: roots, dir: cfg.DataDir},
-		RefreshInterval: cfg.RefreshInterval,
-		Transport:       &hubclient.ControlClient{HubURL: cfg.HubURL},
-		DataDir:         cfg.DataDir,
-		PairToken:       cfg.PairToken,
-		DeviceName:      cfg.DeviceName,
-		CodexBin:        cfg.CodexBin,
-		ClaudeBin:       cfg.ClaudeBin,
-		HistoryAdapters: adapterMap,
-		ReadIncremental: func(path string, offset int64) (runner.IncrementalRead, error) {
-			r, err := sessionfs.ReadIncrementalLines(path, offset)
-			if err != nil {
-				return runner.IncrementalRead{}, err
-			}
-			out := runner.IncrementalRead{NextOffset: r.NextOffset, FileHeadHash: r.FileHeadHash, Reset: r.Reset, Warnings: r.Warnings}
-			for _, line := range r.Lines {
-				out.Lines = append(out.Lines, runner.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data})
-			}
-			return out, nil
-		},
-		DecodeIncremental: func(adapter sessions.TranscriptAdapter, lines []runner.IncrementalLine) ([]sessions.SyncedMessage, []sessions.WarningDetail) {
-			converted := make([]sessionfs.IncrementalLine, len(lines))
-			for i, line := range lines {
-				converted[i] = sessionfs.IncrementalLine{Offset: line.Offset, EndOffset: line.EndOffset, Data: line.Data}
-			}
-			return sessionfs.DecodeIncremental(adapter, converted)
-		},
-		RedactText: redact.Text,
-	}
-	executor, err := runnerExecutor(cfg, client.Source, client.Transport.(*hubclient.ControlClient), cfg.WorkerExecutable)
+	source := &runnerengine.Source{Roots: roots, Dir: cfg.DataDir}
+	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
+	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
 		return err
 	}
-	client.Executor = executor
-	protocolSource := &runnerSource{roots: roots, dir: cfg.DataDir, all: true, fast: true, discovery: client.Source.(*runnerSource).scanCache()}
-	client.Protocol = runnerProtocol(cfg, protocolSource, client.Transport.(*hubclient.ControlClient), executor, adapterMap)
-	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
-	schedule, closeJobs := configureCheckpointJobs(ctx, client.Protocol)
-	defer closeJobs()
-	configureHubRunner(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), executor, schedule)
-	// Bodies wait for the live worker's delta schedule only when that worker runs.
-	// Otherwise canonical history would never advance.
-	client.Protocol.DeferBodies = cfg.DeltaInterval > 0
-	var live *liveSync
-	liveCtx, cancelLive := context.WithCancel(ctx)
-	defer cancelLive()
-	if cfg.DeltaInterval > 0 {
-		live = newLiveSync(cfg, client.Protocol, protocolSource, client.Transport.(*hubclient.ControlClient), adapterMap)
-		client.Protocol.Live = live.Offer
-		go live.Run(liveCtx)
-	}
-	var joinOnce sync.Once
-	var joinErr error
-	client.BeforeClose = func() error {
-		joinOnce.Do(func() {
-			cancelLive()
-			if live != nil {
-				select {
-				case <-live.Done():
-					joinErr = live.preparationShutdownError()
-				case <-time.After(5 * time.Second):
-					joinErr = errors.New("live worker did not join before shutdown")
-				}
-			}
-		})
-		return joinErr
-	}
-	log.Print("Runner 正在连接 Hub")
-	err = client.Run(ctx, func() {
+	protocolSource := source.ProtocolView()
+	checkpoints := checkpointengine.New(checkpointengine.Options{
+		DataDir:          cfg.DataDir,
+		HubURL:           cfg.HubURL,
+		State:            cfg.recoveryEngine(),
+		Source:           protocolSource,
+		Adapters:         adapterMap,
+		Workspaces:       workspaceSnapshotAdapter{},
+		Bundles:          codeBundleAdapter{},
+		ResumeProbe:      cfg.resumeProbe,
+		Transport:        transport,
+		Snapshots:        transport,
+		WorkspaceRef:     runnerengine.WorkspaceRef,
+		PublishWorkspace: gitcheckpoint.Publish,
+		TestUpload:       testCheckpointUploadHook,
+	})
+	handoffStop := &runnerengine.HandoffBridge{}
+	runnerReady := make(chan struct{})
+	var runnerReadyOnce sync.Once
+	markReady := func() {
+		runnerReadyOnce.Do(func() { close(runnerReady) })
 		if cfg.Ready != nil {
 			cfg.Ready(Info{Kind: Runner})
 		}
+	}
+	engine := runnerengine.New(runnerengine.Options{
+		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
+		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
+		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
+		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
+		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
+		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
+		Ready:              markReady,
+		Checkpoints:        checkpointService{engine: checkpoints},
+		CheckpointRestorer: checkpointRestorer{},
+		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
+			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
+				return captureQuiescence{receipt: r}
+			}
+			return nil
+		},
+		SessionAcquisition: cfg.SessionAcquisition,
+		State:              cfg.recoveryEngine(),
+		ResumeProbe:        cfg.resumeProbe,
+		DeltaInterval:      cfg.DeltaInterval,
+		DeltaBytesPerHour:  cfg.DeltaBytesPerHour,
+		LiveBootstrap:      cfg.LiveBootstrap,
+		Handoff:            handoffStop,
 	})
-	if workerErr := client.BeforeClose(); workerErr != nil {
-		return errors.Join(err, workerErr)
+
+	device := &handoffRunner{
+		dataDir: cfg.DataDir, client: transport,
+		engine: cfg.recoveryEngine(),
+		stop:   handoffStop, ready: runnerReady,
 	}
-	if !client.Protocol.LocalStopped {
-		return errors.Join(err, client.ShutdownError, errors.New("runner local shutdown remains unconfirmed"))
+	deviceConfig := func(display string) handoffadapter.DeviceConfig {
+		return handoffadapter.DeviceConfig{
+			DataDir: cfg.DataDir,
+			Display: display,
+			Token:   device.token,
+			Environ: os.Environ,
+		}
 	}
-	// Hub failures leave durable local evidence for replay, not an invented failure to stop.
-	return err
+	claudeDevice, codexDevice := deviceConfig("Claude"), deviceConfig("Codex")
+	sourceConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.SourceConfig {
+		return handoffadapter.SourceConfig{
+			DeviceConfig: deviceCfg,
+			Engine:       cfg.recoveryEngine(),
+			Upload:       transport,
+		}
+	}
+	targetConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.TargetConfig {
+		return handoffadapter.TargetConfig{DeviceConfig: deviceCfg, Download: device.summaryContent}
+	}
+	claudeNative := handoffadapter.ClaudeConfig{
+		Bin: cfg.ClaudeBin, Home: cfg.ClaudeHome, Environ: os.Environ,
+	}
+	codexNative := handoffadapter.CodexConfig{
+		Bin: cfg.CodexBin, Home: cfg.CodexHome, Environ: os.Environ,
+	}
+	device.adapters = handoffadapter.NewRegistry(
+		[]handoffadapter.SourceRole{
+			handoffadapter.NewClaudeSource(sourceConfig(claudeDevice), claudeNative),
+			handoffadapter.NewCodexSource(sourceConfig(codexDevice), codexNative),
+		},
+		[]handoffadapter.TargetRole{
+			handoffadapter.NewCodexTarget(targetConfig(codexDevice), codexNative),
+			handoffadapter.NewClaudeTarget(targetConfig(claudeDevice), claudeNative),
+		},
+		handoffAgentInfos(),
+	)
+	handoffEngine := handoffengine.New(handoffengine.Options{
+		Tasks:     device,
+		Preflight: device,
+		Stop:      device,
+		Snapshot:  &handoffSnapshotter{dataDir: cfg.DataDir, engine: cfg.recoveryEngine()},
+		Summarize: device,
+		Target:    device,
+		Report:    device,
+	})
+	handoffCtx, cancelHandoff := context.WithCancel(ctx)
+	defer cancelHandoff()
+	handoffDone := make(chan struct{})
+	go func() {
+		defer close(handoffDone)
+		if err := handoffEngine.Run(handoffCtx); err != nil {
+			log.Printf("交接引擎停止：%v", err)
+		}
+	}()
+	runErr := engine.Run(ctx)
+	cancelHandoff()
+	<-handoffDone
+	return runErr
 }
 
-func refreshLoop(ctx context.Context, svc *sessions.Service, every time.Duration) {
+func refreshLoop(ctx context.Context, svc *catalog.Service, every time.Duration) {
 	if every <= 0 {
 		every = 5 * time.Second
 	}
@@ -660,7 +767,27 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// explicitly even when false so a future default cannot turn it on.
 		svc.db.SetRecoveryVerificationEnabled(cfg.RecoveryVerificationEnabled)
 		engine := cfg.recoveryEngine()
-		app.Protocol = lineage.New(svc.db, lineage.Options{VerifyCheckpoint: hubCheckpointVerifierWithEngine(cfg.DataDir, engine), ExtraCapabilities: nativeStateCapabilities(engine)})
+		summaries := contentfs.NewSummaryStore(cfg.DataDir)
+		// The Hub has no device adapters, but it validates handoff Agents
+		// through the same composition-root catalogue a Runner uses.
+		agentCatalog := newHandoffAgentCatalog()
+		app.Protocol = lineage.New(svc.db, lineage.Options{
+			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
+			ExtraCapabilities: nativeStateCapabilities(engine),
+			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
+			HandoffAgents:     agentCatalog,
+		})
+		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
+			Summaries: summaries,
+			Targets:   handoffTargetLineage{protocol: app.Protocol},
+			Redactor:  handoffRedactor{},
+			Agents:    agentCatalog,
+		})
+		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
+			Summaries: summaries,
+			Binder:    handoffTargetBinder{protocol: app.Protocol},
+			Redactor:  handoffRedactor{},
+		})
 		app.StateEngine = engine
 		app.NativeStateCapabilities = nativeStateCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and

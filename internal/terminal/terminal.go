@@ -121,11 +121,11 @@ func (m *Manager) SetPreflight(check func(Spec) error) {
 	m.preflight = check
 }
 
-// Launch validates the session, atomically reserves its key, writes the spec
+// Launch validates the session, atomically reserves its native copy, writes the spec
 // and opens the native worker. It returns the launch immediately in the opening
 // state; progress is read from States / the worker-written state file.
 //
-// Concurrent calls for one key are serialised by m.mu here and by the O_EXCL
+// Concurrent calls for one native copy are serialised by m.mu here and by the O_EXCL
 // reservation across processes; the data-directory lock already excludes a
 // second service. Only the first caller starts a worker; the others get a
 // LaunchError carrying the existing launch ID.
@@ -150,6 +150,7 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 			return Launch{}, err
 		}
 	}
+	spec.LockKey = nativeCopyLockKey(spec)
 	spec.ID = randomHex(16)
 	spec.Created = time.Now().UTC()
 	if spec.ID == "" {
@@ -164,7 +165,7 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 	claimed := true
 	defer func() {
 		if claimed {
-			m.releaseReservation(spec.Key, spec.ID)
+			m.releaseReservation(spec.SessionLockKey(), spec.ID)
 		}
 	}()
 
@@ -264,6 +265,7 @@ func Build(agent, id, cwd, home, executable string, adapters ...CommandAdapter) 
 	}
 	spec.Executable = resolved
 	spec.Args = append([]string{}, adapter.ResumeArgs(id)...)
+	spec.Args = command.ManagedArgs(agent, resolved, spec.Args)
 	return spec, nil
 }
 

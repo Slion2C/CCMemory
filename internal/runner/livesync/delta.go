@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/platform/atomicfile"
+	protolive "agentrepo/internal/protocol/live"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
 )
@@ -24,19 +25,19 @@ type PublishFunc func(context.Context, lineage.Request) error
 
 const (
 	// DeltaSchema versions the delta manifest.
-	DeltaSchema = "event-delta/v1"
+	DeltaSchema = protolive.DeltaSchema
 	// DeltaKind is the CAS kind of the delta manifest.
-	DeltaKind = "event-delta"
+	DeltaKind = protolive.DeltaCASKind
 	// DependencyKind is the CAS kind of a sanitized companion file.
-	DependencyKind = "event-delta-dep"
+	DependencyKind = protolive.DependencyKind
 	// DeltaScopeKind is the CAS kind of the sanitized byte range a delta covers.
-	DeltaScopeKind = "event-delta-scope"
+	DeltaScopeKind = protolive.DeltaScopeKind
 	// DeltaMode is fixed. Deltas are live, partial evidence.
-	DeltaMode = "partial-live"
+	DeltaMode = protolive.DeltaMode
 	// DeltaRecoverable is fixed. A delta alone never proves recoverability.
-	DeltaRecoverable = "partial"
+	DeltaRecoverable = protolive.DeltaRecoverable
 	// MaxScopeBytes bounds one scope object so one upload stays small.
-	MaxScopeBytes = 4 * 1024 * 1024
+	MaxScopeBytes = protolive.MaxScopeBytes
 
 	// Decision kinds returned by PlanDelta.
 	DecisionNone     = "none"
@@ -82,15 +83,7 @@ type Baseline struct {
 
 // DependencyRef names one companion file of a session by its logical path under
 // the Agent home, with the SHA-256 and size of the bytes uploaded for it.
-type DependencyRef struct {
-	Logical string `json:"logical"`
-	// RawSHA256 is the digest of the native file. Changes are detected by it.
-	RawSHA256 string `json:"rawSha256"`
-	// SHA256 is the digest of the object uploaded for it: the sanitized copy for
-	// live companions, or the raw bytes for a checkpoint baseline.
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-}
+type DependencyRef = protolive.Dependency
 
 // SanitizeScope is the only form of a raw native range that leaves the Runner.
 // The local native file keeps its bytes; the cursor and provenance hashes still
@@ -230,13 +223,7 @@ func readFullAt(ctx context.Context, file *os.File, buf []byte, offset int64) (i
 }
 
 // Fence captures the authority a unit of live work was planned under.
-type Fence struct {
-	LeaseID           string `json:"leaseId"`
-	ClaimEpoch        int64  `json:"claimEpoch"`
-	RuntimeGeneration int64  `json:"runtimeGeneration"`
-	HeadRecords       int64  `json:"headRecords"`
-	HeadHash          string `json:"headHash"`
-}
+type Fence = protolive.Fence
 
 // CheckFence rejects work whose lease, epoch or runtime generation changed. It
 // also rejects a canonical head that moved backwards or diverged at equal length.
@@ -258,30 +245,7 @@ func CheckFence(planned, current Fence) error {
 // timestamps, so the same range and authority always give the same bytes. Its
 // BatchID binds the lineage, copy, baseline, byte range, scope content,
 // dependencies and fence.
-type DeltaManifest struct {
-	Schema       string `json:"schema"`
-	Mode         string `json:"mode"`
-	Canonical    bool   `json:"canonical"`
-	Recoverable  string `json:"recoverable"`
-	BatchID      string `json:"batchId"`
-	LineageID    string `json:"lineageId"`
-	CopyID       string `json:"copyId"`
-	BaseManifest string `json:"baseManifest"`
-	BaseOffset   int64  `json:"baseOffset"`
-	FromOffset   int64  `json:"fromOffset"`
-	ToOffset     int64  `json:"toOffset"`
-	FromPrefix   string `json:"fromPrefixSha256"`
-	FileHeadHash string `json:"fileHeadHash"`
-	// RawSHA256 and RawSize describe the native bytes [From, To). They prove the
-	// cursor advance without uploading those bytes.
-	RawSHA256 string `json:"rawSha256"`
-	RawSize   int64  `json:"rawSize"`
-	// ScopeSHA256 and ScopeSize describe the sanitized object actually uploaded.
-	ScopeSHA256       string          `json:"scopeSha256"`
-	ScopeSize         int64           `json:"scopeSize"`
-	DependencyUpdates []DependencyRef `json:"dependencyUpdates,omitempty"`
-	Fence             Fence           `json:"fence"`
-}
+type DeltaManifest = protolive.DeltaManifest
 
 // NewDeltaManifest builds the manifest for a delta decision. scope is the exact
 // byte range [From, To) that the caller read, and From must be the cursor.
