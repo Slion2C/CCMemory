@@ -213,10 +213,19 @@ export default function HubChatView({ lineageId, agent, run, runnerOnline, onSwi
       }, 150);
     };
     window.addEventListener("agentrepo-change", changed);
+    // Coming back to the tab or the window must not wait for the next poll: the
+    // page may have been hidden through several replies.
+    const resume = () => {
+      if (!document.hidden) void catchUp(id);
+    };
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
     return () => {
       window.clearInterval(interval);
       window.clearTimeout(notifyTimer.current);
       window.removeEventListener("agentrepo-change", changed);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
     };
   }, [catchUp, loading]);
 
