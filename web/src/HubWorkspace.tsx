@@ -23,6 +23,7 @@ import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
 import HubLiveView from "./HubLiveView";
+import HubChatView from "./HubChatView";
 import LiveTerminal from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
 import {
@@ -314,7 +315,7 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
-    [tab, setTab] = useState<"terminal" | "history" | "live">("terminal"),
+    [tab, setTab] = useState<"terminal" | "chat" | "history" | "live">("terminal"),
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -1018,6 +1019,12 @@ export default function HubWorkspace({
                   历史
                 </button>
                 <button
+                  aria-pressed={tab === "chat"}
+                  onClick={() => setTab("chat")}
+                >
+                  对话
+                </button>
+                <button
                   aria-pressed={tab === "live"}
                   onClick={() => setTab("live")}
                 >
@@ -1593,6 +1600,8 @@ export default function HubWorkspace({
                   id={v.id}
                   count={v.state.historyHead.recordCount}
                 />
+              ) : tab === "chat" ? (
+                <HubChatView lineageId={v.state.lineageId} />
               ) : tab === "live" ? (
                 <HubLiveView lineageId={v.state.lineageId} />
               ) : run && ["running", "initializing"].includes(run.state) ? (

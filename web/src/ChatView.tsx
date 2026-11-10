@@ -13,6 +13,7 @@ import {
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
 import ToolCard from "./ToolCard";
+import { groupMessages, roleLabels } from "./chatItems";
 
 type Props = {
   session: Session;
@@ -23,79 +24,17 @@ type Props = {
   onSwitchToTerminal: () => void;
 };
 
-type ChatItem =
-  | { kind: "text"; role: string; text: string; time?: string }
-  | { kind: "notice"; text: string }
-  | { kind: "tool"; meta: StructuredMeta; text: string; time?: string; pending: boolean };
-
-const roleLabels: Record<string, string> = {
-  user: "我",
-  assistant: "Agent",
-};
-
 function isBlocks(value: StreamMessage[] | undefined): value is StreamMessage[] {
   return Array.isArray(value);
 }
 
-/**
- * groupMessages pairs a tool call with the result that carries its callId, so
- * one card shows the invocation and its outcome instead of two unrelated rows.
- * A call without a result stays pending; an unmatched result becomes its own
- * card rather than being dropped.
- */
-function groupMessages(messages: StreamMessage[], running: boolean): ChatItem[] {
-  const items: ChatItem[] = [];
-  const byCall = new Map<string, number>();
-  for (const message of messages) {
-    const meta = message.meta;
-    if (!meta) {
-      if (!message.text) continue;
-      if (message.role === "system") {
-        items.push({ kind: "notice", text: message.text });
-        continue;
-      }
-      items.push({ kind: "text", role: message.role, text: message.text, time: message.timestamp });
-      continue;
-    }
-    if (meta.kind === "tool_result") {
-      const index = meta.callId ? byCall.get(meta.callId) : undefined;
-      if (index !== undefined) {
-        const current = items[index];
-        if (current && current.kind === "tool") {
-          items[index] = {
-            ...current,
-            pending: false,
-            text: [current.text, message.text].filter(Boolean).join("\n"),
-            meta: {
-              ...current.meta,
-              isError: current.meta.isError || meta.isError,
-              bodyOmitted: current.meta.bodyOmitted || meta.bodyOmitted,
-              files: current.meta.files?.length ? current.meta.files : meta.files,
-            },
-          };
-          continue;
-        }
-      }
-      items.push({
-        kind: "tool",
-        meta: { ...meta, kind: "tool_call", toolName: meta.toolName || "工具结果" },
-        text: message.text,
-        time: message.timestamp,
-        pending: false,
-      });
-      continue;
-    }
-    const item: ChatItem = {
-      kind: "tool",
-      meta,
-      text: message.text,
-      time: message.timestamp,
-      pending: meta.kind === "tool_call" && running,
-    };
-    if (meta.callId) byCall.set(meta.callId, items.length);
-    items.push(item);
-  }
-  return items;
+function toMessages(messages: StreamMessage[]) {
+  return messages.map((m) => ({
+    role: m.role as "user" | "assistant" | "tool" | "system",
+    text: m.text,
+    time: m.timestamp,
+    meta: m.meta,
+  }));
 }
 
 /**
@@ -200,7 +139,7 @@ export default function ChatView({ session, launch, activity, active = true, onS
   }, []);
 
   const running = turnState === "running_tool" || turnState === "thinking";
-  const items = useMemo(() => groupMessages(messages, running), [messages, running]);
+  const items = useMemo(() => groupMessages(toMessages(messages), running), [messages, running]);
   const effectiveActivity = turnState ?? activity;
   const awaitingApproval = effectiveActivity === "awaiting_approval";
 
