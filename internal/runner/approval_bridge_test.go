@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,11 +84,23 @@ func approvalRunner(t *testing.T) (*ProtocolRunner, lineage.Snapshot) {
 }
 
 func testPrompt() sessions.ApprovalRequest {
-	return sessions.ApprovalRequest{
+	request := sessions.ApprovalRequest{
 		ID: "approval-1", Revision: 1, Action: "command", Title: "运行 npm test",
 		Detail: "npm test", Options: []string{sessions.DecisionAllowOnce, sessions.DecisionDeny},
 		ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
 	}
+	request.Digest, _ = sessions.ApprovalDigest(request)
+	return request
+}
+
+// decidedPrompt is the Hub's view after a human answer: the same immutable fields
+// plus the recorded decision, with the digest the Hub computed on insert.
+func decidedPrompt(decision string) sessions.ApprovalRequest {
+	request := testPrompt()
+	request.SessionKey, request.RunID = "session-1", "run-1"
+	request.State, request.Decision = sessions.ApprovalDecided, decision
+	request.Digest, _ = sessions.ApprovalDigest(request)
+	return request
 }
 
 // A confirmation that fails after the Agent already acted must be retried as a
@@ -95,10 +108,7 @@ func testPrompt() sessions.ApprovalRequest {
 func TestSyncApprovalsNeverAppliesTheSameDecisionTwice(t *testing.T) {
 	p, snap := approvalRunner(t)
 	transport := &fakeApprovalTransport{
-		decisions: []sessions.ApprovalRequest{{
-			ID: "approval-1", SessionKey: "session-1", RunID: "run-1", Revision: 1,
-			State: sessions.ApprovalDecided, Decision: sessions.DecisionAllowOnce,
-		}},
+		decisions:       []sessions.ApprovalRequest{decidedPrompt(sessions.DecisionAllowOnce)},
 		confirmFailures: 1,
 	}
 	adapter := &fakeApprovalAdapter{consume: true}
@@ -124,12 +134,29 @@ func TestSyncApprovalsNeverAppliesTheSameDecisionTwice(t *testing.T) {
 	}
 }
 
+// A prompt whose stored digest does not match its content was changed after it
+// was published. Its decision must never reach the Agent.
+func TestSyncApprovalsSkipsPromptWithMismatchedDigest(t *testing.T) {
+	p, snap := approvalRunner(t)
+	request := decidedPrompt(sessions.DecisionAllowOnce)
+	request.Digest = strings.Repeat("f", 64)
+	transport := &fakeApprovalTransport{decisions: []sessions.ApprovalRequest{request}}
+	adapter := &fakeApprovalAdapter{consume: true}
+	p.Approvals, p.ApprovalAdapter = transport, adapter
+	if err := p.syncApprovals(context.Background(), "token", snap); err != nil {
+		t.Fatal(err)
+	}
+	if adapter.applyCount != 0 {
+		t.Fatal("a changed prompt was answered anyway")
+	}
+	if len(transport.confirmed) != 0 {
+		t.Fatal("a changed prompt was confirmed")
+	}
+}
+
 func TestSyncApprovalsPublishesAndConfirms(t *testing.T) {
 	p, snap := approvalRunner(t)
-	transport := &fakeApprovalTransport{decisions: []sessions.ApprovalRequest{{
-		ID: "approval-1", SessionKey: "session-1", RunID: "run-1", Revision: 1,
-		State: sessions.ApprovalDecided, Decision: sessions.DecisionAllowOnce,
-	}}}
+	transport := &fakeApprovalTransport{decisions: []sessions.ApprovalRequest{decidedPrompt(sessions.DecisionAllowOnce)}}
 	adapter := &fakeApprovalAdapter{prompts: []sessions.ApprovalRequest{testPrompt()}, consume: true}
 	p.Approvals, p.ApprovalAdapter = transport, adapter
 	if err := p.syncApprovals(context.Background(), "token", snap); err != nil {
@@ -152,10 +179,7 @@ func TestSyncApprovalsPublishesAndConfirms(t *testing.T) {
 
 func TestSyncApprovalsRecordsUnknownProviderOutcome(t *testing.T) {
 	p, snap := approvalRunner(t)
-	transport := &fakeApprovalTransport{decisions: []sessions.ApprovalRequest{{
-		ID: "approval-1", SessionKey: "session-1", RunID: "run-1", Revision: 1,
-		State: sessions.ApprovalDecided, Decision: sessions.DecisionDeny,
-	}}}
+	transport := &fakeApprovalTransport{decisions: []sessions.ApprovalRequest{decidedPrompt(sessions.DecisionDeny)}}
 	// The adapter fails, so the Agent may or may not have acted.
 	adapter := &fakeApprovalAdapter{applyErr: errors.New("bridge unavailable")}
 	p.Approvals, p.ApprovalAdapter = transport, adapter

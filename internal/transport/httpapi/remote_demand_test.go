@@ -232,6 +232,64 @@ func TestRemoteControlActiveFollowsRemoteOnlyViewer(t *testing.T) {
 	}
 }
 
+// Blob uploads are the content path that does not pass through protocol actions,
+// so the same attachment must be visible under the Runner's blob session key.
+func TestRemoteControlPausedSessionTracksBlobIdentity(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	token := pairBlobDevice(t, srv, "dev_blobkey", []string{"*"})
+	control := dialRunner(t, srv, token)
+	defer control.CloseNow()
+	admin := loginAdmin(t, srv)
+	r := sessions.RunView{ID: "bk-run", DeviceID: "dev_blobkey", RuntimeID: "rt-dev_blobkey", NativeKey: "claude:blob"}
+	e, err := srv.Executions.Apply(context.Background(), "bk", sessions.ExecutionRequest{Action: "start", Run: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := e.Runs[r.ID].Claim(e.Key)
+	if _, err = srv.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "running", Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(srv.Handler())
+	defer server.Close()
+	srv.AllowedHosts[strings.TrimPrefix(server.URL, "http://")] = true
+	dial := func(path string, header http.Header) *websocket.Conn {
+		t.Helper()
+		c, res, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http")+path, &websocket.DialOptions{HTTPHeader: header})
+		if err != nil {
+			t.Fatalf("dial %s: %v (%v)", path, err, res)
+		}
+		return c
+	}
+	up := dial("/api/hub/executions/bk/relay", http.Header{"Authorization": []string{"Bearer " + token}})
+	defer up.CloseNow()
+	raw, _ := json.Marshal(claim)
+	if err = up.Write(context.Background(), websocket.MessageText, raw); err != nil {
+		t.Fatal(err)
+	}
+	readRelayFrame(t, up, 3*time.Second)
+
+	key := "device:dev_blobkey:claude:blob"
+	if srv.RemoteControlPausedSession(key) {
+		t.Fatal("an unattended session paused its blob uploads")
+	}
+	phone := dial("/api/hub/executions/bk/terminal?remoteOnly=1", headerCookie(admin))
+	defer phone.CloseNow()
+	readBrowserFrame(t, phone)
+	deadline := time.Now().Add(3 * time.Second)
+	for !srv.RemoteControlPausedSession(key) {
+		if time.Now().After(deadline) {
+			t.Fatal("a remote-only controller did not pause this session's blob uploads")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// A different session keeps uploading.
+	if srv.RemoteControlPausedSession("device:dev_blobkey:claude:other") {
+		t.Fatal("the pause leaked to another session")
+	}
+}
+
 func TestRemoteRelayKeepsStreamingForLegacyRunner(t *testing.T) {
 	srv, st, cleanup := newHistoryServer(t, t.TempDir())
 	defer cleanup()

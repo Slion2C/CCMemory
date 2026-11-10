@@ -103,6 +103,14 @@ func (p *ProtocolRunner) syncRunApprovals(ctx context.Context, token string, s l
 		if request.RunID != run.ID || request.State != sessions.ApprovalDecided {
 			continue
 		}
+		// The decision is bound to this exact prompt. Recompute the digest rather
+		// than trusting the stored one, so a prompt whose content changed can never
+		// be answered by a decision captured for something else.
+		digest, err := sessions.ApprovalDigest(request)
+		if err != nil || digest != request.Digest {
+			log.Printf("审批摘要不匹配，已跳过（%s）", request.ID)
+			continue
+		}
 		// Apply at most once per prompt. A confirmation that failed after the Agent
 		// already acted must be retried as a confirmation, not as a second action.
 		p.approvalMu.Lock()

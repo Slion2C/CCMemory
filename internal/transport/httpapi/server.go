@@ -36,8 +36,11 @@ type Server struct {
 	lastBindingScan time.Time
 	relayMu         sync.Mutex
 	relays          map[string]*remoteRun
-	remoteSockets   map[*websocket.Conn]bool
-	Executions      *sessions.Executions
+	// relaySessions indexes live relays by the session identity the Runner uses on
+	// the blob routes, so blob admission can see the same pause state.
+	relaySessions map[string]*remoteRun
+	remoteSockets map[*websocket.Conn]bool
+	Executions    *sessions.Executions
 	// Approvals stores structured Agent permission prompts. It is nil when the
 	// Hub has no approval-capable store, and every approval route then answers
 	// 404 rather than pretending the feature exists.

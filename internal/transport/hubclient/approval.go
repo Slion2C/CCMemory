@@ -11,8 +11,11 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-// approvalMaxResponse bounds one approval body read from the Hub.
-const approvalMaxResponse = 256 << 10
+// approvalMaxResponse bounds one approval body read from the Hub. The Hub may
+// return 50 prompts, each carrying up to 64 KiB of detail, so a 256 KiB cap would
+// make a legitimate list undecodable and stall every decision behind it. The
+// decoder streams, so the cap costs nothing when the payload is small.
+const approvalMaxResponse = 8 << 20
 
 // CreateApproval uploads one pending prompt. The Hub derives the device, run and
 // session identity, so the body cannot move a prompt to another Run.
@@ -88,6 +91,10 @@ func (c *ControlClient) approvalCall(ctx context.Context, token, method, path st
 	}
 	if res.StatusCode != http.StatusOK {
 		switch res.StatusCode {
+		case http.StatusBadRequest:
+			// The Hub refused the prompt itself. The Runner must skip it and keep
+			// processing the other decisions instead of aborting the whole pass.
+			return sessions.ApprovalRequest{}, sessions.ErrApprovalInvalid
 		case http.StatusConflict:
 			return sessions.ApprovalRequest{}, sessions.ErrApprovalConflict
 		case http.StatusGone:

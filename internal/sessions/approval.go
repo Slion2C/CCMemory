@@ -180,13 +180,16 @@ func ApprovalDecide(r *ApprovalRequest, revision int64, decision, by string, now
 	if r.State == ApprovalExpired || !now.Before(r.ExpiresAt) {
 		return ErrApprovalExpired
 	}
+	// The revision binds the answer to the exact prompt the caller saw, so it is
+	// checked before the idempotent return: a repeated decision that names another
+	// revision did not answer this prompt.
+	if revision != r.Revision {
+		return ErrApprovalConflict
+	}
 	if r.State != ApprovalPending {
 		if r.Decision == decision {
 			return nil
 		}
-		return ErrApprovalConflict
-	}
-	if revision != r.Revision {
 		return ErrApprovalConflict
 	}
 	if !validApprovalDecision(decision) {

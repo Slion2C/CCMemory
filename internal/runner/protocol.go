@@ -388,6 +388,12 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		}
 		if r.Evidence != nil || r.Failure != nil {
 			if err = p.report(ctx, r); err != nil {
+				// A remote-only controller has paused this session's uploads. Keep
+				// the evidence for a later pass instead of aborting the whole Step,
+				// which also carries the other lineages' heartbeats and maintenance.
+				if errors.Is(err, lineage.ErrRemoteControl) {
+					continue
+				}
 				return err
 			}
 		}

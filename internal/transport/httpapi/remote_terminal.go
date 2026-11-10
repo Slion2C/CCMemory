@@ -44,6 +44,38 @@ type remoteRun struct {
 	// upWriteMu serializes Hub-to-Runner writes. Two browsers can attach on
 	// different goroutines, and a websocket permits only one concurrent writer.
 	upWriteMu sync.Mutex
+	// blobKey is the session identity the Runner uses when uploading this Run's
+	// content, so the blob routes can find the same pause state.
+	blobKey string
+}
+
+// blobSessionKey is how the Runner names a session on the blob routes.
+func blobSessionKey(run sessions.RunView) string {
+	if run.DeviceID == "" || run.NativeKey == "" {
+		return ""
+	}
+	return "device:" + run.DeviceID + ":" + run.NativeKey
+}
+
+// RemoteControlPausedSession reports whether the lineage owning this blob session
+// currently has a remote-only controller attached. Blob uploads are the content
+// path that bypasses the protocol actions, so the pause must be enforced here too.
+func (s *Server) RemoteControlPausedSession(sessionKey string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	rr := s.relaySessions[sessionKey]
+	if rr == nil {
+		return false
+	}
+	for watcher := range rr.clients {
+		if watcher.remoteOnly {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) acceptRemote(w http.ResponseWriter, r *http.Request) (*websocket.Conn, func(), error) {
@@ -247,23 +279,38 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 	// older Runner would forward an unknown text frame into its terminal input.
 	demand := connectOnly && s.terminalDemand(queryCtx, p.DeviceID)
 	rr := &remoteRun{claim: claim, up: conn, clients: map[*remoteWatcher]bool{}, size: wire.EncodeSizeFrame(100, 30), demand: demand}
+	if run, ok := e.Runs[e.CurrentRun]; ok {
+		rr.blobKey = blobSessionKey(run)
+	}
 	s.relayMu.Lock()
 	if s.relays == nil {
 		s.relays = map[string]*remoteRun{}
+	}
+	if s.relaySessions == nil {
+		s.relaySessions = map[string]*remoteRun{}
 	}
 	if old := s.relays[e.Key]; old != nil {
 		old.up.CloseNow()
 		for c := range old.clients {
 			c.conn.CloseNow()
 		}
+		if old.blobKey != "" && s.relaySessions[old.blobKey] == old {
+			delete(s.relaySessions, old.blobKey)
+		}
 	}
 	s.relays[e.Key] = rr
+	if rr.blobKey != "" {
+		s.relaySessions[rr.blobKey] = rr
+	}
 	s.relayMu.Unlock()
 	defer func() {
 		s.relayMu.Lock()
 		defer s.relayMu.Unlock()
 		if s.relays[e.Key] == rr {
 			delete(s.relays, e.Key)
+		}
+		if rr.blobKey != "" && s.relaySessions[rr.blobKey] == rr {
+			delete(s.relaySessions, rr.blobKey)
 		}
 		for c := range rr.clients {
 			c.conn.CloseNow()
