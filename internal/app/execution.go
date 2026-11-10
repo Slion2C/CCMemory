@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"agentrepo/internal/agentcatalog"
-	"agentrepo/internal/agents/claude"
-	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -25,7 +23,7 @@ import (
 )
 
 func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, workerExecutable string) (*runner.Executor, error) {
-	manager, err := terminal.New(cfg.DataDir, claude.Transcript{}, codex.Transcript{})
+	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
 		return nil, err
 	}

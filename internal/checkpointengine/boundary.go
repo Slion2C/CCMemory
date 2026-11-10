@@ -5,14 +5,16 @@ import (
 	"os"
 	"time"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/sessions"
 )
 
 // TurnEnded reports whether the native transcript's last record closes a turn.
 // It reads only the tail. A partial or unrecognized final record cannot
 // establish an idle boundary, even when the file has stopped changing.
-func TurnEnded(item sessions.Session) bool {
+func TurnEnded(item sessions.Session, recordEndsTurn func(agent string, raw []byte) bool) bool {
+	if recordEndsTurn == nil {
+		return false
+	}
 	f, err := os.Open(item.File)
 	if err != nil {
 		return false
@@ -32,5 +34,5 @@ func TurnEnded(item sessions.Session) bool {
 	if i < 0 && size != info.Size() {
 		return false
 	}
-	return agents.TurnEnded(item.Agent, line[i+1:])
+	return recordEndsTurn(item.Agent, line[i+1:])
 }

@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
@@ -73,6 +72,15 @@ type Hub interface {
 // LiveSync runs low-bandwidth uploads for leases this Runner holds. It runs on
 // its own goroutine. Step only hands over the latest snapshot, so startup,
 // input and shutdown never wait for these uploads.
+// historyBase is a no-op when a test fixture did not inject capabilities; an
+// empty value is the existing Claude behaviour.
+func (l *LiveSync) historyBase(path, agent string) (string, error) {
+	if l.agents == nil {
+		return "", nil
+	}
+	return l.agents.HistoryBase(path, agent)
+}
+
 type LiveSync struct {
 	dir string
 	// transcriptReads counts native transcript reads started by a tick. Tests read it
@@ -85,6 +93,7 @@ type LiveSync struct {
 	scanHook  func()
 	hubURL    string
 	adapters  map[string]sessions.TranscriptAdapter
+	agents    AgentCapabilities
 	engine    *agentstate.Engine
 	source    runner.WorkspaceSource
 	snapshots snapshotSource
@@ -150,13 +159,14 @@ type sourceTrack struct {
 // NewLiveSync wires the worker to the protocol runner's capture and publish hooks.
 func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceSource, hub Hub, adapters map[string]sessions.TranscriptAdapter) *LiveSync {
 	engine := cfg.State
-	if engine == nil {
-		engine = agents.StateEngine()
+	if engine == nil && cfg.Agents != nil {
+		engine = cfg.Agents.StateEngine()
 	}
 	return &LiveSync{
 		dir:       filepath.Join(cfg.DataDir, "runner", "live"),
 		hubURL:    cfg.HubURL,
 		adapters:  adapters,
+		agents:    cfg.Agents,
 		engine:    engine,
 		source:    source,
 		snapshots: hub,
@@ -1144,7 +1154,7 @@ func (l *LiveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 	if err != nil {
 		return livesync.DeltaInput{}, err
 	}
-	historyBase, err := agents.HistoryBase(item.File, item.Agent)
+	historyBase, err := l.historyBase(item.File, item.Agent)
 	if err != nil {
 		return livesync.DeltaInput{}, err
 	}
@@ -1232,7 +1242,7 @@ func (l *LiveSync) baselineLedger(ctx context.Context, lineageID string, cp line
 	if err != nil {
 		return livesync.Ledger{}, err
 	}
-	historyBase, err := agents.HistoryBase(frozen, item.Agent)
+	historyBase, err := l.historyBase(frozen, item.Agent)
 	if err != nil {
 		return livesync.Ledger{}, err
 	}

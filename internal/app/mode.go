@@ -20,8 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"agentrepo/internal/agents/claude"
-	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
@@ -355,10 +353,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, []sessions.Root{
-		{Agent: "codex", Home: cfg.CodexHome},
-		{Agent: "claude", Home: cfg.ClaudeHome},
-	}, true, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, cfg.agentCatalog().Roots(), true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -382,13 +377,12 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	log.Printf("已发现 %d 个本地会话", len(items))
 
 	// The process owns the lease; the manager only owns launch registration.
-	terminals, err := terminal.New(cfg.DataDir, claude.Transcript{}, codex.Transcript{})
+	terminals, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
 		return err
 	}
 	terminals.SetPreflight(localSessionPreflight(nil))
-	terminals.Executables["codex"] = cfg.CodexBin
-	terminals.Executables["claude"] = cfg.ClaudeBin
+	cfg.configureTerminal(terminals)
 	if cfg.NativeTerminal {
 		terminals.Open = terminal.OpenNative
 		log.Print("已启用可见原生终端窗口（--native-terminal）：网页终端仍共享同一 PTY 与同一 Agent 进程")
@@ -589,18 +583,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
-	roots := []sessions.Root{}
-	if cfg.CodexHome != "" {
-		roots = append(roots, sessions.Root{Agent: "codex", Home: cfg.CodexHome})
-	}
-	if cfg.ClaudeHome != "" {
-		roots = append(roots, sessions.Root{Agent: "claude", Home: cfg.ClaudeHome})
-	}
+	catalog := cfg.agentCatalog()
+	roots := catalog.Roots()
 	adapterMap := map[string]sessions.TranscriptAdapter{}
-	for _, adapter := range agentcatalog.Default().Transcripts() {
+	for _, adapter := range catalog.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	source := &runnerengine.Source{Roots: roots, Dir: cfg.DataDir}
+	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir}
 	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
 	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
@@ -611,6 +600,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		DataDir:          cfg.DataDir,
 		HubURL:           cfg.HubURL,
 		State:            cfg.recoveryEngine(),
+		TurnEnded:        catalog.TurnEnded,
 		Source:           protocolSource,
 		Adapters:         adapterMap,
 		Workspaces:       workspaceSnapshotAdapter{},
@@ -638,12 +628,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
+		Agents:             catalog,
 		Ready:              markReady,
 		Checkpoints:        checkpointService{engine: checkpoints},
 		CheckpointRestorer: checkpointRestorer{},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
 			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
-				return captureQuiescence{receipt: r}
+				return captureQuiescence{receipt: r, turnEnded: cfg.agentCatalog().TurnEnded}
 			}
 			return nil
 		},

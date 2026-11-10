@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/runner"
@@ -64,7 +65,8 @@ func TestCheckpointSavePathsReuseCodeWhenOnlyHistoryChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := checkpointengine.New(checkpointengine.Options{
-				DataDir: t.TempDir(), Source: fixedSource{items: []sessions.Session{item}},
+				DataDir: t.TempDir(), State: agentcatalog.Default().StateEngine(),
+				Source:     fixedSource{items: []sessions.Session{item}},
 				Adapters:   map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}},
 				Workspaces: workspaceSnapshotAdapter{}, Bundles: codeBundleAdapter{},
 			})

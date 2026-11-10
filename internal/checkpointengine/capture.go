@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/content"
 	"agentrepo/internal/platform/atomicfile"
@@ -73,7 +72,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	}
 	engine := e.opts.State
 	if engine == nil {
-		engine = agents.StateEngine()
+		return lineage.Checkpoint{}, fmt.Errorf("检查点引擎缺少原生状态引擎")
 	}
 	stateAdapter, _ := engine.For(item.Agent)
 	ws := e.opts.Workspaces

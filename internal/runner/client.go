@@ -26,6 +26,7 @@ type Client struct {
 	DataDir         string
 	PairToken       string
 	DeviceName      string
+	AgentBins       []AgentBin
 	CodexBin        string
 	ClaudeBin       string
 	CodexHome       string
@@ -157,8 +158,17 @@ func (c *Client) ensureToken(ctx context.Context, id *Identity, runtimeID string
 	return nil
 }
 
+// agentBins keeps the legacy two-field configuration working while callers
+// migrate to the catalogue-provided list.
+func (c *Client) agentBins() []AgentBin {
+	if len(c.AgentBins) > 0 {
+		return c.AgentBins
+	}
+	return []AgentBin{{Name: "codex", Bin: c.CodexBin}, {Name: "claude", Bin: c.ClaudeBin}}
+}
+
 func (c *Client) pair(ctx context.Context, id Identity, runtimeID string) (string, error) {
-	snap := Probe(c.CodexBin, c.ClaudeBin)
+	snap := Probe(c.agentBins())
 	return c.Transport.Pair(ctx, devices.PairInput{Token: c.PairToken, DeviceID: id.DeviceID, RuntimeID: runtimeID, Name: id.Name, OS: snap.OS, Arch: snap.Arch, Hostname: snap.Hostname, Capabilities: snap.Capabilities})
 }
 
@@ -171,7 +181,7 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 		return err
 	}
 	defer conn.Close()
-	snap := Probe(c.CodexBin, c.ClaudeBin)
+	snap := Probe(c.agentBins())
 	hello := devices.Presence{
 		Type:         "hello",
 		DeviceID:     id.DeviceID,

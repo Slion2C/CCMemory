@@ -58,6 +58,12 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	if cfg.HubURL == "" {
 		return errors.New("缺少 Hub 地址")
 	}
+	bins := make([]runner.AgentBin, 0)
+	if cfg.Agents != nil {
+		for _, name := range cfg.Agents.Names() {
+			bins = append(bins, runner.AgentBin{Name: name, Bin: cfg.Agents.Executable(name)})
+		}
+	}
 	client := &runner.Client{
 		Source:          cfg.Source,
 		RefreshInterval: cfg.RefreshInterval,
@@ -65,6 +71,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		DataDir:         cfg.DataDir,
 		PairToken:       cfg.PairToken,
 		DeviceName:      cfg.DeviceName,
+		AgentBins:       bins,
 		CodexBin:        cfg.CodexBin,
 		ClaudeBin:       cfg.ClaudeBin,
 		RedactText:      redact.Text,
@@ -73,7 +80,8 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	protocolSource := cfg.Source.ProtocolView()
 	client.Protocol = NewProtocolRunner(Options{
 		DataDir:            cfg.DataDir,
-		CodexHome:          cfg.CodexHome,
+		Agents:             cfg.Agents,
+		State:              cfg.State,
 		SessionAcquisition: cfg.SessionAcquisition,
 		Checkpoints:        cfg.Checkpoints,
 		Quiescence:         cfg.Quiescence,
@@ -94,8 +102,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	defer closeJobs()
 	ConfigureHubRunner(Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
-		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
-		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
+		Agents: cfg.Agents, State: cfg.State,
 		CheckpointRestorer: cfg.CheckpointRestorer,
 	}, client.Protocol, protocolSource, cfg.Transport, cfg.Executor, schedule)
 	// Bodies wait for the live worker's delta schedule only when that worker runs.
@@ -106,7 +113,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	defer cancelLive()
 	if cfg.DeltaInterval > 0 {
 		live = NewLiveSync(Options{
-			DataDir: cfg.DataDir, HubURL: cfg.HubURL, State: cfg.State,
+			DataDir: cfg.DataDir, HubURL: cfg.HubURL, Agents: cfg.Agents, State: cfg.State,
 			DeltaInterval: cfg.DeltaInterval, DeltaBytesPerHour: cfg.DeltaBytesPerHour,
 			LiveBootstrap: cfg.LiveBootstrap,
 		}, client.Protocol, protocolSource, cfg.Transport, cfg.Adapters)

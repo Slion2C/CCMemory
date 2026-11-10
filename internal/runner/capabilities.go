@@ -27,21 +27,32 @@ type Snapshot struct {
 	Capabilities devices.DeviceCapabilities
 }
 
-// Probe reports the OS and the codex/claude executables. A missing Agent is
-// an unavailable entry, not a failure.
-func Probe(codexBin, claudeBin string) Snapshot {
+// AgentBin is one Agent name and its configured executable. app builds this
+// list from the Agent catalogue.
+type AgentBin struct {
+	Name string
+	Bin  string
+}
+
+// Probe reports the OS and the configured Agent executables. A missing Agent
+// is an unavailable entry, not a failure.
+func Probe(agents []AgentBin) Snapshot {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "unknown"
+	}
+	capabilities := make([]devices.AgentCapability, 0, len(agents))
+	for _, agent := range agents {
+		capabilities = append(capabilities, probeAgent(agent.Name, agent.Bin))
 	}
 	return Snapshot{
 		OS:       runtime.GOOS,
 		Arch:     runtime.GOARCH,
 		Hostname: host,
-		Capabilities: devices.DeviceCapabilities{WorkspaceIntegration: true, Agents: []devices.AgentCapability{
-			probeAgent("codex", codexBin),
-			probeAgent("claude", claudeBin),
-		}},
+		Capabilities: devices.DeviceCapabilities{
+			WorkspaceIntegration: true,
+			Agents:               capabilities,
+		},
 	}
 }
 

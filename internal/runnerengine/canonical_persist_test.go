@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -47,7 +49,10 @@ func newPersistFixture(t *testing.T, records int) persistFixture {
 		Claim: lineage.Claim{LeaseID: "L-persist", Epoch: 1, Runtime: rt, CopyID: c.ID}, Mode: "observed", RunID: "run-persist",
 	}}
 	return persistFixture{
-		cfg:  Config{DataDir: t.TempDir(), DeltaInterval: 60 * 1e9, DeltaBytesPerHour: 1 << 30},
+		cfg: Config{
+			DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}),
+			DeltaInterval: 60 * 1e9, DeltaBytesPerHour: 1 << 30,
+		},
 		hub:  &growthHub{state: state, rt: rt, copy: c},
 		item: item, rt: rt, copy: c, file: item.File,
 	}

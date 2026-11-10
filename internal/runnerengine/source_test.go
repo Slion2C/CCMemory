@@ -28,7 +28,7 @@ func TestRunnerDiscoveryRequiresExplicitScan(t *testing.T) {
 	}
 	first := "11111111-1111-4111-8111-111111111111"
 	write(first)
-	source := &Source{Roots: []sessions.Root{{Agent: "claude", Home: nativeHome}}, Dir: t.TempDir(), All: true, Fast: true}
+	source := &Source{Roots: []sessions.Root{{Agent: "claude", Home: nativeHome}}, Transcripts: []sessions.TranscriptAdapter{claude.Transcript{}}, Dir: t.TempDir(), All: true, Fast: true}
 	items, _, err := source.Snapshot(ctx, "device")
 	if err != nil || len(items) != 0 {
 		t.Fatalf("Snapshot discovered files without Hub scan request: %d %v", len(items), err)

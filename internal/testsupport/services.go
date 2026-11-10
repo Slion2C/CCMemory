@@ -5,7 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
@@ -48,7 +49,7 @@ func open(dir string, roots []sessions.Root, local, readonly bool) (*Service, er
 	}
 	var src sessions.Source = sqlite.Source{Store: db, DeviceID: db.DeviceID()}
 	if local {
-		src = sessionfs.Source{Catalog: sessionfs.New(roots, agents.Transcripts()...), Directory: sqlite.Source{Store: db, DeviceID: db.DeviceID(), LocalOnly: true}}
+		src = sessionfs.Source{Catalog: sessionfs.New(roots, claude.Transcript{}, codex.Transcript{}), Directory: sqlite.Source{Store: db, DeviceID: db.DeviceID(), LocalOnly: true}}
 	}
 	fixture := &Service{DB: db, DataDir: dir, blobs: content.NewBlobs(db, dir)}
 	support := sessions.RepositorySupport{Enrich: gitmeta.Enrich, Online: func(id string) bool {
@@ -61,7 +62,7 @@ func open(dir string, roots []sessions.Root, local, readonly bool) (*Service, er
 			fixture.devices.BroadcastRefresh()
 		}
 	}}
-	svc := catalog.New(db, src, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(db, src, sessionfs.HistoryReader{Adapters: []sessions.TranscriptAdapter{claude.Transcript{}, codex.Transcript{}}}, db.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	fixture.Service = svc
 	return fixture, nil
 }

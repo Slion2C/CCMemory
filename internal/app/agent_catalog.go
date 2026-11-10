@@ -7,6 +7,7 @@ import (
 	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/terminal"
 )
 
 // mergedAgentConfig folds the legacy per-Agent fields into the generic
@@ -42,6 +43,24 @@ func (c Config) agentCatalog() *agentcatalog.Catalog {
 		return c.catalog
 	}
 	return agentcatalog.New(c.mergedAgentConfig(), nil)
+}
+
+// commandAdapters returns each Agent's terminal command adapter.
+func (c Config) commandAdapters() []terminal.CommandAdapter {
+	catalog := c.agentCatalog()
+	out := make([]terminal.CommandAdapter, 0, len(catalog.Agents()))
+	for _, agent := range catalog.Agents() {
+		out = append(out, agent.Transcript())
+	}
+	return out
+}
+
+// configureTerminal fills the launch registry from the catalogue.
+func (c Config) configureTerminal(manager *terminal.Manager) {
+	catalog := c.agentCatalog()
+	for _, agent := range catalog.Agents() {
+		manager.Executables[agent.Name()] = catalog.Executable(agent.Name())
+	}
 }
 
 // buildAgentCatalog validates that every configured name is in the closed

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
@@ -14,17 +13,18 @@ import (
 // Both the compatibility directory and the protocol view share discovery.
 // Snapshot is memory-only. Only Scan discovers files and probes Git.
 type Source struct {
-	Roots     []sessions.Root
-	Dir       string
-	All       bool
-	Fast      bool
-	discovery *discovery
-	once      sync.Once
+	Roots       []sessions.Root
+	Transcripts []sessions.TranscriptAdapter
+	Dir         string
+	All         bool
+	Fast        bool
+	discovery   *discovery
+	once        sync.Once
 }
 
 // ProtocolView returns the protocol-facing view over the same discovery cache.
 func (s *Source) ProtocolView() *Source {
-	return &Source{Roots: s.Roots, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
+	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
 }
 
 type discovery struct {
@@ -71,7 +71,7 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 		key := root.Agent + "\x00" + root.Home
 		catalog := d.catalogs[key]
 		if catalog == nil {
-			catalog = sessionfs.New([]sessions.Root{root}, agents.Transcripts()...)
+			catalog = sessionfs.New([]sessions.Root{root}, s.Transcripts...)
 			d.catalogs[key] = catalog
 		}
 		items, _ := catalog.Refresh()

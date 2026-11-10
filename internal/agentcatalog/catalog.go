@@ -138,6 +138,15 @@ func Default() *Catalog { return New(NewConfig(), nil) }
 // Agents returns the descriptors in catalogue order.
 func (c *Catalog) Agents() []Agent { return c.agents }
 
+// Names returns every supported Agent name in catalogue order.
+func (c *Catalog) Names() []string {
+	out := make([]string, 0, len(c.agents))
+	for _, agent := range c.agents {
+		out = append(out, agent.Name())
+	}
+	return out
+}
+
 // Supported reports whether name is in the catalogue.
 func (c *Catalog) Supported(name string) bool {
 	_, ok := c.byName[name]

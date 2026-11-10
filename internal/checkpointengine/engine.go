@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
@@ -36,6 +35,7 @@ type Options struct {
 	DataDir          string
 	HubURL           string
 	State            *agentstate.Engine
+	TurnEnded        func(agent string, raw []byte) bool
 	Source           runner.WorkspaceSource
 	Adapters         map[string]sessions.TranscriptAdapter
 	Workspaces       WorkspaceSnapshot
@@ -78,7 +78,7 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 	}
 	engine := e.opts.State
 	if engine == nil {
-		engine = agents.StateEngine()
+		return fmt.Errorf("检查点引擎缺少原生状态引擎")
 	}
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
