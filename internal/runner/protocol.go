@@ -27,6 +27,23 @@ import (
 
 var ErrReplacementPending = errors.New("runtime replacement awaits administrator confirmation")
 
+// Acquiring a native session can fail for reasons the Runner cannot fix by
+// retrying: another Codex client holds the writer lock, the Agent home denies
+// writes, or the CLI version is unsupported. Each retry used to spawn a fresh
+// Agent, so a Hub start that could not succeed produced a new codex process
+// every few seconds. The delay now grows from 3s to a minute and resets as soon
+// as one attempt succeeds.
+const (
+	startRetryBase    = 3 * time.Second
+	startRetryMaxWait = time.Minute
+)
+
+// startRetryState is the per-run backoff after a failed acquisition.
+type startRetryState struct {
+	failures int
+	next     time.Time
+}
+
 type ProtocolTransport interface {
 	ProtocolAction(context.Context, string, lineage.Request) (lineage.Result, error)
 	ProtocolSnapshot(context.Context, string) (lineage.Snapshot, error)
@@ -144,6 +161,7 @@ type ProtocolRunner struct {
 	processes       map[string]ManagedProcess
 	receipts        map[string]ProtocolReceipt
 	homeLocks       map[string]func()
+	startRetry      map[string]startRetryState
 	transcriptCache map[string]transcriptCache
 	lastCapture     map[string]time.Time
 	captureCursor   int
@@ -1099,6 +1117,10 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 	if _, exists := p.receipts[r.ID]; exists {
 		return nil
 	} // consumed before launch, including crashes
+	if wait, delayed := p.startRetryWait(r.ID); delayed {
+		_ = wait
+		return nil
+	}
 	receipt := ProtocolReceipt{LineageID: s.ID, Run: r, Copy: c, Phase: "starting"}
 	if err := p.save(receipt); err != nil {
 		return err
@@ -1121,7 +1143,8 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 		if saveErr := p.save(receipt); saveErr != nil {
 			return saveErr
 		}
-		log.Printf("Runner 启动未获原生会话确认：%v", err)
+		delay := p.noteStartFailure(r.ID)
+		log.Printf("Runner 启动未获原生会话确认：%v；%s 后重试", err, delay.Round(time.Second))
 		return p.report(ctx, receipt)
 	}
 	if acquired.Process == nil || acquired.Handle == "" {
@@ -1151,6 +1174,7 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 	receipt.Run = res.State.Runs[r.ID]
 	receipt.Claim = res.State.Lease.Claim
 	receipt.Phase = "running"
+	p.clearStartFailure(r.ID)
 	if err = p.save(receipt); err != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -1161,6 +1185,43 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 		return p.Active(ctx, p.token, receipt, acquired.Process)
 	}
 	return nil
+}
+
+// startRetryWait reports whether this run is inside its backoff window.
+func (p *ProtocolRunner) startRetryWait(runID string) (time.Duration, bool) {
+	state, ok := p.startRetry[runID]
+	if !ok || state.next.IsZero() {
+		return 0, false
+	}
+	wait := time.Until(state.next)
+	if wait <= 0 {
+		return 0, false
+	}
+	return wait, true
+}
+
+// noteStartFailure records one failed acquisition and returns the delay it
+// applied, so the log says when the next attempt will happen.
+func (p *ProtocolRunner) noteStartFailure(runID string) time.Duration {
+	if p.startRetry == nil {
+		p.startRetry = map[string]startRetryState{}
+	}
+	state := p.startRetry[runID]
+	state.failures++
+	delay := startRetryBase
+	for i := 1; i < state.failures && delay < startRetryMaxWait; i++ {
+		delay *= 2
+	}
+	if delay > startRetryMaxWait {
+		delay = startRetryMaxWait
+	}
+	state.next = time.Now().Add(delay)
+	p.startRetry[runID] = state
+	return delay
+}
+
+func (p *ProtocolRunner) clearStartFailure(runID string) {
+	delete(p.startRetry, runID)
 }
 
 func (p *ProtocolRunner) stopLocal(ctx context.Context, id string) error {
