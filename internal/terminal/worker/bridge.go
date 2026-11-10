@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,6 +90,7 @@ type Bridge struct {
 	writer     *bridgeClient
 	nextSeq    int64
 	closed     bool
+	activity   string
 	// queue is the per-client frame budget; tests may lower it.
 	queue int
 }
@@ -468,18 +471,33 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 	}
 
 	handler := http.NewServeMux()
-	handler.HandleFunc("POST /hook", hookHandler(token, onHook))
+	handler.HandleFunc("POST /hook", hookHandler(token, func(payload hook.Payload) {
+		if activity := payload.Activity(); activity != "" {
+			// Approval transitions share the PTY input lock so a prompt cannot
+			// pass an older activity check after this hook has been accepted.
+			b.inputMu.Lock()
+			b.mu.Lock()
+			b.activity = activity
+			b.mu.Unlock()
+			b.inputMu.Unlock()
+		}
+		if onHook != nil {
+			onHook(payload)
+		}
+	}))
 	handler.HandleFunc("POST /input", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "forbidden", 403)
 			return
 		}
 		var q struct {
-			ID      string `json:"id"`
-			Text    string `json:"text"`
-			Managed bool   `json:"managed,omitempty"`
+			ID          string `json:"id"`
+			Kind        string `json:"kind,omitempty"`
+			Text        string `json:"text"`
+			Managed     bool   `json:"managed,omitempty"`
+			SubmitEnter bool   `json:"submitEnter,omitempty"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&q) != nil || q.ID == "" || len(q.ID) > 128 || len(q.Text) == 0 || len(q.Text) > 64<<10 {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&q) != nil || q.ID == "" || len(q.ID) > 128 || (len(q.Text) == 0 && q.Kind != "interrupt") || len(q.Text) > 64<<10 || (q.Kind != "" && q.Kind != "prompt" && q.Kind != "interrupt") {
 			http.Error(w, "invalid input", 400)
 			return
 		}
@@ -489,7 +507,16 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 			http.Error(w, "input closed", 409)
 			return
 		}
-		digest := sha256.Sum256([]byte(q.Text))
+		var digest [32]byte
+		if q.Kind != "" || q.SubmitEnter {
+			digestInput := q.Kind + "\x00" + q.Text
+			if q.SubmitEnter {
+				digestInput += "\x00submit"
+			}
+			digest = sha256.Sum256([]byte(digestInput))
+		} else {
+			digest = sha256.Sum256([]byte(q.Text))
+		}
 		if old, ok := b.deliveries[q.ID]; ok {
 			if old.hash != digest || !old.done {
 				http.Error(w, "input outcome unknown", 409)
@@ -510,6 +537,36 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 				return
 			}
 		}
+		if q.Kind == "prompt" {
+			// Keep approval gating and paste-mode selection beside the write,
+			// under the same input lock. A delivered receipt above remains a
+			// success even if the Agent subsequently enters approval mode.
+			b.mu.Lock()
+			approval := b.activity == "awaiting_approval"
+			bpOn := bytes.LastIndex(b.ring, []byte("\x1b[?2004h"))
+			bpOff := bytes.LastIndex(b.ring, []byte("\x1b[?2004l"))
+			closed := b.closed
+			b.mu.Unlock()
+			if approval || closed {
+				http.Error(w, "approval required or terminal closed", 409)
+				return
+			}
+			q.Text = cleanChatPrompt(q.Text)
+			if strings.TrimSpace(q.Text) == "" || len(q.Text) > 60<<10 {
+				http.Error(w, "invalid prompt", 400)
+				return
+			}
+			if bpOn >= 0 && bpOn > bpOff {
+				q.Text = "\x1b[200~" + q.Text + "\x1b[201~"
+				q.SubmitEnter = true
+			} else {
+				q.Text = strings.ReplaceAll(q.Text, "\n", "\r")
+				q.SubmitEnter = true
+			}
+		} else if q.Kind == "interrupt" {
+			q.Text = "\x03"
+			q.SubmitEnter = false
+		}
 		if len(b.deliveries) >= 1024 {
 			http.Error(w, "input receipt limit", 409)
 			return
@@ -523,6 +580,17 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 		if err != nil || n != len(q.Text) {
 			http.Error(w, "input outcome unknown", 409)
 			return
+		}
+		if q.SubmitEnter {
+			// Codex buffers fast input bursts to distinguish a paste from Enter.
+			// An Enter 15ms after the paste was swallowed into the draft in the
+			// real TUI. Let the paste settle before sending the submit key.
+			time.Sleep(300 * time.Millisecond)
+			b.lastInput = time.Now()
+			if en, eerr := b.pty.Write([]byte("\r")); eerr != nil || en != 1 {
+				http.Error(w, "input outcome unknown", 409)
+				return
+			}
 		}
 		b.deliveries[q.ID] = inputDelivery{hash: digest, done: true}
 		w.WriteHeader(204)

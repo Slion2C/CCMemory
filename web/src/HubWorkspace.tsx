@@ -1601,7 +1601,13 @@ export default function HubWorkspace({
                   count={v.state.historyHead.recordCount}
                 />
               ) : tab === "chat" ? (
-                <HubChatView lineageId={v.state.lineageId} />
+                <HubChatView
+                  key={v.state.lineageId}
+                  lineageId={v.state.lineageId}
+                  run={run}
+                  runnerOnline={devices.find((device) => device.id === run?.runtime.deviceId)?.online ?? !admin}
+                  onSwitchToTerminal={() => setTab("terminal")}
+                />
               ) : tab === "live" ? (
                 <HubLiveView lineageId={v.state.lineageId} />
               ) : run && ["running", "initializing"].includes(run.state) ? (

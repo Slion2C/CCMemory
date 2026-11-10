@@ -5,12 +5,18 @@ import {
   sendTerminalInput,
   type Launch,
   type TurnState,
+  type TerminalInput,
 } from "./api";
 
 type Props = {
-  launch?: Launch;
+  launch?: Pick<Launch, "id" | "status"> & Partial<Pick<Launch, "key">>;
   sessionKey?: string;
   activity?: TurnState;
+  sendInput?: (input: TerminalInput) => Promise<unknown>;
+  readonlyReason?: string;
+  showInterrupt?: boolean;
+  showTerminalSwitch?: boolean;
+  statusLabel?: string;
   /** Switch the panel to the terminal tab, where the TUI owns the keyboard. */
   onSwitchToTerminal: () => void;
 };
@@ -43,12 +49,24 @@ function activityLabel(activity?: TurnState): string {
  * text as one bracketed paste and the TUI submits it. A launch that is not
  * running is read-only and points at the terminal instead.
  */
-export default function ChatComposer({ launch, sessionKey, activity, onSwitchToTerminal }: Props) {
+export default function ChatComposer({
+  launch,
+  sessionKey,
+  activity,
+  sendInput,
+  readonlyReason,
+  showInterrupt,
+  showTerminalSwitch,
+  statusLabel,
+  onSwitchToTerminal,
+}: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const running = launch?.status === "running" && Boolean(sessionKey) && launch.key === sessionKey;
-  const blocked = activity === "awaiting_approval";
+  const running =
+    launch?.status === "running" &&
+    (Boolean(sendInput) || (Boolean(sessionKey) && launch.key === sessionKey));
+  const blocked = activity === "awaiting_approval" || activity === "awaiting_input";
   // Keep the receipt across network/ambiguous failures. Retrying the same
   // action must not create a second delivery when the first response was lost.
   const pending = useRef(new Map<string, string>());
@@ -62,6 +80,8 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     }
     return { key, id };
   };
+  const submit = (input: TerminalInput) =>
+    sendInput ? sendInput(input) : sendTerminalInput(launch!.id, input);
 
   const send = async () => {
     if (!launch || inFlight.current || !running || blocked) return;
@@ -72,7 +92,7 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: delivery.id, kind: "prompt", text: value, sessionKey });
+      await submit({ id: delivery.id, kind: "prompt", text: value, sessionKey });
       pending.current.delete(delivery.key);
       setText("");
     } catch (cause) {
@@ -90,7 +110,7 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: delivery.id, kind: "interrupt", sessionKey });
+      await submit({ id: delivery.id, kind: "interrupt", sessionKey });
       pending.current.delete(delivery.key);
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "中断失败，请重试");
@@ -103,9 +123,7 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
   if (!running) {
     return (
       <div className="chat-composer readonly" data-testid="chat-composer-readonly">
-        <p>
-          这个会话还没有由 AgentRepo 启动的终端，因此不能在这里输入。
-        </p>
+        <p>{readonlyReason ?? "这个会话还没有由 AgentRepo 启动的终端，因此不能在这里输入。"}</p>
         <button type="button" onClick={onSwitchToTerminal} data-testid="chat-open-terminal">
           <Terminal size={15} aria-hidden />
           切到终端查看
@@ -118,20 +136,28 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     <div className="chat-composer" data-testid="chat-composer">
       <div className="chat-composer-status">
         <span className={`chat-activity ${activity ?? "idle"}`} data-testid="chat-activity">
-          {activityLabel(activity)}
+          {statusLabel ?? activityLabel(activity)}
         </span>
-        {(activity === "running_tool" || activity === "thinking") && (
-          <button
-            type="button"
-            className="chat-interrupt"
-            data-testid="chat-interrupt"
-            disabled={busy}
-            onClick={() => void interrupt()}
-          >
-            <Square size={13} aria-hidden />
-            中断
-          </button>
-        )}
+        <div className="chat-composer-actions">
+          {showTerminalSwitch && (
+            <button type="button" className="chat-terminal-link" onClick={onSwitchToTerminal}>
+              <Terminal size={13} aria-hidden />
+              终端
+            </button>
+          )}
+          {(showInterrupt || activity === "running_tool" || activity === "thinking") && (
+            <button
+              type="button"
+              className="chat-interrupt"
+              data-testid="chat-interrupt"
+              disabled={busy}
+              onClick={() => void interrupt()}
+            >
+              <Square size={13} aria-hidden />
+              中断
+            </button>
+          )}
+        </div>
       </div>
       {blocked && (
         <p className="chat-fence" role="alert" data-testid="chat-fence">

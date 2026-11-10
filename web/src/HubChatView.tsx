@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { liveItems, type LivePage, type LiveProjectionRecord, type Message, type StructuredMeta } from "./api";
+import { api, liveItems, type LivePage, type LiveProjectionRecord, type Message, type StructuredMeta } from "./api";
+import ChatComposer from "./ChatComposer";
 import { groupMessages, roleLabels } from "./chatItems";
 import ToolCard from "./ToolCard";
 
@@ -10,12 +11,20 @@ const PAGE = 50;
  * HubChatView renders a remote session the way the local chat view renders the
  * terminal: projection records become message bubbles and tool cards. It reads
  * only the typed projection the Runner already uploads, so it never claims
- * canonical history and works while the source Runner is offline.
+ * canonical history and can still display uploaded replies while the Runner is offline.
+ * Input is separately forwarded to the current run's worker through the Hub relay.
  *
  * The records are paged forward; a projection record may hold several messages,
  * so the flattened list is appended in order and the cursor never regresses.
  */
-export default function HubChatView({ lineageId }: { lineageId: string }) {
+type Props = {
+  lineageId: string;
+  run?: { id: string; state: string };
+  runnerOnline: boolean;
+  onSwitchToTerminal: () => void;
+};
+
+export default function HubChatView({ lineageId, run, runnerOnline, onSwitchToTerminal }: Props) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -26,6 +35,7 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
   const busyRef = useRef(false);
   const hasMoreRef = useRef(false);
   const token = useRef(0);
+  const seen = useRef(new Set<number>());
 
   const flatten = (record: LiveProjectionRecord): Message[] => {
     if (record.omitted) return [];
@@ -44,6 +54,8 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
   const apply = useCallback((page: LivePage) => {
     const batch: Message[] = [];
     for (const item of page.items) {
+      if (seen.current.has(item.seq)) continue;
+      seen.current.add(item.seq);
       if (item.projection) batch.push(...flatten(item.projection));
     }
     if (batch.length) setMessages((current) => current.concat(batch));
@@ -70,8 +82,9 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
   useEffect(() => {
     const id = ++token.current;
     cursor.current = 0;
+    seen.current = new Set();
     hasMoreRef.current = false;
-    busyRef.current = false;
+    busyRef.current = true;
     setMessages([]);
     setHasMore(false);
     setError("");
@@ -81,8 +94,21 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
       if (token.current !== id) return;
       setLoading(false);
       if (page) apply(page);
+      busyRef.current = false;
     })();
+    const interval = window.setInterval(async () => {
+      if (busyRef.current || token.current !== id) return;
+      busyRef.current = true;
+      const page = await fetchPage(cursor.current, id);
+      if (token.current !== id) return;
+      if (page) {
+        apply(page);
+        setError("");
+      }
+      busyRef.current = false;
+    }, 2000);
     return () => {
+      window.clearInterval(interval);
       token.current++;
     };
   }, [fetchPage, apply]);
@@ -93,7 +119,8 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
     setBusy(true);
     const id = token.current;
     const page = await fetchPage(cursor.current, id);
-    if (token.current === id && page) apply(page);
+    if (token.current !== id) return;
+    if (page) apply(page);
     busyRef.current = false;
     setBusy(false);
   };
@@ -104,7 +131,7 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
     <div className="chat-view hub-chat" data-testid="hub-chat-view">
       <div className="chat-scroll">
         <p className="chat-hint">
-          这里只显示 Runner 上传的脱敏投影，用于阅读；不推进规范历史，也不能在此输入。
+          消息发送到当前 Runner 的同一个终端。回复来自脱敏投影，会随 Runner 同步更新。
         </p>
         {error && <p className="chat-notice error">{error}</p>}
         {loading ? (
@@ -153,6 +180,19 @@ export default function HubChatView({ lineageId }: { lineageId: string }) {
           </button>
         )}
       </div>
+      <ChatComposer
+        key={`${lineageId}:${run?.id ?? "none"}`}
+        launch={run ? { id: run.id, status: runnerOnline && ["running", "initializing"].includes(run.state) ? "running" : "exited" } : undefined}
+        readonlyReason={!runnerOnline ? "Runner 当前离线，暂时不能发送。" : "请先在所选 Runner 启动会话，运行后即可发送。"}
+        onSwitchToTerminal={onSwitchToTerminal}
+        showInterrupt
+        statusLabel="已连接 Runner · 发送时检查终端状态"
+        sendInput={(input) => api<{ ok: boolean }>(
+          `/hub/executions/${encodeURIComponent(lineageId)}/chat-input`,
+          "POST",
+          { ...input, runId: run?.id },
+        )}
+      />
     </div>
   );
 }

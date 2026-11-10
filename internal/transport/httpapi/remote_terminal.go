@@ -48,6 +48,7 @@ type remoteRun struct {
 	// blobKey is the session identity the Runner uses when uploading this Run's
 	// content, so the blob routes can find the same pause state.
 	blobKey string
+	chat    map[string]chan wire.ChatInputFrame
 }
 
 // blobSessionKey is how the Runner names a session on the blob routes.
@@ -347,6 +348,20 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		latest, err := s.Executions.Get(queryCtx, claim.SessionKey)
 		if err != nil || latest.Fence(claim, false) != nil {
 			return
+		}
+		if kind == websocket.MessageText && wire.ControlType(data) == wire.FrameChatResult {
+			var reply wire.ChatInputFrame
+			if json.Unmarshal(data, &reply) == nil {
+				s.relayMu.Lock()
+				if ch := rr.chat[reply.ID]; ch != nil {
+					select {
+					case ch <- reply:
+					default:
+					}
+				}
+				s.relayMu.Unlock()
+			}
+			continue
 		}
 		if kind == websocket.MessageText && wire.ControlType(data) != wire.FrameSize {
 			continue

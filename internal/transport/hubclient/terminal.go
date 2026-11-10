@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,7 +50,9 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 		return err
 	}
 	defer remote.CloseNow()
-	remote.SetReadLimit(wire.MaxClientFrame)
+	// Chat prompts are bounded after JSON decoding; escaping a 60 KiB prompt
+	// (for example '<') can exceed the keyboard-frame bound on this trusted link.
+	remote.SetReadLimit(wire.MaxServerFrame)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { remote.CloseNow() })
@@ -83,6 +86,12 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 	if err = worker.Write(ctx, websocket.MessageText, []byte(`{"type":"mode","writable":true}`)); err != nil {
 		return err
 	}
+	var remoteWriteMu sync.Mutex
+	writeRemote := func(wctx context.Context, kind websocket.MessageType, data []byte) error {
+		remoteWriteMu.Lock()
+		defer remoteWriteMu.Unlock()
+		return remote.Write(wctx, kind, data)
+	}
 	doneCopy := make(chan error, 1)
 	go func() {
 		for {
@@ -94,7 +103,7 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 					continue
 				}
 				wctx, stop := context.WithTimeout(ctx, wire.WriteTimeout)
-				err = remote.Write(wctx, kind, data)
+				err = writeRemote(wctx, kind, data)
 				stop()
 			}
 			if err != nil {
@@ -110,12 +119,26 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 		if err != nil {
 			return err
 		}
-		// A demand frame is control, never terminal input. Forwarding it would
-		// type the JSON into the Agent's prompt.
+		// A demand frame or chat RPC is control, never terminal input. Forwarding it
+		// would type the JSON into the Agent's prompt.
 		if kind == websocket.MessageText {
 			if active, ok := wire.DemandActive(data); ok {
 				if gated {
 					watched.Store(active)
+				}
+				continue
+			}
+			if wire.ControlType(data) == wire.FrameChatInput {
+				var q wire.ChatInputFrame
+				if json.Unmarshal(data, &q) != nil {
+					return sessions.ErrExecutionFenced
+				}
+				reply := deliverChatInput(ctx, ep, claim.RunID, q)
+				wctx, stop := context.WithTimeout(ctx, wire.WriteTimeout)
+				err := writeRemote(wctx, websocket.MessageText, wire.Encode(reply))
+				stop()
+				if err != nil {
+					return err
 				}
 				continue
 			}
