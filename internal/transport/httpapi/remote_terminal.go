@@ -486,6 +486,10 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		err = s.Executions.Control(queryCtx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: watcher.id, InputVersion: current.InputVersion}, func() error {
 			// Control holds the execution store transaction. Do not query Auth
 			// here (same SQLite writer); cancellation rejects any queued write.
+			// The mutex covers every Hub-to-Runner write, including the demand
+			// frames another goroutine sends when viewers come and go.
+			rr.upWriteMu.Lock()
+			defer rr.upWriteMu.Unlock()
 			return remoteWrite(ctx, rr.up, remoteFrame{kind, data})
 		})
 		if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -175,6 +176,92 @@ func TestApprovalExpiredIsRefused(t *testing.T) {
 		mustJSON(t, map[string]any{"revision": 1, "decision": "allow_once"}), "http://127.0.0.1:7433", headerCookie(admin))
 	if rec.Code != http.StatusGone {
 		t.Fatalf("expired decision = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A paired device may read only the prompts of the Run it owns. The execution
+// view is keyed by lineage id alone, so without the ownership check any device
+// could read another repository's command text.
+func TestApprovalListHidesOtherDevicesPrompts(t *testing.T) {
+	srv, deviceToken, admin := approvalServer(t)
+	other := pairBlobDevice(t, srv, "dev_approval_other", []string{"*"})
+	control := dialRunner(t, srv, other)
+	defer control.CloseNow()
+	rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken,
+		mustJSON(t, approvalBody(1, time.Now().UTC().Add(5*time.Minute))), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	// The owner still sees its own prompt.
+	if rec = hubCall(t, srv, http.MethodGet, "/api/hub/executions/approval/approvals", deviceToken, "", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner list = %d %s", rec.Code, rec.Body.String())
+	}
+	// A different paired device does not.
+	if rec = hubCall(t, srv, http.MethodGet, "/api/hub/executions/approval/approvals", other, "", "", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign device list = %d %s", rec.Code, rec.Body.String())
+	}
+	// The admin browser still sees it.
+	if rec = hubCall(t, srv, http.MethodGet, "/api/hub/executions/approval/approvals", "", "", "", headerCookie(admin)); rec.Code != http.StatusOK {
+		t.Fatalf("admin list = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// An expired prompt must not keep consuming the per-Run quota: otherwise a Run
+// could permanently fill its cap with prompts nobody can answer.
+func TestApprovalExpiredPromptDoesNotConsumeQuota(t *testing.T) {
+	srv, deviceToken, admin := approvalServer(t)
+	// One prompt that expires before the rest are created.
+	short := approvalBody(1, time.Now().UTC().Add(2*time.Second))
+	short["id"] = "approval-expiring"
+	if rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, short), "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("create expiring = %d %s", rec.Code, rec.Body.String())
+	}
+	time.Sleep(2100 * time.Millisecond)
+
+	// The cap counts live prompts only, so a full quota still fits beside it.
+	for i := 0; i < sessions.MaxApprovalPerRun; i++ {
+		body := approvalBody(int64(i+2), time.Now().UTC().Add(5*time.Minute))
+		body["id"] = "approval-live-" + strconv.Itoa(i)
+		if rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, body), "", nil); rec.Code != http.StatusOK {
+			t.Fatalf("live create %d = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	// One more live prompt is over the cap.
+	over := approvalBody(int64(sessions.MaxApprovalPerRun+2), time.Now().UTC().Add(5*time.Minute))
+	over["id"] = "approval-over"
+	if rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, over), "", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("over cap = %d %s", rec.Code, rec.Body.String())
+	}
+	// Listing sweeps the expired prompt out of the pending set.
+	if rec := hubCall(t, srv, http.MethodGet, "/api/hub/executions/approval/approvals", "", "", "", headerCookie(admin)); rec.Code != http.StatusOK {
+		t.Fatalf("list = %d %s", rec.Code, rec.Body.String())
+	}
+	expired, err := srv.Approvals.Approval(context.Background(), "approval-expiring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expired.State != sessions.ApprovalExpired {
+		t.Fatalf("expired prompt state = %q", expired.State)
+	}
+}
+
+// Re-uploading the identical prompt must be accepted, not answered with a
+// conflict: the Hub stamps CreatedAt itself, so a retry can never be byte-equal.
+func TestApprovalRetryOfSamePromptIsAccepted(t *testing.T) {
+	srv, deviceToken, _ := approvalServer(t)
+	body := mustJSON(t, approvalBody(1, time.Now().UTC().Add(5*time.Minute)))
+	for i := 0; i < 2; i++ {
+		rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, body, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create %d = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	// A genuinely different prompt under the same id is still a conflict.
+	changed := approvalBody(1, time.Now().UTC().Add(5*time.Minute))
+	changed["title"] = "运行 rm -rf /"
+	rec := hubCall(t, srv, http.MethodPost, "/api/hub/executions/approval/approvals", deviceToken, mustJSON(t, changed), "", nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("changed prompt = %d %s", rec.Code, rec.Body.String())
 	}
 }
 

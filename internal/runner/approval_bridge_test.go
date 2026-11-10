@@ -13,8 +13,10 @@ import (
 type fakeApprovalAdapter struct {
 	prompts []sessions.ApprovalRequest
 	applied map[string]string
-	consume bool
-	code    string
+	// applyCount proves the action is delivered at most once.
+	applyCount int
+	consume    bool
+	code       string
 	// pendingErr fails the listing; applyErr fails only the delivery.
 	pendingErr error
 	applyErr   error
@@ -29,6 +31,7 @@ func (f *fakeApprovalAdapter) Apply(_ context.Context, id, decision string) (boo
 		f.applied = map[string]string{}
 	}
 	f.applied[id] = decision
+	f.applyCount++
 	if f.applyErr != nil {
 		return false, "", f.applyErr
 	}
@@ -39,6 +42,9 @@ type fakeApprovalTransport struct {
 	created   []sessions.ApprovalRequest
 	confirmed map[string]string
 	decisions []sessions.ApprovalRequest
+	// confirmFailures makes the first N confirmations fail, as a lost response
+	// would, without the Hub recording anything.
+	confirmFailures int
 }
 
 func (f *fakeApprovalTransport) CreateApproval(_ context.Context, _ string, key string, request sessions.ApprovalRequest) (sessions.ApprovalRequest, error) {
@@ -54,6 +60,10 @@ func (f *fakeApprovalTransport) ListApprovals(context.Context, string, string) (
 }
 
 func (f *fakeApprovalTransport) ConfirmApproval(_ context.Context, _ string, _ string, id, decision string, consumed bool, code string) (sessions.ApprovalRequest, error) {
+	if f.confirmFailures > 0 {
+		f.confirmFailures--
+		return sessions.ApprovalRequest{}, errors.New("confirmation lost")
+	}
 	if f.confirmed == nil {
 		f.confirmed = map[string]string{}
 	}
@@ -77,6 +87,40 @@ func testPrompt() sessions.ApprovalRequest {
 		ID: "approval-1", Revision: 1, Action: "command", Title: "运行 npm test",
 		Detail: "npm test", Options: []string{sessions.DecisionAllowOnce, sessions.DecisionDeny},
 		ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+	}
+}
+
+// A confirmation that fails after the Agent already acted must be retried as a
+// confirmation. Replaying the action could answer a later prompt.
+func TestSyncApprovalsNeverAppliesTheSameDecisionTwice(t *testing.T) {
+	p, snap := approvalRunner(t)
+	transport := &fakeApprovalTransport{
+		decisions: []sessions.ApprovalRequest{{
+			ID: "approval-1", SessionKey: "session-1", RunID: "run-1", Revision: 1,
+			State: sessions.ApprovalDecided, Decision: sessions.DecisionAllowOnce,
+		}},
+		confirmFailures: 1,
+	}
+	adapter := &fakeApprovalAdapter{consume: true}
+	p.Approvals, p.ApprovalAdapter = transport, adapter
+
+	// First pass: the Agent is answered, but the confirmation is lost.
+	if err := p.syncApprovals(context.Background(), "token", snap); err == nil {
+		t.Fatal("a lost confirmation was reported as success")
+	}
+	if adapter.applyCount != 1 {
+		t.Fatalf("apply count = %d, want 1", adapter.applyCount)
+	}
+
+	// Second pass: only the confirmation is retried.
+	if err := p.syncApprovals(context.Background(), "token", snap); err != nil {
+		t.Fatal(err)
+	}
+	if adapter.applyCount != 1 {
+		t.Fatalf("the decision was applied twice: count = %d", adapter.applyCount)
+	}
+	if transport.confirmed["approval-1"] != sessions.DecisionAllowOnce {
+		t.Fatalf("confirmation was not retried: %+v", transport.confirmed)
 	}
 }
 

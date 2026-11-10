@@ -115,11 +115,16 @@ type ProtocolRunner struct {
 	// SessionPolicy is the transport policy stamped on lineages this Runner
 	// creates. Empty means the historical sync policy.
 	SessionPolicy string
-	Source        WorkspaceSource
-	Adapters      map[string]sessions.TranscriptAdapter
-	Acquire       func(context.Context, sessions.RunView) (AcquiredProcess, error)
-	BeforeStop    func(context.Context, string, ProtocolReceipt) error
-	Active        func(context.Context, string, ProtocolReceipt, ManagedProcess) error
+	// appliedApprovals remembers decisions already delivered to the adapter. A
+	// failed confirmation retries only the confirmation, never the action: an
+	// approval that reached the Agent twice could answer a later prompt.
+	approvalMu       sync.Mutex
+	appliedApprovals map[string]appliedApproval
+	Source           WorkspaceSource
+	Adapters         map[string]sessions.TranscriptAdapter
+	Acquire          func(context.Context, sessions.RunView) (AcquiredProcess, error)
+	BeforeStop       func(context.Context, string, ProtocolReceipt) error
+	Active           func(context.Context, string, ProtocolReceipt, ManagedProcess) error
 	// Capture freezes native objects locally; Publish performs network IO later.
 	// The capture mode is "quiesced" after a managed stop and "live" for a
 	// snapshot of a session whose process the Runner does not own.

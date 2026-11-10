@@ -31,6 +31,14 @@ type ApprovalTransport interface {
 	ConfirmApproval(ctx context.Context, token, sessionKey, id, decision string, consumed bool, errorCode string) (sessions.ApprovalRequest, error)
 }
 
+// appliedApproval records one decision already handed to the Agent adapter, so a
+// retried confirmation does not replay the action itself.
+type appliedApproval struct {
+	decision string
+	consumed bool
+	code     string
+}
+
 // syncApprovals publishes new prompts and applies recorded decisions for this
 // Runner's active Runs. It is bounded per pass and never blocks a Run: a failed
 // approval round only delays a prompt, it does not stop the Agent.
@@ -95,6 +103,20 @@ func (p *ProtocolRunner) syncRunApprovals(ctx context.Context, token string, s l
 		if request.RunID != run.ID || request.State != sessions.ApprovalDecided {
 			continue
 		}
+		// Apply at most once per prompt. A confirmation that failed after the Agent
+		// already acted must be retried as a confirmation, not as a second action.
+		p.approvalMu.Lock()
+		applied, already := p.appliedApprovals[request.ID]
+		p.approvalMu.Unlock()
+		if already && applied.decision == request.Decision {
+			if _, err := p.Approvals.ConfirmApproval(ctx, token, s.ID, request.ID, request.Decision, applied.consumed, applied.code); err != nil {
+				if errors.Is(err, sessions.ErrApprovalConflict) {
+					continue
+				}
+				return err
+			}
+			continue
+		}
 		consumed, code, applyErr := p.ApprovalAdapter.Apply(ctx, request.ID, request.Decision)
 		if applyErr != nil {
 			// The Agent may or may not have acted. Record that honestly instead of
@@ -102,6 +124,12 @@ func (p *ProtocolRunner) syncRunApprovals(ctx context.Context, token string, s l
 			code = "provider-error"
 			consumed = false
 		}
+		p.approvalMu.Lock()
+		if p.appliedApprovals == nil {
+			p.appliedApprovals = map[string]appliedApproval{}
+		}
+		p.appliedApprovals[request.ID] = appliedApproval{decision: request.Decision, consumed: consumed, code: code}
+		p.approvalMu.Unlock()
 		if _, err := p.Approvals.ConfirmApproval(ctx, token, s.ID, request.ID, request.Decision, consumed, code); err != nil {
 			if errors.Is(err, sessions.ErrApprovalConflict) {
 				continue

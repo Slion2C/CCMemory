@@ -44,7 +44,19 @@ func (s *Store) PutApproval(ctx context.Context, request sessions.ApprovalReques
 	err = tx.QueryRowContext(ctx, `SELECT state_json FROM execution_approvals WHERE approval_id = ?`, request.ID).Scan(&existing)
 	switch {
 	case err == nil:
-		if existing != string(raw) {
+		// A retry of the same prompt must be accepted, not answered with a
+		// conflict: CreatedAt is stamped here, so the stored copy always differs
+		// from the incoming bytes on that one field.
+		var stored sessions.ApprovalRequest
+		if json.Unmarshal([]byte(existing), &stored) != nil {
+			return sessions.ApprovalRequest{}, sessions.ErrApprovalConflict
+		}
+		stored.CreatedAt = request.CreatedAt
+		normalized, err := json.Marshal(stored)
+		if err != nil {
+			return sessions.ApprovalRequest{}, err
+		}
+		if string(normalized) != string(raw) {
 			return sessions.ApprovalRequest{}, sessions.ErrApprovalConflict
 		}
 		return request, nil
@@ -52,9 +64,12 @@ func (s *Store) PutApproval(ctx context.Context, request sessions.ApprovalReques
 		return sessions.ApprovalRequest{}, fmt.Errorf("无法读取审批：%w", err)
 	}
 
+	// Only prompts that are still live count against the cap. An expired row keeps
+	// its pending state until it is swept, and counting it here would let a Run
+	// permanently fill its quota with prompts nobody can answer.
 	var pending int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM execution_approvals WHERE run_id = ? AND state = ?`,
-		request.RunID, sessions.ApprovalPending).Scan(&pending); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM execution_approvals WHERE run_id = ? AND state = ? AND expires_at > ?`,
+		request.RunID, sessions.ApprovalPending, stamp(now)).Scan(&pending); err != nil {
 		return sessions.ApprovalRequest{}, fmt.Errorf("无法统计审批：%w", err)
 	}
 	if pending >= sessions.MaxApprovalPerRun {

@@ -20,6 +20,9 @@ type ApprovalService interface {
 	Approvals(context.Context, string, int) ([]sessions.ApprovalRequest, error)
 	DecideApproval(context.Context, string, int64, string, string, time.Time) (sessions.ApprovalRequest, error)
 	ConfirmApproval(context.Context, string, string, bool, string, time.Time) (sessions.ApprovalRequest, error)
+	// ExpireApprovals moves expired pending prompts to their terminal state, so a
+	// phone stops showing them as still waiting.
+	ExpireApprovals(context.Context, time.Time) error
 }
 
 const maxApprovalBody = 96 << 10
@@ -120,8 +123,23 @@ func (s *Server) approvalList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if principal.DeviceID == "" && !s.remoteAllowed(e, principal) {
+	// A device token may only read the prompts of the Run it owns. The execution
+	// view is keyed by lineage id alone, so without this check any paired device
+	// could read another repository's command text and file paths.
+	if principal.DeviceID != "" {
+		if e.Runs[e.CurrentRun].DeviceID != principal.DeviceID {
+			denyRepo(w)
+			return
+		}
+	} else if !s.remoteAllowed(e, principal) {
 		denyRepo(w)
+		return
+	}
+	// Sweep lazily: a prompt that is past its deadline must stop appearing as
+	// pending, and an unswept row would keep counting against the per-Run cap.
+	now := time.Now().UTC()
+	if err := s.Approvals.ExpireApprovals(r.Context(), now); err != nil {
+		approvalError(w, err)
 		return
 	}
 	list, err := s.Approvals.Approvals(r.Context(), e.Key, 50)
