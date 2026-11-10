@@ -87,6 +87,9 @@ func TestLiveChannelStatusBaselineDoesNotPauseProjectionAndIdleNoResume(t *testi
 func TestLiveChannelStatusProjectionLostAckRestart(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	l := f.liveFor(t)
+	// This case needs the projection to become due on the second pass: it tests a
+	// lost ACK, not the send timing, so pin the batching policy.
+	l.projDB = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
 	l.store = newRecordingStore()
 	ctx := context.Background()
 	now := time.Now()

@@ -35,38 +35,18 @@ type liveTurn struct {
 	// canonDone is set once canonical bodies reached the Hub in this pass. Delta
 	// planning and baselines wait for it, as they waited for the full flush before.
 	canonDone bool
-	// active marks a lease whose Agent process this Runner manages right now, so
-	// a reader is watching that conversation and projection may use its shorter
-	// quiet period. Observation-only leases keep the calmer background policy.
-	active bool
 	// skip marks flows that failed or were blocked in this pass. They are not
 	// retried until the next pass, and they never hold up the other flows.
 	skip map[string]bool
 }
 
-// managedActive reports whether this Runner started the Agent that owns the
-// lease. An initializing run already has its process and a running run is a live
-// conversation, so both use the short projection window; anything else is an
-// observation-only lease and keeps the background policy.
-func managedActive(s lineage.State) bool {
-	run, ok := s.Runs[s.CurrentRun]
-	if !ok {
-		return false
-	}
-	return run.State == sessions.RunRunning || run.State == "initializing"
-}
-
-// projectionDue applies the debounce this lease deserves. The stored projDB is
-// the background policy; an active managed run replaces it for this turn only.
+// projectionDue applies the projection policy. A zero-quiet policy means a
+// change is due on the very next observation, which is what a reader waiting on
+// a conversation needs; one pass still batches everything written in between.
 func (l *LiveSync) projectionDue(t *liveTurn) bool {
 	db := l.projDB
-	if db.Quiet <= 0 {
-		// A zero debounce would make every change due at once; keep the documented
-		// background policy when a caller has not configured one.
-		db = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
-	}
-	if t.active {
-		db = livesync.ProjectionDebounce(true)
+	if db.Quiet <= 0 && db.MaxWait <= 0 {
+		db = livesync.ProjectionPolicy()
 	}
 	return db.Due(t.now, t.tr.projChanged, t.tr.projDirty)
 }
@@ -110,7 +90,7 @@ func (l *LiveSync) observeTurn(ctx context.Context, now time.Time, token string,
 	if err != nil {
 		return nil, &liveSourceError{err}
 	}
-	t := &liveTurn{now: now, token: token, s: s, c: c, item: item, size: info.Size(), skip: map[string]bool{}, active: managedActive(s)}
+	t := &liveTurn{now: now, token: token, s: s, c: c, item: item, size: info.Size(), skip: map[string]bool{}}
 	t.beforeP, t.beforeD, t.diagnosticErr = l.channelSnapshot(s.ID, info.Size())
 	if t.diagnosticErr != nil {
 		log.Printf("live diagnostic initial cursor read failed (%s): %v", s.ID, t.diagnosticErr)

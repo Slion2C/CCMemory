@@ -166,6 +166,9 @@ func TestLivePublishLostReceiptReplaysSameBatch(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	f.cfg.LiveBootstrap = true
 	live := f.liveFor(t)
+	// Receipt handling is under test here, not the projection timing: pin the
+	// batching policy so this case stays independent of the production default.
+	live.projDB = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
 	live.store = newRecordingStore()
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
@@ -245,6 +248,9 @@ func TestReplayFailureDoesNotBlockProjection(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	f.cfg.LiveBootstrap = true
 	live := f.liveFor(t)
+	// Receipt handling is under test here, not the projection timing: pin the
+	// batching policy so this case stays independent of the production default.
+	live.projDB = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
 	live.store = newRecordingStore()
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
@@ -292,6 +298,9 @@ func TestLiveReceiptMismatchKeepsPendingAndReplays(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	f.cfg.LiveBootstrap = true
 	live := f.liveFor(t)
+	// Receipt handling is under test here, not the projection timing: pin the
+	// batching policy so this case stays independent of the production default.
+	live.projDB = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
 	live.store = newRecordingStore()
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
@@ -369,6 +378,9 @@ func TestLegacyDeltaTaskWithoutPublishIsDiscarded(t *testing.T) {
 	f := newPersistFixture(t, 3)
 	f.cfg.LiveBootstrap = true
 	live := f.liveFor(t)
+	// Receipt handling is under test here, not the projection timing: pin the
+	// batching policy so this case stays independent of the production default.
+	live.projDB = livesync.NewDebounce(livesync.DefaultProjectionQuiet)
 	live.store = newRecordingStore()
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)

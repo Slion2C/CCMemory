@@ -172,7 +172,7 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 		budgetMax: cfg.DeltaBytesPerHour,
 		bootstrap: cfg.LiveBootstrap,
 		deltaDB:   livesync.NewDebounce(cfg.DeltaInterval),
-		projDB:    livesync.NewDebounce(livesync.DefaultProjectionQuiet),
+		projDB:    livesync.ProjectionPolicy(),
 		wake:      make(chan struct{}, 1),
 		track:     map[string]*sourceTrack{},
 		done:      make(chan struct{}),

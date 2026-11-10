@@ -5,28 +5,21 @@ import "time"
 const (
 	// DefaultDeltaInterval is the quiet period before a changed source is uploaded as a delta.
 	DefaultDeltaInterval = 60 * time.Second
-	// DefaultProjectionQuiet is the quiet period before projected text is sent.
-	// Projection is near real time and does not wait for the delta interval.
+	// DefaultProjectionQuiet is the calmer policy available for tests and for
+	// callers that want batching. Production projection does not use it: a reader
+	// waiting on a conversation should not wait for the file to settle.
 	DefaultProjectionQuiet = 5 * time.Second
-	// ActiveProjectionQuiet applies while this Runner manages a running Agent for
-	// the lease: someone is reading that conversation, so waiting any quiet
-	// period shows every reply later than the file it came from. Zero means the
-	// change is due on the next observation; one pass still coalesces the writes
-	// that land between two observations into one envelope.
-	ActiveProjectionQuiet = time.Duration(0)
-	// ActiveProjectionMaxWait still sends while an Agent keeps writing, so a busy
-	// turn cannot starve its own projection.
-	ActiveProjectionMaxWait = 3 * time.Second
+	// ProjectionMaxWait still sends while an Agent keeps writing, so a busy turn
+	// can never starve its own projection.
+	ProjectionMaxWait = 3 * time.Second
 )
 
-// ProjectionDebounce is the debounce policy for one lease. A managed Agent sends
-// on the next observation; an observation-only lease keeps the calmer default so
-// background sessions do not spend budget just because a page is open.
-func ProjectionDebounce(active bool) Debounce {
-	if active {
-		return Debounce{Quiet: ActiveProjectionQuiet, MaxWait: ActiveProjectionMaxWait}
-	}
-	return NewDebounce(DefaultProjectionQuiet)
+// ProjectionPolicy is the single projection policy for this Runner: a changed
+// source is due on the next observation, and one pass still coalesces whatever
+// landed between two observations into one envelope. `--delta-interval` governs
+// canonical history and native deltas, not this stream.
+func ProjectionPolicy() Debounce {
+	return Debounce{Quiet: 0, MaxWait: ProjectionMaxWait}
 }
 
 // Debounce decides when a changed source is due.
