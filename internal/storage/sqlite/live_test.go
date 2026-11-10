@@ -404,3 +404,61 @@ func TestLivePublishPagesAndSearchesWithAuthorization(t *testing.T) {
 		t.Fatalf("unknown kind accepted: %v", err)
 	}
 }
+
+// The conversation view opens on the newest records and pages backwards, so a
+// long session never needs one forward page per record before showing the tail.
+func TestConversationReadsNewestWindowAndPagesBackwards(t *testing.T) {
+	f := newProtocolFixture(t)
+	claim := f.observe(f.a)
+	f.liveCheckpoint(claim, "ckpt-1", digestOf([]byte("checkpoint")))
+	cursor := lineage.LiveCursor{}
+	for i, batch := range []struct {
+		id   string
+		text string
+	}{{"p1", "第一"}, {"p2", "第二"}, {"p3", "第三"}} {
+		first := i == 0
+		checkpoint := ""
+		if first {
+			checkpoint = "ckpt-1"
+		}
+		manifest, end := f.projectionManifest(claim, batch.id, 1, first, cursor, batch.text)
+		cursor = end
+		q := f.liveRequest(claim, lineage.KindProjection, batch.id, manifest, first, checkpoint)
+		f.stage(q)
+		f.apply(q)
+	}
+
+	ctx := context.Background()
+	tail, err := f.svc.Conversation(ctx, actor(f.a), "x0", 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tail.Items) != 2 || !tail.HasEarlier {
+		t.Fatalf("tail window: %+v", tail)
+	}
+	if got := tail.Items[len(tail.Items)-1].Projection.Messages[0].Text; got != "第三" {
+		t.Fatalf("newest item = %q, want the last record", got)
+	}
+	if tail.NewestSeq <= tail.OldestSeq || tail.OldestSeq == 0 {
+		t.Fatalf("cursors = oldest %d newest %d", tail.OldestSeq, tail.NewestSeq)
+	}
+
+	earlier, err := f.svc.Conversation(ctx, actor(f.a), "x0", tail.OldestSeq, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(earlier.Items) != 1 || earlier.HasEarlier || earlier.Items[0].Projection.Messages[0].Text != "第一" {
+		t.Fatalf("earlier window: %+v", earlier)
+	}
+
+	if _, err := f.svc.Conversation(ctx, actor(f.a), "x0", -1, 2); !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("negative cursor: %v", err)
+	}
+	if _, err := f.svc.Conversation(ctx, actor(f.a), "x0", 0, 0); !errors.Is(err, lineage.ErrConflict) {
+		t.Fatalf("zero limit: %v", err)
+	}
+	other := lineage.Caller{Principal: "device:x", DeviceID: "x", Repos: []string{"git:host/other"}}
+	if _, err := f.svc.Conversation(ctx, other, "x0", 0, 10); !errors.Is(err, lineage.ErrForbidden) {
+		t.Fatalf("cross-repo conversation: %v", err)
+	}
+}

@@ -196,6 +196,40 @@ func (s *Server) protocolLiveSearch(w http.ResponseWriter, r *http.Request) {
 
 // livePaging reads after and limit. Out-of-range values are rejected by the
 // service, so this only parses the numbers.
+// protocolConversation returns one projection window read from the tail. The
+// conversation view opens on the newest records instead of paging forward from
+// the oldest one, and `before` pages strictly older history.
+func (s *Server) protocolConversation(w http.ResponseWriter, r *http.Request) {
+	if s.Protocol == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	before := int64(0)
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			fail(w, http.StatusBadRequest, "invalid_conversation_cursor")
+			return
+		}
+		before = parsed
+	}
+	limit := int64(128)
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			fail(w, http.StatusBadRequest, "invalid_live_limit")
+			return
+		}
+		limit = parsed
+	}
+	page, err := s.Protocol.Conversation(r.Context(), protocolCaller(r), r.PathValue("id"), before, int(limit))
+	if err != nil {
+		protocolError(w, err)
+		return
+	}
+	response(w, page)
+}
+
 func livePaging(w http.ResponseWriter, r *http.Request, defaultLimit int64) (int64, int64, bool) {
 	after := int64(0)
 	if raw := r.URL.Query().Get("after"); raw != "" {

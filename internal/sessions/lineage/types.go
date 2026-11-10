@@ -468,6 +468,9 @@ type Transaction interface {
 	AppendLive(lineage string, items []LiveItem) error
 	// LiveItems returns up to limit items with Seq greater than after.
 	LiveItems(lineage, kind string, after int64, limit int) ([]LiveItem, error)
+	// LiveItemsBefore returns up to limit items with Seq lower than before,
+	// newest first. A zero before starts at the newest item.
+	LiveItemsBefore(lineage, kind string, before int64, limit int) ([]LiveItem, error)
 	// SearchLive returns projection items whose message text contains query,
 	// newest first. Delta items carry no searchable text.
 	SearchLive(lineage, query string, limit int) ([]LiveItem, error)

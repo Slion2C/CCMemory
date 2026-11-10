@@ -176,6 +176,60 @@ type LivePage struct {
 	HasMore   bool       `json:"hasMore"`
 }
 
+// ConversationPage is one window of projection records read newest-first from
+// the tail. Items stay in native order so a conversation can append them, and
+// the two cursors keep history paging independent from the incremental cursor.
+type ConversationPage struct {
+	Kind       string     `json:"kind"`
+	Authority  string     `json:"authority"`
+	Items      []LiveItem `json:"items"`
+	OldestSeq  int64      `json:"oldestSeq"`
+	NewestSeq  int64      `json:"newestSeq"`
+	HasEarlier bool       `json:"hasEarlier"`
+}
+
+// Conversation reads one projection window from the tail: no `before` starts at
+// the newest record, and a cursor pages strictly older history. It never walks
+// the whole projection history, so opening a long session costs one bounded
+// query instead of one page per record.
+func (s *Service) Conversation(ctx context.Context, caller Caller, id string, before int64, limit int) (ConversationPage, error) {
+	if before < 0 || limit < 1 || limit > maxLivePageLimit {
+		return ConversationPage{}, ErrConflict
+	}
+	var page ConversationPage
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !allowed(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		items, err := tx.LiveItemsBefore(id, KindProjection, before, limit+1)
+		if err != nil {
+			return err
+		}
+		page = ConversationPage{Kind: KindProjection, Authority: AuthorityHistoryOnly, Items: []LiveItem{}}
+		if len(items) > limit {
+			page.HasEarlier = true
+			items = items[:limit]
+		}
+		// The store returns newest-first to stay index friendly; reading order is
+		// oldest-first, so the window is reversed once here.
+		for i := len(items) - 1; i >= 0; i-- {
+			item := items[i]
+			item.Authority = AuthorityHistoryOnly
+			page.Items = append(page.Items, item)
+		}
+		if len(page.Items) > 0 {
+			page.OldestSeq = page.Items[0].Seq
+			page.NewestSeq = page.Items[len(page.Items)-1].Seq
+		}
+		return nil
+	})
+	return page, err
+}
+
 // LiveSearch returns projection hits. Every hit is labelled history-only.
 type LiveSearch struct {
 	Query     string     `json:"query"`

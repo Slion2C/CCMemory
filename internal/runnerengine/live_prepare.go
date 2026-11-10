@@ -32,11 +32,14 @@ type livePreparations struct {
 	jobs    map[string]*livePreparation
 	queue   chan *livePreparation
 	stopped chan struct{}
+	// onDone reports that one job left the queue. The live worker uses it to run
+	// a pass immediately instead of waiting for the next quiet-period check.
+	onDone func()
 }
 
-func newLivePreparations(owner context.Context) *livePreparations {
+func newLivePreparations(owner context.Context, onDone func()) *livePreparations {
 	ctx, cancel := context.WithCancel(owner)
-	p := &livePreparations{ctx: ctx, cancel: cancel, jobs: map[string]*livePreparation{}, queue: make(chan *livePreparation, livePreparationLimit), stopped: make(chan struct{})}
+	p := &livePreparations{ctx: ctx, cancel: cancel, jobs: map[string]*livePreparation{}, queue: make(chan *livePreparation, livePreparationLimit), stopped: make(chan struct{}), onDone: onDone}
 	var workers sync.WaitGroup
 	workers.Add(livePreparationWorkers)
 	for i := 0; i < livePreparationWorkers; i++ {
@@ -53,6 +56,9 @@ func newLivePreparations(owner context.Context) *livePreparations {
 						job.value, job.err = runLivePreparation(job.ctx, job.fn)
 					}
 					close(job.done)
+					if p.onDone != nil {
+						p.onDone()
+					}
 				}
 			}
 		}()
@@ -185,7 +191,7 @@ func (l *LiveSync) prepare(ctx context.Context, key, version string, fn func(con
 	}
 	l.prepareMu.Lock()
 	if l.preparations == nil || l.preparations.ctx.Err() != nil {
-		l.preparations = newLivePreparations(ctx)
+		l.preparations = newLivePreparations(ctx, l.notifyWake)
 	}
 	p := l.preparations
 	l.prepareMu.Unlock()

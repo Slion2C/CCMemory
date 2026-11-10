@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 
 export type Resource =
-  "directory" | "devices" | "executions" | "history" | "launches" | "all";
+  | "directory" | "devices" | "executions" | "history" | "launches" | "live" | "all";
 export function notifyResource(resource: Resource) {
   window.dispatchEvent(
     new CustomEvent("agentrepo-change", { detail: resource }),

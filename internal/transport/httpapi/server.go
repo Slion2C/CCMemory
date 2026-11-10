@@ -232,6 +232,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live-status", s.protocolLiveStatus)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/search", s.protocolLiveSearch)
 	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/live/{kind}", s.protocolLiveItems)
+	mux.HandleFunc("GET /api/hub/protocol/lineages/{id}/conversation", s.protocolConversation)
 	mux.HandleFunc("GET /api/hub/protocol/recovery/keys", s.recoveryListKeys)
 	mux.HandleFunc("POST /api/hub/protocol/recovery/keys", s.recoveryRegisterKey)
 	mux.HandleFunc("POST /api/hub/protocol/recovery/keys/{id}/revoke", s.recoveryRevokeKey)

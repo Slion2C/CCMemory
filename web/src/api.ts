@@ -551,6 +551,36 @@ export function liveItems(
   );
 }
 
+/**
+ * One conversation window read from the newest projection record. Items stay in
+ * native order; `oldestSeq` pages older history and `newestSeq` drives the
+ * incremental cursor, so history paging cannot block new replies.
+ */
+export type ConversationPage = {
+  kind: string;
+  authority: "history-only";
+  items: LiveItem[];
+  oldestSeq: number;
+  newestSeq: number;
+  hasEarlier: boolean;
+};
+
+/**
+ * conversationItems reads projection windows from the tail. Omitting `before`
+ * opens on the newest records instead of walking the whole projection history.
+ */
+export function conversationItems(
+  lineageId: string,
+  before = 0,
+  limit = 128,
+): Promise<ConversationPage> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before > 0) params.set("before", String(before));
+  return api<ConversationPage>(
+    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/conversation?${params}`,
+  );
+}
+
 /** Search only stored history-only projection text, with a bounded hit limit. */
 export function liveSearch(
   lineageId: string,

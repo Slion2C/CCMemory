@@ -17,7 +17,7 @@ func preparationContext(t *testing.T) context.Context {
 }
 func preparationQueue(t *testing.T, ctx context.Context) *livePreparations {
 	t.Helper()
-	p := newLivePreparations(ctx)
+	p := newLivePreparations(ctx, nil)
 	t.Cleanup(func() { _ = p.close(ctx) })
 	return p
 }
@@ -143,7 +143,7 @@ func TestLivePreparationPanicFailsClosedWithoutKillingQueue(t *testing.T) {
 func TestLivePreparationShutdownFailureRemainsVisibleAfterDone(t *testing.T) {
 	owner, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	queue := newLivePreparations(context.Background())
+	queue := newLivePreparations(context.Background(), nil)
 	gate := make(chan struct{})
 	started := make(chan struct{})
 	var once sync.Once

@@ -63,6 +63,26 @@ func (t *protocolTx) LiveItems(lineageID, kind string, after int64, limit int) (
 	return scanLiveItems(rows)
 }
 
+// LiveItemsBefore reads one conversation window backwards from before. The
+// newest-first order keeps the query on the same index as the forward pager, so
+// opening a long session never scans its whole projection history.
+func (t *protocolTx) LiveItemsBefore(lineageID, kind string, before int64, limit int) ([]lineage.LiveItem, error) {
+	if before > 0 {
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT seq,item_json FROM protocol_live_items WHERE lineage_id=? AND kind=? AND seq<? ORDER BY seq DESC LIMIT ?`, lineageID, kind, before, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanLiveItems(rows)
+	}
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT seq,item_json FROM protocol_live_items WHERE lineage_id=? AND kind=? ORDER BY seq DESC LIMIT ?`, lineageID, kind, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLiveItems(rows)
+}
+
 func (t *protocolTx) SearchLive(lineageID, query string, limit int) ([]lineage.LiveItem, error) {
 	// instr with lower() is a plain substring match, so user input cannot act as
 	// a LIKE pattern. lower() folds ASCII only, which is what the match needs.

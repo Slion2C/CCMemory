@@ -8,7 +8,24 @@ const (
 	// DefaultProjectionQuiet is the quiet period before projected text is sent.
 	// Projection is near real time and does not wait for the delta interval.
 	DefaultProjectionQuiet = 5 * time.Second
+	// ActiveProjectionQuiet applies while this Runner manages a running Agent for
+	// the lease: a reader is watching that conversation, so the background quiet
+	// period would show every reply several seconds late.
+	ActiveProjectionQuiet = time.Second
+	// ActiveProjectionMaxWait still sends while an Agent keeps writing, so a busy
+	// turn cannot starve its own projection.
+	ActiveProjectionMaxWait = 3 * time.Second
 )
+
+// ProjectionDebounce is the debounce policy for one lease. A managed Agent uses
+// the short active window; an observation-only lease keeps the calmer default so
+// background sessions do not spend budget just because a page is open.
+func ProjectionDebounce(active bool) Debounce {
+	if active {
+		return Debounce{Quiet: ActiveProjectionQuiet, MaxWait: ActiveProjectionMaxWait}
+	}
+	return NewDebounce(DefaultProjectionQuiet)
+}
 
 // Debounce decides when a changed source is due.
 type Debounce struct {

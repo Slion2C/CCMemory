@@ -98,7 +98,7 @@ func (l *LiveSync) deltaBacklog(t *liveTurn) bool {
 
 func (l *LiveSync) projectionBacklog(t *liveTurn) bool {
 	pending, err := (livesync.ProjectionStore{Dir: l.dir}).HasPending(t.s.ID)
-	return err != nil || pending || l.projDB.Due(t.now, t.tr.projChanged, t.tr.projDirty)
+	return err != nil || pending || l.projectionDue(t)
 }
 
 func (l *LiveSync) runDeltaUnit(ctx context.Context, t *liveTurn) error {

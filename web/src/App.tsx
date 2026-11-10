@@ -250,7 +250,7 @@ export default function App() {
         if (!active()) return;
         try {
           const resource = (JSON.parse((event as MessageEvent<string>).data) as { resource: Resource }).resource;
-          if (["directory", "devices", "executions", "launches"].includes(resource)) notifyResource(resource);
+          if (["directory", "devices", "executions", "launches", "live"].includes(resource)) notifyResource(resource);
         } catch { /* malformed hints carry no authority */ }
       });
       stream.onerror = () => {

@@ -39,8 +39,9 @@ const (
 	// maxDependencyUpdatesPerDelta bounds the companion updates in one delta manifest.
 	maxDependencyUpdatesPerDelta = 256
 	// liveTick is how often the worker looks at leases. Projection is due after
-	// its own quiet period, so this only bounds reaction time.
-	liveTick = livesync.DefaultProjectionQuiet
+	// its own quiet period, so this only bounds reaction time; a finished
+	// preparation wakes the worker immediately instead of waiting for the tick.
+	liveTick = time.Second
 	// liveBudgetWindow is the window of the persisted upload budget.
 	liveBudgetWindow = time.Hour
 )
@@ -109,6 +110,10 @@ type LiveSync struct {
 	prepareMu             sync.Mutex
 	preparations          *livePreparations
 	preparationCloseError error
+	// wake carries "a preparation finished" to Run. It is buffered and lossy on
+	// purpose: one pending wake is enough to re-check every lease, and a busy
+	// queue must never block a worker that is closing a job.
+	wake chan struct{}
 
 	mu      sync.Mutex
 	token   string
@@ -167,6 +172,7 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 		bootstrap: cfg.LiveBootstrap,
 		deltaDB:   livesync.NewDebounce(cfg.DeltaInterval),
 		projDB:    livesync.NewDebounce(livesync.DefaultProjectionQuiet),
+		wake:      make(chan struct{}, 1),
 		track:     map[string]*sourceTrack{},
 		done:      make(chan struct{}),
 	}
@@ -227,7 +233,23 @@ func (l *LiveSync) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			l.tick(ctx)
+		case <-l.wake:
+			// A preparation finished: consume it now so the upload starts with
+			// this tick instead of the next quiet-period check.
+			l.tick(ctx)
 		}
+	}
+}
+
+// notifyWake asks Run for one extra pass without blocking. A full buffer means a
+// pass is already scheduled, which is the same outcome.
+func (l *LiveSync) notifyWake() {
+	if l.wake == nil {
+		return
+	}
+	select {
+	case l.wake <- struct{}{}:
+	default:
 	}
 }
 
