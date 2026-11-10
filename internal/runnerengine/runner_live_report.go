@@ -26,26 +26,24 @@ type diagnosticOutbox struct {
 }
 
 func diagnosticChannel(c liveChannelStatus) lineage.LiveChannelDiagnostic {
-	code := "none"
-	if c.Error != "" {
-		code = "unknown"
+	return livesync.DiagnosticChannel(c, liveErrorCode)
+}
+
+// liveErrorCode maps only explicit local conditions to wire codes. Raw errors
+// can contain native paths or command arguments and stay "unknown".
+func liveErrorCode(text string) string {
+	switch text {
+	case ErrNeedBaseline.Error():
+		return "baseline_required"
+	case ErrLiveBudget.Error():
+		return "budget"
+	case livesync.ErrBudgetRequestTooLarge.Error():
+		return "budget_capacity"
+	case hubclient.ErrBlobThrottled.Error():
+		return "quota"
+	default:
+		return "unknown"
 	}
-	// Raw errors can contain native paths or command arguments. Only explicit
-	// known local conditions cross the wire; everything else is a fixed code.
-	if c.Error == ErrNeedBaseline.Error() {
-		code = "baseline_required"
-	}
-	if c.Error == ErrLiveBudget.Error() {
-		code = "budget"
-	}
-	if c.Error == livesync.ErrBudgetRequestTooLarge.Error() {
-		code = "budget_capacity"
-	}
-	// Only the static throttle text maps to quota. A wrapped or augmented copy stays unknown.
-	if c.Error == hubclient.ErrBlobThrottled.Error() {
-		code = "quota"
-	}
-	return lineage.LiveChannelDiagnostic{Pending: c.Pending, SourceOffset: c.SourceOffset, AckOffset: c.AckOffset, Generation: c.Generation, GenerationKnown: c.GenerationKnown, BaselineID: c.BaselineID, LastAckObservedAt: c.LastAck, ErrorCode: code}
 }
 
 // quotaStatusAdvertised reads the capability learned from the latest snapshot.
@@ -57,10 +55,7 @@ func (l *LiveSync) quotaStatusAdvertised() bool {
 // downgradeQuotaCode turns the quota code into the generic fixed code for a Hub
 // that did not advertise it. Every other field is kept as it was.
 func downgradeQuotaCode(c lineage.LiveChannelDiagnostic) lineage.LiveChannelDiagnostic {
-	if c.ErrorCode == "quota" {
-		c.ErrorCode = "unknown"
-	}
-	return c
+	return livesync.DowngradeQuotaCode(c)
 }
 
 // One durable pending request per lineage/fence, rate-limited even when state
