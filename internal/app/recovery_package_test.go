@@ -651,6 +651,13 @@ func (s *recoveryTestStore) ProtocolTransaction(ctx context.Context, fn func(lin
 	return fn(&recoveryTestTx{store: s})
 }
 
+func (s *recoveryTestStore) RecoveryTransaction(ctx context.Context, fn func(lineage.RecoveryTransaction) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn(&recoveryTestTx{store: s})
+}
+
 type recoveryTestTx struct {
 	// RecoveryTransaction promotes the full protocol and recovery method set so
 	// the test transaction satisfies s.transaction's type assertion. Any method

@@ -253,7 +253,7 @@ func allowed(c Caller, repo string) bool {
 	return false
 }
 func runtimeEqual(a, b Runtime) bool { return a == b && a.Generation > 0 }
-func currentRuntime(tx Transaction, r Runtime) error {
+func currentRuntime(tx RuntimeTx, r Runtime) error {
 	stored, err := tx.Runtime(r.DeviceID)
 	if errors.Is(err, ErrMissing) || (err == nil && !runtimeEqual(stored, r)) {
 		return ErrFenced
@@ -547,7 +547,7 @@ func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
 }
 
 // Expire applies clock/runtime fences without claiming that a process stopped.
-func Expire(tx Transaction, state *State, now time.Time) error {
+func Expire(tx StateRuntimeTx, state *State, now time.Time) error {
 	for id, run := range state.Runs {
 		if run.State != "pending" || run.Runtime.Generation == 0 {
 			continue
@@ -603,7 +603,7 @@ func owns(state *State, q Request) error {
 	return nil
 }
 
-func boundCopy(tx Transaction, state *State, q Request) (Copy, error) {
+func boundCopy(tx CopyTx, state *State, q Request) (Copy, error) {
 	c, err := tx.Copy(q.Copy.ID)
 	if err != nil {
 		return c, err
@@ -622,7 +622,7 @@ func boundCopy(tx Transaction, state *State, q Request) (Copy, error) {
 	return c, nil
 }
 
-func prefix(tx Transaction, id string, head Head) (bool, error) {
+func prefix(tx HistoryTx, id string, head Head) (bool, error) {
 	if !head.Valid() {
 		return false, ErrConflict
 	}

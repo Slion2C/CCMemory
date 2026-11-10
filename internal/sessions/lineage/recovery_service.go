@@ -29,15 +29,22 @@ type RecoveryPackage struct {
 	SessionScope         string
 }
 
+// RecoveryStore is the explicit recovery transaction port. A storage adapter
+// either implements it or recovery is unavailable; callers never discover the
+// capability by downcasting an ordinary transaction.
+type RecoveryStore interface {
+	RecoveryTransaction(context.Context, func(RecoveryTransaction) error) error
+}
+
 // RecoveryService manages recovery trust records for administrators. Task issue and submit are
 // not part of this type yet.
 type RecoveryService struct {
-	store Store
+	store RecoveryStore
 	opts  RecoveryOptions
 }
 
 // NewRecoveryService returns a service with recovery disabled unless opts.Enabled is true.
-func NewRecoveryService(store Store, opts RecoveryOptions) *RecoveryService {
+func NewRecoveryService(store RecoveryStore, opts RecoveryOptions) *RecoveryService {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -50,16 +57,12 @@ func NewRecoveryService(store Store, opts RecoveryOptions) *RecoveryService {
 // serviceEnabled reports the fixed service switch for future task methods.
 func (s *RecoveryService) serviceEnabled() bool { return s.opts.Enabled }
 
-// transaction runs fn inside the store's protocol transaction. A store whose transaction does not
-// implement RecoveryTransaction refuses every recovery operation.
+// transaction runs fn inside the explicit recovery transaction.
 func (s *RecoveryService) transaction(ctx context.Context, fn func(RecoveryTransaction) error) error {
-	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
-		rtx, ok := tx.(RecoveryTransaction)
-		if !ok {
-			return ErrUnsupported
-		}
-		return fn(rtx)
-	})
+	if s.store == nil {
+		return ErrUnsupported
+	}
+	return s.store.RecoveryTransaction(ctx, fn)
 }
 
 // requireAdmin refuses a caller with no principal and a caller that is not an administrator.

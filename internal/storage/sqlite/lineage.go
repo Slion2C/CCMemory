@@ -42,6 +42,19 @@ func (s *Store) ProtocolTransaction(ctx context.Context, change func(lineage.Tra
 	return tx.Commit()
 }
 
+// RecoveryTransaction opens the same protocol transaction and exposes the
+// explicit recovery extension. The type assertion lives here, in the adapter,
+// not in every recovery caller.
+func (s *Store) RecoveryTransaction(ctx context.Context, change func(lineage.RecoveryTransaction) error) error {
+	return s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		rtx, ok := tx.(lineage.RecoveryTransaction)
+		if !ok {
+			return lineage.ErrUnsupported
+		}
+		return change(rtx)
+	})
+}
+
 // applyRecovery installs the proof context a state read is allowed to use. A disabled read installs
 // the empty set without touching the trust tables. A resolver error fails the read closed: it never
 // returns a state with authority it could not verify.
