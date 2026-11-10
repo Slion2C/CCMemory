@@ -116,7 +116,7 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 
 // CreateSession creates an empty logical session. It does not start anything.
 func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string) (SessionView, error) {
-	if !caller.Admin || !productID(id) || s.agents == nil || !s.agents.Supported(agent) {
+	if !caller.Admin || !productID(id) || agent == "" || (s.agents != nil && !s.agents.Supported(agent)) {
 		return SessionView{}, ErrForbidden
 	}
 	if title == "" {
@@ -204,7 +204,7 @@ func (s *Service) replaceListening(tx Transaction, caller Caller, device string,
 		if !validID(v.ID) || len(v.ID) > 128 || !sessionsNativeKey(v.NativeKey) || !visible(caller, v.RepoKey) {
 			continue
 		}
-		if s.agents == nil || !s.agents.Supported(v.Agent) {
+		if v.Agent == "" || (s.agents != nil && !s.agents.Supported(v.Agent)) {
 			continue
 		}
 		seen[v.ID] = true

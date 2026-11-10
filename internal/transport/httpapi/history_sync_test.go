@@ -11,7 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/devices"
@@ -199,7 +199,7 @@ func newHistoryServer(t *testing.T, data string) (*Server, *sqlite.Store, func()
 	dev := devices.NewDevices(st, nil)
 	source := sqlite.Source{Store: st, DeviceID: st.DeviceID()}
 	support := sessions.RepositorySupport{Online: func(id string) bool { return dev != nil && dev.Online(id) }}
-	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agents.Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(data, "metadata.json")}, support)
+	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agentcatalog.Default().Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(data, "metadata.json")}, support)
 	authn := auth.NewAuthenticator(st, "admin-pass")
 	srv := &Server{Sessions: svc, Auth: authn, Devices: dev, Events: svc, AllowedHosts: Hosts("7433")}
 	cleanup := func() { srv.BeginShutdown(); srv.WaitRunners(); srv.WaitHandlers(); _ = st.Close() }

@@ -11,11 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/content"
 	"agentrepo/internal/protocol/hub"
 	"agentrepo/internal/sessions"
+
 	"github.com/coder/websocket"
 )
 
@@ -34,7 +35,7 @@ func testHandoff(t *testing.T, guided bool) {
 	defer cleanup()
 	srv.Executions = sessions.NewExecutions(st)
 	srv.Blobs = content.NewBlobs(st, dir)
-	srv.StateEngine = agents.StateEngine()
+	srv.StateEngine = agentcatalog.Default().StateEngine()
 	admin := loginAdmin(t, srv)
 	key := sessions.Key("claude", authIDA)
 	home := t.TempDir()
@@ -134,7 +135,7 @@ func testHandoff(t *testing.T, guided bool) {
 		handoff = "guided"
 	}
 	call("", sessions.ExecutionRequest{Action: "activate", HandoffID: handoff}, 409)
-	uploaded, err := agents.StateEngine().Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
+	uploaded, err := agentcatalog.Default().StateEngine().Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return "", err

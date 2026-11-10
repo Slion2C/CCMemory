@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agentstate"
@@ -137,7 +137,7 @@ func newRecoveryPackageFixture(t *testing.T, transcript string) *recoveryPackage
 		}},
 		CreatedAt: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC),
 	}
-	rawManifest, err := agents.StateEngine().MarshalManifest(m)
+	rawManifest, err := agentcatalog.Default().StateEngine().MarshalManifest(m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestTextOnlyRecoveryPackageAcceptsCodexMainTranscript(t *testing.T) {
 		}},
 		CreatedAt: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC),
 	}
-	rawManifest, err := agents.StateEngine().MarshalManifest(m)
+	rawManifest, err := agentcatalog.Default().StateEngine().MarshalManifest(m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestTextOnlyRecoveryPackageRejectsEveryCompanionKind(t *testing.T) {
 				Kind:   kind,
 				SHA256: companionSHA,
 			})
-			raw, err := agents.StateEngine().MarshalManifest(m)
+			raw, err := agentcatalog.Default().StateEngine().MarshalManifest(m)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -405,7 +405,7 @@ func TestTextOnlyRecoveryPackageRejectsUnknownManifestFormat(t *testing.T) {
 // must not reach any proof path, even when the engine factory can construct a
 // v2 engine elsewhere.
 func TestTextOnlyRecoveryScopeStaysOnManifestV1(t *testing.T) {
-	engine := agents.StateEngine()
+	engine := agentcatalog.Default().StateEngine()
 	_, err := textOnlyAdapter(engine, agentstate.Manifest{
 		Format: agentstate.ManifestFormatV2,
 		Agent:  claude.Agent,

@@ -58,7 +58,7 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
@@ -368,7 +368,7 @@ func phase9StageRecoveryTarget(t *testing.T, ctx context.Context, hubURL, hubDir
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := agents.StateEngine()
+	engine := agentcatalog.Default().StateEngine()
 	manifest, err := engine.ReadManifest(rawManifest)
 	if err != nil {
 		t.Fatalf("read frozen manifest: %v", err)

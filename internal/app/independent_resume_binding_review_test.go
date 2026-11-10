@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 )
@@ -35,14 +35,14 @@ func TestProductionCheckpointVerifierAllowsUnprovenRestoreAndRejectsCorruption(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := agents.StateEngine().ReadManifest(raw)
+	manifest, err := agentcatalog.Default().StateEngine().ReadManifest(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 	copy := lineage.Copy{NativeKey: manifest.SessionKey}
 	evidence := func(cp lineage.Checkpoint) error {
-		return verifyCheckpointEvidence(ctx, dir, agents.StateEngine(), copy, cp)
+		return verifyCheckpointEvidence(ctx, dir, agentcatalog.Default().StateEngine(), copy, cp)
 	}
 
 	if err := protocolCheckpointVerifier(dir)(ctx, copy, cp); err != nil {

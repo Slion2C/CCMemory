@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/platform/safefs"
@@ -135,7 +135,7 @@ func TestAttachmentDefaultManifestStaysV1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := agents.StateEngine()
+	engine := agentcatalog.Default().StateEngine()
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -532,10 +532,10 @@ func TestAttachmentRestoreOrdersDependenciesAndRewritesTarget(t *testing.T) {
 }
 
 func TestAttachmentCapabilitiesComeFromTheBuiltEngine(t *testing.T) {
-	if got := nativeStateCapabilities(agents.StateEngine()); len(got) != 0 {
+	if got := nativeStateCapabilities(agentcatalog.Default().StateEngine()); len(got) != 0 {
 		t.Fatalf("v1 engine advertised %v", got)
 	}
-	v2, err := agents.StateEngineWithAttachments(agentstate.AttachmentPolicy{AllowedRoots: []string{t.TempDir()}})
+	v2, err := agentcatalog.Default().StateEngineWithAttachments(agentstate.AttachmentPolicy{AllowedRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func TestBuildRecoveryEngineValidatesPolicyBeforeUse(t *testing.T) {
 		t.Fatal("an unsupported mode must not accept an attachment policy")
 	}
 	// A test-injected engine keeps its semantics even when a policy is present.
-	injected := agents.StateEngine()
+	injected := agentcatalog.Default().StateEngine()
 	cfg := Config{Kind: Runner, AttachmentPolicy: &agentstate.AttachmentPolicy{}, RunnerConfig: RunnerConfig{stateEngine: injected}}
 	got, err := cfg.buildRecoveryEngine()
 	if err != nil || got != injected {

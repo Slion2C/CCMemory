@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	claude "agentrepo/internal/agents/claude"
 	agentstate "agentrepo/internal/agentstate"
 	"agentrepo/internal/sessions"
@@ -70,7 +70,7 @@ func TestAgentStateRoundTripsThroughHubBlobs(t *testing.T) {
 			Kind:       kind,
 		})
 	}
-	result, err := agents.StateEngine().Export(context.Background(), session, upload)
+	result, err := agentcatalog.Default().StateEngine().Export(context.Background(), session, upload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestAgentStateRoundTripsThroughHubBlobs(t *testing.T) {
 	fetch := func(ctx context.Context, digest, dest string) error {
 		return client.Download(ctx, digest, dest)
 	}
-	staged, err := agents.StateEngine().Stage(context.Background(), result.Manifest, t.TempDir(), fetch)
+	staged, err := agentcatalog.Default().StateEngine().Stage(context.Background(), result.Manifest, t.TempDir(), fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,11 +96,11 @@ func TestAgentStateRoundTripsThroughHubBlobs(t *testing.T) {
 		AuthReady:    true,
 		AuthMethod:   "oauth_token",
 	}
-	plan, err := agents.StateEngine().PlanRestore(result.Manifest, staged, target)
+	plan, err := agentcatalog.Default().StateEngine().PlanRestore(result.Manifest, staged, target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := agents.StateEngine().ApplyRestore(context.Background(), plan); err != nil {
+	if err := agentcatalog.Default().StateEngine().ApplyRestore(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
 

@@ -10,7 +10,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/sessions"
 	sessionfs "agentrepo/internal/storage/sessionfs"
 	terminal "agentrepo/internal/terminal"
@@ -29,7 +29,7 @@ func testTerminalServer(t *testing.T, catalog *sessionfs.Catalog, dataDir string
 	var assets fs.FS = fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
 	}
-	return &Server{Sessions: legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: catalog}, Terminal: manager, Assets: assets, AllowedHosts: Hosts("7433")}, manager
+	return &Server{Sessions: legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: catalog}, Terminal: manager, Assets: assets, AllowedHosts: Hosts("7433")}, manager
 }
 
 func selfPath(t *testing.T) string {

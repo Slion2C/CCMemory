@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -47,7 +47,7 @@ func TestIndependentVerifierChecksNativePackageWithoutResumeEvidence(t *testing.
 		}
 	}
 	evidence := func(cp lineage.Checkpoint) error {
-		return verifyCheckpointEvidence(ctx, dir, agents.StateEngine(), copy, cp)
+		return verifyCheckpointEvidence(ctx, dir, agentcatalog.Default().StateEngine(), copy, cp)
 	}
 	if err := protocolCheckpointVerifier(dir)(ctx, copy, cp); err != nil {
 		t.Fatalf("partial native package was rejected: %v", err)
