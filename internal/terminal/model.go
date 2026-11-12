@@ -7,13 +7,20 @@ import (
 // Launch is the public shape returned by POST /api/sessions/{key}/open and
 // GET /api/status. It never contains the worker token or any path to a spec.
 type Launch struct {
-	ID      string    `json:"id"`
-	Key     string    `json:"key"`
-	Agent   string    `json:"agent"`
-	CWD     string    `json:"cwd"`
-	Status  string    `json:"status"`
-	Error   string    `json:"error,omitempty"`
-	Created time.Time `json:"created"`
+	ID                string    `json:"id"`
+	Key               string    `json:"key"`
+	Agent             string    `json:"agent"`
+	CWD               string    `json:"cwd"`
+	Status            string    `json:"status"`
+	Error             string    `json:"error,omitempty"`
+	Created           time.Time `json:"created"`
+	NativeSessionID   string    `json:"nativeSessionId,omitempty"`
+	Activity          string    `json:"activity,omitempty"`
+	TranscriptPath    string    `json:"transcriptPath,omitempty"`
+	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
+	Home              string    `json:"-"`
+	DiscoveryReady    bool      `json:"-"`
+	KnownSessionIDs   []string  `json:"-"`
 }
 
 // Spec is the launch registry record written by the service at
@@ -23,13 +30,15 @@ type Spec struct {
 	Key string `json:"key"`
 	// LockKey identifies the physical native copy. Key remains the catalog key.
 	// Empty in older records, whose workers still lock Key.
-	LockKey    string   `json:"lockKey,omitempty"`
-	Agent      string   `json:"agent"`
-	SessionID  string   `json:"sessionId"`
-	CWD        string   `json:"cwd"`
-	Home       string   `json:"home"`
-	Executable string   `json:"executable"`
-	Args       []string `json:"args"`
+	LockKey         string   `json:"lockKey,omitempty"`
+	Agent           string   `json:"agent"`
+	SessionID       string   `json:"sessionId"`
+	CWD             string   `json:"cwd"`
+	Home            string   `json:"home"`
+	Executable      string   `json:"executable"`
+	Args            []string `json:"args"`
+	DiscoveryReady  bool     `json:"discoveryReady,omitempty"`
+	KnownSessionIDs []string `json:"knownSessionIds,omitempty"`
 	// Writable is the protocol-level browser-input switch. It is false unless a
 	// browser explicitly enables it; both the service proxy and the worker drop
 	// browser input while it stays false.
@@ -49,14 +58,21 @@ func (s Spec) SessionLockKey() string {
 // State is the status record written by the worker at
 // <data-dir>/launches/<id>.state. The service overlays it on the spec.
 type State struct {
-	ID      string    `json:"id"`
-	Key     string    `json:"key"`
-	Agent   string    `json:"agent"`
-	CWD     string    `json:"cwd"`
-	Status  string    `json:"status"`
-	Error   string    `json:"error,omitempty"`
-	Created time.Time `json:"created"`
-	Updated time.Time `json:"updated"`
+	ID                string    `json:"id"`
+	Key               string    `json:"key"`
+	Agent             string    `json:"agent"`
+	CWD               string    `json:"cwd"`
+	Status            string    `json:"status"`
+	Error             string    `json:"error,omitempty"`
+	Created           time.Time `json:"created"`
+	NativeSessionID   string    `json:"nativeSessionId,omitempty"`
+	Activity          string    `json:"activity,omitempty"`
+	TranscriptPath    string    `json:"transcriptPath,omitempty"`
+	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
+	Home              string    `json:"-"`
+	DiscoveryReady    bool      `json:"-"`
+	KnownSessionIDs   []string  `json:"-"`
+	Updated           time.Time `json:"updated"`
 }
 
 // LaunchError marks a launch failure with a message that is safe and useful to

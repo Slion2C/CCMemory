@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"agentrepo/internal/protocol/hook"
 	terminalwire "agentrepo/internal/protocol/terminal"
 	terminal "agentrepo/internal/terminal"
 	records "agentrepo/internal/terminal/internal/records"
@@ -414,9 +415,11 @@ func (b *Bridge) control(client *bridgeClient, data []byte) {
 		if json.Unmarshal(data, &message) != nil {
 			return
 		}
+		b.inputMu.Lock()
 		b.mu.Lock()
 		b.setWritableLocked(message.Writable, client)
 		b.mu.Unlock()
+		b.inputMu.Unlock()
 	case terminalwire.FrameInput:
 		var message terminalwire.InputFrame
 		if json.Unmarshal(data, &message) != nil {
@@ -446,32 +449,35 @@ type workerChannel struct {
 
 // listenWorkerChannel binds 127.0.0.1:0, generates the random bearer token, and
 // publishes <data-dir>/launches/<id>.endpoint for the service to read.
-func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
+func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) (*workerChannel, terminal.WorkerEndpoint, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("无法监听网页终端通道：%w", err)
+		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法监听网页终端通道：%w", err)
 	}
 	random := make([]byte, 32)
 	if _, err := rand.Read(random); err != nil {
 		_ = listener.Close()
-		return nil, fmt.Errorf("无法生成网页终端凭据：%w", err)
+		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法生成网页终端凭据：%w", err)
 	}
 	token := hex.EncodeToString(random)
 	path := records.EndpointPathFor(specPath)
-	if err := records.Write(path, terminal.WorkerEndpoint{Address: listener.Addr().String(), Token: token}); err != nil {
+	endpoint := terminal.WorkerEndpoint{Address: listener.Addr().String(), Token: token}
+	if err := records.Write(path, endpoint); err != nil {
 		_ = listener.Close()
-		return nil, fmt.Errorf("无法写入网页终端通道信息：%w", err)
+		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法写入网页终端通道信息：%w", err)
 	}
 
 	handler := http.NewServeMux()
+	handler.HandleFunc("POST /hook", hookHandler(token, onHook))
 	handler.HandleFunc("POST /input", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "forbidden", 403)
 			return
 		}
 		var q struct {
-			ID   string `json:"id"`
-			Text string `json:"text"`
+			ID      string `json:"id"`
+			Text    string `json:"text"`
+			Managed bool   `json:"managed,omitempty"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&q) != nil || q.ID == "" || len(q.ID) > 128 || len(q.Text) == 0 || len(q.Text) > 64<<10 {
 			http.Error(w, "invalid input", 400)
@@ -491,6 +497,18 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 			}
 			w.WriteHeader(204)
 			return
+		}
+		// GUI writes and mode changes share inputMu, so a browser cannot acquire
+		// the input lease between this check and the PTY write. Legacy Runner
+		// deliveries retain their existing receipt semantics.
+		if q.Managed {
+			b.mu.Lock()
+			busy := b.closed || b.writable
+			b.mu.Unlock()
+			if busy {
+				http.Error(w, "请先关闭终端的网页输入，再从对话发送", http.StatusConflict)
+				return
+			}
 		}
 		if len(b.deliveries) >= 1024 {
 			http.Error(w, "input receipt limit", 409)
@@ -560,7 +578,7 @@ func listenWorkerChannel(b *Bridge, specPath string) (*workerChannel, error) {
 	})
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: handler}
 	go func() { _ = server.Serve(listener) }()
-	return &workerChannel{server: server, listener: listener, path: path}, nil
+	return &workerChannel{server: server, listener: listener, path: path}, endpoint, nil
 }
 
 // Close stops the loopback listener and removes the endpoint record. It never

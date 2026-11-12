@@ -34,6 +34,10 @@ type Device struct {
 type DeviceCapabilities struct {
 	WorkspaceIntegration bool              `json:"workspaceIntegration"`
 	Agents               []AgentCapability `json:"agents"`
+	// TerminalDemand reports that this Runner gates terminal output on browser
+	// subscription. A Hub that sees it sends demand frames instead of buffering
+	// output nobody is watching.
+	TerminalDemand bool `json:"terminalDemand,omitempty"`
 }
 
 // AgentCapability is one local Agent CLI probe.

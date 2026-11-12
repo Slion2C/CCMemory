@@ -94,7 +94,7 @@ func TestRemoteTerminalRequiresExplicitInputAndFencesOldRun(t *testing.T) {
 		t.Fatalf("unexpected input %q", input)
 	}
 	// A fresh observer gets exactly the bounded tail, not the whole stream.
-	payload := bytes.Repeat([]byte("r"), wire.ReplayLimit+256)
+	payload := bytes.Repeat([]byte("r"), wire.RemoteReplayLimit+256)
 	copy(payload[len(payload)-8:], "tail-end")
 	if err = up.Write(context.Background(), websocket.MessageBinary, payload); err != nil {
 		t.Fatal(err)
@@ -111,12 +111,12 @@ func TestRemoteTerminalRequiresExplicitInputAndFencesOldRun(t *testing.T) {
 	readBrowserFrame(t, other)
 	_, replay := readBrowserFrame(t, other)
 	var marker wire.ReplayFrame
-	if json.Unmarshal(replay, &marker) != nil || marker.Bytes != wire.ReplayLimit || marker.Dropped != int64(len("visible-output")+256) {
+	if json.Unmarshal(replay, &marker) != nil || marker.Bytes != wire.RemoteReplayLimit || marker.Dropped != int64(len("visible-output")+256) {
 		t.Fatalf("replay marker %s", replay)
 	}
 	_, replay = readBrowserFrame(t, other)
-	if !bytes.Equal(replay, payload[len(payload)-wire.ReplayLimit:]) {
-		t.Fatal("replay did not retain exactly 1 MiB tail")
+	if !bytes.Equal(replay, payload[len(payload)-wire.RemoteReplayLimit:]) {
+		t.Fatal("replay did not retain exactly the relay tail budget")
 	}
 	other.Write(context.Background(), websocket.MessageText, []byte(`{"type":"mode","writable":true}`))
 	_, mode = readBrowserFrame(t, other)

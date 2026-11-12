@@ -22,12 +22,21 @@ const (
 	FrameInput = "input"
 	// FrameReplay is the marker that precedes the raw replay bytes.
 	FrameReplay = "replay"
+	// FrameDemand is a Hub-to-Runner control frame. It tells the Runner whether a
+	// browser is currently watching, so terminal output only crosses the network
+	// while somebody is actually looking. A Runner that never receives it keeps
+	// the historical always-streaming behaviour.
+	FrameDemand = "demand"
 )
 
 const (
 	// ReplayLimit is the rolling output buffer every browser terminal can
 	// replay. It is a raw byte window, not a screen snapshot.
 	ReplayLimit = 1 << 20
+	// RemoteReplayLimit bounds the Hub-side buffer for a relayed Runner terminal.
+	// The Hub is a relay, not an archive: it keeps at most this much, only while a
+	// browser is watching, and drops it when the last viewer leaves.
+	RemoteReplayLimit = 256 << 10
 	// WriteTimeout bounds a write to a browser or Worker channel.
 	WriteTimeout = 5 * time.Second
 	// ReplayNotice is the replay caveat the UI and docs must state: the browser
@@ -82,6 +91,51 @@ type ReplayFrame struct {
 	Bytes   int    `json:"bytes"`
 	Dropped int64  `json:"dropped"`
 	Notice  string `json:"notice"`
+}
+
+// RelayReadyFrame is the Hub's answer to a Runner's relay claim. Demand reports
+// that this Hub will send demand frames, so the Runner may gate output; Active is
+// the subscription state at the moment the relay attached. A Hub that does not
+// set Demand is an older peer, and the Runner keeps streaming as before.
+type RelayReadyFrame struct {
+	Type   string `json:"type"`
+	Demand bool   `json:"demand,omitempty"`
+	Active bool   `json:"active,omitempty"`
+}
+
+// DemandFrame notifies the Runner that a browser started (Active) or stopped
+// watching. It carries no content.
+type DemandFrame struct {
+	Type   string `json:"type"`
+	Active bool   `json:"active"`
+}
+
+// EncodeRelayReady builds the first frame the Hub sends on a relay socket.
+func EncodeRelayReady(demand, active bool) []byte {
+	return Encode(RelayReadyFrame{Type: "ready", Demand: demand, Active: active})
+}
+
+// EncodeDemandFrame builds one subscription update for the Runner.
+func EncodeDemandFrame(active bool) []byte {
+	return Encode(DemandFrame{Type: FrameDemand, Active: active})
+}
+
+// RelayReady reads a ready frame. ok is false when the payload is another frame,
+// which keeps an unknown peer on the legacy always-streaming path.
+func RelayReady(data []byte) (frame RelayReadyFrame, ok bool) {
+	if json.Unmarshal(data, &frame) != nil || frame.Type != "ready" {
+		return RelayReadyFrame{}, false
+	}
+	return frame, true
+}
+
+// DemandActive reads a demand frame.
+func DemandActive(data []byte) (active bool, ok bool) {
+	var frame DemandFrame
+	if json.Unmarshal(data, &frame) != nil || frame.Type != FrameDemand {
+		return false, false
+	}
+	return frame.Active, true
 }
 
 // controlEnvelope decodes only the discriminator so unknown frames can be

@@ -113,6 +113,10 @@ type Run struct {
 	// starts are prepared by the Runner's managed-start path; a legacy transfer
 	// target stays with the transfer workflow.
 	Origin string `json:"origin,omitempty"`
+	// TransportPolicy is the session policy frozen when this Run was reserved.
+	// A Run never changes policy mid-flight; a connect-only Run leaves the Hub
+	// history where it was.
+	TransportPolicy string `json:"transportPolicy,omitempty"`
 }
 
 type StartFailure struct {
@@ -132,6 +136,11 @@ type Evidence struct {
 	ActiveProcesses *uint32 `json:"activeProcesses"`
 	FinalHistory    Head    `json:"finalHistory"`
 	CheckpointID    string  `json:"checkpointId,omitempty"`
+	// HistoryUnsynced records that a connect-only Run deliberately uploaded no
+	// native history. FinalHistory then names the Hub head at stop, not the local
+	// final head, and no checkpoint may be attached. Such evidence never satisfies
+	// handoff, restore or recoverability.
+	HistoryUnsynced bool `json:"historyUnsynced,omitempty"`
 	// Imported cursors are not record-chain proofs and never enter Head.
 	LegacyCursor *sessions.HistoryCursor `json:"legacyCursor,omitempty"`
 }
@@ -263,6 +272,13 @@ type State struct {
 	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder       string                 `json:"inputHolder,omitempty"`
+	// TransportPolicy selects what this lineage may upload. Empty means "sync",
+	// the historical behaviour. "connect-only" limits the session to live remote
+	// control: no history, projection, delta, dependency or checkpoint uploads.
+	// An active Run keeps the policy it was reserved with.
+	TransportPolicy          string     `json:"transportPolicy,omitempty"`
+	TransportPolicyVersion   int        `json:"transportPolicyVersion,omitempty"`
+	TransportPolicyUpdatedAt *time.Time `json:"transportPolicyUpdatedAt,omitempty"`
 }
 
 // Listening is a Runner-discovered native session. Discovery never imports it:
@@ -351,6 +367,8 @@ type Request struct {
 	HistoryGap          bool                      `json:"historyGap,omitempty"`
 	Live                *LivePublish              `json:"live,omitempty"`
 	Diagnostic          *LiveStatusReport         `json:"diagnostic,omitempty"`
+	// TransportPolicy is the requested session policy for "session.policy".
+	TransportPolicy string `json:"transportPolicy,omitempty"`
 }
 
 type RuntimeReplacementImpact struct {

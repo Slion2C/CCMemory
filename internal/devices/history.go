@@ -2,6 +2,7 @@ package devices
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"agentrepo/internal/sessions"
@@ -32,7 +33,11 @@ func ValidateHistoryBatch(batch Presence) error {
 	}
 	total := 0
 	for _, message := range batch.Messages {
-		size := len(message.Text)
+		payload, err := json.Marshal(message)
+		if err != nil {
+			return fmt.Errorf("历史消息编码失败：%w", err)
+		}
+		size := len(payload)
 		if size > MaxHistoryMessageBytes {
 			return fmt.Errorf("单条历史正文超过 %d KiB", MaxHistoryMessageBytes>>10)
 		}

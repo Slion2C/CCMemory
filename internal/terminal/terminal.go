@@ -78,12 +78,16 @@ type CommandAdapter interface {
 
 // Manager owns the launch registry under one data directory.
 type Manager struct {
-	adapters    []CommandAdapter
-	preflight   func(Spec) error
-	mu          sync.Mutex
-	Dir         string
-	Self        string
-	Executables map[string]string
+	adapters  []CommandAdapter
+	preflight func(Spec) error
+	// SnapshotNative is injected by local app wiring. A new launch captures
+	// all existing IDs before starting its child, so discovery cannot attach an
+	// older session just because it was recently modified.
+	SnapshotNative func() ([]sessions.Session, error)
+	mu             sync.Mutex
+	Dir            string
+	Self           string
+	Executables    map[string]string
 	// Open starts the worker. The default (OpenHidden) creates no console
 	// window; --native-terminal injects OpenNative instead. Injectable so tests
 	// never open a real window.
@@ -144,6 +148,18 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		// here keeps every new-session caller on the same key, including a
 		// retry with a trailing separator or another path spelling.
 		spec.Key = newSessionKey(agent, spec.CWD)
+		if m.SnapshotNative != nil {
+			known, err := m.SnapshotNative()
+			if err != nil {
+				return Launch{}, fmt.Errorf("无法取得新会话的启动前快照：%w", err)
+			}
+			spec.DiscoveryReady = true
+			for _, item := range known {
+				if item.Agent == spec.Agent {
+					spec.KnownSessionIDs = append(spec.KnownSessionIDs, item.ID)
+				}
+			}
+		}
 	}
 	if id != "" && m.preflight != nil {
 		if err := m.preflight(spec); err != nil {
@@ -198,7 +214,13 @@ func (m *Manager) States() []Launch {
 	records := m.launchRecords()
 	out := make([]Launch, 0, len(records))
 	for _, record := range records {
-		out = append(out, record.launch)
+		launch := record.launch
+		if binding, err := m.readBinding(launch.ID); err == nil && binding.Agent == launch.Agent {
+			launch.Key = binding.Key
+			launch.NativeSessionID = binding.ID
+			launch.TranscriptPath = binding.File
+		}
+		out = append(out, launch)
 	}
 	return capLaunchHistory(out)
 }
@@ -218,17 +240,31 @@ func normalizeRecordedStatus(status string) string {
 
 func launchFromSpec(spec Spec, state State) Launch {
 	launch := Launch{
-		ID:      spec.ID,
-		Key:     spec.Key,
-		Agent:   spec.Agent,
-		CWD:     spec.CWD,
-		Status:  StatusOpening,
-		Created: spec.Created,
+		ID:              spec.ID,
+		Key:             spec.Key,
+		Agent:           spec.Agent,
+		CWD:             spec.CWD,
+		Status:          StatusOpening,
+		Created:         spec.Created,
+		NativeSessionID: spec.SessionID,
+		Home:            spec.Home,
+		DiscoveryReady:  spec.DiscoveryReady,
+		KnownSessionIDs: spec.KnownSessionIDs,
 	}
 	if state.Status != "" {
 		launch.Status = normalizeRecordedStatus(state.Status)
 	}
 	launch.Error = state.Error
+	// Hook-reported values are authoritative but never erase a resumed spec's
+	// own identity when the Agent has not reported yet.
+	launch.Activity = state.Activity
+	launch.ActivityUpdatedAt = state.ActivityUpdatedAt
+	if state.NativeSessionID != "" {
+		launch.NativeSessionID = state.NativeSessionID
+	}
+	if state.TranscriptPath != "" {
+		launch.TranscriptPath = state.TranscriptPath
+	}
 	if !state.Created.IsZero() {
 		launch.Created = state.Created
 	}

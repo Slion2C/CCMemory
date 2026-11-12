@@ -307,6 +307,7 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 	} else {
 		run = Run{ID: q.RunID, Runtime: q.Runtime, CopyID: copyID, State: "starting", SessionAcquired: "unknown"}
 	}
+	run.TransportPolicy = NormalizeTransportPolicy(state.TransportPolicy)
 	next.Runs[q.RunID] = run
 	next.CurrentRun = q.RunID
 	next.UpdatedAt = in.Now

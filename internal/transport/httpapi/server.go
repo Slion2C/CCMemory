@@ -33,20 +33,26 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
-	relayMu       sync.Mutex
-	relays        map[string]*remoteRun
-	remoteSockets map[*websocket.Conn]bool
-	Executions    *sessions.Executions
-	Protocol      *lineage.Service
-	Recovery      *lineage.RecoveryService
-	StateEngine   *agentstate.Engine
+	bindingMu       sync.Mutex
+	lastBindingScan time.Time
+	relayMu         sync.Mutex
+	relays          map[string]*remoteRun
+	relaySessions   map[string]*remoteRun
+	remoteSockets   map[*websocket.Conn]bool
+	Executions      *sessions.Executions
+	Approvals       ApprovalService
+	Protocol        *lineage.Service
+	Recovery        *lineage.RecoveryService
+	StateEngine     *agentstate.Engine
 	// NativeStateCapabilities names optional native-state behavior this process
 	// implements. app sets it from the engine it actually built; a v1 engine
 	// leaves it empty so an unsupported manifest is rejected explicitly.
 	NativeStateCapabilities []string
 	Sessions                SessionDirectory
+	Streams                 sessions.StreamOpener
 	Blobs                   ContentService
 	Terminal                TerminalService
+	Activity                ActivityReader
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
 	Handoffs HandoffService
