@@ -13,12 +13,14 @@ import {
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
 import ConversationMessages from "./ConversationMessages";
+import type { TerminalInputLock } from "./LiveTerminal";
 
 type Props = {
   session: Session;
   launch?: Launch;
   /** Panel-level activity so the header and composer agree before a frame. */
   activity?: TurnState;
+  inputLock?: TerminalInputLock;
   active?: boolean;
   onSwitchToTerminal: () => void;
 };
@@ -42,7 +44,7 @@ function toMessages(messages: StreamMessage[]) {
  * Agent: closing it, or switching to the terminal tab, leaves the TUI exactly
  * where it was.
  */
-export default function ChatView({ session, launch, activity, active = true, onSwitchToTerminal }: Props) {
+export default function ChatView({ session, launch, activity, inputLock, active = true, onSwitchToTerminal }: Props) {
   const [messages, setMessages] = useState<StreamMessage[]>([]);
   const [turnState, setTurnState] = useState<TurnState | undefined>();
   const [connected, setConnected] = useState(false);
@@ -195,6 +197,7 @@ export default function ChatView({ session, launch, activity, active = true, onS
         launch={launch?.key === session.key && (!launch.nativeSessionId || launch.nativeSessionId === session.id) ? launch : undefined}
         sessionKey={session.key}
         activity={effectiveActivity}
+        inputLock={inputLock}
         onSwitchToTerminal={onSwitchToTerminal}
       />
     </div>

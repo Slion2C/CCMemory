@@ -21,9 +21,9 @@ func TestWorkerManagedInputHonorsWriterLeaseAndDeduplicates(t *testing.T) {
 	conn, ep := dialWorker(t, specPath)
 	defer conn.CloseNow()
 	drainHandshake(t, conn, false)
-	post := func(id, text string) int {
+	post := func(id, text, holder string) int {
 		t.Helper()
-		raw, _ := json.Marshal(map[string]any{"id": id, "text": text, "managed": true})
+		raw, _ := json.Marshal(map[string]any{"id": id, "text": text, "managed": true, "inputHolder": holder})
 		req, _ := http.NewRequest("POST", "http://"+ep.Address+"/input", bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+ep.Token)
 		resp, err := http.DefaultClient.Do(req)
@@ -33,30 +33,56 @@ func TestWorkerManagedInputHonorsWriterLeaseAndDeduplicates(t *testing.T) {
 		defer resp.Body.Close()
 		return resp.StatusCode
 	}
-	sendMode(t, conn, true)
-	readModeControl(t, conn)
-	if status := post("one", "managed-once\r"); status != 409 {
-		t.Fatalf("writer allowed GUI: %d", status)
+	// Read-only terminal must also block GUI chat input.
+	if status := post("one", "managed-once\r", ""); status != 409 {
+		t.Fatalf("read-only allowed GUI: %d", status)
 	}
 	if strings.Contains(out.String(), "ECHO:managed-once") {
-		t.Fatal("blocked GUI entered PTY")
+		t.Fatal("blocked read-only GUI entered PTY")
 	}
-	sendMode(t, conn, false)
-	readModeControl(t, conn)
-	if status := post("one", "managed-once\r"); status != 204 {
-		t.Fatalf("read-only GUI rejected: %d", status)
+
+	sendMode(t, conn, true)
+	mode := readModeControl(t, conn)
+	if mode.Holder == "" {
+		t.Fatal("writer mode frame did not include holder token")
+	}
+	// Another window without the matching holder token is rejected.
+	if status := post("one", "managed-once\r", "other-window"); status != 409 {
+		t.Fatalf("non-holder allowed GUI: %d", status)
+	}
+	if strings.Contains(out.String(), "ECHO:managed-once") {
+		t.Fatal("non-holder GUI entered PTY")
+	}
+
+	// The browser holding the terminal writer lease may write via GUI chat too.
+	if status := post("one", "managed-once\r", mode.Holder); status != 204 {
+		t.Fatalf("holder GUI rejected: %d", status)
 	}
 	waitForOutput(t, out, "ECHO:managed-once")
-	if status := post("one", "managed-once\r"); status != 204 {
+	if status := post("one", "managed-once\r", mode.Holder); status != 204 {
 		t.Fatalf("retry rejected: %d", status)
 	}
 	// FIFO barrier: after this second command is echoed, any duplicate of the
 	// first command would already have reached the fake Agent.
-	if status := post("two", "managed-barrier\r"); status != 204 {
+	if status := post("two", "managed-barrier\r", mode.Holder); status != 204 {
 		t.Fatal(status)
 	}
 	waitForOutput(t, out, "ECHO:managed-barrier")
 	if strings.Count(out.String(), "ECHO:managed-once") != 1 {
 		t.Fatalf("duplicate PTY delivery: %s", out.String())
+	}
+
+	// Releasing the terminal input lock immediately blocks new GUI chat writes,
+	// while an already delivered receipt still deduplicates cleanly.
+	sendMode(t, conn, false)
+	released := readModeControl(t, conn)
+	if released.Holder != "" {
+		t.Fatalf("read-only mode frame leaked holder: %q", released.Holder)
+	}
+	if status := post("one", "managed-once\r", ""); status != 204 {
+		t.Fatalf("delivered receipt retry after release = %d", status)
+	}
+	if status := post("three", "after-release\r", mode.Holder); status != 409 {
+		t.Fatalf("released lock allowed new GUI write: %d", status)
 	}
 }

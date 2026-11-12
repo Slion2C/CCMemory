@@ -433,7 +433,7 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	first := len(rr.clients) == 0
 	rr.clients[watcher] = true
-	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(false, false)})
+	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeModeFrameWithHolder(e.InputHolder != "", e.InputHolder == watcher.id, watcher.id)})
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, rr.size})
 	remoteEnqueue(watcher, remoteFrame{websocket.MessageText, wire.EncodeReplayFrame(len(rr.ring), rr.total-int64(len(rr.ring)))})
 	if len(rr.ring) > 0 {
@@ -569,6 +569,6 @@ func (s *Server) broadcastRemoteMode(rr *remoteRun) {
 	defer s.relayMu.Unlock()
 	for c := range rr.clients {
 		writer := e.InputHolder == c.id
-		remoteEnqueue(c, remoteFrame{websocket.MessageText, wire.EncodeModeFrame(e.InputHolder != "", writer)})
+		remoteEnqueue(c, remoteFrame{websocket.MessageText, wire.EncodeModeFrameWithHolder(e.InputHolder != "", writer, c.id)})
 	}
 }

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
 	"strings"
@@ -28,10 +29,11 @@ func (s *Server) remoteChatInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID    string `json:"id"`
-		Kind  string `json:"kind"`
-		Text  string `json:"text"`
-		RunID string `json:"runId"`
+		ID          string `json:"id"`
+		Kind        string `json:"kind"`
+		Text        string `json:"text"`
+		RunID       string `json:"runId"`
+		InputHolder string `json:"inputHolder"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -71,24 +73,18 @@ func (s *Server) remoteChatInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := hex.EncodeToString(random)
-	// A chat send temporarily owns the same execution input lease used by the
-	// browser terminal. An active terminal writer must release it first.
-	if e.InputHolder != "" {
-		fail(w, 409, "终端正在使用输入，请关闭终端输入后重试")
+	// Chat and terminal share one input lock: the caller must hold the active
+	// execution input lease rather than writing while the session is read-only or
+	// locked by another window.
+	if e.InputHolder == "" {
+		fail(w, 409, "当前为只读模式，请先获取输入锁后再发送")
 		return
 	}
-	owned, err := s.Executions.Apply(r.Context(), e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputHolder: id, InputVersion: e.InputVersion})
-	if err != nil {
-		executionError(w, err)
+	holder := strings.TrimSpace(body.InputHolder)
+	if holder == "" || subtle.ConstantTimeCompare([]byte(e.InputHolder), []byte(holder)) != 1 {
+		fail(w, 409, "另一个窗口正在持有输入锁，请先获取输入锁")
 		return
 	}
-	defer func() {
-		latest, err := s.Executions.Get(context.Background(), e.Key)
-		if err == nil && latest.InputHolder == id {
-			_, _ = s.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "input", Claim: rr.claim, InputVersion: latest.InputVersion})
-		}
-		s.broadcastRemoteMode(rr)
-	}()
 	ch := make(chan wire.ChatInputFrame, 1)
 	s.relayMu.Lock()
 	if s.relays[e.Key] != rr {
@@ -105,7 +101,7 @@ func (s *Server) remoteChatInput(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	frame := wire.ChatInputFrame{Type: wire.FrameChatInput, ID: id, InputID: body.ID, Kind: body.Kind, Text: body.Text}
-	err = s.Executions.Control(ctx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: id, InputVersion: owned.InputVersion}, func() error {
+	err = s.Executions.Control(ctx, e.Key, sessions.ExecutionRequest{Claim: rr.claim, InputHolder: holder, InputVersion: e.InputVersion}, func() error {
 		rr.upWriteMu.Lock()
 		defer rr.upWriteMu.Unlock()
 		return remoteWrite(ctx, rr.up, remoteFrame{websocket.MessageText, wire.Encode(frame)})

@@ -611,6 +611,7 @@ export type TerminalInput = {
   id: string;
   kind: TerminalInputKind;
   text?: string;
+  inputHolder?: string;
   sessionKey?: string;
   expectedHeadHash?: string;
 };

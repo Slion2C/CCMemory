@@ -12,6 +12,7 @@ import {
 } from "./api";
 import ChatComposer from "./ChatComposer";
 import ConversationMessages from "./ConversationMessages";
+import type { TerminalInputLock } from "./LiveTerminal";
 
 const PAGE = 128;
 const MAX_PAGES = 4;
@@ -20,6 +21,7 @@ type Props = {
   lineageId: string;
   agent: Agent;
   run?: { id: string; state: string };
+  inputLock?: TerminalInputLock;
   runnerOnline: boolean;
   onSwitchToTerminal: () => void;
 };
@@ -68,6 +70,7 @@ export default function HubChatView({
   lineageId,
   agent,
   run,
+  inputLock,
   runnerOnline,
   onSwitchToTerminal,
 }: Props) {
@@ -491,6 +494,7 @@ export default function HubChatView({
             ? "Runner 当前离线，暂时不能发送。"
             : "请先在所选 Runner 启动会话，运行后即可发送。"
         }
+        inputLock={inputLock}
         onSwitchToTerminal={onSwitchToTerminal}
         showInterrupt
         showTerminalSwitch

@@ -42,6 +42,7 @@ export type ModeFrame = {
   type: "mode";
   writable: boolean;
   writer: boolean;
+  holder?: string;
   reason?: string;
 };
 

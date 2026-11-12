@@ -443,7 +443,7 @@ test("投影搜索编码查询、限制命中，且不改变顺序分页游标",
   await panel.getByRole("button", { name: "清除搜索" }).click();
   await expect(results).toHaveCount(0);
   await expect(panel.getByTestId("live-message")).toHaveCount(2);
-  await panel.getByRole("button", { name: "加载更多" }).click();
+  await panel.getByRole("button", { name: "读取下一批原始记录" }).click();
   await expect(panel.getByTestId("live-message")).toHaveCount(3);
   await expect(panel).toContainText("顺序三");
   expect(state.pages.some((request) => request.after === 2)).toBe(true);

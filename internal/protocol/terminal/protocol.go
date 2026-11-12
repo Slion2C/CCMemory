@@ -63,11 +63,14 @@ const (
 
 // ModeFrame is the worker's authoritative answer for one browser: the
 // launch-wide mode, whether this particular client holds the single-writer
-// lease, and why not when it does not.
+// lease, the per-writer holder token (sent only to the current writer so its
+// companion chat view can prove it shares the same browser lease), and why not
+// when it does not.
 type ModeFrame struct {
 	Type     string `json:"type"`
 	Writable bool   `json:"writable"`
 	Writer   bool   `json:"writer"`
+	Holder   string `json:"holder,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 }
 
@@ -195,12 +198,21 @@ func modeReason(writable, writer bool) string {
 	}
 }
 
-// modeFrame builds the worker's authoritative answer for one browser.
+// EncodeModeFrame builds the worker's authoritative answer for one browser.
 func EncodeModeFrame(writable, writer bool) []byte {
+	return EncodeModeFrameWithHolder(writable, writer, "")
+}
+
+// EncodeModeFrameWithHolder includes the writer's lease token when writer is true.
+func EncodeModeFrameWithHolder(writable, writer bool, holder string) []byte {
+	if !writable || !writer {
+		holder = ""
+	}
 	return Encode(ModeFrame{
 		Type:     FrameMode,
 		Writable: writable,
 		Writer:   writer,
+		Holder:   holder,
 		Reason:   modeReason(writable, writer),
 	})
 }

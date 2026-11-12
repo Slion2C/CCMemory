@@ -35,6 +35,7 @@ type GUIInputRequest struct {
 	ID               string `json:"id"`
 	Kind             string `json:"kind"`
 	Text             string `json:"text,omitempty"`
+	InputHolder      string `json:"inputHolder,omitempty"`
 	ExpectedHeadHash string `json:"expectedHeadHash,omitempty"`
 	SessionKey       string `json:"sessionKey,omitempty"`
 }
@@ -134,7 +135,7 @@ func (s *Server) terminalInput(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "终端不可写："+err.Error())
 		return
 	}
-	if err := postWorkerInput(r.Context(), endpoint, body.ID, payload); err != nil {
+	if err := postWorkerInput(r.Context(), endpoint, body.ID, payload, strings.TrimSpace(body.InputHolder)); err != nil {
 		fail(w, http.StatusConflict, "终端暂时无法接收输入："+err.Error())
 		return
 	}
@@ -201,12 +202,13 @@ func stripControlBytes(text string) string {
 // postWorkerInput sends the bytes to the worker's loopback input endpoint. The
 // worker keeps the only PTY handle and its own write lock; this call never
 // touches the Agent process directly.
-func postWorkerInput(ctx context.Context, endpoint terminal.WorkerEndpoint, id, text string) error {
+func postWorkerInput(ctx context.Context, endpoint terminal.WorkerEndpoint, id, text, inputHolder string) error {
 	body, err := json.Marshal(struct {
-		ID      string `json:"id"`
-		Text    string `json:"text"`
-		Managed bool   `json:"managed"`
-	}{id, text, true})
+		ID          string `json:"id"`
+		Text        string `json:"text"`
+		Managed     bool   `json:"managed"`
+		InputHolder string `json:"inputHolder,omitempty"`
+	}{id, text, true, inputHolder})
 	if err != nil {
 		return err
 	}

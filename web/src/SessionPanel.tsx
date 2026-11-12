@@ -3,7 +3,7 @@ import { Play, ShieldCheck, X } from "lucide-react";
 import { ApiError, api, agentName, type Launch, type Session } from "./api";
 import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
-import LiveTerminal from "./LiveTerminal";
+import LiveTerminal, { initialTerminalInputLock, type TerminalInputLock } from "./LiveTerminal";
 import RemoteSession from "./RemoteSession";
 import {
   acknowledgeLaunch,
@@ -50,6 +50,7 @@ export default function SessionPanel({
   const [local, setLocal] = useState<Launch>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [inputLock, setInputLock] = useState<TerminalInputLock>(() => initialTerminalInputLock(false));
 
   const [boundSession, setBoundSession] = useState<Session>();
   const discovered = useMemo(() => {
@@ -104,6 +105,10 @@ export default function SessionPanel({
   const running = launch?.status === "running";
   const unknown = launch?.status === "unknown";
   const canOpen = Boolean(session) && !active && !unknown && !busy;
+
+  useEffect(() => {
+    setInputLock(initialTerminalInputLock(false));
+  }, [launch?.id, running]);
 
   const open = async () => {
     if (!session || busy) return;
@@ -237,6 +242,7 @@ export default function SessionPanel({
             session={session}
             launch={chatLaunch}
             activity={chatLaunch?.activity}
+            inputLock={chatLaunch && active ? inputLock : undefined}
             active={tab === "chat"}
             onSwitchToTerminal={() => setTab("terminal")}
           />
@@ -271,6 +277,7 @@ export default function SessionPanel({
             <LiveTerminal
               key={`${launch.id}-${running ? "running" : "opening"}`}
               launchId={launch.id}
+              onInputLockChange={setInputLock}
             />
           ) : (
             <div className="panel-launch" data-testid="panel-launch">

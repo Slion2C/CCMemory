@@ -25,6 +25,7 @@ type modeMessage struct {
 	Type     string `json:"type"`
 	Writable bool   `json:"writable"`
 	Writer   *bool  `json:"writer"`
+	Holder   string `json:"holder"`
 	Reason   string `json:"reason"`
 }
 

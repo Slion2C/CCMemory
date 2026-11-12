@@ -15,9 +15,35 @@ import {
   type ControlFrame,
 } from "./protocol";
 
-type Connection = "connecting" | "connected" | "closed" | "failed";
+export type TerminalConnection = "connecting" | "connected" | "closed" | "failed";
 
-const connectionLabels: Record<Connection, string> = {
+export type TerminalInputLock = {
+  connection: TerminalConnection;
+  writable: boolean;
+  writer: boolean;
+  holder: string;
+  reason: string;
+  modePending: boolean;
+  remote: boolean;
+  toggleInput: () => void;
+  reconnect: () => void;
+};
+
+export function initialTerminalInputLock(remote: boolean): TerminalInputLock {
+  return {
+    connection: "connecting",
+    writable: false,
+    writer: false,
+    holder: "",
+    reason: "",
+    modePending: false,
+    remote,
+    toggleInput: () => {},
+    reconnect: () => {},
+  };
+}
+
+const connectionLabels: Record<TerminalConnection, string> = {
   connecting: "正在连接实时终端…",
   connected: "已连接",
   closed: "连接已断开，可重新连接",
@@ -34,9 +60,14 @@ type Size = { cols: number; rows: number };
 export default function LiveTerminal({
   launchId,
   remotePath,
+  hidden = false,
+  onInputLockChange,
 }: {
   launchId: string;
   remotePath?: string;
+  /** Kept mounted (and connected) while another tab is shown. */
+  hidden?: boolean;
+  onInputLockChange?: (lock: TerminalInputLock) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -44,18 +75,29 @@ export default function LiveTerminal({
   const wsRef = useRef<WebSocket | null>(null);
   const allowedRef = useRef(false);
   const pendingTimer = useRef<number | undefined>(undefined);
-  const [connection, setConnection] = useState<Connection>("connecting");
+  const autoRetries = useRef(0);
+  const onLockChangeRef = useRef(onInputLockChange);
+  onLockChangeRef.current = onInputLockChange;
+
+  const [connection, setConnection] = useState<TerminalConnection>("connecting");
   const [writable, setWritable] = useState(false);
   const [writer, setWriter] = useState(false);
+  const [holder, setHolder] = useState("");
   const [reason, setReason] = useState("");
   const [modePending, setModePending] = useState(false);
   const [size, setSize] = useState<Size | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    autoRetries.current = 0;
+  }, [launchId, remotePath]);
+
+  useEffect(() => {
     const container = host.current;
     if (!container) return;
     let disposed = false;
+    let opened = false;
+    let retryTimer: number | undefined;
     const epoch = sessionEpoch();
     const authSignal = sessionSignal();
     const current = () => !disposed && sessionCurrent(epoch) && !authSignal.aborted;
@@ -63,6 +105,7 @@ export default function LiveTerminal({
     setConnection("connecting");
     setWritable(false);
     setWriter(false);
+    setHolder("");
     setReason("");
     setModePending(false);
     setSize(null);
@@ -111,6 +154,8 @@ export default function LiveTerminal({
 
     ws.onopen = () => {
       if (!current()) { ws.close(); return; }
+      opened = true;
+      autoRetries.current = 0;
       setConnection("connected");
       try {
         // Local layout only: the shared PTY is not touched on connect. The
@@ -132,11 +177,14 @@ export default function LiveTerminal({
       switch (message.type) {
         case FRAME_MODE: {
           const nextInteractive = message.writable && message.writer;
-          // Focus the terminal when this window just gained the input lease, so
-          // the user can type right after enabling without an extra click.
-          if (nextInteractive && !allowedRef.current) term.focus();
+          // Focus the terminal when this window just gained the input lease and
+          // the terminal pane is visible.
+          if (nextInteractive && !allowedRef.current && container.offsetParent !== null) {
+            term.focus();
+          }
           setWritable(message.writable);
           setWriter(message.writer);
+          setHolder(nextInteractive && typeof message.holder === "string" ? message.holder : "");
           setReason(typeof message.reason === "string" ? message.reason : "");
           setModePending(false);
           break;
@@ -157,15 +205,33 @@ export default function LiveTerminal({
     const probeAuthentication = () => {
       if (current()) void checkStreamAuthentication().catch(() => { /* network loss is not an auth verdict */ });
     };
+    const scheduleRelayWarmupRetry = () => {
+      if (!remotePath || opened || autoRetries.current >= 5 || retryTimer !== undefined || !current()) return;
+      autoRetries.current += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        if (current()) setAttempt((value) => value + 1);
+      }, 600);
+    };
     ws.onclose = () => {
       if (!current()) return;
+      setWritable(false);
+      setWriter(false);
+      setHolder("");
+      setModePending(false);
       setConnection((value) => value === "failed" ? value : "closed");
       probeAuthentication();
+      scheduleRelayWarmupRetry();
     };
     ws.onerror = () => {
       if (!current()) return;
+      setWritable(false);
+      setWriter(false);
+      setHolder("");
+      setModePending(false);
       setConnection("failed");
       probeAuthentication();
+      scheduleRelayWarmupRetry();
     };
     const abortStream = () => { allowedRef.current = false; ws.close(); };
     authSignal.addEventListener("abort", abortStream, { once: true });
@@ -177,6 +243,9 @@ export default function LiveTerminal({
       wsRef.current = null;
       if (pendingTimer.current !== undefined) {
         window.clearTimeout(pendingTimer.current);
+      }
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
       }
       ws.close();
       term.dispose();
@@ -247,11 +316,29 @@ export default function LiveTerminal({
     term.focus();
   }, []);
 
-  const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
+  const reconnect = useCallback(() => {
+    autoRetries.current = 0;
+    setAttempt((value) => value + 1);
+  }, []);
+
+  useEffect(() => {
+    onLockChangeRef.current?.({
+      connection,
+      writable,
+      writer,
+      holder,
+      reason,
+      modePending,
+      remote: Boolean(remotePath),
+      toggleInput,
+      reconnect,
+    });
+  }, [connection, writable, writer, holder, reason, modePending, remotePath, toggleInput, reconnect]);
+
   const interactive = connection === "connected" && writable && writer;
 
   return (
-    <div className="live-terminal">
+    <div className={`live-terminal${hidden ? " hidden" : ""}`}>
       <div className="terminal-tools">
         <span
           className={`terminal-status ${connection}`}

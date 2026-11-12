@@ -659,7 +659,7 @@ test("只有手动刷新请求 Runner 扫描，SSE 和页面重载只读缓存",
   await signal(page, "directory", 3);
   await page.waitForTimeout(700);
   expect(f.counts["/api/hub/scan"] ?? 0).toBe(0);
-  await page.getByRole("button", { name: "刷新会话", exact: true }).click();
+  await page.getByRole("button", { name: /刷新会话并扫描/ }).click();
   await expect.poll(() => f.counts["/api/hub/scan"] ?? 0).toBe(1);
   await signal(page, "directory", 3);
   await page.waitForTimeout(700);
@@ -669,15 +669,22 @@ test("Hub 页面空闲无高频轮询，执行通知合并刷新", async ({ page
   const f = await mount(page),
     before = { ...f.counts };
   await page.waitForTimeout(6200);
-  expect(f.counts).toEqual(before);
-  expect(f.counts["/api/status"]).toBeUndefined();
-  expect(f.counts["/api/sessions"]).toBeUndefined();
+  // The only idle traffic is the conversation's own 2s tail poll of its
+  // already-authorized projection cursor; directory/execution reads must not
+  // repeat on their own.
+  const settled = { ...f.counts };
+  for (const key of Object.keys(settled)) {
+    if (key.endsWith("/live/projection")) continue;
+    expect(settled[key]).toBe(before[key] ?? 0);
+  }
+  expect(settled["/api/status"]).toBeUndefined();
+  expect(settled["/api/sessions"]).toBeUndefined();
   f.setPending();
   await signal(page, "executions", 30);
   await expect(
     page.getByText("Runner A · 等待 Runner 准备", { exact: true }),
   ).toBeVisible();
-  expect(f.counts["/api/hub/sessions"]).toBe(before["/api/hub/sessions"] + 1);
+  expect(f.counts["/api/hub/sessions"]).toBe(settled["/api/hub/sessions"] + 1);
 });
 test("隐藏页面暂停刷新，恢复与 SSE 重连补同步", async ({ page }) => {
   const f = await mount(page),
@@ -1039,6 +1046,9 @@ test("运行中先停止才能换 Runner，终端保留操作高度", async ({ p
   await expect(page.getByRole("combobox", { name: "执行 Runner" })).toHaveCount(
     0,
   );
+  // The conversation is the default surface; the terminal keeps its socket and
+  // only needs its tab shown before its height can be measured.
+  await page.getByRole("button", { name: "终端", exact: true }).click();
   const box = await page.getByTestId("terminal-host").boundingBox();
   expect(box?.height).toBeGreaterThan(250);
 });

@@ -203,8 +203,14 @@ test("对话输入写回同一 PTY，切到对话不打断终端", async ({ page
   await expect(page.getByTestId("terminal-status")).toContainText("已连接");
   await expect(page.locator(".xterm-rows")).toContainText("CHAT-AGENT-READY");
 
-  // A GUI prompt enters the same PTY as the terminal.
+  // Chat shares the terminal's single input lock: read-only blocks it.
   await page.getByTestId("panel-tab-chat").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("只读");
+  await expect(page.getByTestId("chat-send")).toBeDisabled();
+  await page.getByTestId("chat-input-toggle").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("网页输入已开启");
+
+  // A GUI prompt enters the same PTY as the terminal.
   // Simulate a lost/ambiguous delivery result: the retry must reuse its id.
   const receipts: string[] = [];
   await page.route("**/api/launches/*/input", async (route) => {
@@ -229,6 +235,27 @@ test("对话输入写回同一 PTY，切到对话不打断终端", async ({ page
   expect(receipts[1]).toBe(receipts[0]);
   await page.getByTestId("panel-tab-terminal").click();
   await expect(page.locator(".xterm-rows")).toContainText("ECHO:hello from chat", { timeout: 20000 });
+});
+
+test("释放输入锁后对话立即回到只读，同一把锁不能被两个视图分别持有", async ({ page }) => {
+  await page.goto(url);
+  await page.getByTestId("session-card").first().locator(".session-select").click();
+  await page.getByTestId("panel-open-session").click();
+  await expect(page.getByTestId("terminal-status")).toContainText("已连接", { timeout: 20000 });
+
+  // Enabling from the terminal is visible to the chat composer.
+  await page.getByTestId("input-toggle").click();
+  await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
+  await page.getByTestId("panel-tab-chat").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("网页输入已开启");
+  await expect(page.getByTestId("chat-input")).toBeEnabled();
+
+  // Releasing from the chat composer releases the terminal's lock too.
+  await page.getByTestId("chat-input-toggle").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("只读");
+  await expect(page.getByTestId("chat-input")).toBeDisabled();
+  await page.getByTestId("panel-tab-terminal").click();
+  await expect(page.getByTestId("terminal-status")).toContainText("只读");
 });
 
 test("390px 窄屏的对话视图没有横向溢出", async ({ page }) => {
@@ -267,6 +294,9 @@ test("新建会话自动绑定，旧会话不会取得新 PTY 的输入权", asy
     data: { id: "wrong-session", kind: "prompt", text: "do not send", sessionKey: "claude:old" },
   });
   expect(rejected.status()).toBe(409);
+  // Chat now shares the terminal lock; acquire it before sending.
+  await page.getByTestId("chat-input-toggle").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("网页输入已开启");
   await page.getByTestId("chat-input").fill("new-bound-prompt");
   await page.getByTestId("chat-send").click();
   await expect(page.getByTestId("chat-input")).toHaveValue("");

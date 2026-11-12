@@ -2376,6 +2376,14 @@ code {
 .conversation-code-language { margin-inline-end:auto; }
 .conversation-execution-preview { display:block; flex-basis:100%; padding-inline-start:22px; overflow-wrap:anywhere; font-size:11px; }
 .hub-chat { flex:none; height:clamp(420px,68dvh,780px); min-height:0; }
+/* The terminal keeps its socket and input lease while the conversation is shown,
+   so it stays mounted as a direct child of the content column and only its
+   visibility follows the active tab. */
+.live-terminal.hidden { display:none; }
+.chat-composer-status { flex-wrap:wrap; }
+.chat-composer-actions { margin-inline-start:auto; display:inline-flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.chat-lock-status { font-size:12px; color:var(--muted); padding:1px 7px; border-radius:999px; border:1px solid var(--line); background:#fff; }
+.chat-lock-status.writable { color:var(--green); border-color:#b9cdc1; background:var(--soft); }
 .hub-chat-session-details { margin-block:10px; border:1px solid var(--line); border-radius:6px; padding:9px 12px; }
 .hub-chat-session-details > summary { cursor:pointer; color:var(--muted); font-size:12px; }
 .hub-chat-session-details[open] > summary { margin-bottom:10px; }

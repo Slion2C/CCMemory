@@ -14,9 +14,32 @@ test.afterAll(async () => {
 });
 
 test("Hub 对话绑定当前运行，保留被拒草稿并去重轮询回复", async ({ page }) => {
-  const inputs: Array<{ id: string; kind: string; text: string; runId: string }> = [];
+  const inputs: Array<{ id: string; kind: string; text: string; runId: string; inputHolder: string }> = [];
   let reply = false;
   let online = true;
+  // Chat shares the terminal's single input lock, so the terminal channel must
+  // exist. It stays mounted while the chat tab is shown, carrying the lock state.
+  await page.routeWebSocket(/\/api\/hub\/executions\/.+\/terminal/, (ws) => {
+    const release = () => ws.send(JSON.stringify({ type: "mode", writable: false, writer: false }));
+    release();
+    ws.send(JSON.stringify({ type: "size", cols: 100, rows: 30 }));
+    ws.send(JSON.stringify({ type: "replay", limit: 1 << 20, bytes: 0, dropped: 0, notice: "" }));
+    ws.onMessage((message) => {
+      if (typeof message !== "string") return;
+      let frame: { type?: string; writable?: boolean };
+      try {
+        frame = JSON.parse(message);
+      } catch {
+        return;
+      }
+      if (frame.type !== "mode") return;
+      if (frame.writable) {
+        ws.send(JSON.stringify({ type: "mode", writable: true, writer: true, holder: "chat-holder" }));
+      } else {
+        release();
+      }
+    });
+  });
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     let body: unknown = {};
@@ -43,6 +66,10 @@ test("Hub 对话绑定当前运行，保留被拒草稿并去重轮询回复", a
   await page.goto(server.url);
   await page.getByRole("button", { name: /Hub chat input fixture/ }).click();
   await page.getByRole("button", { name: "对话", exact: true }).click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("只读");
+  await expect(page.getByTestId("chat-send")).toBeDisabled();
+  await page.getByTestId("chat-input-toggle").click();
+  await expect(page.getByTestId("chat-lock-status")).toContainText("网页输入已开启");
   await page.getByTestId("chat-input").fill("请运行测试，保留中文");
   await page.getByTestId("chat-send").click();
   await expect(page.getByTestId("chat-error")).toContainText("等待终端确认");
@@ -51,7 +78,7 @@ test("Hub 对话绑定当前运行，保留被拒草稿并去重轮询回复", a
   await expect(page.getByTestId("chat-input")).toHaveValue("");
   expect(inputs).toHaveLength(2);
   expect(inputs[0].id).toBe(inputs[1].id);
-  expect(inputs[1]).toMatchObject({ runId: "run-chat", kind: "prompt", text: "请运行测试，保留中文" });
+  expect(inputs[1]).toMatchObject({ runId: "run-chat", kind: "prompt", text: "请运行测试，保留中文", inputHolder: "chat-holder" });
   await expect(page.getByTestId("hub-chat-message")).toHaveCount(1, { timeout: 10000 });
   await expect(page.getByTestId("hub-chat-message")).toContainText("Runner 已收到中文指令");
   await page.waitForTimeout(2200);

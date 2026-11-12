@@ -46,6 +46,7 @@ type frame struct {
 
 // bridgeClient is one browser watching the shared PTY.
 type bridgeClient struct {
+	id      string
 	conn    *websocket.Conn
 	send    chan frame
 	done    chan struct{}
@@ -152,7 +153,7 @@ func (b *Bridge) oldestLocked() *bridgeClient {
 func (b *Bridge) broadcastModeLocked() {
 	for client := range b.clients {
 		writer := b.writable && b.writer == client
-		b.enqueueControlLocked(client, terminalwire.EncodeModeFrame(b.writable, writer))
+		b.enqueueControlLocked(client, terminalwire.EncodeModeFrameWithHolder(b.writable, writer, client.id))
 	}
 }
 
@@ -314,7 +315,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	clientRandom := make([]byte, 16)
+	if _, err := rand.Read(clientRandom); err != nil {
+		return
+	}
 	client := &bridgeClient{
+		id:     hex.EncodeToString(clientRandom),
 		conn:   conn,
 		send:   make(chan frame, b.queue),
 		done:   make(chan struct{}),
@@ -342,7 +348,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 
 	initial := []frame{
-		{kind: websocket.MessageText, data: terminalwire.EncodeModeFrame(writable, writer)},
+		{kind: websocket.MessageText, data: terminalwire.EncodeModeFrameWithHolder(writable, writer, client.id)},
 		{kind: websocket.MessageText, data: terminalwire.EncodeSizeFrame(cols, rows)},
 		{kind: websocket.MessageText, data: terminalwire.EncodeReplayFrame(len(replay), dropped)},
 	}
@@ -495,6 +501,7 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 			Kind        string `json:"kind,omitempty"`
 			Text        string `json:"text"`
 			Managed     bool   `json:"managed,omitempty"`
+			InputHolder string `json:"inputHolder,omitempty"`
 			SubmitEnter bool   `json:"submitEnter,omitempty"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&q) != nil || q.ID == "" || len(q.ID) > 128 || (len(q.Text) == 0 && q.Kind != "interrupt") || len(q.Text) > 64<<10 || (q.Kind != "" && q.Kind != "prompt" && q.Kind != "interrupt") {
@@ -525,15 +532,28 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 			w.WriteHeader(204)
 			return
 		}
-		// GUI writes and mode changes share inputMu, so a browser cannot acquire
-		// the input lease between this check and the PTY write. Legacy Runner
-		// deliveries retain their existing receipt semantics.
+		// GUI writes and mode changes share inputMu, and chat shares the exact
+		// same single-writer lease as the browser terminal: read-only sessions and
+		// non-holding windows are rejected identically. Legacy Runner deliveries
+		// retain their existing receipt semantics.
 		if q.Managed {
 			b.mu.Lock()
-			busy := b.closed || b.writable
+			closed := b.closed
+			writable := b.writable
+			hasWriter := b.writer != nil
+			matchesHolder := b.writer != nil && q.InputHolder != "" &&
+				subtle.ConstantTimeCompare([]byte(b.writer.id), []byte(q.InputHolder)) == 1
 			b.mu.Unlock()
-			if busy {
-				http.Error(w, "请先关闭终端的网页输入，再从对话发送", http.StatusConflict)
+			if closed {
+				http.Error(w, "原生终端已退出，请重新打开会话", http.StatusConflict)
+				return
+			}
+			if !writable || !hasWriter {
+				http.Error(w, "当前为只读模式，请先开启网页输入后再发送", http.StatusConflict)
+				return
+			}
+			if !matchesHolder {
+				http.Error(w, "另一个窗口正在输入，当前窗口未持有输入锁", http.StatusConflict)
 				return
 			}
 		}

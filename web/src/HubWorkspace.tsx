@@ -24,7 +24,7 @@ import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
 import HubLiveView from "./HubLiveView";
 import HubChatView from "./HubChatView";
-import LiveTerminal from "./LiveTerminal";
+import LiveTerminal, { initialTerminalInputLock, type TerminalInputLock } from "./LiveTerminal";
 import LiveSyncStatus from "./LiveSyncStatus";
 import {
   checkpointStatus,
@@ -320,6 +320,8 @@ export default function HubWorkspace({
     // click away and keeps its own socket and input lease.
     [tab, setTab] = useState<"terminal" | "chat" | "history">("chat"),
     [diagnostics, setDiagnostics] = useState(false),
+    [sessionDetails, setSessionDetails] = useState(false),
+    [inputLock, setInputLock] = useState<TerminalInputLock>(() => initialTerminalInputLock(true)),
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -364,6 +366,12 @@ export default function HubWorkspace({
   const v = views.find((v) => v.id === selected),
     run = v?.state.runs[v.state.currentRun ?? ""],
     lease = v?.state.lease;
+  const activeTerminalRun = Boolean(
+    run && ["running", "initializing"].includes(run.state),
+  );
+  useEffect(() => {
+    setInputLock(initialTerminalInputLock(true));
+  }, [selected, run?.id, activeTerminalRun]);
   const boundCopies = new Map(Object.entries(v?.state.deviceCopies ?? {}));
   // Imported sessions can be listening before their first managed binding.
   if (lease?.copyId && !boundCopies.has(lease.runtime.deviceId))
@@ -389,6 +397,7 @@ export default function HubWorkspace({
     setRemoveArmed(false);
     setTab("chat");
     setDiagnostics(false);
+    setSessionDetails(false);
   }, [selected]);
   useEffect(() => {
     setWorkspaceMode("default");
@@ -1321,9 +1330,17 @@ export default function HubWorkspace({
                 )}
               </section>
               {/* Session management stays collapsed so the conversation keeps the
-                  reading space; nothing here is needed to read or send. */}
-              <details className="hub-chat-session-details" key={v.id}>
-                <summary>会话管理与恢复详情</summary>
+                  reading space; nothing here is needed to read or send. The open
+                  state is React-owned so switching sessions resets it without
+                  remounting the panel (a per-session key on this element made
+                  React append a duplicate copy on every re-render). */}
+              <details className="hub-chat-session-details" open={sessionDetails}>
+                <summary
+                  onClick={(event) => {
+                    event.preventDefault();
+                    setSessionDetails(!sessionDetails);
+                  }}
+                >会话管理与恢复详情</summary>
                 {admin && (
                   <HandoffPanel
                     admin={admin}
@@ -1667,17 +1684,19 @@ export default function HubWorkspace({
                   )}
                 </details>
               </details>
-              {tab === "history" ? (
+              {tab === "history" && (
                 <SessionHistory
                   id={v.id}
                   count={v.state.historyHead.recordCount}
                 />
-              ) : tab === "chat" ? (
+              )}
+              {tab === "chat" && (
                 <HubChatView
                   key={v.state.lineageId}
                   lineageId={v.state.lineageId}
                   agent={v.agent}
                   run={run}
+                  inputLock={activeTerminalRun ? inputLock : undefined}
                   runnerOnline={
                     devices.find(
                       (device) => device.id === run?.runtime.deviceId,
@@ -1685,16 +1704,21 @@ export default function HubWorkspace({
                   }
                   onSwitchToTerminal={() => setTab("terminal")}
                 />
-              ) : run && ["running", "initializing"].includes(run.state) ? (
+              )}
+              {activeTerminalRun && run ? (
                 <LiveTerminal
-                  key={`${run.id}:${run.state}`}
+                  key={`${v.id}:${run.id}`}
                   launchId={run.id}
                   remotePath={`/api/hub/executions/${encodeURIComponent(v.id)}/terminal`}
+                  hidden={tab !== "terminal"}
+                  onInputLockChange={setInputLock}
                 />
               ) : (
-                <p className="panel-hint">
-                  选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
-                </p>
+                tab === "terminal" && (
+                  <p className="panel-hint">
+                    选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
+                  </p>
+                )
               )}
               {Object.values(v.state.runs)
                 .filter(
