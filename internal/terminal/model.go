@@ -16,7 +16,7 @@ type Launch struct {
 	Created           time.Time `json:"created"`
 	NativeSessionID   string    `json:"nativeSessionId,omitempty"`
 	Activity          string    `json:"activity,omitempty"`
-	TranscriptPath    string    `json:"transcriptPath,omitempty"`
+	TranscriptPath    string    `json:"-"`
 	ActivityUpdatedAt time.Time `json:"activityUpdatedAt,omitempty"`
 	Home              string    `json:"-"`
 	DiscoveryReady    bool      `json:"-"`
