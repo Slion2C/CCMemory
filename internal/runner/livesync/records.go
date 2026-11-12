@@ -203,7 +203,13 @@ func compactForProjection(in []sessions.Message) []sessions.SyncedMessage {
 		case sessions.BlockToolResult:
 			entry.Kind = "tool_result"
 			var omitted bool
-			entry.Text, omitted = clampResult(m.Text)
+			if meta.CallID != "" {
+				entry.Text, omitted = clampResult(m.Text)
+			} else {
+				// A result without a tool-use correlation is untrusted legacy
+				// output. Keep only the card metadata and never project its body.
+				omitted = m.Text != ""
+			}
 			meta.BodyOmitted = meta.BodyOmitted || omitted
 		case sessions.BlockSystemNotice:
 			entry.Kind = "notice"
