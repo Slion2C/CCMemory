@@ -36,6 +36,7 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
