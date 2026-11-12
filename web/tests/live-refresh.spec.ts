@@ -341,6 +341,9 @@ async function mount(page: Page, options: { recovery?: boolean; offlineWorkspace
   await expect(
     page.getByRole("combobox", { name: "执行 Runner" }),
   ).toBeVisible();
+  // Selecting a session opens 对话; lease, checkpoints, branches and handoff
+  // live in the collapsed management section, so open it for the cases below.
+  await page.locator(".hub-chat-session-details > summary").click();
   await page.waitForTimeout(700);
   return {
     counts,

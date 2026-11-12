@@ -27,6 +27,7 @@ async function mount(page: Page, long = false) {
     else if (url.pathname === "/api/hub/sessions") body = [{ id: "presentation", title: "登录界面优化", agent: "codex", repoKey: "local:presentation", copies: [], state: { lineageId: "presentation", currentRun: "run", runs: { run: { id: "run", state: "running", runtime: { deviceId: "device", runtimeId: "rt", generation: 1 }, copyId: "copy" } }, checkpoints: {}, historyHead: { recordCount: 0, historyOffset: 0, chainHash: "" } } }];
     else if (url.pathname === "/api/hub/devices") body = { devices: [{ id: "device", name: "测试 Runner", online: true }] };
     else if (url.pathname === "/api/hub/candidates") body = { candidates: [] };
+    else if (url.pathname.endsWith("/conversation")) body = { authority: "history-only", items: [{ seq: 1, projection: { recordId: "initial", messages } }], oldestSeq: 1, newestSeq: 1, hasEarlier: false };
     else if (url.pathname.endsWith("/live/projection")) {
       const after = Number(url.searchParams.get("after"));
       body = { kind: "projection", authority: "history-only", items: after === 0 ? [{ seq: 1, projection: { recordId: "initial", messages } }] : next && after === 1 ? [{ seq: 2, projection: { recordId: "next", messages: [{ role: "assistant", text: "这是新同步的回复。" }] } }] : [], next: next ? 2 : 1, hasMore: false };

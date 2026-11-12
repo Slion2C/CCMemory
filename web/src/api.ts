@@ -64,6 +64,8 @@ export type RepositorySummary = {
 };
 
 export type Message = {
+  /** Client-side source identity, independent of message text. */
+  viewKey?: string;
   role: "user" | "assistant" | "tool" | "system";
   text: string;
   time?: string;
@@ -544,10 +546,12 @@ export function liveItems(
   kind: "projection" | "delta",
   after: number,
   limit = 128,
+  signal?: AbortSignal,
 ): Promise<LivePage> {
   const query = `after=${after}&limit=${limit}`;
   return api<LivePage>(
     `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/${kind}?${query}`,
+    "GET", undefined, { signal },
   );
 }
 
@@ -573,11 +577,13 @@ export function conversationItems(
   lineageId: string,
   before = 0,
   limit = 128,
+  signal?: AbortSignal,
 ): Promise<ConversationPage> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (before > 0) params.set("before", String(before));
   return api<ConversationPage>(
     `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/conversation?${params}`,
+    "GET", undefined, { signal },
   );
 }
 

@@ -29,9 +29,10 @@ test("Hub 对话绑定当前运行，保留被拒草稿并去重轮询回复", a
     }];
     else if (url.pathname === "/api/hub/devices") body = { devices: [{ id: "runner-chat", name: "Chat Runner", online, runtimeId: "runtime-chat" }] };
     else if (url.pathname === "/api/hub/candidates") body = { candidates: [] };
+    else if (url.pathname.endsWith("/conversation")) body = { authority: "history-only", items: [], oldestSeq: 0, newestSeq: 0, hasEarlier: false };
     else if (url.pathname.endsWith("/live/projection")) {
       const after = Number(url.searchParams.get("after"));
-      body = { kind: "projection", authority: "history-only", items: reply ? [{ seq: 1, projection: { recordId: "reply", messages: [{ role: "assistant", text: "Runner 已收到中文指令", meta: { kind: "text" } }] } }] : [], next: reply ? Math.max(after, 1) : after, hasMore: false };
+      body = { kind: "projection", authority: "history-only", items: reply && after < 1 ? [{ seq: 1, projection: { recordId: "reply", messages: [{ role: "assistant", text: "Runner 已收到中文指令", meta: { kind: "text" } }] } }] : [], next: reply ? Math.max(after, 1) : after, hasMore: false };
     } else if (url.pathname.endsWith("/chat-input")) {
       inputs.push(route.request().postDataJSON());
       if (inputs.length === 1) { status = 409; body = { error: "Agent 正在等待终端确认" }; }

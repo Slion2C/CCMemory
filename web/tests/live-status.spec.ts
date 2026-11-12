@@ -14,11 +14,19 @@ for (const status of ["current", "stale", "missing", "invalid", "incomplete"] as
       else if (path.endsWith("/live-status")) body = status === "invalid" ? {} : status === "incomplete" ? { status: "current", report: { projection: {} } } : status === "missing" ? { status } : { status, receivedAt: "2026-11-05T08:00:00Z", report: { projection: { pending: "none", sourceOffset: 1000, ackOffset: 700, errorCode: "none" }, delta: { pending: "baseline-required", sourceOffset: 1000, ackOffset: 0, errorCode: "baseline_required" } }, projectionHead: { offset: 800, generation: 1 }, projectionBacklog: 200 };
       else if (path === "/api/hub/devices") body = { devices: [] };
       else if (path === "/api/hub/candidates") body = { candidates: [] };
+      // 对话 is the default view, so the mock must answer its read endpoints even
+      // though these cases only assert the diagnostics section.
+      else if (path.endsWith("/conversation")) body = { kind: "projection", authority: "history-only", items: [], oldestSeq: 0, newestSeq: 0, hasEarlier: false };
+      else if (path.endsWith("/live/projection")) body = { kind: "projection", authority: "history-only", items: [], next: 0, hasMore: false };
       else if (path === "/api/status") body = { mode: "hub", launches: [] };
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     });
     await page.goto(server.url);
     await page.getByRole("button", { name: /Diagnostic fixture/ }).click();
+    // The status report is a diagnostic: it lives in the collapsed session
+    // details and only mounts once that section is opened.
+    await page.locator(".hub-chat-session-details > summary").click();
+    await page.locator(".hub-diagnostics > summary").click();
     const panel = page.getByRole("region", { name: "实时同步诊断" });
     await expect(panel).toContainText("不构成原生恢复证明");
     if (status === "invalid" || status === "incomplete") {
@@ -49,11 +57,17 @@ for (const [errorCode, description] of [
       else if (path.endsWith("/live-status")) body = { status: "current", report: { projection: { pending: "unacknowledged", sourceOffset: 100, ackOffset: 0, errorCode }, delta: { pending: "baseline-required", sourceOffset: 100, ackOffset: 0, errorCode: "baseline_required" } } };
       else if (path === "/api/hub/devices") body = { devices: [] };
       else if (path === "/api/hub/candidates") body = { candidates: [] };
+      // 对话 is the default view, so the mock must answer its read endpoints even
+      // though these cases only assert the diagnostics section.
+      else if (path.endsWith("/conversation")) body = { kind: "projection", authority: "history-only", items: [], oldestSeq: 0, newestSeq: 0, hasEarlier: false };
+      else if (path.endsWith("/live/projection")) body = { kind: "projection", authority: "history-only", items: [], next: 0, hasMore: false };
       else if (path === "/api/status") body = { mode: "hub", launches: [] };
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     });
     await page.goto(server.url);
     await page.getByRole("button", { name: /Budget diagnostic/ }).click();
+    await page.locator(".hub-chat-session-details > summary").click();
+    await page.locator(".hub-diagnostics > summary").click();
     const panel = page.getByRole("region", { name: "实时同步诊断" });
     await expect(panel).toContainText(description);
     await expect(panel).toContainText("不构成原生恢复证明");

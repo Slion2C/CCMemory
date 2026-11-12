@@ -240,8 +240,9 @@ function repositoryGroups(views: View[]) {
     if (!key.startsWith("local:")) continue;
     // Prefer the source session's directory name over a restored fork's path.
     const source =
-      group.items.find((v) => !isForkParent(v.state.parent) && v.workspace?.cwd) ??
-      group.items.find((v) => v.workspace?.cwd);
+      group.items.find(
+        (v) => !isForkParent(v.state.parent) && v.workspace?.cwd,
+      ) ?? group.items.find((v) => v.workspace?.cwd);
     group.label =
       source?.workspace?.repoName ||
       source?.workspace?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ||
@@ -315,7 +316,10 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
-    [tab, setTab] = useState<"terminal" | "chat" | "history" | "live">("terminal"),
+    // The conversation is the default reading surface; the terminal stays one
+    // click away and keeps its own socket and input lease.
+    [tab, setTab] = useState<"terminal" | "chat" | "history">("chat"),
+    [diagnostics, setDiagnostics] = useState(false),
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -383,7 +387,8 @@ export default function HubWorkspace({
     setTarget("");
     setConfirm(false);
     setRemoveArmed(false);
-    setTab("terminal");
+    setTab("chat");
+    setDiagnostics(false);
   }, [selected]);
   useEffect(() => {
     setWorkspaceMode("default");
@@ -820,8 +825,26 @@ export default function HubWorkspace({
       <main className="hub-main">
         <header className="hub-toolbar">
           <span>Hub</span>
-          {admin && <button onClick={() => { setTokensOpen(false); setDrawer(true); }}>设备</button>}
-          {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
+          {admin && (
+            <button
+              onClick={() => {
+                setTokensOpen(false);
+                setDrawer(true);
+              }}
+            >
+              设备
+            </button>
+          )}
+          {admin && (
+            <button
+              onClick={() => {
+                setDrawer(false);
+                setTokensOpen(true);
+              }}
+            >
+              访问令牌
+            </button>
+          )}
           <button onClick={onLogout}>退出</button>
           <button
             type="button"
@@ -1023,12 +1046,6 @@ export default function HubWorkspace({
                   onClick={() => setTab("chat")}
                 >
                   对话
-                </button>
-                <button
-                  aria-pressed={tab === "live"}
-                  onClick={() => setTab("live")}
-                >
-                  投影
                 </button>
               </div>
               <section className="hub-run">
@@ -1294,309 +1311,352 @@ export default function HubWorkspace({
                   </details>
                 )}
               </section>
-              <details className="hub-chat-session-details" open={tab !== "chat"}>
-                <summary hidden={tab !== "chat"}>会话管理与恢复详情</summary>
-              {admin && (
-                <HandoffPanel
-                  admin={admin}
-                  sessionId={v.id}
-                  sourceAgent={v.agent}
-                  projectId={v.state.projectId ?? ""}
-                  devices={devices}
-                  candidates={candidates}
-                  workspaces={catalog.workspaces}
-                  workspaceDefaults={
-                    v.state.projectId
-                      ? catalog.projects[v.state.projectId]?.defaults
-                      : undefined
-                  }
-                  onOpenSession={(id) => {
-                    setSelected(id);
-                    setCreating(false);
-                  }}
-                />
-              )}
-              {admin &&
-                startFailure?.includes("checkpoint_lag") &&
-                !restorableId &&
-                latestCheckpoint && (
-                  <p className="panel-hint">
-                    原会话及其最新历史会保留。
-                    <button disabled={busy} onClick={() => void act("fork")}>
-                      从最新可恢复检查点创建分支
-                    </button>
-                  </p>
-                )}
-              <section className="session-lease" aria-label="会话租约">
-                <strong>会话租约</strong>
-                <p>
-                  <LeaseBadge
-                    lease={lease}
-                    holder={deviceName(lease?.runtime.deviceId)}
+              {/* Session management stays collapsed so the conversation keeps the
+                  reading space; nothing here is needed to read or send. */}
+              <details className="hub-chat-session-details" key={v.id}>
+                <summary>会话管理与恢复详情</summary>
+                {admin && (
+                  <HandoffPanel
+                    admin={admin}
+                    sessionId={v.id}
+                    sourceAgent={v.agent}
+                    projectId={v.state.projectId ?? ""}
+                    devices={devices}
+                    candidates={candidates}
+                    workspaces={catalog.workspaces}
+                    workspaceDefaults={
+                      v.state.projectId
+                        ? catalog.projects[v.state.projectId]?.defaults
+                        : undefined
+                    }
+                    onOpenSession={(id) => {
+                      setSelected(id);
+                      setCreating(false);
+                    }}
                   />
-                </p>
-                {lease && (
-                  <dl>
-                    <div>
-                      <dt>租约轮次</dt>
-                      <dd>{lease.epoch}</dd>
-                    </div>
-                    <div>
-                      <dt>到期时间（上次同步）</dt>
-                      <dd>
-                        {new Date(lease.expiresAt).toLocaleString("zh-CN")}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>租约 ID</dt>
-                      <dd>{lease.leaseId}</dd>
-                    </div>
-                  </dl>
                 )}
-                <p>
-                  监听中的 Runner
-                  持有观察租约，负责推送更新；受管启动成功后升级为执行租约。租约过期不代表进程已经停止。
-                </p>
-                <p>
-                  跨 Runner 恢复：
-                  {v.state.historyHead.recordCount === 0 &&
-                  v.copies.length === 0
-                    ? "首次执行无需恢复包"
-                    : readyCheckpoint
-                      ? "有覆盖当前历史头的已验证快照；启动或交接仍由服务端按目标 Runner 授权"
-                      : "恢复材料未齐备；不能用旧包强行续写"}
-                </p>
-                {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
-              </section>
-              <CheckpointBranches
-                branches={(v.branches ?? []).map((branch) => ({
-                  id: branch.id,
-                  source: deviceName(branch.deviceId),
-                  createdAt: branch.createdAt,
-                  records: branch.head.recordCount,
-                  baseRecords: branch.base.recordCount,
-                  checkpointLabel: branch.checkpoint
-                    ? checkpointStatus(branch.checkpoint, "", undefined, branch.head).label
-                    : "恢复检查点尚未保存",
-                  savedRecords: branch.checkpoint?.coversThrough.recordCount,
-                  hasCode: !!branch.checkpoint?.workspace,
-                  saving:
-                    !!branch.progress && branch.progress.stage !== "FAILED",
-                  detail: branch.progress?.detail,
-                }))}
-                admin={admin}
-                busy={busy}
-                onAction={(action, branchId) =>
-                  act(action, false, undefined, undefined, { branchId })
-                }
-              />
-              <LiveSyncStatus lineageId={v.state.lineageId} />
-              {(admin || checkpointList.length > 0) && (
-                <section className="session-checkpoint" aria-label="原生检查点">
-                  <strong>
-                    {workspaceCheckpoint ? "代码与会话检查点" : "原生检查点"}
-                  </strong>
-                  {admin && (
-                    <>
-                      <p>
-                        {observedNative
-                          ? "Runner 正在监听这个会话。手动保存会采集原生会话文件和对应历史；保存 Git 工作区需要由 Runner 受管运行。"
-                          : workspaceCheckpoint
-                            ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
-                            : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
-                      </p>
-                      <button
-                        disabled={
-                          busy ||
-                          (!!checkpointRequest && !checkpointFailed) ||
-                          (!v.copies.length &&
-                            v.state.historyHead.recordCount === 0)
-                        }
-                        onClick={() => void act("checkpoint")}
-                      >
-                        <Save size={14} />
-                        {checkpointFailed
-                          ? "重试保存"
-                          : checkpointRequest
-                            ? "等待 Runner 保存"
-                            : workspaceCheckpoint
-                              ? "保存代码与会话检查点"
-                              : "保存原生检查点"}
+                {admin &&
+                  startFailure?.includes("checkpoint_lag") &&
+                  !restorableId &&
+                  latestCheckpoint && (
+                    <p className="panel-hint">
+                      原会话及其最新历史会保留。
+                      <button disabled={busy} onClick={() => void act("fork")}>
+                        从最新可恢复检查点创建分支
                       </button>
-                      {checkpointRequest && (
-                        <p role="status">
-                          {checkpointFailed
-                            ? `本次保存未完成。${checkpointRequest.detail ?? ""}`
-                            : checkpointRequest.stage === "UPLOADING"
-                              ? "正在上传检查点。"
-                              : `已请求保存，等待 ${checkpointRequest.deviceId ? deviceName(checkpointRequest.deviceId) : "在线 Runner"} 上传。`}
+                    </p>
+                  )}
+                <section className="session-lease" aria-label="会话租约">
+                  <strong>会话租约</strong>
+                  <p>
+                    <LeaseBadge
+                      lease={lease}
+                      holder={deviceName(lease?.runtime.deviceId)}
+                    />
+                  </p>
+                  {lease && (
+                    <dl>
+                      <div>
+                        <dt>租约轮次</dt>
+                        <dd>{lease.epoch}</dd>
+                      </div>
+                      <div>
+                        <dt>到期时间（上次同步）</dt>
+                        <dd>
+                          {new Date(lease.expiresAt).toLocaleString("zh-CN")}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>租约 ID</dt>
+                        <dd>{lease.leaseId}</dd>
+                      </div>
+                    </dl>
+                  )}
+                  <p>
+                    监听中的 Runner
+                    持有观察租约，负责推送更新；受管启动成功后升级为执行租约。租约过期不代表进程已经停止。
+                  </p>
+                  <p>
+                    跨 Runner 恢复：
+                    {v.state.historyHead.recordCount === 0 &&
+                    v.copies.length === 0
+                      ? "首次执行无需恢复包"
+                      : readyCheckpoint
+                        ? "有覆盖当前历史头的已验证快照；启动或交接仍由服务端按目标 Runner 授权"
+                        : "恢复材料未齐备；不能用旧包强行续写"}
+                  </p>
+                  {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
+                </section>
+                <CheckpointBranches
+                  branches={(v.branches ?? []).map((branch) => ({
+                    id: branch.id,
+                    source: deviceName(branch.deviceId),
+                    createdAt: branch.createdAt,
+                    records: branch.head.recordCount,
+                    baseRecords: branch.base.recordCount,
+                    checkpointLabel: branch.checkpoint
+                      ? checkpointStatus(
+                          branch.checkpoint,
+                          "",
+                          undefined,
+                          branch.head,
+                        ).label
+                      : "恢复检查点尚未保存",
+                    savedRecords: branch.checkpoint?.coversThrough.recordCount,
+                    hasCode: !!branch.checkpoint?.workspace,
+                    saving:
+                      !!branch.progress && branch.progress.stage !== "FAILED",
+                    detail: branch.progress?.detail,
+                  }))}
+                  admin={admin}
+                  busy={busy}
+                  onAction={(action, branchId) =>
+                    act(action, false, undefined, undefined, { branchId })
+                  }
+                />
+                {(admin || checkpointList.length > 0) && (
+                  <section
+                    className="session-checkpoint"
+                    aria-label="原生检查点"
+                  >
+                    <strong>
+                      {workspaceCheckpoint ? "代码与会话检查点" : "原生检查点"}
+                    </strong>
+                    {admin && (
+                      <>
+                        <p>
+                          {observedNative
+                            ? "Runner 正在监听这个会话。手动保存会采集原生会话文件和对应历史；保存 Git 工作区需要由 Runner 受管运行。"
+                            : workspaceCheckpoint
+                              ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
+                              : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
                         </p>
-                      )}
+                        <button
+                          disabled={
+                            busy ||
+                            (!!checkpointRequest && !checkpointFailed) ||
+                            (!v.copies.length &&
+                              v.state.historyHead.recordCount === 0)
+                          }
+                          onClick={() => void act("checkpoint")}
+                        >
+                          <Save size={14} />
+                          {checkpointFailed
+                            ? "重试保存"
+                            : checkpointRequest
+                              ? "等待 Runner 保存"
+                              : workspaceCheckpoint
+                                ? "保存代码与会话检查点"
+                                : "保存原生检查点"}
+                        </button>
+                        {checkpointRequest && (
+                          <p role="status">
+                            {checkpointFailed
+                              ? `本次保存未完成。${checkpointRequest.detail ?? ""}`
+                              : checkpointRequest.stage === "UPLOADING"
+                                ? "正在上传检查点。"
+                                : `已请求保存，等待 ${checkpointRequest.deviceId ? deviceName(checkpointRequest.deviceId) : "在线 Runner"} 上传。`}
+                          </p>
+                        )}
+                      </>
+                    )}
+                    <p className="checkpoint-summary">
+                      {restorableId && latestCheckpoint
+                        ? `可尝试恢复的检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
+                            latestCheckpoint.captureMode === "live"
+                              ? "运行中保存"
+                              : "停止后保存"
+                          }）。`
+                        : checkpointList.length > 0
+                          ? "没有覆盖当前历史头的可恢复检查点；启动或交接仍由服务端校验。"
+                          : "还没有已上传的原生检查点。"}
+                    </p>
+                    {checkpointSourceOffline && (
+                      <p>
+                        源设备已离线。可恢复范围以最后确认的检查点为准，离线后的本地修改尚无法核实。
+                      </p>
+                    )}
+                    {v.state.checkpointSync && !checkpointRequest && (
+                      <p>
+                        {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
+                        {v.state.checkpointSync.detail}（
+                        {new Date(
+                          v.state.checkpointSync.createdAt,
+                        ).toLocaleTimeString()}
+                        ）
+                      </p>
+                    )}
+                    {checkpointList.length > 0 && (
+                      <details className="checkpoint-list">
+                        <summary>查看检查点（{checkpointList.length}）</summary>
+                        <ul>
+                          {checkpointList.map((cp) => {
+                            const hint = v.state.recovery?.[cp.id];
+                            const evidence = recoverySummary(cp.status);
+                            const targets = targetDetail(hint?.targets);
+                            return (
+                              <li
+                                key={cp.id}
+                                className={`checkpoint-${cp.status.key}`}
+                                data-checkpoint-id={cp.id}
+                                data-checkpoint-status={cp.status.key}
+                                data-evidence-count={cp.status.evidenceCount}
+                                data-target-count={cp.status.targetCount}
+                              >
+                                <span>
+                                  第 {cp.coversThrough.recordCount} 条记录
+                                </span>
+                                <span>
+                                  {cp.captureMode === "live"
+                                    ? "运行中保存"
+                                    : "停止后保存"}
+                                </span>
+                                <span
+                                  className={`checkpoint-badge checkpoint-${cp.status.key}`}
+                                >
+                                  {cp.status.label}
+                                </span>
+                                {evidence && (
+                                  <span
+                                    className="checkpoint-evidence"
+                                    title={
+                                      targets
+                                        ? `验证目标：${targets}`
+                                        : undefined
+                                    }
+                                  >
+                                    {evidence}
+                                  </span>
+                                )}
+                                {readyCheckpoint?.id === cp.id && (
+                                  <span className="checkpoint-current">
+                                    当前已验证快照
+                                  </span>
+                                )}
+                                {cp.workspace && (
+                                  <details>
+                                    <summary>
+                                      代码快照{" "}
+                                      {cp.workspace.commit.slice(0, 12)}
+                                    </summary>
+                                    <p>
+                                      从 {cp.workspace.remote}{" "}
+                                      恢复到独立工作区。恢复文件内容，原 HEAD
+                                      和暂存划分不会还原。WIP
+                                      的构建、测试和本机依赖需另行验证。
+                                    </p>
+                                    <p>
+                                      代码树{" "}
+                                      {(
+                                        cp.workspace.codeBytes / 1024
+                                      ).toLocaleString(undefined, {
+                                        maximumFractionDigits: 1,
+                                      })}{" "}
+                                      KiB · 原生文件脱敏{" "}
+                                      {cp.workspace.redactions ?? 0} 处 ·
+                                      手动清理
+                                    </p>
+                                    <p>
+                                      {cp.savedAt &&
+                                        new Date(
+                                          cp.savedAt,
+                                        ).toLocaleString()}{" "}
+                                      ·{" "}
+                                      {cp.id === restorableId
+                                        ? "当前恢复点受保护"
+                                        : "历史版本"}
+                                    </p>
+                                    <p>
+                                      纳入的新文件：
+                                      {cp.workspace.included?.join("、") ||
+                                        "无"}
+                                    </p>
+                                    <p>
+                                      Git 忽略：
+                                      {cp.workspace.excluded?.join("、") ||
+                                        "无"}
+                                    </p>
+                                    {admin &&
+                                      !cp.archived &&
+                                      (cp.recoverability === "verified" ||
+                                        cp.recoverability === "partial") && (
+                                        <button
+                                          disabled={busy || !!unknown}
+                                          onClick={() =>
+                                            void act("fork", false, cp.id)
+                                          }
+                                        >
+                                          从此版本创建会话
+                                        </button>
+                                      )}
+                                    {admin &&
+                                      (cp.recoverability === "verified" ||
+                                        cp.recoverability === "partial") &&
+                                      cp.id !== restorableId &&
+                                      cp.id !==
+                                        v.state.recoverableCheckpoint && (
+                                        <button
+                                          disabled={busy}
+                                          onClick={() => {
+                                            if (
+                                              window.confirm(
+                                                "删除这个检查点及其 Git 引用？",
+                                              )
+                                            )
+                                              void act(
+                                                "discard_checkpoint",
+                                                false,
+                                                cp.id,
+                                              );
+                                          }}
+                                        >
+                                          清理此版本
+                                        </button>
+                                      )}
+                                  </details>
+                                )}
+                                {cp.id === restorableId && (
+                                  <span className="checkpoint-current">
+                                    当前恢复点
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                        <p className="panel-hint">
+                          “已验证快照”表示服务端有覆盖该位置的证据，不等于最终启动或交接就绪；实际执行仍由服务端按目标
+                          Runner 校验。
+                        </p>
+                      </details>
+                    )}
+                  </section>
+                )}
+                {/* Raw projection records are a diagnostic surface, not the
+                    conversation: they page from the oldest record and mount only
+                    once this section is opened. The open state is React-owned so
+                    the mount is deterministic and does not depend on the
+                    non-bubbling `toggle` event. */}
+                <details
+                  className="hub-diagnostics"
+                  data-testid="hub-diagnostics"
+                  open={diagnostics}
+                >
+                  <summary
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setDiagnostics(!diagnostics);
+                    }}
+                  >
+                    同步诊断与原始投影记录
+                  </summary>
+                  {diagnostics && (
+                    <>
+                      <LiveSyncStatus lineageId={v.state.lineageId} />
+                      <HubLiveView lineageId={v.state.lineageId} />
                     </>
                   )}
-                  <p className="checkpoint-summary">
-                    {restorableId && latestCheckpoint
-                      ? `可尝试恢复的检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
-                          latestCheckpoint.captureMode === "live"
-                            ? "运行中保存"
-                            : "停止后保存"
-                        }）。`
-                      : checkpointList.length > 0
-                        ? "没有覆盖当前历史头的可恢复检查点；启动或交接仍由服务端校验。"
-                        : "还没有已上传的原生检查点。"}
-                  </p>
-                  {checkpointSourceOffline && (
-                    <p>
-                      源设备已离线。可恢复范围以最后确认的检查点为准，离线后的本地修改尚无法核实。
-                    </p>
-                  )}
-                  {v.state.checkpointSync && !checkpointRequest && (
-                    <p>
-                      {deviceName(v.state.checkpointSync.deviceId)} ·{" "}
-                      {v.state.checkpointSync.detail}（
-                      {new Date(
-                        v.state.checkpointSync.createdAt,
-                      ).toLocaleTimeString()}
-                      ）
-                    </p>
-                  )}
-                  {checkpointList.length > 0 && (
-                    <details className="checkpoint-list">
-                      <summary>查看检查点（{checkpointList.length}）</summary>
-                      <ul>
-                        {checkpointList.map((cp) => {
-                          const hint = v.state.recovery?.[cp.id];
-                          const evidence = recoverySummary(cp.status);
-                          const targets = targetDetail(hint?.targets);
-                          return (
-                            <li
-                              key={cp.id}
-                              className={`checkpoint-${cp.status.key}`}
-                              data-checkpoint-id={cp.id}
-                              data-checkpoint-status={cp.status.key}
-                              data-evidence-count={cp.status.evidenceCount}
-                              data-target-count={cp.status.targetCount}
-                            >
-                              <span>
-                                第 {cp.coversThrough.recordCount} 条记录
-                              </span>
-                              <span>
-                                {cp.captureMode === "live"
-                                  ? "运行中保存"
-                                  : "停止后保存"}
-                              </span>
-                              <span
-                                className={`checkpoint-badge checkpoint-${cp.status.key}`}
-                              >
-                                {cp.status.label}
-                              </span>
-                              {evidence && (
-                                <span
-                                  className="checkpoint-evidence"
-                                  title={
-                                    targets ? `验证目标：${targets}` : undefined
-                                  }
-                                >
-                                  {evidence}
-                                </span>
-                              )}
-                              {readyCheckpoint?.id === cp.id && (
-                                <span className="checkpoint-current">
-                                  当前已验证快照
-                                </span>
-                              )}
-                              {cp.workspace && (
-                                <details>
-                                  <summary>
-                                    代码快照 {cp.workspace.commit.slice(0, 12)}
-                                  </summary>
-                                  <p>
-                                    从 {cp.workspace.remote}{" "}
-                                    恢复到独立工作区。恢复文件内容，原 HEAD
-                                    和暂存划分不会还原。WIP
-                                    的构建、测试和本机依赖需另行验证。
-                                  </p>
-                                  <p>
-                                    代码树{" "}
-                                    {(
-                                      cp.workspace.codeBytes / 1024
-                                    ).toLocaleString(undefined, {
-                                      maximumFractionDigits: 1,
-                                    })}{" "}
-                                    KiB · 原生文件脱敏{" "}
-                                    {cp.workspace.redactions ?? 0} 处 · 手动清理
-                                  </p>
-                                  <p>
-                                    {cp.savedAt &&
-                                      new Date(cp.savedAt).toLocaleString()}{" "}
-                                    ·{" "}
-                                    {cp.id === restorableId
-                                      ? "当前恢复点受保护"
-                                      : "历史版本"}
-                                  </p>
-                                  <p>
-                                    纳入的新文件：
-                                    {cp.workspace.included?.join("、") || "无"}
-                                  </p>
-                                  <p>
-                                    Git 忽略：
-                                    {cp.workspace.excluded?.join("、") || "无"}
-                                  </p>
-                                  {admin &&
-                                    !cp.archived &&
-                                    (cp.recoverability === "verified" ||
-                                      cp.recoverability === "partial") && (
-                                      <button
-                                        disabled={busy || !!unknown}
-                                        onClick={() =>
-                                          void act("fork", false, cp.id)
-                                        }
-                                      >
-                                        从此版本创建会话
-                                      </button>
-                                    )}
-                                  {admin &&
-                                    (cp.recoverability === "verified" ||
-                                      cp.recoverability === "partial") &&
-                                    cp.id !== restorableId &&
-                                    cp.id !== v.state.recoverableCheckpoint && (
-                                      <button
-                                        disabled={busy}
-                                        onClick={() => {
-                                          if (
-                                            window.confirm(
-                                              "删除这个检查点及其 Git 引用？",
-                                            )
-                                          )
-                                            void act(
-                                              "discard_checkpoint",
-                                              false,
-                                              cp.id,
-                                            );
-                                        }}
-                                      >
-                                        清理此版本
-                                      </button>
-                                    )}
-                                </details>
-                              )}
-                              {cp.id === restorableId && (
-                                <span className="checkpoint-current">
-                                  当前恢复点
-                                </span>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                      <p className="panel-hint">
-                        “已验证快照”表示服务端有覆盖该位置的证据，不等于最终启动或交接就绪；实际执行仍由服务端按目标
-                        Runner 校验。
-                      </p>
-                    </details>
-                  )}
-                </section>
-              )}
+                </details>
               </details>
               {tab === "history" ? (
                 <SessionHistory
@@ -1609,11 +1669,13 @@ export default function HubWorkspace({
                   lineageId={v.state.lineageId}
                   agent={v.agent}
                   run={run}
-                  runnerOnline={devices.find((device) => device.id === run?.runtime.deviceId)?.online ?? !admin}
+                  runnerOnline={
+                    devices.find(
+                      (device) => device.id === run?.runtime.deviceId,
+                    )?.online ?? !admin
+                  }
                   onSwitchToTerminal={() => setTab("terminal")}
                 />
-              ) : tab === "live" ? (
-                <HubLiveView lineageId={v.state.lineageId} />
               ) : run && ["running", "initializing"].includes(run.state) ? (
                 <LiveTerminal
                   key={`${run.id}:${run.state}`}
@@ -1775,7 +1837,9 @@ export default function HubWorkspace({
         </div>
       </main>
       {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
-      {admin && tokensOpen && <TokenDrawer onClose={() => setTokensOpen(false)} />}
+      {admin && tokensOpen && (
+        <TokenDrawer onClose={() => setTokensOpen(false)} />
+      )}
     </div>
   );
 }

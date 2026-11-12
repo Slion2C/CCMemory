@@ -7,8 +7,9 @@ export type ToolChatItem = {
   time?: string;
   pending: boolean;
   resultKnown: boolean;
+  viewKey?: string;
 };
-export type ChatItem =
+export type ChatItem = (
   | { kind: "text"; role: string; text: string; time?: string }
   | { kind: "notice"; text: string; time?: string }
   | ToolChatItem
@@ -17,7 +18,8 @@ export type ChatItem =
       tools: ToolChatItem[];
       pending: boolean;
       isError: boolean;
-    };
+    }
+) & { viewKey?: string };
 
 export const roleLabels: Record<string, string> = {
   user: "你",
@@ -65,6 +67,7 @@ export function groupMessages(
       linear.push({
         kind: "text",
         role: "unknown",
+        viewKey: message.viewKey,
         text: message.text || meta.summary || "未识别的结构化消息",
         time: message.time,
       });
@@ -80,11 +83,17 @@ export function groupMessages(
         meta?.kind === "system_notice" ||
         (message.role === "user" && isPlatformEnvelope(message.text))
       ) {
-        linear.push({ kind: "notice", text, time: message.time });
+        linear.push({
+          kind: "notice",
+          text,
+          time: message.time,
+          viewKey: message.viewKey,
+        });
       } else {
         linear.push({
           kind: "text",
           role: message.role,
+          viewKey: message.viewKey,
           text: message.text,
           time: message.time,
         });
@@ -113,6 +122,7 @@ export function groupMessages(
     }
     const tool: ToolChatItem = {
       kind: "tool",
+      viewKey: message.viewKey,
       meta:
         meta.kind === "tool_result"
           ? {
@@ -146,6 +156,7 @@ export function groupMessages(
     } else {
       grouped.push({
         kind: "execution_group",
+        viewKey: item.viewKey,
         tools: [item],
         pending: item.pending,
         isError: !!item.meta.isError,

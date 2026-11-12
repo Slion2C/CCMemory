@@ -191,6 +191,23 @@ async function mount(page: Page, mock: Mock) {
       });
       return;
     }
+    if (path.endsWith("/conversation")) {
+      // 对话 is the default view; these cases only assert the raw diagnostic
+      // list, so the conversation read gets an empty, valid window.
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          kind: "projection",
+          authority: "history-only",
+          items: [],
+          oldestSeq: 0,
+          newestSeq: 0,
+          hasEarlier: false,
+        }),
+      });
+      return;
+    }
     const live = path.match(
       /^\/api\/hub\/protocol\/lineages\/([^/]+)\/live\/(projection|delta)$/,
     );
@@ -241,9 +258,17 @@ async function mount(page: Page, mock: Mock) {
   return state;
 }
 
+/**
+ * The raw projection list is no longer a main tab: it lives in the collapsed
+ * diagnostics section, and it is only mounted once that section is opened.
+ */
 async function openProjection(page: Page, title: RegExp) {
   await page.getByRole("button", { name: title }).click();
-  await page.getByRole("button", { name: "投影", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "对话", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".hub-chat-session-details > summary").click();
+  await page.locator(".hub-diagnostics > summary").click();
   return page.getByRole("region", { name: "历史投影" });
 }
 
@@ -263,14 +288,18 @@ test("投影按最早优先分页，并标注仅历史与免责声明", async ({
   await expect(panel.getByTestId("live-message")).toHaveCount(2);
   await expect(panel).toContainText("第一条消息");
   await expect(panel).toContainText("第二条消息");
-  await expect(panel).toContainText("按时间顺序从最早一条开始");
-  await expect(panel.getByRole("button", { name: "加载更多" })).toBeVisible();
+  await expect(panel).toContainText("原始记录自最早一条起分批读取");
+  await expect(
+    panel.getByRole("button", { name: "读取下一批原始记录" }),
+  ).toBeVisible();
   await expect(panel.getByRole("button", { name: "刷新" })).toBeDisabled();
 
-  await panel.getByRole("button", { name: "加载更多" }).click();
+  await panel.getByRole("button", { name: "读取下一批原始记录" }).click();
   await expect(panel.getByTestId("live-message")).toHaveCount(3);
   await expect(panel).toContainText("第三条消息");
-  await expect(panel.getByRole("button", { name: "加载更多" })).toHaveCount(0);
+  await expect(
+    panel.getByRole("button", { name: "读取下一批原始记录" }),
+  ).toHaveCount(0);
   await expect(panel.getByRole("button", { name: "刷新" })).toBeEnabled();
   await expect(panel).toContainText("已读取到最新位置");
   expect(state.deltaRequested).toBe(false);
@@ -322,12 +351,13 @@ test("切换会话时丢弃上一个 lineage 的迟到响应", async ({ page }) 
 
   // Select beta and open its projection before alpha's delayed reply arrives.
   await page.getByRole("button", { name: /Beta fixture/ }).click();
-  // Selecting a session resets the tab to the terminal; wait for that reset so
-  // the next click is not undone by it.
+  // Selecting a session resets the view to 对话 (and closes the diagnostics
+  // section); wait for that reset so the next clicks are not undone by it.
   await expect(
-    page.getByRole("button", { name: "终端", exact: true }),
+    page.getByRole("button", { name: "对话", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "投影", exact: true }).click();
+  await page.locator(".hub-chat-session-details > summary").click();
+  await page.locator(".hub-diagnostics > summary").click();
 
   const betaPanel = page.getByRole("region", { name: "历史投影" });
   await expect(betaPanel).toContainText("BETA-ONLY");
@@ -540,9 +570,10 @@ test("切换 lineage 后丢弃旧会话的迟到搜索响应", async ({ page }) 
   ).toContainText("正在搜索历史投影");
   await page.getByRole("button", { name: /Search Beta fixture/ }).click();
   await expect(
-    page.getByRole("button", { name: "终端", exact: true }),
+    page.getByRole("button", { name: "对话", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "投影", exact: true }).click();
+  await page.locator(".hub-chat-session-details > summary").click();
+  await page.locator(".hub-diagnostics > summary").click();
   const beta = page.getByRole("region", { name: "历史投影" });
   await expect(beta).toContainText("beta顺序内容");
   await expect(

@@ -217,7 +217,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
   return (
     <section className="hub-live" aria-label="历史投影">
       <div className="hub-live-head">
-        <strong>历史投影</strong>
+        <strong>原始投影记录（诊断）</strong>
         <span className="live-badge live-history-only">仅历史投影</span>
         {!searchedQuery && (
           <button
@@ -235,9 +235,9 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
         )}
       </div>
       <p className="live-notice">
-        这是 Runner
-        实时上传的脱敏投影正文，只用于查看与搜索；不推进规范历史，不构成原生恢复证明。
-        事件增量只有字节位置与摘要，本视图不会自动读取其正文。
+        这是原始诊断视图：按最早一条开始、逐批读取 Runner
+        上传的脱敏投影记录，用于核对同步位置与原文，不是「对话」里的最新消息。
+        它不推进规范历史，也不构成原生恢复证明；事件增量只有字节位置与摘要，本视图不会读取其正文。
       </p>
       <form
         className="live-search-form"
@@ -457,15 +457,15 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
             {hasMore ? (
               <>
                 <p className="live-hint" role="status">
-                  按时间顺序从最早一条开始，每次加载 {PAGE}{" "}
-                  条；后续记录尚未读取，刷新暂不追加。
+                  原始记录自最早一条起分批读取，每次 {PAGE}{" "}
+                  条；还有未读取的后续记录，因此本视图不会自动追加最新位置。
                 </p>
                 <button
                   className="live-more"
                   disabled={busy}
                   onClick={() => void loadMore()}
                 >
-                  {busy ? "正在加载…" : "加载更多"}
+                  {busy ? "正在读取…" : "读取下一批原始记录"}
                 </button>
               </>
             ) : (

@@ -178,6 +178,7 @@ function ExecutionGroup({
       className={`conversation-execution ${item.isError ? "has-error" : ""}`}
       open={item.isError || item.pending ? true : undefined}
       data-testid="chat-execution-group"
+      data-conversation-key={item.viewKey}
     >
       <summary>
         {item.isError ? (
@@ -231,7 +232,8 @@ export default function ConversationMessages({
           return (
             <details
               className="conversation-system"
-              key={index}
+              key={item.viewKey ?? index}
+              data-conversation-key={item.viewKey}
               data-testid="chat-notice"
             >
               <summary>
@@ -247,16 +249,20 @@ export default function ConversationMessages({
             </details>
           );
         if (item.kind === "execution_group")
-          return <ExecutionGroup key={index} item={item} />;
+          return <ExecutionGroup key={item.viewKey ?? index} item={item} />;
         if (item.kind === "tool")
           return (
-            <ToolCard
-              key={index}
-              meta={item.meta}
-              text={item.text}
-              pending={item.pending}
-              resultKnown={item.resultKnown}
-            />
+            <div
+              key={item.viewKey ?? index}
+              data-conversation-key={item.viewKey}
+            >
+              <ToolCard
+                meta={item.meta}
+                text={item.text}
+                pending={item.pending}
+                resultKnown={item.resultKnown}
+              />
+            </div>
           );
         const user = item.role === "user";
         const assistant = item.role === "assistant";
@@ -269,9 +275,10 @@ export default function ConversationMessages({
         const Icon = user ? UserRound : assistant ? Bot : Info;
         return (
           <article
-            key={index}
+            key={item.viewKey ?? index}
             className={`chat-message ${role}`}
             data-testid={messageTestId}
+            data-conversation-key={item.viewKey}
             aria-label={`${label}的消息`}
           >
             <header>
