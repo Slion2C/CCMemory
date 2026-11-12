@@ -1060,7 +1060,16 @@ export default function HubWorkspace({
                   </p>
                 )}
                 {pending && <p role="status">等待 Runner 准备目录与原生会话</p>}
-                {failureText && <p className="banner error">{failureText}</p>}
+                {failureText && (
+                  <p className="banner error" role="alert">
+                    {failureText}
+                    {failureText.includes("运行实例或租约") && (
+                      <button type="button" onClick={() => setDrawer(true)}>
+                        确认接管 Runner
+                      </button>
+                    )}
+                  </p>
+                )}
                 {run?.abortIntegration && (
                   <p role="status">
                     {run.abortIntegration === "pending"

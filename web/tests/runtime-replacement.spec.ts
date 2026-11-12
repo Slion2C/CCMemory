@@ -12,6 +12,29 @@ test.afterAll(async () => {
   if (workspace) removeWorkspace(workspace);
 });
 
+test("replacement with no affected runs is confirmed automatically", async ({ page }) => {
+  const commands: any[] = [];
+  let used = false;
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let body: unknown = {};
+    if (path === "/api/auth/status") body = { mode: "hub", admin: true, authenticated: true, allowedRepos: ["*"] };
+    else if (path === "/api/hub/devices") body = { devices: [{ id: "a", name: "Test Runner", online: true, status: "active" }] };
+    else if (path === "/api/hub/protocol/snapshot") body = { states: [], copies: [], replacements: used ? [] : [{ id: "auto-one", oldRuntime: { deviceId: "a", runtimeId: "old", generation: 2, machineId: "m" }, newRuntime: { deviceId: "a", runtimeId: "new", generation: 2, machineId: "m" }, expiresAt: "2099-01-01T00:00:00Z", affected: [] }] };
+    else if (path === "/api/hub/protocol/actions") { commands.push(route.request().postDataJSON()); used = true; body = { runtime: { deviceId: "a", runtimeId: "new", generation: 3, machineId: "m" } }; }
+    else if (path === "/api/hub/sessions") body = [];
+    else if (path === "/api/hub/candidates") body = { candidates: [] };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: "设备", exact: true }).click();
+  const panel = page.getByRole("region", { name: "失联运行实例替换" });
+  await expect(panel).toContainText("没有受影响的运行，会自动接管");
+  await expect.poll(() => commands.length).toBe(1);
+  await expect(panel).toHaveCount(0);
+  expect(commands[0]).toMatchObject({ action: "runtime.replacement.confirm", replacement: { id: "auto-one" } });
+});
+
 for (const expired of [false, true]) {
   test(expired ? "expired runtime replacement cannot be confirmed" : "runtime replacement needs explicit tuple confirmation", async ({ page }) => {
     const oldRuntime = { deviceId: "a", runtimeId: "old-runtime", generation: 7, machineId: "machine-a" };

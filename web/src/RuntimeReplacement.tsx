@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api";
 
 type Runtime = {
@@ -27,9 +27,10 @@ export default function RuntimeReplacement({
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [autoStarted, setAutoStarted] = useState(false);
   const expired = Date.parse(request.expiresAt) <= Date.now();
   const submit = async () => {
-    if (!confirmed || expired || busy || request.usedAt) return;
+    if ((request.affected.length > 0 && !confirmed) || expired || busy || request.usedAt) return;
     setBusy(true);
     setError("");
     try {
@@ -51,6 +52,13 @@ export default function RuntimeReplacement({
       setBusy(false);
     }
   };
+  useEffect(() => {
+    if (request.affected.length === 0 && !request.usedAt && !expired && !autoStarted) {
+      setAutoStarted(true);
+      void submit();
+    }
+  }, [autoStarted, expired, request.affected.length, request.id, request.usedAt]);
+
   return (
     <section className="device-card" aria-label="失联运行实例替换">
       <strong>等待确认替换运行实例</strong>
@@ -67,9 +75,12 @@ export default function RuntimeReplacement({
           </li>
         ))}
       </ul>
+      {request.affected.length === 0 && !request.usedAt && !expired && (
+        <p role="status">没有受影响的运行，会自动接管新的 Runner 实例…</p>
+      )}
       {expired || request.usedAt ? (
         <p role="status">{request.usedAt ? "此请求已处理，请刷新设备状态。" : "此请求已过期，请等待 Runner 重新申请。"}</p>
-      ) : (
+      ) : request.affected.length > 0 ? (
         <>
           <label>
             <input type="checkbox" checked={confirmed} disabled={busy} onChange={(event) => setConfirmed(event.target.checked)} />
@@ -79,7 +90,7 @@ export default function RuntimeReplacement({
             {busy ? "正在确认…" : "确认替换失联运行实例"}
           </button>
         </>
-      )}
+      ) : null}
       {error && <p className="banner error" role="alert">{error}</p>}
     </section>
   );
