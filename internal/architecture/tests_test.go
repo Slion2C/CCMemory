@@ -47,6 +47,7 @@ func TestProductionDependencies(t *testing.T) {
 		"internal/storage/sqlite/execution_view.go":      true,
 		"internal/transport/httpapi/execution.go":        true,
 		"internal/transport/httpapi/remote_terminal.go":  true,
+		"internal/transport/httpapi/approvals.go":        true,
 		"internal/transport/hubclient/execution.go":      true,
 	}
 	peripheral := func(pkg string) bool {

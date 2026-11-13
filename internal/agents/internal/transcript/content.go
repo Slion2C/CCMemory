@@ -9,13 +9,17 @@ import (
 )
 
 // contentBlock is the shared shape of rich message content in both native
-// formats. Fields that are absent stay empty.
+// formats. Fields that are absent stay empty. ID/ToolUseID/IsError carry the
+// tool correlation a structured view pairs on.
 type contentBlock struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text"`
-	Name    string          `json:"name"`
-	Input   json.RawMessage `json:"input"`
-	Content json.RawMessage `json:"content"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	ID        string          `json:"id"`
+	ToolUseID string          `json:"tool_use_id"`
+	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
 }
 
 // decodeContent turns a native message content value into displayable
@@ -51,11 +55,19 @@ func DecodeContent(content json.RawMessage, defaultRole string) ([]sessions.Mess
 				text += raw
 			}
 			if text != "" {
-				messages = append(messages, sessions.Message{Role: "tool", Text: text})
+				messages = append(messages, sessions.Message{
+					Role: "tool",
+					Text: text,
+					Meta: ToolCallMeta(block.ID, block.Name, block.Input),
+				})
 			}
 		case "tool_result", "custom_tool_call_output":
 			if text := RawText(block.Content); text != "" {
-				messages = append(messages, sessions.Message{Role: "tool", Text: text})
+				messages = append(messages, sessions.Message{
+					Role: "tool",
+					Text: text,
+					Meta: ToolResultMeta(block.ToolUseID, block.IsError, block.Content),
+				})
 			}
 		case "thinking", "reasoning", "redacted_thinking":
 			// Internal reasoning is deliberately not part of the readable view.

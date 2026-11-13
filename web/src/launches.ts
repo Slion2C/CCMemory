@@ -46,42 +46,13 @@ export function isNewSessionKey(key: string): boolean {
   return key.startsWith("new-");
 }
 
-/** Windows native paths are case-insensitive and may carry a trailing slash. */
-function sameCwd(a: string, b: string): boolean {
-  const normalize = (value: string) =>
-    value
-      .replace(/[\\/]+$/, "")
-      .replace(/\//g, "\\")
-      .toLowerCase();
-  return normalize(a) === normalize(b);
-}
-
-/**
- * pickSessionLaunch resolves the launch a catalog row should show. A live
- * launch for the session key wins; a launch created through /api/new matches by
- * Agent + working directory until its first transcript turns the row into a
- * catalog session, and also while its worker is in unknown state.
- */
+/** Resolve only an exact session key. A shared cwd is never a session identity. */
 export function pickSessionLaunch(
   launches: Launch[],
   session: Pick<Session, "key" | "agent" | "cwd">,
 ): Launch | undefined {
-  const direct = launches.filter((launch) => launch.key === session.key);
-  const activeDirect = direct.filter(isActiveLaunch).at(-1);
-  if (activeDirect) return activeDirect;
-
-  const fresh = launches
-    .filter(
-      (launch) =>
-        isNewSessionKey(launch.key) &&
-        launch.agent === session.agent &&
-        sameCwd(launch.cwd, session.cwd) &&
-        (isActiveLaunch(launch) || launch.status === "unknown"),
-    )
-    .at(-1);
-  if (fresh) return fresh;
-
-  return direct.at(-1);
+  const direct = launches.filter((launch) => launch.key === session.key && launch.agent === session.agent);
+  return direct.filter(isActiveLaunch).at(-1) ?? direct.at(-1);
 }
 
 /**

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Play, ShieldCheck, X } from "lucide-react";
-import { ApiError, agentName, type Launch, type Session } from "./api";
+import { ApiError, api, agentName, type Launch, type Session } from "./api";
+import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
 import RemoteSession from "./RemoteSession";
@@ -14,7 +15,7 @@ import {
   pickSessionLaunch,
 } from "./launches";
 
-type Tab = "terminal" | "history";
+type Tab = "terminal" | "chat" | "history";
 
 type Props = {
   remote?: boolean;
@@ -37,28 +38,50 @@ type Props = {
 export default function SessionPanel({
   remote = false,
   admin = false,
-  session,
+  session: selectedSession,
   launch: bare,
   launches,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<Tab>("terminal");
+  // The chat pane is mounted on first use and then kept alive, so a panel that
+  // never opens it costs no transcript stream and no duplicate DOM.
+  const [chatMounted, setChatMounted] = useState(false);
   const [local, setLocal] = useState<Launch>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const [boundSession, setBoundSession] = useState<Session>();
   const discovered = useMemo(() => {
-    if (session) return pickSessionLaunch(launches, session);
+    if (selectedSession) return pickSessionLaunch(launches, selectedSession);
     if (!bare) return undefined;
     return launches.find((item) => item.id === bare.id) ?? bare;
-  }, [launches, session, bare]);
+  }, [launches, selectedSession, bare]);
   const launch = mergeLaunch(local, discovered);
-  const target = session?.key ?? bare?.id ?? "";
+  const session = selectedSession ?? (boundSession?.key === launch?.key ? boundSession : undefined);
+  const chatLaunch = session && launch?.key === session.key && launch.agent === session.agent &&
+    (!launch.nativeSessionId || launch.nativeSessionId === session.id) ? launch : undefined;
+  const target = selectedSession?.key ?? bare?.id ?? "";
+
+  // A bare /api/new launch acquires a catalog identity after its first native
+  // record. Resolve exactly that key; never infer a conversation from cwd.
+  useEffect(() => {
+    setBoundSession(undefined);
+    if (selectedSession || remote || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
+    const controller = new AbortController();
+    void api<{ sessions: Session[] }>(`/sessions?q=${encodeURIComponent(launch.nativeSessionId)}`, "GET", undefined,
+      { signal: controller.signal }).then((result) => {
+        if (!controller.signal.aborted) setBoundSession(result.sessions.find((item) =>
+          item.key === launch.key && item.id === launch.nativeSessionId));
+      }).catch(() => { /* A later catalog refresh can retry discovery. */ });
+    return () => controller.abort();
+  }, [selectedSession, remote, launch?.key, launch?.nativeSessionId]);
 
   // A new target starts on the terminal tab; panel-local action state must not
   // leak from the previous session.
   useEffect(() => {
     setTab("terminal");
+    setChatMounted(false);
     setLocal(undefined);
     setError("");
   }, [target]);
@@ -171,6 +194,22 @@ export default function SessionPanel({
         >
           终端
         </button>
+        {session && !remote && (
+          <button
+            type="button"
+            role="tab"
+            id="panel-tab-chat"
+            aria-selected={tab === "chat"}
+            aria-controls="panel-chat"
+            data-testid="panel-tab-chat"
+            onClick={() => {
+              setChatMounted(true);
+              setTab("chat");
+            }}
+          >
+            对话
+          </button>
+        )}
         {session && (
           <button
             type="button"
@@ -186,6 +225,24 @@ export default function SessionPanel({
         )}
       </div>
 
+      {session && !remote && chatMounted && (
+        <div
+          className={tab === "chat" ? "panel-chat" : "panel-chat hidden"}
+          id="panel-chat"
+          role="tabpanel"
+          aria-labelledby="panel-tab-chat"
+          data-testid="panel-chat"
+        >
+          <ChatView
+            session={session}
+            launch={chatLaunch}
+            activity={chatLaunch?.activity}
+            active={tab === "chat"}
+            onSwitchToTerminal={() => setTab("terminal")}
+          />
+        </div>
+      )}
+
       {tab === "history" && session ? (
         <div
           className="panel-history"
@@ -196,8 +253,10 @@ export default function SessionPanel({
           <HistoryView session={session} />
         </div>
       ) : (
+        // The terminal pane stays mounted while another tab is shown, so
+        // switching to 对话 never drops the PTY socket or the replay buffer.
         <div
-          className="panel-terminal"
+          className={tab === "terminal" ? "panel-terminal" : "panel-terminal hidden"}
           id="panel-terminal"
           role="tabpanel"
           aria-labelledby="panel-tab-terminal"

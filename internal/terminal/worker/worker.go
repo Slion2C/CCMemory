@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"agentrepo/internal/protocol/hook"
 	terminal "agentrepo/internal/terminal"
 	records "agentrepo/internal/terminal/internal/records"
 
@@ -147,6 +148,35 @@ func newReporter(spec terminal.Spec, specPath string, log *launchLog) *reporter 
 	}
 }
 
+// applyHook records one Agent-reported event on the launch state. It runs on
+// the worker's channel goroutine, so it takes the same mutex as set and lets
+// the service read a single consistent state file.
+func (r *reporter) applyHook(payload hook.Payload) {
+	activity := payload.Activity()
+	if payload.SessionID == "" && payload.TranscriptPath == "" && activity == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state.Status != terminal.StatusRunning && r.state.Status != terminal.StatusOpening {
+		// A hook that arrives after the Agent exited must not reopen the launch
+		// as active; the exit evidence wins. Opening is allowed because a fast
+		// SessionStart can beat the running report.
+		return
+	}
+	if payload.SessionID != "" {
+		r.state.NativeSessionID = payload.SessionID
+	}
+	if payload.TranscriptPath != "" {
+		r.state.TranscriptPath = payload.TranscriptPath
+	}
+	if activity != "" {
+		r.state.Activity = activity
+		r.state.ActivityUpdatedAt = time.Now().UTC()
+	}
+	_ = records.Write(r.path, r.state)
+}
+
 func (r *reporter) set(status, message string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -167,7 +197,7 @@ func (r *reporter) set(status, message string) {
 // Agent starts are launch failures; errors after it starts mean the native
 // process exited and are reported as exited with a diagnostic.
 func runSpec(ctx context.Context, spec terminal.Spec, specPath string, report *reporter, in io.Reader, out io.Writer, log *launchLog) error {
-	started, err := runAgent(ctx, spec, specPath, in, out, func() { report.set(terminal.StatusRunning, "") }, log)
+	started, err := runAgent(ctx, spec, specPath, in, out, report, log)
 	if err != nil {
 		if started {
 			report.set(terminal.StatusExited, err.Error())
@@ -185,7 +215,7 @@ func runSpec(ctx context.Context, spec terminal.Spec, specPath string, report *r
 // neither side owns the process lifecycle. Before any Agent process exists it
 // joins this worker to a kill-on-close Job Object (Windows), and refuses the
 // launch if that supervision cannot be established (ticket #13).
-func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Reader, out io.Writer, onRunning func(), log *launchLog) (started bool, err error) {
+func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Reader, out io.Writer, report *reporter, log *launchLog) (started bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -193,6 +223,9 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	if err != nil {
 		return false, err
 	}
+	// Logged before supervision so a launch refused by the Job Object still
+	// shows which command would have run; the hook line below records the
+	// process-scoped additions once the channel exists.
 	log.printf("Agent 命令：%s %s；工作目录：%s", cmd.Path, strings.Join(cmd.Args[1:], " "), cmd.Dir)
 
 	// Ticket #13: the worker must be inside a KILL_ON_JOB_CLOSE Job Object
@@ -226,12 +259,22 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	// The worker owns the loopback channel. The endpoint file only exists while
 	// this worker is alive, so the service can tell "not ready" from "running".
 	bridge := newBridge(terminalPTY, cols, rows, spec.Writable)
-	channel, err := listenWorkerChannel(bridge, specPath)
+	channel, endpoint, err := listenWorkerChannel(bridge, specPath, report.applyHook)
 	if err != nil {
 		return false, err
 	}
 	defer channel.Close()
 	defer bridge.Close()
+
+	// Launch-scoped hook injection happens after the channel exists because the
+	// Agent must be told where to report. Claude takes the whole configuration
+	// as a command-line JSON string, so nothing global is edited.
+	hookArgs, hookEnv := hookInjection(spec.Agent, endpoint)
+	cmd.Args = append(cmd.Args, hookArgs...)
+	cmd.Env = append(cmd.Env, hookEnv...)
+	if len(hookArgs) > 0 {
+		log.printf("Hook 注入：进程级 --settings 已附加（%d 个环境变量）", len(hookEnv))
+	}
 
 	agent := terminalPTY.Command(cmd.Path, cmd.Args[1:]...)
 	agent.Dir = cmd.Dir
@@ -259,7 +302,7 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 		case <-stopWatch:
 		}
 	}()
-	onRunning()
+	report.set(terminal.StatusRunning, "")
 
 	// Console input and (when explicitly enabled) browser input both write
 	// through the bridge's one input lock.

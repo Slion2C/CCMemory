@@ -114,6 +114,13 @@ func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
 		SessionKey: body.SessionKey,
 		Kind:       body.Kind,
 	}
+	// Blob uploads are the content path that bypasses protocol actions, so a
+	// remote-only controller must pause them here as well: otherwise a checkpoint
+	// would already be on the Hub by the time checkpoint.put is refused.
+	if s.RemoteControlPausedSession(body.SessionKey) {
+		fail(w, http.StatusConflict, "remote_control_active")
+		return
+	}
 	if body.SessionKey != "" {
 		item, found, err := s.lookupSession(r, body.SessionKey)
 		if r.Header.Get("X-AgentRepo-Copy") != "" {

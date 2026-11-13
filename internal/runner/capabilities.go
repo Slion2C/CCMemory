@@ -38,7 +38,7 @@ func Probe(codexBin, claudeBin string) Snapshot {
 		OS:       runtime.GOOS,
 		Arch:     runtime.GOARCH,
 		Hostname: host,
-		Capabilities: devices.DeviceCapabilities{WorkspaceIntegration: true, Agents: []devices.AgentCapability{
+		Capabilities: devices.DeviceCapabilities{WorkspaceIntegration: true, TerminalDemand: true, Agents: []devices.AgentCapability{
 			probeAgent("codex", codexBin),
 			probeAgent("claude", claudeBin),
 		}},

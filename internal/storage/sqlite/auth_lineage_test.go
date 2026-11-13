@@ -215,6 +215,9 @@ func TestAuthMigrationInvalidatesAllLegacyCredentialsButNotRunnerTokens(t *testi
 	if _, err := s.write.ExecContext(ctx, `DROP TABLE handoffs`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.write.ExecContext(ctx, `DROP TABLE execution_approvals`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.write.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version>=20`); err != nil {
 		t.Fatal(err)
 	}

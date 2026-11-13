@@ -212,6 +212,9 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 	if !CodexRecordTypes[r.Type] {
 		return nil, []sessions.Warning{sessions.NewUnsupportedWarning(fmt.Sprintf("记录类型 %q", r.Type))}
 	}
+	if r.Type == "event_msg" {
+		return decodeEventMsg(r.Payload, r.Timestamp)
+	}
 	if r.Type != "response_item" {
 		return nil, nil
 	}
@@ -219,6 +222,7 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 	var item struct {
 		Type      string          `json:"type"`
 		Role      string          `json:"role"`
+		CallID    string          `json:"call_id"`
 		Content   json.RawMessage `json:"content"`
 		Name      string          `json:"name"`
 		Arguments string          `json:"arguments"`
@@ -239,19 +243,35 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 		messages, warnings = transcript.DecodeContent(item.Content, item.Role)
 	case "function_call":
 		if text := toolText(item.Name, item.Arguments); text != "" {
-			messages = []sessions.Message{{Role: "tool", Text: text}}
+			messages = []sessions.Message{{
+				Role: "tool",
+				Text: text,
+				Meta: codexToolMeta(item.CallID, item.Name, json.RawMessage(strings.TrimSpace(item.Arguments))),
+			}}
 		}
 	case "function_call_output":
 		if text := transcript.RawText(item.Output); text != "" {
-			messages = []sessions.Message{{Role: "tool", Text: text}}
+			messages = []sessions.Message{{
+				Role: "tool",
+				Text: text,
+				Meta: transcript.ToolResultMeta(item.CallID, false, item.Output),
+			}}
 		}
 	case "custom_tool_call":
 		if text := toolText(item.Name, transcript.RawText(item.Input)); text != "" {
-			messages = []sessions.Message{{Role: "tool", Text: text}}
+			messages = []sessions.Message{{
+				Role: "tool",
+				Text: text,
+				Meta: codexToolMeta(item.CallID, item.Name, item.Input),
+			}}
 		}
 	case "custom_tool_call_output":
 		if text := transcript.RawText(item.Output); text != "" {
-			messages = []sessions.Message{{Role: "tool", Text: text}}
+			messages = []sessions.Message{{
+				Role: "tool",
+				Text: text,
+				Meta: transcript.ToolResultMeta(item.CallID, false, item.Output),
+			}}
 		}
 	case "reasoning":
 		// Internal reasoning is deliberately not part of the readable view.
@@ -260,6 +280,116 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 	}
 	transcript.StampTime(messages, r.Timestamp)
 	return messages, warnings
+}
+
+// codexToolMeta builds the structured metadata of one Codex tool call. A
+// custom_tool_call carries its payload as a bare patch string rather than a
+// JSON object, so it is wrapped under both recognized keys.
+func codexToolMeta(callID, name string, input json.RawMessage) *sessions.StructuredMeta {
+	trimmed := bytes.TrimSpace(input)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		return transcript.ToolCallMeta(callID, name, trimmed)
+	}
+	text := transcript.RawText(input)
+	if strings.TrimSpace(text) == "" {
+		return transcript.ToolCallMeta(callID, name, nil)
+	}
+	wrapped, err := json.Marshal(map[string]string{"patch": text, "command": text})
+	if err != nil {
+		return transcript.ToolCallMeta(callID, name, nil)
+	}
+	return transcript.ToolCallMeta(callID, name, wrapped)
+}
+
+// decodeEventMsg turns the small set of Codex ledger events that carry
+// conversation meaning into blocks. Every other event_msg subtype is
+// bookkeeping and stays silent, so a new Codex build cannot turn a healthy
+// session into a wall of warnings.
+func decodeEventMsg(payload json.RawMessage, stamp string) ([]sessions.Message, []sessions.Warning) {
+	var event struct {
+		Type    string          `json:"type"`
+		Command json.RawMessage `json:"command"`
+		Reason  string          `json:"reason"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(payload, &event) != nil {
+		return nil, nil
+	}
+	switch event.Type {
+	case "exec_approval_request", "apply_patch_approval_request":
+		summary := transcript.RawText(event.Command)
+		if strings.TrimSpace(summary) == "" {
+			summary = event.Reason
+		}
+		return []sessions.Message{{
+			Role: "tool",
+			Text: "等待终端确认：" + summary,
+			Time: stamp,
+			Meta: transcript.ApprovalMeta("", summary),
+		}}, nil
+	case "turn_aborted":
+		text := "回合已中断"
+		if strings.TrimSpace(event.Reason) != "" {
+			text += "：" + event.Reason
+		}
+		return []sessions.Message{{
+			Role: "system",
+			Text: text,
+			Time: stamp,
+			Meta: transcript.NoticeMeta(text),
+		}}, nil
+	}
+	return nil, nil
+}
+
+// DeriveTurnState exposes the turn-state fallback as an adapter capability.
+func (Transcript) DeriveTurnState(tail []byte) sessions.TurnState { return DeriveTurnState(tail) }
+
+// DeriveTurnState infers the coarse activity of the newest turn from the tail
+// of a transcript. It reads only closing evidence: it never claims an approval
+// prompt is waiting unless the record says so.
+func DeriveTurnState(tail []byte) sessions.TurnState {
+	lines := bytes.Split(tail, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type    string `json:"type"`
+				Role    string `json:"role"`
+				CallID  string `json:"call_id"`
+				Success *bool  `json:"success"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		switch r.Type {
+		case "event_msg":
+			switch r.Payload.Type {
+			case "task_complete", "turn_aborted", "error":
+				return sessions.TurnIdle
+			case "exec_approval_request", "apply_patch_approval_request":
+				return sessions.TurnAwaitingApproval
+			}
+		case "response_item":
+			switch r.Payload.Type {
+			case "function_call", "custom_tool_call", "local_shell_call":
+				return sessions.TurnRunningTool
+			case "function_call_output", "custom_tool_call_output":
+				return sessions.TurnThinking
+			case "message":
+				if r.Payload.Role == "user" {
+					return sessions.TurnIdle
+				}
+				return sessions.TurnThinking
+			}
+		}
+	}
+	return sessions.TurnIdle
 }
 
 // toolText renders a tool call as "name\narguments" for the transcript view.

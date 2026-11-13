@@ -103,6 +103,10 @@ type claudeRecord struct {
 	CustomTitle string          `json:"customTitle"`
 	AITitle     string          `json:"aiTitle"`
 	Message     json.RawMessage `json:"message"`
+	// ToolUseResult is the structured companion Claude writes next to a tool
+	// result. It carries the real patch, which the plain tool_result text does
+	// not, so a GUI card can show per-file counts without parsing prose.
+	ToolUseResult json.RawMessage `json:"toolUseResult"`
 }
 
 func (Transcript) Inspect(path string, size int64) (sessions.TranscriptInfo, []sessions.Warning, error) {
@@ -181,6 +185,60 @@ func (Transcript) Inspect(path string, size int64) (sessions.TranscriptInfo, []s
 	return info, rec.Warnings(), nil
 }
 
+// DeriveTurnState exposes the turn-state fallback as an adapter capability. The
+// stream layer type-asserts it, so an adapter without it simply reports no
+// state instead of failing.
+func (Transcript) DeriveTurnState(tail []byte) sessions.TurnState { return DeriveTurnState(tail) }
+
+// DeriveTurnState infers the coarse activity of the newest turn from the tail
+// of a transcript. It is the zero-hook fallback: it never guesses an approval
+// prompt from screen contents, it only reports what the records prove.
+func DeriveTurnState(tail []byte) sessions.TurnState {
+	lines := bytes.Split(tail, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			Message struct {
+				StopReason string `json:"stop_reason"`
+				Content    []struct {
+					Type string `json:"type"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		switch r.Type {
+		case "assistant":
+			for _, block := range r.Message.Content {
+				if block.Type == "tool_use" {
+					return sessions.TurnRunningTool
+				}
+			}
+			// A text-only turn is complete unless the record says it is still
+			// streaming; treating an absent stop_reason as "thinking" would make
+			// every archived session look busy forever.
+			if r.Message.StopReason == "" || r.Message.StopReason == "end_turn" || r.Message.StopReason == "stop_sequence" {
+				return sessions.TurnIdle
+			}
+			return sessions.TurnThinking
+		case "user":
+			for _, block := range r.Message.Content {
+				if block.Type == "tool_result" {
+					// The Agent still has to read this result and answer.
+					return sessions.TurnThinking
+				}
+			}
+			return sessions.TurnIdle
+		}
+	}
+	return sessions.TurnIdle
+}
+
 // claudeUserText extracts the text of a genuine user message from a Claude
 // message payload. A nil error with ok=false means the record simply carries
 // no readable user text; a non-nil error means the payload shape is corrupt.
@@ -222,6 +280,16 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 	if !ClaudeRecordTypes[r.Type] {
 		return nil, []sessions.Warning{sessions.NewUnsupportedWarning(fmt.Sprintf("记录类型 %q", r.Type))}
 	}
+	if r.Type == "compact_boundary" {
+		// A compaction boundary is a real in-conversation divider, unlike a
+		// "summary" record, which only names an older session for the list.
+		return []sessions.Message{{
+			Role: "system",
+			Text: "对话已压缩",
+			Time: r.Timestamp,
+			Meta: transcript.NoticeMeta("对话已压缩"),
+		}}, nil
+	}
 	if r.Type != "user" && r.Type != "assistant" {
 		return nil, nil
 	}
@@ -242,6 +310,53 @@ func (Transcript) Decode(line []byte) ([]sessions.Message, []sessions.Warning) {
 		role = r.Type
 	}
 	messages, warnings := transcript.DecodeContent(message.Content, role)
+	enrichToolResults(messages, r.ToolUseResult)
 	transcript.StampTime(messages, r.Timestamp)
 	return messages, warnings
+}
+
+// enrichToolResults attaches the file summary Claude keeps in the record-level
+// toolUseResult to the tool_result blocks of the same record. A record without
+// it, or a shape this release does not know, is left exactly as decoded.
+func enrichToolResults(messages []sessions.Message, raw json.RawMessage) {
+	if len(messages) == 0 || len(raw) == 0 {
+		return
+	}
+	var result struct {
+		FilePath        string `json:"filePath"`
+		Content         string `json:"content"`
+		StructuredPatch []struct {
+			Lines []string `json:"lines"`
+		} `json:"structuredPatch"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.FilePath == "" {
+		return
+	}
+	var summary sessions.DiffFileSummary
+	switch {
+	case len(result.StructuredPatch) > 0:
+		var lines []string
+		for _, hunk := range result.StructuredPatch {
+			lines = append(lines, hunk.Lines...)
+		}
+		summary = transcript.DiffFromPatchLines(result.FilePath, lines)
+	case result.Content != "":
+		lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(result.Content, "\r\n", "\n"), "\n"), "\n")
+		prefixed := make([]string, 0, len(lines))
+		for _, line := range lines {
+			prefixed = append(prefixed, "+"+line)
+		}
+		summary = transcript.DiffFromPatchLines(result.FilePath, prefixed)
+	default:
+		return
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Meta == nil || messages[i].Meta.Kind != sessions.BlockToolResult {
+			continue
+		}
+		copied := *messages[i].Meta
+		copied.Files = []sessions.DiffFileSummary{summary}
+		messages[i].Meta = &copied
+		return
+	}
 }
