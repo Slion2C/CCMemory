@@ -45,7 +45,7 @@
 
 ### 6. 迁移用 Phase A 的 engine 拆分作为第一步
 
-先按 [app 拆分设计](../app-orchestration.md) 抽出 `runnerengine` / `checkpointengine`、删除生产不可达路径、把 Agent 格式知识移回 adapter；再按 Phase B–E 拆分 domain 模块。每一步行为不变、可独立合并。
+先按 [app 拆分设计](../archive/app-orchestration.md) 抽出 `runnerengine` / `checkpointengine`、删除生产不可达路径、把 Agent 格式知识移回 adapter；再按 Phase B–E 拆分 domain 模块。每一步行为不变、可独立合并。
 
 ## 理由
 

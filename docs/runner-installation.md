@@ -61,7 +61,7 @@
 
 ### 为什么不先强行停管理器
 
-现有 [runner-stop](<m1.1/runner-stop.md>) 使用私有本机控制端点及持久退出证据，最多等待约 45 秒。只有退出码为零且输出明确的 `stopped` 或 `already-stopped`，才可继续后续卸载和升级。端点缺失、目录不占用、管理器显示 inactive 均不能单独证明干净停止。
+现有 [runner-stop](<design/runner-stop.md>) 使用私有本机控制端点及持久退出证据，最多等待约 45 秒。只有退出码为零且输出明确的 `stopped` 或 `already-stopped`，才可继续后续卸载和升级。端点缺失、目录不占用、管理器显示 inactive 均不能单独证明干净停止。
 
 工具额外使用自己的启动屏障与实例生命周期锁，防止 Runner 刚启动、尚未发布本机控制记录时误把上次的停止记录当作本次证明。POSIX 的独立 lifetime 锁描述符刻意跨 Runner exec 保留，控制锁和启动屏障不跨 exec；它不替代核心数据锁或停止证据。启动/退出的短暂交界可能保守地返回 pending；保留配置，在确认没有其他实例接管后重试，不能用强杀绕过。
 
@@ -141,7 +141,7 @@ python3 scripts/runner/posix/runnerctl.py uninstall --config "$HOME/.config/agen
 python3 scripts/runner/posix/runnerctl.py preflight --config "$HOME/.config/agentrepo/runner.json"
 ```
 
-Linux user/PID namespace 不足时应明确诊断。这个预检不是对真实 Worker/CLI/模型恢复能力的认证；通过也不能升级原生检查点的可信等级。Ubuntu 的 AppArmor、容器 seccomp 等可能需要管理员针对二进制放行，工具不自动全局禁用安全功能。不把 Hub 的 ProtectHome/namespace 限制复制到 Runner 单元。
+Linux user/PID namespace 不足时应明确诊断。这个预检不是对真实 Worker/CLI/模型恢复能力的认证；通过也不能升级原生检查点的可信等级。Ubuntu 的 AppArmor、容器 seccomp 等可能需要管理员针对二进制放行，工具不自动全局禁用安全功能。测试容器只用 `seccomp=unconfined` 开放嵌套 user/PID namespace，不用 privileged、宿主机 PID namespace 或 Docker socket。Linux 未配置桌面原生终端（`--native-terminal` 会报错），只能用网页终端。不把 Hub 的 ProtectHome/namespace 限制复制到 Runner 单元。
 
 用户服务通常随用户会话运行。若希望退出会话后保持用户管理器，需要由管理员评估是否启用 `loginctl enable-linger <用户>`，这不是脚本的默认动作。
 

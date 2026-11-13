@@ -94,7 +94,7 @@ flowchart TB
 | 原始对话、原生状态和附件 | 平台持久内容及版本引用 | 原生工具文件及上传前暂存 |
 | 项目知识 | 有来源和有效状态的知识记录 | 派生检索索引或缓存 |
 
-Git 负责代码版本，平台负责哪次代码检查点属于哪个会话及由谁运行。使用 Git 方案后，首版无需另建代码对象存储；上下文与附件仍需独立持久化职责。推荐基线采用 PostgreSQL 保存元数据、控制服务器持久磁盘保存上下文与附件；后续通过存储接口扩展对象存储。该选型尚未实施，理由和验证门槛见[技术栈选择](technology-stack.md)。
+Git 负责代码版本，平台负责哪次代码检查点属于哪个会话及由谁运行。使用 Git 方案后，首版无需另建代码对象存储；上下文与附件仍需独立持久化职责。Hub 用 SQLite 保存元数据，内容寻址存储（CAS）保存上下文与附件，只由 Hub 进程打开；后续通过存储接口扩展对象存储。选型理由见[技术栈选择](technology-stack.md)。
 
 ## Hub 内容寻址存储与备份恢复
 
@@ -139,12 +139,7 @@ PREPARING → RUNNING → STOPPING → STOPPED
 失联时记录可达性异常及停止状态未知，不能直接等同 STOPPED。
 ```
 
-交接的建议状态：
-
-```text
-REQUESTED → QUIESCING → CHECKPOINT_READY → RESTORING → READY → COMPLETED
-任一步骤可进入 FAILED；按交接 ID 重试，已完成步骤需可识别。
-```
+同 Agent 交接不是实体或状态机，只是上层对停止、检查点、恢复和启动操作的编排，规则见[会话执行与同步协议](design/execution-protocol.md)。
 
 目标只有获得有效执行权且恢复检查完成后才能启动 Agent。首版跨设备运行权转移要求源执行停止确认；无法确认时停止推进。单纯租约过期不能证明旧设备停止执行。
 
@@ -214,10 +209,11 @@ sequenceDiagram
 - 目标设备按适配器规则处理路径和原生标识。原生 ID 是否保持不变取决于 Agent 能力，平台会话 ID 始终保持不变。
 - 校验会话快照与代码检查点的对应关系，不能将更新的原生状态与更早的代码版本任意组合。
 - 同步历史仅用于查看仍不足以证明原生恢复成功；启动后还应检查实际恢复的原生会话和执行映射。
+- 原生包作为检查点持久化到 Hub CAS 并 pin 引用，目标从 Hub 恢复，源 Runner 可以离线。未采用 Happier 式在线中转：它的交接包只存在源机本地，服务端只转发分片，源机离线后无法补出恢复材料。工作区也不引入它的 P2P/relay 持续复制引擎，代码以 Git 检查点为准。
 
 ### 原生状态包与恢复计划（#23）
 
-流程引擎位于 `internal/agentstate`，Claude / Codex 格式实现位于 `internal/agents/claude` 与 `internal/agents/codex`。引擎使用会话类型、原子文件工具及 `agents/command` 命令解析，传输通过 `UploadFunc` / `FetchFunc` 注入，因此不绑定 Hub/Handler 授权，也不启动任何 Agent。首个锁定组合见 [ADR-0001](adr/0001-first-agent-combination.md)，原生探针与恢复验证范围见 [native-probe-matrix.md](m1.1/native-probe-matrix.md)。
+流程引擎位于 `internal/agentstate`，Claude / Codex 格式实现位于 `internal/agents/claude` 与 `internal/agents/codex`。引擎使用会话类型、原子文件工具及 `agents/command` 命令解析，传输通过 `UploadFunc` / `FetchFunc` 注入，因此不绑定 Hub/Handler 授权，也不启动任何 Agent。首个锁定组合见 [ADR-0001](adr/0001-first-agent-combination.md)，原生探针结论见 ADR-0001 §4 与 [ADR-0002](adr/0002-codex-native-state.md)，探针记录已[归档](archive/m1.1/native-probe-matrix.md)。
 
 - **逻辑路径**：清单只记录 `projects/<源项目目录>/<sessionId>.jsonl` 与会话目录下的伴随文件 `projects/<源项目目录>/<sessionId>/<相对路径>`。凭据、`settings*.json` 与整份 home 不在清单内；会话目录内若出现凭据形状文件会被排除并告警。会话正文不做内容级脱敏，理由见 ADR-0001。
 - **内容寻址**：每个文件与清单本身都以 SHA-256 寻址；清单固定字段顺序、按路径排序、2 空格缩进并带末尾换行，其哈希 `ManifestSHA256` 供 #24 绑定检查点。
@@ -287,6 +283,6 @@ sequenceDiagram
 
 平台控制层可先作为单个应用的内部模块实现，设备 Runner 与平台之间保留明确协议。Agent 适配器通过统一契约声明能力，避免把某个工具的原生会话格式扩散到其他业务模块。
 
-参考[开源实现核对](research/open-source-reference.md)，首版每个 Run 使用独立受管 Agent 进程或 app-server。稳定设备 ID、本次 Runner 的 runtime ID 和 Agent 执行 Run ID 分开；连接 owner 只描述连接归属，不替代会话执行权。恢复计划计算与文件应用分离，目标在准备和校验完成后再启动。
+首版每个 Run 使用独立受管 Agent 进程或 app-server，不让多个 Run 共享一个 Agent 引擎：杀死共享引擎会影响其他会话，只 detach 一个 root 又不能证明其后台任务全部停止。先证明单个 Run 的停止边界，再考虑共享优化（调研见[开源实现核对](archive/research/open-source-reference.md)）。稳定设备 ID、本次 Runner 的 runtime ID 和 Agent 执行 Run ID 分开；连接 owner 只描述连接归属，不替代会话执行权。恢复计划计算与文件应用分离，目标在准备和校验完成后再启动。
 
 协议至少需要关联仓库 ID、会话 ID、执行 ID、执行权版本、请求幂等标识及检查点 ID。具体接口和数据表在实施阶段制定。

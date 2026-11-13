@@ -1,29 +1,45 @@
 # ADR-0003：会话执行与同步协议细节
 
-状态：目标设计，细节补充。日期：2026-11-03。
+状态：接受（2026-11-03），已有 2026-11-06、2026-11-10 两次修订。
 
-总体协议说明见 [execution-protocol.md](../execution-protocol.md)。本 ADR 保留原协议第 6～12 节的完整细节：关键时序、失去租约后的协调决策、特殊情况、协议动作、实现差距、验收要点和范围边界。
+总体规则、术语和状态模型见 [会话执行与同步协议](../design/execution-protocol.md)；已实现的动作与能力限制见 [执行协议框架](../design/lineage-protocol.md)。本 ADR 记录决策、修订与被否决方案，并保留关键时序、协调决策表、特殊情况、协议动作、验收要点和范围边界（§6～§12，编号沿用原协议）。时序与动作表中带 `handoff.*`、`stopBundle.seal`、`fast_forward`、`input.dispatch_intent` 的部分是目标设计，当前代码未实现。
 
-章节编号沿用原协议（§6～§12），因此正文中的 `§6.2`、`§8.1`、`§8.9` 等交叉引用仍指向本文对应小节。总体说明只保留结论、术语、不变量和状态模型；规则冲突时，以本文的字段、提交条件和异常分支为准。
+## 修订
 
-## 2026-11-03 边界修订
+**2026-11-10 维护归属**：维护设备与临时写租约分开。首次导入建立维护归属，此后仅成功提交 `lease.activate` / `lease.upgrade` 才转移；启动意图、准备失败、租约过期、断线和 Hub 重启均不转移。普通停止在最终历史及停止证据被接受的事务内将 managed 降为本设备的 observed；Runner 退出可释放临时租约，但维护归属保留。其他设备不能因历史一致或原设备离线而自动取得 X0 的 observed lease。旧 Run 的迟到证据不改变新维护者。本修订优先于历史讨论稿及第 10 节实施前基线。
 
-2026-11-10 维护归属修订：维护设备与临时写租约分开。首次导入建立维护归属，此后仅成功提交 `lease.activate` / `lease.upgrade` 才转移；启动意图、准备失败、租约过期、断线和 Hub 重启均不转移。普通停止在最终历史及停止证据被接受的事务内将 managed 降为本设备的 observed；Runner 退出可释放临时租约，但维护归属保留。其他设备不能因历史一致或原设备离线而自动取得 X0 的 observed lease。旧 Run 的迟到证据不改变新维护者。本修订优先于历史讨论稿及第 10 节实施前基线。
+**2026-11-06 分歧处理**：本文自动 fork / open fork 的历史隔离与上传授权继续保留，但自动产生的 X1 先作为原会话下的**待处理检查点分支**，不计入会话列表，也不能启动。用户显式选择“创建分支会话”后才开放运行；选择丢弃则删除该分支 Hub 数据并暂停该副本同步，保留本地原生文件和代码。此修订覆盖本文自动分叉立即成为新会话的旧产品行为。具体状态、兼容动作及验收见 [检查点分支](../design/checkpoint-branches.md)。
 
-2026-11-06 分歧处理修订：本文自动 fork / open fork 的历史隔离与上传授权继续保留，但自动产生的 X1 先作为原会话下的**待处理检查点分支**，不计入会话列表，也不能启动。用户显式选择“创建分支会话”后才开放运行；选择丢弃则删除该分支 Hub 数据并暂停该副本同步，保留本地原生文件和代码。此修订覆盖本文自动分叉立即成为新会话的旧产品行为。具体状态、兼容动作及验收见 [检查点分支](../m1.1/checkpoint-branches.md)。
+**Handoff 不是实体**：Handoff 仅是上层对停止、检查点、恢复和启动操作的编排，不是领域实体，也不是底层协议状态机。本文时序中的 handoff 名称和关联 ID 属于编排层；底层只处理 Run、Copy、Lease、Reservation、Checkpoint 和停止证据，不接收 `handoff.*` 动作。本修订优先于此前将这些操作合列为协议帧的描述。当前实现和能力限制见 [执行协议框架](../design/lineage-protocol.md)。
 
-Handoff 仅是上层对停止、检查点、恢复和启动操作的编排，不是领域实体，也不是底层协议状态机。本文时序中的 handoff 名称和关联 ID 属于编排层；底层只处理 Run、Copy、Lease、Reservation、Checkpoint 和停止证据，不接收 `handoff.*` 动作。本修订优先于此前将这些操作合列为协议帧的描述。当前实现和能力限制见 [执行协议框架](../m1.1/execution-protocol-framework.md)。
-
-按用户后续指令，当前组装层临时以受管 Worker 启动成功默认通过原生占用确认，过程句柄标记为 `assumed-native-<runId>`。这是原生适配器完成前的运行策略，不代表已识别 `native_busy`；显式注入的确认能力仍需成功。
+**原生占用确认的临时策略**：当前组装层临时以受管 Worker 启动成功默认通过原生占用确认，过程句柄标记为 `assumed-native-<runId>`。这是原生适配器完成前的运行策略，不代表已识别 `native_busy`；显式注入的确认能力仍需成功。
 
 ## 讨论记录
 
-- [第一轮讨论稿](discussions/execution-protocol-debate.md)
-- [DeepSeek 首轮答复](discussions/execution-protocol-debate-deepseek.md)
-- [Codex 第二轮审查](discussions/execution-protocol-debate-codex-round2.md)
-- [DeepSeek 第二轮答复](discussions/execution-protocol-debate-deepseek-round2.md)
+- [第一轮讨论稿](../archive/discussions/execution-protocol-debate.md)
+- [DeepSeek 首轮答复](../archive/discussions/execution-protocol-debate-deepseek.md)
+- [Codex 第二轮审查](../archive/discussions/execution-protocol-debate-codex-round2.md)
+- [DeepSeek 第二轮答复](../archive/discussions/execution-protocol-debate-deepseek-round2.md)
 
 这些讨论稿是形成过程记录，不是规范正文；其中的旧 SHA-256 和“协议正文”链接保留历史含义。
+
+## 备选方案与理由
+
+- **不杀用户进程抢占**：本地单写者由 Agent 保证，Runner 不做本地互斥仲裁（§8.1）。
+- **租约过期不接管**：过期只能标 stale writer，不提供停止证明；跨设备接续需显式受管启动或停止证明（§6.3、§8.4）。
+- **冲突默认 fork**：不默认合并或 `fast_forward`，快进只作管理员显式操作（§8.14、§12）。
+- **observed lease 不共享**：同一 lineage 只有一个 observed holder，避免“只是观察”变成第二条上传通道（§8.6）。
+- **Handoff 不建实体或状态机**：只编排底层 Run、Copy、Lease、Reservation、Checkpoint 与停止证据。
+- **不允许从旧检查点续写 X0**：会截断已确认历史；只能等待覆盖 head 的包或创建带 `historyGap` 的新 lineage（§8.9）。
+- **不用一次性 decision token**：它会让持续上传和 ACK 丢失重试失败；有效 lease 加每批 `batchId/expectedHead/resultingHead` 条件写入已足以防双写，`decisionId` 只作追踪。
+- **检查点不用单一 `strong/weak` 等级**：拆为 `recoverability`、`captureMode` 与停止证据。一致的 cut 与源 Run 已停止是两个独立条件；两次扫描一致或冻结进 CAS 都不能证明主记录与依赖属于同一恢复点。
+- **Linux 停止证明不用 cgroup**：容器中 cgroup 通常不可写；PID namespace 由 init 退出终止全部后代，也覆盖脱离进程组的子进程（见文末）。
+- **observed → managed 原地升级**：两轮评审都建议默认不支持，本 ADR 仍采纳（§6.2）。残留风险：Agent 接管会话后、`lease.upgrade` 提交前可能已执行工具，提交失败只能停止进程，不能撤销副作用；讨论要求的“已打开会话但未执行”准备屏障未实测。
+
+未决事项：
+
+- 租约到期应按 Hub 单调时钟判定，墙钟只用于展示；讨论否决了 `lastRenewedAt+ttl+maxSkew` 公式（时钟前跳仍会提前过期）。Hub 重启后选择有界保守等待，还是进入时间未知、人工处理，尚未决定。
+- 未实测的前提：同 ID 双启动的原生排他与 `native_busy` 签名；恢复含未完成任务的会话时 Agent 是否不等输入就执行工具；PTY 部分写或 ACK 丢失与转录的关联；Windows 文件 ID 在原子替换和 OneDrive/网络盘上的稳定性。
 
 ## 6. 关键时序
 
@@ -216,7 +232,7 @@ sequenceDiagram
 - `activate` 与 `cancel` 在同一 handoff/generation 上条件提交：cancel 先提交则 activate 拒绝；activate 先提交则 cancel 返回已激活并要求停止目标。
 - `cancel` 成功后第三方显式受管启动可重新申请 reservation；仅监听不能据此取得原维护设备的 observed 归属。
 - 目标离线、导入失败或 reservation 过期：若尚未成功提交目标 managed lease，维护归属仍为源设备，源可恢复观察；handoff 标 failed。
-- 目标导入成功但 `activate` 回包丢失：目标用 `handoffId` 重试；在统一 reservation 有效期内返回同一激活结果，超过后返回 `handoff_expired`，目标必须 reconcile/fork。
+- 目标导入成功但 `activate` 回包丢失：目标按原 `requestId` 重试，在 reservation 有效期内返回同一激活结果；超期后目标必须 reconcile/fork。
 - 交接是一个操作组合，不是文件搬迁：结束源端受管 Run、提交停止证明、切换 lease 到目标更大 epoch、目标从 C 物化自己的 copy。源端原生文件保留为旧 copy，后续是否删除由用户/管理员显式决定，不能由交接流程自动完成。
 
 ### 6.5 Runner 正常退出
@@ -250,8 +266,8 @@ sequenceDiagram
 
 补充：
 
-- 如果 Hub 不可达，Runner 仍要在本地停止进程，把停止证据、冻结快照和待传历史分别落盘到 `runner/runs/`，下次连接后幂等上报；不能因为网络失败留下无人监督的进程。
-- 先尝试让 Agent 正常退出（关闭输入/中断），超时后再终止 Job；无论哪条路径，都必须验证整个 Job 的活跃进程为 0，并刷新历史到最终 cursor。
+- 如果 Hub 不可达，Runner 仍要在本地停止进程，把停止证据、冻结快照和待传历史分别落盘到 `runner/protocol-runs/`，下次连接后幂等上报；不能因为网络失败留下无人监督的进程。
+- 当前实现先经 Worker `/pause` 不可逆关闭输入，再直接终止 Job，不等待 Agent 自行退出；无论哪条路径，都必须验证整个受管进程树归零，并刷新历史到最终 cursor。
 - **进程事实、检查点、Hub 确认分开**：已确认进程归零时，即使 Hub 未 ACK，也不能把进程状态倒退成 `unknown`；UI 分开显示“进程已停 / 检查点待同步 / 租约已释放”。
 - **旧 epoch 的证据只能归档**：如果 B 已取得新 epoch，A 的旧 `stopBundle` 只能更新旧 Run/归档，不能释放 B 的当前租约。
 - **普通 stop 与 handoff 的门槛不同**：普通 stop 在停止证据 + 最终历史确认后降为本设备 observed，即使检查点尚未传完；需要恢复包的接续必须等包完整且覆盖当前 head。
@@ -419,10 +435,10 @@ checkpoint {
 ```
 
 - `coversThrough == lineage.historyHead` 才允许直接续跑。
-- 运行中捕获只有在原生格式契约支持时才可标 `recoverability=verified`；否则只能是 `partial`，不能用于续跑。`captureMode=live` 本身不构成一致性证明。
+- `captureMode=live` 本身不构成一致性证明。当前实现中 `verified` 与 `partial` 都只允许尝试恢复（`CanAttemptRestore`），存储的标签不构成证明；执行前重新校验原生包、CAS 对象、代码绑定、历史覆盖与停止状态，恢复就绪只来自签名验证结果。
 - 如果 Hub 已确认 H120，但最新可恢复包只覆盖 H100，则 B 启动 X0 返回 `checkpoint_lag`；X0 的 101～120 保留，B 只能等待覆盖 H120 的新包，或显式从 C100 创建 X1。
 - 如果包覆盖 H130 而 Hub 只有 H120，必须先验证并提交 121～130，使 head 与 cut 对齐，再条件激活；不能让尚未成为平台历史的前缀静默消失。
-- “最新”按 `coversThrough` 在 lineage 历史链上的位置排序，只统计 `recoverability=verified`、依赖闭包完整、Hub 已接受的包。一个更新的 `partial` 包不算可恢复。
+- “最新”按 `coversThrough` 在 lineage 历史链上的位置排序，只统计依赖闭包完整、Hub 已接受且未归档的包。
 - 本地有更新包但未上传时，Hub 看不到它；B 能用的仍是 Hub 已知的最新可恢复包。UI 应分开显示“本地最新”和“平台已知最新”。
 - 管理员可以创建带 `historyGap=true` 标记的 X1，保留 X0 的已确认历史；不能强制从旧检查点续写 X0。
 - A 重连时，如果本地 101～120 与 X0 一致，可以在 120 之后按 lease 继续；如果本地缺少这段，A 与 B 一样只能从 C100 分叉。
@@ -441,7 +457,7 @@ checkpoint {
 ### 8.11 Runner 正常退出与异常退出
 
 - **正常退出**（SIGTERM、服务停止、用户主动关闭）：Runner 先停止接受新 Run 和输入投递，逐个结束自己负责的受管 Run，flush 历史，封存 `stopBundle`，提交停止证据和最终 checkpoint，释放或保留 lease，再退出。退出码应反映是否全部结束成功。
-- **正常退出但 Hub 不可达**：Runner 仍要停止本地受管会话，把停止证据、冻结快照和待传历史分别落盘到 `runner/runs/`，下次连接后幂等上报；不能因为网络失败留下无人监督的进程。
+- **正常退出但 Hub 不可达**：Runner 仍要停止本地受管会话，把停止证据、冻结快照和待传历史分别落盘到 `runner/protocol-runs/`，下次连接后幂等上报；不能因为网络失败留下无人监督的进程。
 - **停止超时或无法证明**：标记 `stop_unknown` / stale writer，不能提交 `stopped`；退出后租约自然过期，其他设备取得新 epoch 后，旧副本按 fork 处理。`stop_unknown` 只表示“没有停止证明”，不是“永远不能启动其他副本”。
 - **异常退出**（崩溃、断电、强杀）：没有正常结束保证；重启后不得重放启动，已有 receipt 的 run 只能按 unknown 处理，等待停止证明或 fork。
 - **用户自启会话**：Runner 不负责其进程生命周期，但在运行期间始终监控本地会话文件。正常退出前 flush 已读历史、释放 observer lease，不能误杀用户进程；退出后自然无法继续观察，下次启动会重新扫描并继续观察/协调。
@@ -509,7 +525,7 @@ checkpoint {
 
 ## 9. 底层协议动作与上层编排
 
-以下为目标协议的概念动作；已实现的底层动作通过 `POST /api/hub/protocol/actions` 承载，具体支持范围见实现说明。网页兼容接口 `POST /api/hub/executions/{key}` 属于上层。所有改变权属的动作统一携带：
+以下为目标协议的概念动作；已实现的底层动作通过 `POST /api/hub/protocol/actions` 承载。表中 `stopBundle.seal`、`fast_forward`、`input.dispatch_intent` 尚未实现；代码另有 `lineage.create`、`copy.register`、`start.reserve`、`init.*`、`runtime.release`、`runtime.replacement.*`、`run.stop`、`run.fail`、`branch.capture`、`live.publish`、`checkpoint.progress/audit/discarded`、`workspace.*` 等动作，以[执行协议框架](../design/lineage-protocol.md)为准。网页兼容接口 `POST /api/hub/executions/{key}` 属于上层。所有改变权属的动作统一携带：
 
 ```text
 { lineageId, epoch, holderId, runtimeId, copyId, requestId, requestHash }
@@ -526,7 +542,7 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 | `lease.activate` | Runner → Hub | reservationId, runId, sessionAcquired, processHandle | 当前 start reservation + 同 holder/runtime/copy；`sessionAcquired=yes` 后提交 managed lease(epoch+1) |
 | `history.batch` | Runner → Hub | lease, batchId, expectedHead, resultingHead, lines | `(leaseId, batchId)`；ACK 丢失重试返回首次结果 |
 | `reconcile` | Runner ↔ Hub | copyId, base, localHead, tailDigest, requestId | 同一事务返回 `content` 与 `authority`；重复返回同一决定 |
-| `fork.create` | Hub → Runner | parentLineage, parentCheckpoint, copyId, reason | `(parentLineage, checkpointId, copyId, requestId)` 唯一 |
+| `fork.create` | Runner → Hub | parentLineage, parentCheckpoint, copyId, reason | `(parentLineage, checkpointId, copyId, requestId)` 唯一 |
 | `checkpoint.put` | Runner → Hub | nativeCut, coversThrough, manifest, recoverability, captureMode | 当前 lease；旧 epoch 进入归档路径 |
 | `start_failed` | Runner → Hub | reason, processState, sessionAcquired, processCreated, treeExited | `(runId, requestId)`；释放条件见 8.1 |
 | `stop.evidence` | Runner → Hub | runId, epochAtStop, evidence, checkpoint, finalHistory | 当前 managed 降为本设备 observed；旧 epoch 只归档 |
@@ -545,10 +561,11 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 - `start_failed` 的 `reason` 与 `processState` 是两个维度；只有 `processState` 能证明未创建/已归零时才释放。
 - `stopBundle.seal` 可以先分别接收对象、历史、证据，最终在事务里封存；不要求单条网络消息原子传输。
 - 旧 epoch 的 `checkpoint.put`/`stop.evidence` 只能进入归档路径，不能推进当前 head 或释放新租约。
+- 对象暂存与检查点发布是两道边界：blob 上传只校验设备、仓库与 Lineage/Copy 归属，不校验当前租约；租约、历史覆盖和依赖闭包在 `checkpoint.put` 事务内校验。暂存对象不代表已发布，也不授予权属。
 
 ### 9.1 上层接力编排
 
-以下是编排接口的阶段名称，不是底层动作或持久实体。编排层以通用 requestId、Run ID 和检查点引用关联步骤，按条件组合底层操作。
+以下是目标编排的阶段名称，不是底层动作或持久实体；底层协议拒绝 `handoff.*` 动作，当前接力由上层组合 `stop.evidence`、`checkpoint.put`、`start.reserve`、`lease.activate` 完成。编排层以通用 requestId、Run ID 和检查点引用关联步骤，按条件组合底层操作。
 
 | 编排操作 | 方向 | 关联信息 | 上层职责 |
 | --- | --- | --- | --- |
@@ -557,29 +574,9 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 | `handoff.activate` | Hub → Runner | handoffId, targetRun | 条件提交；重复返回同一激活结果 |
 | `handoff.cancel` | Hub ↔ Runner | handoffId, reason | 激活前终止；激活后转为停止目标 |
 
-## 10. 实施前差距（历史基线）
+## 10. 实施前差距
 
-下表保留协议制定时的代码基线；实体迁移、Runner 切换和当前仍缺少的原生能力以 [执行协议框架](../m1.1/execution-protocol-framework.md) 为准。
-
-| 目标概念 | 当前实现 | 差距 |
-| --- | --- | --- |
-| lineage / copy | `Execution.Key` + `Run.NativeKey`（[execution.go](../../internal/sessions/execution.go)） | 没有 copy 与 lineage 维度 |
-| writer lease | `OwnerVersion` + `RunClaim`（[execution.go:24](../../internal/sessions/execution.go#L24)） | 只有受管 Run，没有 observed lease / Reserved / runtime generation |
-| observed → managed 升级 | 无 | 没有保留 observed lease 的启动尝试、`native_busy` 回退和 `lease.upgrade` 提交 |
-| 观察者通道 | `workspaceSync.sendHistory` 与 `Executor.Claim` | 未绑定会话正常上传；已绑定且非 owner 直接跳过，不报告本地增长、不创建 fork；正常停止后用户自启的增量会被静默忽略 |
-| 正常停止与释放 | `stopped` 只在 handoff 流程内更新 Handoff / Run（[execution.go:205](../../internal/sessions/execution.go#L205)）；没有独立停止 / 释放动作 | 需要独立 stopBundle、普通 stop 与 handoff 的分层释放 |
-| stale writer | `Fence` 拒绝旧 claim（[execution.go:119](../../internal/sessions/execution.go#L119)） | 没有 stale 状态；`Recover` 只把受管 Run 标为 `stop_unknown`（[execution.go:297](../../internal/sessions/execution.go#L297)） |
-| 协调与分叉 | `FenceRejected` 停止受管进程（[runner/execution.go:341](../../internal/runner/execution.go#L341)） | 没有 reconcile / fork API，也没有副本血缘 |
-| 检查点覆盖 | 交接停止时导出原生包；`FileHeadHash` 只读 512 字节（[tail.go](../../internal/storage/sessionfs/tail.go)） | 没有 `nativeCut`/`coversThrough`/`recoverability`；不能用 512 字节头证明祖先 |
-| `checkpoint_lag` | 无 | 没有 `coversThrough == historyHead` 的激活前置条件，也没有等待/分叉分支 |
-| `fast_forward` | 无 | 没有显式快进动作、前缀逐条校验或审计 |
-| `native_busy` | 启动失败路径统一处理，适配器只返回通用启动错误 | 没有错误分类与稳定签名，无法区分会话占用、认证、版本、工作区和未知失败 |
-| Agent 启动错误分类 | `agents/claude`、`agents/codex` 负责原生格式与启动参数 | 需要 `ClassifyStartError` / 版本探测；Worker 退出路径要保留退出码和 stderr/stdout 指纹 |
-| Runner 退出生命周期 | `Client.Run` 在 defer 中调用 `Executor.Close`，`ManagedProcess.Close` 只关闭 Job 句柄（[client.go:61-64](../../internal/runner/client.go#L61-L64)、[execution.go:374](../../internal/runner/execution.go#L374)） | 没有停止输入、flush 历史、封存 stopBundle、提交停止证明或释放租约；`KILL_ON_JOB_CLOSE` 会杀进程，但 Hub 仍可能显示 `running` |
-| 单设备单 runtime | `datalock` 只锁 data-dir | 没有 runtime generation、home 级互斥或复制凭据 fence |
-| 引用保留 | 内容对象有引用模型 | 没有 fork/checkpoint 的 pin 与 GC 防悬空规则 |
-| 输入确认 | 输入队列与 PTY 投递 | 没有 dispatch_intent、部分写、observed/executed 的分离 |
-| 原生绑定唯一性 | `execution_bindings(device_id, native_key)` | 没有 copy id，无法表达同 UUID 的两份分支 |
+协议制定时的代码基线已归档到 [ADR-0003 实施前差距](../archive/adr-0003-implementation-gap.md)。
 
 ## 11. 验收要点
 
@@ -628,7 +625,7 @@ Hub 在单个事务里做条件更新；影响 0 行即 `fenced`。旧 epoch 只
 - 外部副作用的恰好一次语义。
 - 多 runtime 按 copy 分配所有权的完整方案。
 
-## Hub 会话与显式监听接入修订（2026-11-03）
+## Hub 会话与显式监听接入
 
 Hub 的产品列表以 lineage 为稳定会话身份；本地发现只上报候选元数据，用户选中后才注册副本并同步历史。本文的常驻观察规则作用于已纳入管理的副本；受管生成的副本自动纳入监听。Handoff 仍仅是上层操作编排。
 
@@ -648,4 +645,4 @@ Hub 新建、导入选择、目标 Runner 与启动意图位于组装后的产�
 
 停止证明接受 `windows-job` 与 `linux-pid-namespace` 两种监督者，均要求输入关闭、对应 Run/epoch 和受管进程树归零；不接受普通进程组、父进程退出或租约过期作为替代。
 
-Linux 在 exec Worker 前创建独立 user/PID namespace，由 Worker 担任 namespace init。内核在 init 退出时终止其余后代，Runner 等待 init 被回收后才报告零；活跃 namespace 只报告保守的非零值。该选择避免依赖容器中通常不可写的 cgroup，也能覆盖脱离进程组的子进程。无法创建 namespace 时拒绝启动，不授予 managed lease。测试容器显式开放所需 namespace 系统调用，具体部署权限与验证边界见 [双容器端到端测试](../m1.1/container-e2e.md)。
+Linux 在 exec Worker 前创建独立 user/PID namespace，由 Worker 担任 namespace init。内核在 init 退出时终止其余后代，Runner 等待 init 被回收后才报告零；活跃 namespace 只报告保守的非零值。该选择避免依赖容器中通常不可写的 cgroup，也能覆盖脱离进程组的子进程。无法创建 namespace 时拒绝启动，不授予 managed lease。测试容器显式开放所需 namespace 系统调用，具体部署权限见 [Runner 安装](../runner-installation.md)。
