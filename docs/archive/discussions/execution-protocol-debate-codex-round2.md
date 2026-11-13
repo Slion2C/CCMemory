@@ -6,7 +6,7 @@
 
 | 材料 | SHA-256 |
 |---|---|
-| [协议正文](../../execution-protocol.md)（下称 P） | `0AFC8C8F484D1AA55682702740843841DDD01E26EF54B6E5554AF43E52F5B905` |
+| [协议正文](../../design/execution-protocol.md)（下称 P） | `0AFC8C8F484D1AA55682702740843841DDD01E26EF54B6E5554AF43E52F5B905` |
 | [Codex 第一轮](execution-protocol-debate.md)（下称 C1） | `1A434685D43A31030FC6FD6EB83D461B37BD0EEB7EC6D701F28CE1B6DA0F5CB3` |
 | [DeepSeek 首轮答复](execution-protocol-debate-deepseek.md)（下称 D） | `C6BCF2EBAC1FCB9FE80FB513765895C021B8096D40A4A9B913F039C633D69AE2` |
 
@@ -116,7 +116,7 @@
 1. 对每个格式声明 cut 契约：已提交不可变前缀 + 内容版本可定位的闭包，或 Agent 快照接口，或覆盖整个捕获窗口的协作排他。若不能证明，标不可恢复；不一律强求文件系统快照。
 2. 分开 `recoverability=verified/partial`、`captureMode=live/quiesced` 与 `stopEvidenceId?`。运行中得到一致 cut 与证明源 Run 已停是两个条件；一个 `strong/weak` 名称不应混合二者。
 3. 分别定义原始对象摘要、规范化原生前缀摘要、平台历史映射。映射允许一条原生记录产生零条/多条展示消息，记录原始 cut 与解析版本；不把脱敏后的文本当作无损恢复数据。
-4. 规范化只用于证明，不改写 CAS 原始字节。遵守 [ADR-0002](../0002-codex-native-state.md) 的字节保留和 cwd/offset 窄变换边界；增加 UUID 改写是新能力，不能顺带引入。
+4. 规范化只用于证明，不改写 CAS 原始字节。遵守 [ADR-0002](../../adr/0002-codex-native-state.md) 的字节保留和 cwd/offset 窄变换边界；增加 UUID 改写是新能力，不能顺带引入。
 
 **可观察验收：** 注入上述附件先改、主记录后改的窗口，以及两次扫描间 ABA；没有适配器一致性依据时不得标可恢复。用 cwd/`history_base` 偏移变化验证合法变换不破坏祖先证明，用工具参数、未知记录和 512 字节之后的变化验证差异不能被吞掉。真实恢复后比较 Agent 读回的历史、工具上下文与依赖；仅能打开文件不算通过。
 
@@ -171,7 +171,7 @@
 - D Q5 L208 允许只刷新平台绑定和 `copy.head`，但本地字节没有改变。如果该字段用于以后增量 base/祖先校验，会产生虚构的本地进度；必须区分 remote head 与 observed local head。
 - **额外假设**：独立 home 的 CLI 选中、配置和认证行为尚待逐版本验证。D L210 不能视为已经普遍支持的实现事实，也不能通过复制凭据解决独立 home 登录问题。
 - D L211 坦承用户确认不能排除竞态，这一点接受；但其总结“显式、备份或隔离 home”把三个强度不同的条件混在一起。备份不是并发控制，确认后仍不具备自动恢复的安全保证。
-- **文档证据**：[ADR-0001](../0001-first-agent-combination.md)、ADR-0002 限定恢复改写字段，后者明确原生 ID 保持不变。D 的 `fork-clone` 是待另立契约的扩展，不能把它称为当前恢复的自然例外。
+- **文档证据**：[ADR-0001](../../adr/0001-first-agent-combination.md)、ADR-0002 限定恢复改写字段，后者明确原生 ID 保持不变。D 的 `fork-clone` 是待另立契约的扩展，不能把它称为当前恢复的自然例外。
 
 **仍然成立的反例：**
 

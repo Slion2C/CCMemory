@@ -1,6 +1,6 @@
 # 执行权与停止证明（#24）
 
-本页记录 #24 的 Hub 持久状态机、Runner 幂等执行、Windows Job 停止证明与历史围栏。#25 已接入目标预检、恢复导入、网页接力、持久输入队列和远程终端桥接，见 [网页接力与远程终端](handoff.md)。真实双机、真实 Agent 的验收仍属于 #26。
+本页记录 #24 的 Hub 持久状态机、Runner 幂等执行、Windows Job 停止证明与历史围栏。#25 已接入目标预检、恢复导入、网页接力、持久输入队列和远程终端桥接，见 [网页接力与远程终端](../../design/same-agent-handoff.md)。真实双机、真实 Agent 的验收仍属于 #26。
 
 ## 身份与持久化
 
@@ -46,7 +46,7 @@ Hub 再次验证源设备、运行实例、清单身份、CAS 中全部文件的
 - 管理员：`start`（Run）、`handoff`（handoffId + 固定目标 Run）、`activate`（handoffId）、`input`（inputHolder + 旧 inputLockVersion）。
 - 当前在线 Runner：`permit`、`running`、`stopped`、`control`，均附带完整 Claim；`stopped` 还需要 handoffId 和 StopEvidence。
 
-调用方在 start 前准备已有原生会话，在 handoff 前完成目标预检，在 activate 前完成目标恢复导入。Runner 找不到指定原生会话会拒绝启动，绝不降级成新会话。这里的 `control` 是输入路由的围栏检查接口，不发送 PTY 字节；网页接力已通过事务内的 `Executions.Control` 将检查与有超时限制的远程写入串行化，完整流程和新增接口见 [handoff.md](handoff.md)。
+调用方在 start 前准备已有原生会话，在 handoff 前完成目标预检，在 activate 前完成目标恢复导入。Runner 找不到指定原生会话会拒绝启动，绝不降级成新会话。这里的 `control` 是输入路由的围栏检查接口，不发送 PTY 字节；网页接力已通过事务内的 `Executions.Control` 将检查与有超时限制的远程写入串行化，完整流程和新增接口见 [handoff.md](../../design/same-agent-handoff.md)。
 
 ## 本地验证
 

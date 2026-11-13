@@ -3,7 +3,7 @@
 // snapshot commit. It depends only on the standard library and the system git binary.
 //
 // The package never changes the source HEAD, the real index, working files or their
-// modification times. It does not replay source history. See docs/m1.1/code-checkpoint.md.
+// modification times. It does not replay source history. See docs/design/code-checkpoint.md.
 package codecheckpoint
 
 import (

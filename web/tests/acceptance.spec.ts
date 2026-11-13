@@ -31,7 +31,7 @@ import {
 // service (HTTP + WebSocket proxy + worker) against synthetic native homes.
 // The "Agent" is a Node echo program behind a real ConPTY; no model, no Codex,
 // no Claude install and no login are involved. The seven describe-level
-// scenarios mirror docs/m1.0/acceptance-m1.0.md and must stay runnable with
+// scenarios are the M1.0 acceptance package (doc removed in 6dfe61c) and must stay runnable with
 // `npx playwright test tests/acceptance.spec.ts`.
 //
 // The real-Agent checklist in that document is deliberately separate: a PTY

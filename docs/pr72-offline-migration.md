@@ -9,7 +9,7 @@ PR #72 候选版本曾将 recovery evidence 和 upload retention 记录为 0016�
 | 1..15 + `0016_recovery_evidence.sql` | 执行下述离线命令 |
 | 上一行 + `0017_upload_retention.sql` | 执行下述离线命令 |
 | main 的 0016 checkpoint GC / 0017 project workspaces | 保留备份后正常启动合并版，自动追加后续迁移 |
-| 已合并的完整 1..19 | 离线命令报告无需迁移，不创建备份 |
+| 已包含当前全部迁移（现为 1..28）的库 | 离线命令报告无需迁移，不创建备份 |
 | 未知校验和、缺号、混合历史或未知表结构 | 拒绝；不要手改迁移记录绕过校验 |
 
 命令还识别完整 main17 为无需转换；main16 应走正常升级路径。旧 workspace 分支的 v12 checkpoint GC 历史也走正常升级，不属于 `pr72-rc`。

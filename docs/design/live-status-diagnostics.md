@@ -1,7 +1,7 @@
 # Live sender channel diagnostics
 
 The Runner persists diagnostic JSON under `runner/live/status-<sha256(lineage)>.json`.
-The local file remains an internal sampled diagnostic. The Hub now exposes a
+The local file remains an internal sampled diagnostic. The Hub exposes a
 separate authenticated sampled view and a two-channel UI card, not real-time telemetry.
 It does not grant canonical-history or recoverability authority.
 
@@ -26,10 +26,10 @@ when its ACK advances and that channel has no current error. Missing delta
 baseline reports only delta pending; it never labels projection as paused.
 
 Diagnostic read/write errors are logged separately and never veto or roll back a
-successful sender ACK. Pre-source lookup/stat failures continue to return through
-the existing syncLease error path; they are not attributed to a fabricated channel.
-The legacy pause/resume helpers remain for compatibility but tick does not call
-them. The scheduling order and authority checks are unchanged; this change makes
+successful sender ACK. Pre-source lookup/stat failures are logged per lineage as
+`live source unavailable` and are not attributed to a channel. Scheduler-level
+failures log one pause/resume line (scope `调度`); per-channel pause labels are
+not used. The scheduling order and authority checks are unchanged; this change makes
 no new throughput or cross-channel budget fairness guarantee.
 
 ## Hub reporting and UI

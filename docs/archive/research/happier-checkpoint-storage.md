@@ -102,7 +102,7 @@ entry 0 原始字节 | entry 1 原始字节 | ...
 | 检查点记录 | `Checkpoint` 保存 claim、原生 cut、覆盖的云端历史头、manifest hash、文件对象集合和捕获模式；lineage 状态中的 `Checkpoints` 保存版本，`RecoverableCheckpoint` 指向候选恢复点。[types.go](../../internal/sessions/lineage/types.go#L121) |
 | 提交边界 | `checkpoint.put` 校验 claim、历史前缀和原生材料；Hub verifier 重读 CAS 并校验 hash、主记录 cut/head 和对象闭包。SQLite 在同一事务内建立对象 pins 和保存协议状态。[checkpoint](../../internal/sessions/lineage/service.go#L837)、[verifier](../../internal/app/protocol_checkpoint.go#L18)、[transaction](../../internal/storage/sqlite/lineage.go#L21)、[Pin](../../internal/storage/sqlite/lineage.go#L260) |
 | 来源离线恢复 | 目标从 Hub 的 lineage 授权对象接口下载 manifest 与闭包，经 Stage → PlanRestore → ApplyRestore 导入目标 home；这条准备路径不需要来源 Runner 提供文件。[hub_runner.go](../../internal/app/hub_runner.go#L232)、[对象下载授权](../../internal/transport/httpapi/hub_sessions.go#L271) |
-| 保存触发 | 当前支持手动请求、默认每 15 分钟的 live 捕获，以及受管进程停止后的 quiesced 捕获；周期可配置为 0 关闭。它们读取已知、已选副本，不恢复全目录周期发现。[CLI 配置](../../cmd/agentrepo/args.go#L76)、[captureDue](../../internal/runner/protocol.go#L419)、[stopLocal](../../internal/runner/protocol.go#L755)、[扫描边界](../m1.1/hub-sessions.md) |
+| 保存触发 | 当前支持手动请求、默认每 15 分钟的 live 捕获，以及受管进程停止后的 quiesced 捕获；周期可配置为 0 关闭。它们读取已知、已选副本，不恢复全目录周期发现。[CLI 配置](../../cmd/agentrepo/args.go#L76)、[captureDue](../../internal/runner/protocol.go#L419)、[stopLocal](../../internal/runner/protocol.go#L755)、[扫描边界](../../design/hub-sessions.md) |
 
 **“保存了一份检查点”与“可以恢复到云端最新历史”是两个事实。** 当前 `refreshRecoverable` 只在检查点覆盖头与当前 `HistoryHead` 完全相等时将 `Recoverable` 置为 true。旧检查点可以保留、用于显式分叉；不能用它强行续写最新 lineage。`live` 表示没有证明进程停止，不能从一个可读快照推断执行权已经转移。[refreshRecoverable](../../internal/sessions/lineage/service.go#L922)、[目标准备检查](../../internal/app/hub_runner.go#L232)。
 
@@ -145,7 +145,7 @@ entry 0 原始字节 | entry 1 原始字节 | ...
 - 继续区分目录发现、已选文件历史读取和恢复点保存。连接/Hub 显式请求发现目录；手动、定时和停止保存只处理已管理副本，不因保存重新扫描所有 79 个候选。启动调度与检查点上传分开排队，防止大文件上传堵住目标启动及控制消息。
 - 第一阶段沿用整文件 CAS 和现有可续传上传，先补持久任务与状态；用实际 JSONL 大小、文件数量、冻结耗时、重复读取字节数、上传字节数测量代价。只有这些数据证明必要时，再设计文件切片/chunk CAS 的跨版本去重；压缩、传输分片和持久 chunk 去重应分别评价。
 - 为版本保留制定明确策略。最新可恢复点、用户保留点、分叉依赖、正在恢复的 Run/Reservation 和待提交材料都须受到保护；先解除可删除检查点引用，再对无引用对象做带宽限期的回收。Runner 缓存与 Hub 上传暂存分别清理，不能套用 Happier commit/abort 后删除交接包的生命周期。
-- 备份必须同时覆盖 SQLite 检查点引用和 CAS 闭包；只备份聊天投影或数据库都不足以恢复原生会话。采用一致的停机备份或可验证的快照流程，并以现有 `verify` 检查引用与文件完整性。[运行目录及 verify](../directory-structure.md)。
+- 备份必须同时覆盖 SQLite 检查点引用和 CAS 闭包；只备份聊天投影或数据库都不足以恢复原生会话。采用一致的停机备份或可验证的快照流程，并以现有 `verify` 检查引用与文件完整性。[运行目录及 verify](../../directory-structure.md)。
 
 ## 9. 后续验证清单
 

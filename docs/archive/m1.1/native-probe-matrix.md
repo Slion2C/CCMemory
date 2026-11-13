@@ -1,6 +1,6 @@
 # Native probe matrix (Claude Code 2.1.317, Codex CLI 0.164.0)
 
-Scope: the native recovery facts from `docs/m1.1/recovery-probe.md`. Each row
+Scope: the native recovery facts from `docs/design/native-recovery-evidence.md`. Each row
 states what was observed on one machine. Nothing here covers other versions,
 other operating systems, or real long-running sessions.
 

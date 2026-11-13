@@ -1,8 +1,8 @@
-# 网页接力与远程终端（#25）
+# 同 Agent 网页接力与远程终端
 
-本文描述同一 Agent 在不同设备间的接力。跨 Agent 交接是另一条流程，见 [跨 Agent 会话交接](../cross-agent-handoff.md)。
+本文描述同一 Agent 在不同设备间的接力。跨 Agent 交接是另一条流程，见 [跨 Agent 会话交接](cross-agent-handoff.md)。
 
-Hub 的会话面板现在可以在原设备启动受管会话、查看远程终端并显式获取输入锁，也可以选择目标设备和绝对工作目录发起接力。远程查看不会迁移执行；面板始终显示当前执行设备。仅支持 Windows 受管进程，代码与 Git 分支由用户预先同步。
+Hub 的会话面板现在可以在原设备启动受管会话、查看远程终端并显式获取输入锁，也可以选择目标设备和绝对工作目录发起接力。远程查看不会迁移执行；面板始终显示当前执行设备。受管进程由 Windows Job 或 Linux PID namespace 监督；代码与 Git 分支由用户预先同步。
 
 ## 流程
 
@@ -28,9 +28,15 @@ Runner 主动连接 Hub 的受认证 WebSocket，同时连接本机 Worker；Wor
 
 交接期间“接力后发送”的文本存入 SQLite，并按顺序等待目标运行就绪。Hub 在投递前持久绑定 Run ID，Worker 按输入 ID 去重，确认后标记 delivered。若进程退出导致投递结果不明，不能把已投递但未确认的输入重发给另一个 Run。队列最多保留 1024 条记录，单条 64 KiB，未确认输入总量不超过 1 MiB。它确认的是 PTY 接收字节，不是模型已完成任务。
 
+## 身份与输入锁
+
+`Execution.Key` 在接力中不变；`ownerVersion` 只在已有完整停止证明后激活目标时递增。输入锁（`inputLockVersion` / `inputHolder`）独立管理，停止或转移执行权会撤销输入锁。旧 Claim 的运行权、历史和终端控制请求返回 409：HTTP 带 `X-AgentRepo-Fenced: stop`，WebSocket 返回 `fenced` 帧。
+
 ## 接口
 
 沿用 `POST /api/hub/executions/{key}`，新增管理员操作 `prepare`（handoffId、固定目标 Run、targetCwd）、`retry`、`queue_input`。Runner 报告 `transfer_report`、`start_failed`、`stop_blocked`、`reserve_input`、`ack_input`。
+
+管理员 `start/handoff/activate/input` 与 Runner `permit/running/stopped/control` 都附带完整 Claim。Runner 找不到指定原生会话时拒绝启动，绝不降级为新会话。
 
 `GET /api/hub/executions/{key}/package/{sha256}` 只允许本次目标 Runner 下载所选清单闭包；不授予整个 CAS 访问权。
 
@@ -38,7 +44,7 @@ Runner 主动连接 Hub 的受认证 WebSocket，同时连接本机 Worker；Wor
 
 ## 手动验收
 
-启动独立 Hub 和两台已配对的 Windows Runner。两端准备同一远程仓库、同一提交且干净的工作区；分别完成 Agent 原生登录。在源端准备一个已正常退出的测试会话。
+启动独立 Hub 和两台已配对的 Runner（Windows 或 Linux）。两端准备同一远程仓库、同一提交且干净的工作区；分别完成 Agent 原生登录。在源端准备一个已正常退出的测试会话。
 
 1. Hub 中打开该会话，点击“在设备启动”，确认远程终端可只读查看；获取输入锁后发送测试消息。
 2. 点击“接力到其他设备”，选择目标和目录。先故意让目标工作区有改动，确认预检失败且源仍运行。

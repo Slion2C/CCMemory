@@ -1,10 +1,10 @@
 # app 拆分设计：组合根与两个 orchestration engine
 
-状态：Phase A 已实施（2026-11-06），对应 [ADR-0004](adr/0004-orchestration-engines.md)。实施时每一刀保持行为不变。
+状态：Phase A 已实施（2026-11-06），本页作为迁移记录归档。决策见 [ADR-0004](../adr/0004-orchestration-engines.md)，当前模块结构见 [目标模块架构](../module-architecture.md) 与 [目录结构](../directory-structure.md)。文中行数、文件归属和接口草案是当时的快照。
 
 实施进度：slice 0-3 已完成，`runnerengine.Engine.Run` 已接管 Runner 生命周期，`Config` 已按 Agent / Local / Hub / Runner 嵌入拆分，`app` 非测试代码约 1563 行。legacy `sessions.ExecutionView` 的删除仍等待兼容窗口决策。
 
-本设计是 [目标模块架构](module-architecture.md) 的 **Phase A**：先抽出 `runnerengine` / `checkpointengine`，让 app 退回组合根。`catalog`、`execution`、`workspace`、`live`、`access` 的拆分属于后续 Phase B–E，本文不替代那份目标结构。
+本设计是 [目标模块架构](../module-architecture.md) 的 **Phase A**：先抽出 `runnerengine` / `checkpointengine`，让 app 退回组合根。`catalog`、`execution`、`workspace`、`live`、`access` 的拆分属于后续 Phase B–E，本文不替代那份目标结构。
 
 ## 1. 问题
 
@@ -186,7 +186,7 @@ Agent 格式泄漏随 slice 1 移回 adapter：
 
 ### Slice 0 — 锁规则
 
-- 新增 [ADR-0004](adr/0004-orchestration-engines.md)。
+- 新增 [ADR-0004](../adr/0004-orchestration-engines.md)。
 - `architecture/tests_test.go` 增加第 4 节的 import 规则。
 - `AGENTS.md` 与 `docs/directory-structure.md` 增加 orchestration 层说明（可在 slice 4 一并完成）。
 - 不搬代码。
@@ -236,7 +236,7 @@ Agent 格式泄漏随 slice 1 移回 adapter：
 
 ## 9. 不在本轮范围
 
-这些是 Phase B–E 的内容，见 [目标模块架构](module-architecture.md)：
+这些是 Phase B–E 的内容，见 [目标模块架构](../module-architecture.md)：
 
 - `internal/sessions/lineage` 的决策核心纯化与包级重组。
 - `sessions` → `catalog` + `execution` 读模型；删除 legacy `ExecutionView` 状态机。

@@ -1,4 +1,4 @@
-# 恢复探针与上传边界（批次 A）
+# 原生恢复证据与上传边界
 
 本文件记录 `internal/agentstate/recovery.go` 的规则与探针边界。它不改变 manifest 格式或线上协议。
 

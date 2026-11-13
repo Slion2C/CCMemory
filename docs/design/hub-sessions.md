@@ -6,11 +6,11 @@ Hub 会话就是逻辑会话本身：一条 lineage，加上它的历史、Run�
 
 Hub 提供“会话”和“Runner 本地会话”两个入口。Runner 接入后仅发现本地候选；用户点击“导入并监听”后，Runner 才注册 Copy、同步完整历史并持续推送新增记录。发现不等于导入，未选候选不会上传历史。停止监听保留 Hub 历史及本地文件，受管运行尚未结束时拒绝解除监听。
 
-会话既可由本地导入，也可先在 Hub 新建。新建时只写入空 lineage；随后选择在线、有相应权限和 Agent 能力的 Windows Runner 启动。启动意图写成该 lineage 的 pending Run；Runner 认领后准备目录与原生 home，准备失败用 `run.fail` 归还结果。工作目录由 Runner 自动创建，不克隆代码、不要求同 Git commit。运行中必须先停止，再选择另一个 Runner。历史读取不依赖来源设备在线。
+会话既可由本地导入，也可先在 Hub 新建。新建时只写入空 lineage；随后选择在线、有相应权限和受管执行能力（Windows 或 Linux）的 Runner 启动。启动意图写成该 lineage 的 pending Run；Runner 认领后准备目录与原生 home，准备失败用 `run.fail` 归还结果。没有代码检查点时，工作目录由 Runner 自动创建，不克隆代码、不要求同 Git commit；有代码检查点时按[项目工作区](project-workspaces.md)恢复。运行中必须先停止，再选择另一个 Runner。历史读取不依赖来源设备在线。
 
 删除会话只移除 Hub 保存的 lineage、历史、检查点和物理 Copy 绑定，并解除对应候选的监听选择；Runner 上的原生会话文件不受影响，之后仍可重新导入。pending Run、运行中的 Run、`stop_unknown`、仍持有租约或预留的会话，以及存在子分支的 lineage 都拒绝删除，避免静默取消任务或留下悬空分支。
 
-Runner 在 `<data-dir>/runner/workspaces/<lineageId>` 管理新工作目录，在 `runner/homes/<runId>/<agent>` 隔离恢复原生文件；已有匹配副本可复用原工作目录。隔离 home 仅复用目标 Runner 自身的登录与配置文件，凭据不进入 CAS，不从源设备迁移。来源原生文件不被覆盖、删除或截断。
+Runner 在 `<data-dir>/runner/workspaces/<lineageId>` 管理新工作目录，在 `runner/homes/<lineage 目录键>/<agent>` 隔离恢复原生文件；已有匹配副本可复用原工作目录。隔离 home 仅复用目标 Runner 自身的登录与配置文件，凭据不进入 CAS，不从源设备迁移。来源原生文件不被覆盖、删除或截断。
 
 ## 状态与协议
 

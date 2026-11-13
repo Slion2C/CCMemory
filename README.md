@@ -38,7 +38,7 @@
 
 跨设备 Runner 的用户级安装、自启与安全停止说明见 [Runner 安装与生命周期](docs/runner-installation.md)。三平台配套工具尚待实机验收，不会自动修改本机自启或 Tailscale 设置。
 
-使用过 PR #72 候选版本的 Hub 数据库，升级前请执行 [PR #72 候选库离线迁移](docs/m1.1/pr72-offline-migration.md)。
+使用过 PR #72 候选版本的 Hub 数据库，升级前请执行 [PR #72 候选库离线迁移](docs/pr72-offline-migration.md)。
 
 ## 快速开始
 
@@ -59,7 +59,7 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 这套测试使用真实 Hub/Runner 组装入口、HTTP/WebSocket、SQLite/CAS 和 Worker/PTY 子进程，各 Runner 的身份、home、工作区及数据目录独立，Git 远端也是临时本地仓库。仅 Agent 可执行文件为 fake，不注入恢复验证器或直接写 Hub 数据库。覆盖配对重连、导入监听、启动输入停止、自然结束后执行租约转观察租约再由 B 恢复、A 持有两种租约时 B 的分歧上传与创建分支会话，以及 A Codex → B Claude 摘要确认和续跑。测试不调用模型，不代表真实 CLI 兼容性、浏览器 UI 或跨物理设备验收。
 
-维护归属回归保持 A、B 历史完全一致，验证最后执行设备停止后继续观察、另一端仅重连不能接管、启动失败不转移归属，以及双方轮流执行后的离线重连。协议测试另覆盖租约过期、Hub 数据库重新打开和旧停止证据；规则见[维护设备与租约](docs/m1.1/execution-protocol-framework.md#维护设备与租约2026-11-10)。
+维护归属回归保持 A、B 历史完全一致，验证最后执行设备停止后继续观察、另一端仅重连不能接管、启动失败不转移归属，以及双方轮流执行后的离线重连。协议测试另覆盖租约过期、Hub 数据库重新打开和旧停止证据；规则见[维护设备与租约](docs/design/lineage-protocol.md#维护设备与租约)。
 
 故障场景按 `1 → 2 → 4 → 6 → 7 → 3 → 8 → 5 → 9` 建立：维护归属与 Hub 重启；工作区/下载/进程创建失败；停止尾部、历史 ACK 丢失和检查点延迟；原维护端自用增量分叉；H120/C100 与采集期间 head 推进；激活提交后 ACK 丢失；离线停止与证据重放；Hub 断连期间本地继续运行；输入预约/PTY 写入后 Runner 崩溃。网络故障由测试代理在真实请求提交前后注入，崩溃场景直接终止独立 Runner 进程，其他场景在测试进程内运行 Hub/Runner。fake 的启动和输入日志独立验证进程数及投递次数；未确认输入保持绑定原 Run，不表示任务完成。
 
@@ -91,27 +91,19 @@ make check                     # go vet + go test + Playwright（默认使用本
 
 ```text
 docs/
-├── requirements.md          需求待办：领域对象、切片任务、约束与验收
-├── milestones.md            里程碑与发布切片：总览、依赖与交付顺序
-├── releasing.md             六平台发布、版本信息、校验和与手动 draft Release
-├── architecture.md          总体架构：控制层、设备执行层、持久化与交接流程
-├── runner-installation.md   Runner 用户级安装、自启、安全停止与卸载
-├── technology-stack.md      技术栈选择：推荐组件、替代方案与验证门槛
-├── directory-structure.md   目录结构：仓库目录、Go 包职责与运行时数据目录
-├── deployment.md            Tailscale 部署、Linux Hub 与一致性备份恢复（待实机验收）
-├── authentication-security.md Hub 认证、令牌撤销、仓库授权与升级迁移（待回归）
-├── adr/                     架构决策记录
-│   ├── 0001-first-agent-combination.md   首个 Agent 组合（Claude Code）与认证就绪探针
-│   └── 0002-codex-native-state.md        Codex 原生会话与历史基底链恢复
-├── m1.1/
-│   └── repository-identity.md            跨设备仓库身份（#20）
-├── research/                外部方案调研
-│   ├── agent-integration.md              Agent 接入技术核对
-│   ├── hapi-implementation.md            HAPI 实现方式核对
-│   ├── happier-implementation.md         Happier 实现参考
-│   └── open-source-reference.md          开源实现参考与 Go 落地建议
-└── agents/                  供 AI Agent 使用的协作约定
-    ├── issue-tracker.md                  Issue 跟踪（GitHub）
-    ├── triage-labels.md                  分诊标签
-    └── domain.md                         领域文档使用方式
+├── requirements.md            需求待办：切片任务、约束与验收
+├── milestones.md              里程碑与发布切片：总览、依赖与交付顺序
+├── architecture.md            总体架构：控制层、设备执行层、持久化与交接流程
+├── module-architecture.md     目标模块架构：能力模块与读写分离
+├── directory-structure.md     目录结构：Go 包职责与运行时数据目录
+├── technology-stack.md        技术栈选择与运行方式
+├── deployment.md              Tailscale 部署、Linux Hub 与一致性备份恢复
+├── runner-installation.md     Runner 用户级安装、自启、安全停止与卸载
+├── authentication-security.md Hub 认证、令牌撤销、仓库授权与升级迁移
+├── releasing.md               六平台发布、版本信息与校验和
+├── pr72-offline-migration.md  PR #72 候选库离线迁移
+├── design/                    核心设计：各功能的现行规则（索引见 design/README.md）
+├── adr/                       架构决策记录 0001–0006
+├── agents/                    供 AI Agent 使用的协作约定
+└── archive/                   已完成或被取代的过程文档，仅供追溯
 ```

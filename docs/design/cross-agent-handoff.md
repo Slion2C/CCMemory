@@ -1,12 +1,12 @@
 # 跨 Agent 会话交接
 
-状态：M1.x 已实现（#74–#80），#81 补齐失败重试、审计与生命周期；统一的 source/target Agent 适配器已支持 Claude ↔ Codex 双向。配套决策见 [ADR-0006](adr/0006-cross-agent-handoff.md)。本文描述流程、数据与接口；实现时以 ADR 的决策为准。
+状态：已实现（#74–#81），Claude ↔ Codex 双向；Claude → Codex 已做真实验收，Codex → Claude 尚未。决策与被否决方案见 [ADR-0006](../adr/0006-cross-agent-handoff.md)；本文描述现行流程、数据与接口。
 
 ## 范围
 
 仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（当前支持 Claude ↔ Codex 两个方向）。目标设备可以与源设备相同。local 模式与更多 Agent 组合不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
 
-跨 Agent 交接不迁移原生状态，也不复用同 Agent Handoff 的 `executions` 状态机。它产生一条新的 Lineage，并通过 `Parent.Kind = handoff` 记录来源。
+跨 Agent 交接不迁移原生状态，也不走同 Agent 接力的检查点恢复路径，只复用其停止证明。它产生一条新的 Lineage，并通过 `Parent.Kind = handoff` 记录来源。
 
 ## 实现状态与运行条件
 
@@ -28,14 +28,14 @@
 
 超时与输出上限：
 
-- 摘要运行：单次 15 分钟（`handoffSummaryTimeout`）；输出最多 8 MiB（与 `handoff.MaxSummaryBytes` 一致），超过即 `summarize_invalid`；无输出同样是 `summarize_invalid`；超时为 `summarize_timeout`。
+- 摘要运行：单次 15 分钟（`defaultSummaryTimeout`）；输出最多 8 MiB（与 `handoff.MaxSummaryBytes` 一致），超过即 `summarize_invalid`；无输出同样是 `summarize_invalid`；超时为 `summarize_timeout`。
 - 目标首轮：Codex 默认 90 秒（app-server `TurnTimeout`），超时后仍以新进程 `thread/resume` 的持久化历史判定；Claude 默认 5 分钟（`claudeTargetTimeout`），超时后仍解析已输出的 `session_id`，stdout 为空时扫描目标 home 中本次新建、cwd 匹配且首条真实用户消息等于注入消息的 transcript。找到原生会话即可上报绑定；只有无法证明线程身份时才记录为 `target_create_failed` 且证据为 `unknown`。
 - 目标会话一旦创建不可重建：失败上报带线程身份时，Hub 记录身份并只允许重试绑定，禁止再次 `thread/start` 或 `claude -p`。本地回执（`<data-dir>/handoff-targets/<handoffId>-<attempt>.json`）会在上报丢失时跨 attempt 复用；只有 Hub 接受且真正记录了线程身份的上报才会清除回执。
 - 所有阶段在 Hub 侧保持人工或设备驱动的幂等重试，没有自动过期。
 
 已知限制：
 
-- 仅 Hub 模式；源与目标 Agent 必须不同，且必须在同一仓库、同一代码树且工作区干净。
+- 仅 Hub 模式；目标工作区必须与源同仓库、同代码树且干净。代码一致性按源预检上报的 Git tree SHA 比较，允许系统快照提交与源 HEAD 不同；缺少 tree SHA 的旧记录回退到提交一致检查，重新预检后可取得新证据。
 - 摘要运行依赖源设备对应 Agent 的登录态；摘要超时不会用截断历史兜底。
 - 目标首轮在目标设备未登录时可能超时；只要 Codex `thread/resume` 或 Claude 原生 transcript 能看到注入消息仍按成功绑定，否则失败。
 - Codex `thread/start` 已产生响应丢失且没有线程 ID，或 Claude 超时后既无 `session_id` 也扫描不到本次新建的 transcript 时，只能判定为 `unknown` 并永久锁定该交接；这是为避免创建第二个原生会话的保守取舍。
@@ -231,58 +231,21 @@ Runner 使用设备 token：
 - `Parent.Kind = handoff` 不出现在分支列表；
 - 同一源会话的活动交接互斥。
 
-## 真实 Agent 验收记录
+## 真实 Agent 验收
 
-见文末“真实验收结果”。自动化测试使用隔离数据目录、SQLite/CAS 与假 Agent；真实 Agent 验收需要本机已登录的 Claude 与 Codex。
-
-真实 Agent 验收（每个方向至少一次）：
+自动化测试使用隔离数据目录、SQLite/CAS 与假 Agent。真实验收需要源、目标设备都装有支持范围内的 Agent 并已登录，每个方向至少一次：
 
 1. 在源会话完成一段工作并提交、保持工作区干净。
 2. 从会话面板发起交接，确认源会话停止且摘要六段完整。
-3. 确认摘要后，目标设备上能看到注入消息与 provenance，并能继续对话：
-   - Claude → Codex：`codex resume <id>`；
-   - Codex → Claude：`claude --resume <id>`。
+3. 确认摘要后，目标设备上能看到注入消息与 provenance，并能继续对话：Claude → Codex 用 `codex resume <id>`，Codex → Claude 用 `claude --resume <id>`。
 4. 源会话仍可 resume，不被锁定。
 
-## 真实验收结果（2026-11-08）
+Codex app-server 目标创建可单独复现（使用临时 `CODEX_HOME`，不读取用户凭据，未登录时按可恢复超时记录）：
 
-环境：Windows 11；`codex-cli 0.166.0`；全局 npm 包 `@anthropic-ai/claude-code 2.0.34`（默认 PATH 中没有 `claude` shim，需设置 `CLAUDE_CODE_GIT_BASH_PATH=D:\Git\bin\bash.exe` 才能启动）。
+```text
+AGENTREPO_REAL_CODEX_APP_SERVER=1 go test ./internal/agents/codex/appserver -run TestRealCodexAppServerCreate -v
+```
 
-已验证：
+已知环境问题：默认 PATH 中的 Claude CLI 可能低于支持范围（曾见 `2.0.34`），需用 `--claude-bin` 指定符合范围的二进制。
 
-- `codex login status` 输出 `Logged in using ChatGPT`。
-- 真实 app-server 能力探测：`version=0.166.0 platform=windows`，方法包含 `thread/start`、`turn/start`、`thread/resume`、`thread/turns/list`，处于支持范围 `0.163.0`（含）至 `0.167.0`（不含）。目标预检现在先调用同一 `Probe`，协议/版本不支持会在停止源会话之前失败。
-- 真实目标创建：`AGENTREPO_REAL_CODEX_APP_SERVER=1` 下创建了原生 thread，`thread/resume` 在全新 app-server 进程中确认了注入消息与持久化 rollout；隔离 `CODEX_HOME` 未登录导致首轮 8 秒超时（`turnStatus=timeout`），按设计走可恢复路径而非创建失败。交接记录保存 `targetTurnStatus` 与 `targetRecovered`，Hub 再从目标上报的历史中核对第一条用户消息就是注入消息。
-- 复现命令（本机已安装处于支持范围的 Codex）：
-
-  ```text
-  AGENTREPO_REAL_CODEX_APP_SERVER=1 go test ./internal/agents/codex/appserver -run TestRealCodexAppServerCreate -v
-  ```
-
-  测试使用临时 `CODEX_HOME`，不读取用户凭据；未登录时按可恢复超时记录，不向真实模型提交任务。
-
-2026-11-09 手工环境补充：
-
-- 使用 VSCode 扩展内置的 Claude `2.1.314` 与 Codex `0.166.0` 完成了真实 Claude → Codex 交接：源会话停止、摘要六段（3224 字节）、管理员确认、目标 Lineage `lin-ho-4ed1ed4d7c9e3022cb92a9346c4c4f31`、目标线程 `01a1bbd4-8679-78b2-8d78-e95007b681d6`，状态 `ready`。
-- 源会话在 `summary_ready` 后恢复并推进了历史；确认仍以冻结的源码切点成功，没有被当前历史头阻塞。
-- 目标 rollout 已存在且可由 `codex resume` 打开；本次未在目标会话里继续对话。
-- Codex → Claude 的适配器（Codex 源摘要、Claude 目标创建）已实现并通过假 Agent 测试，尚未做真实登录态验收。
-
-未完成与阻塞：
-
-- 默认 PATH 中的 Claude CLI 曾为 `2.0.34`，低于适配器支持的 `2.1.296`（含）至 `2.2.0`（不含）；需显式使用符合范围的二进制（如 VSCode 扩展内置的 `2.1.314`）。
-- Codex → Claude 的真实摘要/目标创建尚未验收。
-
-复现完整验收所需条件：
-
-1. 源设备安装源 Agent 的符合范围版本并登录：Claude `2.1.296`（含）至 `2.2.0`（不含）或 Codex `0.163.0`（含）至 `0.167.0`（不含）；同一仓库工作区干净且已提交。
-2. 目标设备安装目标 Agent 的符合范围版本并登录；Codex 需要 app-server，Claude 需要支持从 stdin 读取提示的 `-p --output-format json`。
-3. 启动 Hub（`agentrepo hub --data-dir ... --admin-password ...`）与源/目标 Runner（`--hub`、`--pair-token` 或设备令牌），把源会话登记为受管 Lineage。
-4. 按面板流程发起交接，确认源会话停止且摘要六段完整；确认后目标设备能打开注入会话：
-   - Claude → Codex：`codex resume <thread>`；
-   - Codex → Claude：`claude --resume <session>`。
-   源会话仍可 resume。
-
-尚未验证：Codex → Claude 的真实源摘要与 Claude 目标创建、真实摘要质量与脱敏条目数、跨物理设备配对。
-
-代码一致性按源预检上报的 Git tree SHA 比较，允许系统快照提交与源 HEAD 不同；缺少 tree SHA 的旧记录仍回退到提交一致检查，重新预检后可取得新证据。工作区干净要求保持不变。
+尚未验证：Codex → Claude 的真实源摘要与 Claude 目标创建、真实摘要质量与脱敏条目数、跨物理设备配对。2026-11-08/09 的验收记录见 [归档](../archive/cross-agent-handoff-acceptance.md)。

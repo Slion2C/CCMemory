@@ -1,6 +1,6 @@
 # 会话执行协议讨论记录
 
-这些文件记录目标协议形成过程中的讨论和审查意见，不是规范正文。总体协议见 [execution-protocol.md](../../execution-protocol.md)，细节规则见 [ADR-0003](../0003-session-execution-protocol-details.md)。
+这些文件记录目标协议形成过程中的讨论和审查意见，不是规范正文。总体协议见 [execution-protocol.md](../../design/execution-protocol.md)，细节规则见 [ADR-0003](../../adr/0003-session-execution-protocol-details.md)。
 
 - [第一轮讨论稿](execution-protocol-debate.md)
 - [DeepSeek 首轮答复](execution-protocol-debate-deepseek.md)

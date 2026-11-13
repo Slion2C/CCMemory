@@ -1,6 +1,6 @@
 # 代码检查点（internal/codecheckpoint）
 
-本包是 M2 批次 C 的独立模块，负责代码内容检查点的采集、校验、隔离恢复和显式推送。它只依赖标准库与系统 `git`，不依赖 app、transport、storage 或 agents。现由 `checkpointengine` 接入原生检查点的代码证据采集；本机回归测试不等于真实双机验收。
+本包负责代码内容检查点的采集、校验、隔离恢复和显式推送。它只依赖标准库与系统 `git`，不依赖 app、transport、storage 或 agents。现由 `checkpointengine` 接入原生检查点的代码证据采集；本机回归测试不等于真实双机验收。
 
 ## 产品保存入口与代码快照复用
 
@@ -45,7 +45,7 @@
 - 快照是一个无父提交（orphan）的 commit，树由私有 index 从空树构建。它不包含源 HEAD 的历史。
 - manifest 的 `source_head` 只记录来源 HEAD 的 SHA，用于溯源，不作为恢复依据。
 - 恢复得到的是确定的快照提交和干净工作区。它不保留原 HEAD、分支、暂存与未暂存划分，也不保留历史。
-- 完整 Git 状态或历史模式不在本批次范围内。
+- 不支持完整 Git 状态或历史模式。
 
 ## 纳入范围
 
