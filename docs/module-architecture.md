@@ -52,9 +52,9 @@ flowchart TB
   hp --> lineage
   hp --> execution
   storage["storage/* · transport/* · agents/*<br/>implement module ports; composed by app"]
-  classDef comp fill:#0f172a,color:#fff,stroke:#0f172a
-  classDef mod fill:#ecfdf5,stroke:#059669
-  classDef wire fill:#fef3c7,stroke:#d97706
+  classDef comp fill:#1e3a8a,color:#ffffff,stroke:#93c5fd,stroke-width:2px
+  classDef mod fill:#d1fae5,color:#064e3b,stroke:#059669
+  classDef wire fill:#fef3c7,color:#78350f,stroke:#d97706
   class app comp
   class re,ce,ho,hh,hd,catalog,lineage,execution,live,workspace,access,content mod
   class wl wire

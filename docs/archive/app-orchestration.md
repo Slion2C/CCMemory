@@ -34,7 +34,7 @@ flowchart TB
   app --> tp["transport/hubclient"]
   app --> ag["agents + agentstate"]
   app --> term["terminal"]
-  classDef appfill fill:#0f172a,color:#fff,stroke:#0f172a
+  classDef appfill fill:#1e3a8a,color:#ffffff,stroke:#93c5fd,stroke-width:2px
   class app appfill
 ```
 
@@ -51,8 +51,8 @@ flowchart TB
   re --> st["storage/* · transport/*"]
   ce --> st
   app --> hub["Hub maintenance · local 胶水 · legacy adapter · serve"]
-  classDef comp fill:#0f172a,color:#fff,stroke:#0f172a
-  classDef eng fill:#ecfdf5,stroke:#059669,stroke-width:2px
+  classDef comp fill:#1e3a8a,color:#ffffff,stroke:#93c5fd,stroke-width:2px
+  classDef eng fill:#d1fae5,color:#064e3b,stroke:#059669,stroke-width:2px
   class app comp
   class re,ce eng
 ```
