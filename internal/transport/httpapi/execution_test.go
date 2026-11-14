@@ -230,15 +230,16 @@ func TestManagedHistoryRequiresCurrentOwnerAndRestartDoesNotReleaseIt(t *testing
 		t.Fatal(err)
 	}
 	// Reconstructing the service over the same DB cannot authorize another run.
-	srv.Executions = sessions.NewExecutions(st)
-	e, err = srv.Executions.Get(ctx, "platform")
+	// Use a local instance: the live runner socket still reads srv.Executions.
+	restarted := sessions.NewExecutions(st)
+	e, err = restarted.Get(ctx, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e.OwnerVersion != 1 || e.Runs["run-a"].State != sessions.RunUnknown {
 		t.Fatalf("restart: %+v", e)
 	}
-	if _, err = srv.Executions.Apply(ctx, "platform", sessions.ExecutionRequest{Action: "running", Claim: claim}); !errors.Is(err, sessions.ErrExecutionFenced) {
+	if _, err = restarted.Apply(ctx, "platform", sessions.ExecutionRequest{Action: "running", Claim: claim}); !errors.Is(err, sessions.ErrExecutionFenced) {
 		t.Fatalf("unknown became running: %v", err)
 	}
 }

@@ -139,13 +139,18 @@ func TestRelayGatesOutputOnDemand(t *testing.T) {
 		t.Fatalf("output crossed the network without a viewer: %q", frames)
 	}
 
-	// A viewer arrives.
+	// A viewer arrives. The relay learns about it from the demand frame, so a
+	// single output fired too early can still be dropped. Keep emitting until
+	// the forwarded frame arrives instead of assuming the order is fixed.
 	if err := upstream.Write(context.Background(), websocket.MessageText, wire.EncodeDemandFrame(true)); err != nil {
 		t.Fatal(err)
 	}
-	worker.trigger <- "while-watching"
 	deadline := time.Now().Add(5 * time.Second)
 	for {
+		select {
+		case worker.trigger <- "while-watching":
+		default:
+		}
 		if strings.Contains(strings.Join(hub.receivedFrames(), ","), "while-watching") {
 			break
 		}
