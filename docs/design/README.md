@@ -14,6 +14,7 @@
 | [live-sync.md](live-sync.md) | 实时投影与事件增量、引导预算与调度 |
 | [live-status-diagnostics.md](live-status-diagnostics.md) | Live 发送通道诊断与 Hub 采样视图 |
 | [runner-stop.md](runner-stop.md) | Runner 隐藏停止与停止证明 |
+| [connect-only.md](connect-only.md) | 仅遥控会话策略、按需终端转发与结构化审批 |
 
 ## 接力与交接
 
@@ -38,4 +39,6 @@
 | 文档 | 内容 |
 | --- | --- |
 | [terminal.md](terminal.md) | 网页实时终端协议：帧格式、输入权、Ctrl+C、重放与背压 |
+| [chat-view.md](chat-view.md) | 对话视图：结构化 Transcript 渲染与输入回写 |
+| [agent-hooks.md](agent-hooks.md) | Agent 进程级 Hook 注入：活动态上报与 sessionId 绑定 |
 | [frontend-refresh.md](frontend-refresh.md) | 前端数据刷新 |

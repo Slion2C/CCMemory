@@ -14,6 +14,7 @@ import (
 	app "agentrepo/internal/app"
 	"agentrepo/internal/content"
 	"agentrepo/internal/live"
+	"agentrepo/internal/sessions/lineage"
 )
 
 func parseArgs(args []string) (app.Config, error) {
@@ -93,6 +94,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
 		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（投影、增量、依赖、重试）")
 		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
+		fs.StringVar(&cfg.SessionPolicy, "session-policy", "sync", "新会话的传输策略：sync 正常同步；connect-only 只允许手机遥控，禁止上传历史、投影、增量与检查点")
 	}
 	if kind == app.CodeReclaim {
 		fs.BoolVar(&cfg.ReclaimRetire, "retire", false, "Explicit retirement only; no archive, move or delete")
@@ -179,6 +181,14 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	}
 	if fs.NArg() != 0 {
 		return app.Config{}, fmt.Errorf("无法识别的参数：%s", strings.Join(fs.Args(), " "))
+	}
+	if kind == app.Runner {
+		switch lineage.NormalizeTransportPolicy(cfg.SessionPolicy) {
+		case lineage.TransportPolicySync, lineage.TransportPolicyConnectOnly:
+			cfg.SessionPolicy = lineage.NormalizeTransportPolicy(cfg.SessionPolicy)
+		default:
+			return app.Config{}, fmt.Errorf("未知会话传输策略 %q（可用：sync、connect-only）", cfg.SessionPolicy)
+		}
 	}
 	if uploadMode {
 		if err := policy.Validate(); err != nil {

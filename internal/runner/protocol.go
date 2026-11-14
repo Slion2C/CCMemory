@@ -105,13 +105,26 @@ type ProtocolRunner struct {
 	Selection          map[string]string
 	DiscoverNew        func(context.Context, ProtocolReceipt) (sessions.Session, bool, error)
 
-	Dir        string
-	Transport  ProtocolTransport
-	Source     WorkspaceSource
-	Adapters   map[string]sessions.TranscriptAdapter
-	Acquire    func(context.Context, sessions.RunView) (AcquiredProcess, error)
-	BeforeStop func(context.Context, string, ProtocolReceipt) error
-	Active     func(context.Context, string, ProtocolReceipt, ManagedProcess) error
+	Dir       string
+	Transport ProtocolTransport
+	// Approvals and ApprovalAdapter are both nil unless the composition root
+	// wires an Agent adapter that can prove a blocked permission prompt. Without
+	// an adapter every prompt is answered in the terminal.
+	Approvals       ApprovalTransport
+	ApprovalAdapter ApprovalAdapter
+	// SessionPolicy is the transport policy stamped on lineages this Runner
+	// creates. Empty means the historical sync policy.
+	SessionPolicy string
+	// appliedApprovals remembers decisions already delivered to the adapter. A
+	// failed confirmation retries only the confirmation, never the action: an
+	// approval that reached the Agent twice could answer a later prompt.
+	approvalMu       sync.Mutex
+	appliedApprovals map[string]appliedApproval
+	Source           WorkspaceSource
+	Adapters         map[string]sessions.TranscriptAdapter
+	Acquire          func(context.Context, sessions.RunView) (AcquiredProcess, error)
+	BeforeStop       func(context.Context, string, ProtocolReceipt) error
+	Active           func(context.Context, string, ProtocolReceipt, ManagedProcess) error
 	// Capture freezes native objects locally; Publish performs network IO later.
 	// The capture mode is "quiesced" after a managed stop and "live" for a
 	// snapshot of a session whose process the Runner does not own.
@@ -388,6 +401,12 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		}
 		if r.Evidence != nil || r.Failure != nil {
 			if err = p.report(ctx, r); err != nil {
+				// A remote-only controller has paused this session's uploads. Keep
+				// the evidence for a later pass instead of aborting the whole Step,
+				// which also carries the other lineages' heartbeats and maintenance.
+				if errors.Is(err, lineage.ErrRemoteControl) {
+					continue
+				}
 				return err
 			}
 		}
@@ -505,6 +524,11 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	// Capture and checkpoint upload never run on the Step path. They are scheduled
 	// with this tick's token and snapshot, and a background worker runs them.
 	p.scheduleCapture(token, snap)
+	// Structured approvals are optional and never block the Run: a failed round
+	// only delays a prompt.
+	if err := p.syncApprovals(ctx, token, snap); err != nil {
+		log.Printf("Runner 审批同步未完成：%v", err)
+	}
 	if p.Live != nil {
 		// Live must not block: it only records the latest snapshot for a background worker.
 		p.Live(token, snap)
@@ -657,6 +681,11 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			return
 		}
 		s := snap.States[index]
+		// A connect-only lineage never freezes a package, so a pending save
+		// request is not even read or answered here.
+		if s.ConnectOnly() {
+			continue
+		}
 		request := s.CheckpointRequest
 		if request != nil && request.DeviceID != "" && request.DeviceID != p.device {
 			continue
@@ -739,6 +768,11 @@ func (p *ProtocolRunner) pendingCapturePath(id, copyID string) string {
 }
 
 func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State, c lineage.Copy, request *lineage.CheckpointRequest) error {
+	// Connect-only sessions never freeze or publish a native package, so an
+	// explicit save request cannot turn remote control into a backup.
+	if s.ConnectOnly() {
+		return nil
+	}
 	r := ProtocolReceipt{
 		LineageID: s.ID,
 		Copy:      c,
@@ -968,7 +1002,7 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 	}
 	s, exists := states[copy.LineageID]
 	if !exists {
-		res, err := p.action(ctx, lineage.Request{Action: "lineage.create", LineageID: copy.LineageID, RepoKey: item.RepoKey})
+		res, err := p.action(ctx, lineage.Request{Action: "lineage.create", LineageID: copy.LineageID, RepoKey: item.RepoKey, TransportPolicy: p.SessionPolicy})
 		if err != nil {
 			return err
 		}
@@ -985,6 +1019,17 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 			return err
 		}
 		copies[copy.ID] = copy
+	}
+	// A connect-only session keeps lease authority current but never reads or
+	// sends a record. Observation is limited to the metadata handshake, so the
+	// native file is not scanned for upload either.
+	if s.ConnectOnly() {
+		if err := p.deferredMetadata(ctx, &s, &copy); err != nil {
+			return err
+		}
+		states[s.ID] = s
+		copies[copy.ID] = copy
+		return nil
 	}
 	// The window starts at the Hub head, or at the common head when the native
 	// file diverged. Step publishes at most one window per call.
@@ -1018,6 +1063,11 @@ func (p *ProtocolRunner) upload(ctx context.Context, s *lineage.State, c *lineag
 // in place, so a later step can retry before the stop is acknowledged.
 func (p *ProtocolRunner) uploadWith(ctx context.Context, s *lineage.State, c *lineage.Copy, scan lineage.Transcript, deferBodies bool) error {
 	if s.DiscardedBranch() {
+		return nil
+	}
+	// Defence in depth: a connect-only lineage must never send record bodies, even
+	// if a caller reaches this path with a prepared transcript.
+	if s.ConnectOnly() {
 		return nil
 	}
 	if bound := s.DeviceCopies[p.device]; bound != "" && bound != c.ID {
@@ -1186,7 +1236,17 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			q.Claim = r.Claim
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
-		if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && (p.StoppedHistory != nil || p.StoppedHistoryStream != nil) {
+		// Connect-only sessions deliberately upload no history. The evidence names
+		// the Hub head the session stopped at and records that the local tail was
+		// never sent, so it can never be mistaken for a restorable final package.
+		connectOnly := state.ConnectOnly()
+		if connectOnly {
+			r.Evidence.HistoryUnsynced = true
+			r.Evidence.FinalHistory = state.HistoryHead
+			r.Evidence.CheckpointID = ""
+			r.Checkpoint = nil
+			r.PendingCheckpoint = false
+		} else if r.Copy.ID != "" && state.Lease != nil && state.Lease.RunID == run.ID && (p.StoppedHistory != nil || p.StoppedHistoryStream != nil) {
 			copy := r.Copy
 			if p.StoppedHistoryStream != nil {
 				if _, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.StoppedHistoryStream); err != nil {
@@ -1210,7 +1270,7 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 			// Final evidence names only the exact fully acknowledged native tail.
 			r.Evidence.FinalHistory = state.HistoryHead
 		}
-		if r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
+		if !connectOnly && r.Checkpoint != nil && p.Publish != nil && snap.Runtime == run.Runtime && r.Claim.Epoch > 0 {
 			if state.Lease != nil && state.Lease.RunID == run.ID && (p.CapturedHistory != nil || p.CapturedHistoryStream != nil) {
 				copy := r.Copy
 				if p.CapturedHistoryStream != nil {

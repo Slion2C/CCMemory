@@ -169,7 +169,11 @@ func DecodeIncremental(adapter sessions.TranscriptAdapter, lines []IncrementalLi
 			warnings = append(warnings, sessions.WarningDetail{Kind: string(warning.Kind), Message: warning.Detail})
 		}
 		for i, message := range redact.Messages(messages) {
-			out = append(out, sessions.SyncedMessage{LineOffset: line.Offset, LineEndOffset: line.EndOffset, MsgIndex: i, Role: message.Role, Kind: "message", Text: message.Text, Timestamp: message.Time})
+			out = append(out, sessions.SyncedMessage{
+				LineOffset: line.Offset, LineEndOffset: line.EndOffset, MsgIndex: i,
+				Role: message.Role, Kind: "message", Text: message.Text,
+				Timestamp: message.Time, Meta: message.Meta,
+			})
 		}
 	}
 	return out, warnings

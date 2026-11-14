@@ -15,6 +15,8 @@ type Service struct {
 	now           func() time.Time
 	verify        CheckpointVerifier
 	allowRecovery func(string) bool
+	// remoteControl reports whether a remote-only controller is attached.
+	remoteControl func(lineageID string) bool
 	// capabilities is the complete Snapshot list: the built-in live behavior
 	// first, then the validated extras this process actually implements.
 	capabilities []string
@@ -31,6 +33,7 @@ type Options struct {
 	VerifyCheckpoint CheckpointVerifier
 	// A deployment can prohibit unproven recovery for selected repositories.
 	AllowRecovery func(repoKey string) bool
+	RemoteControl func(lineageID string) bool
 	// ExtraCapabilities names optional behavior implemented by the composition
 	// root, such as a native-state engine that can read a v2 attachment closure.
 	// Names are opaque here: core validates only their portable plain-ID shape,
@@ -53,16 +56,16 @@ func New(store Store, opts Options) *Service {
 	if opts.AllowRecovery == nil {
 		opts.AllowRecovery = func(string) bool { return true }
 	}
-	capabilities := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
+	capabilities := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, CapabilityConnectOnly}
 	for _, capability := range normalizeExtraCapabilities(opts.ExtraCapabilities) {
-		if capability == CapabilityLivePrefixFence || capability == CapabilityLiveQuotaStatus {
+		if capability == CapabilityLivePrefixFence || capability == CapabilityLiveQuotaStatus || capability == CapabilityConnectOnly {
 			continue
 		}
 		capabilities = append(capabilities, capability)
 	}
 	return &Service{
 		store: store, now: opts.Now, verify: opts.VerifyCheckpoint,
-		allowRecovery: opts.AllowRecovery, capabilities: capabilities,
+		allowRecovery: opts.AllowRecovery, remoteControl: opts.RemoteControl, capabilities: capabilities,
 		summaryCleanup: opts.SummaryCleanup, agents: opts.HandoffAgents,
 	}
 }
@@ -348,7 +351,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if q.Action == "runtime.replacement.request" || q.Action == "runtime.replacement.confirm" {
 		return s.replacementAction(ctx, caller, q)
 	}
-	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" {
+	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" && q.Action != "session.policy" {
 		return Result{}, ErrForbidden
 	}
 	hash := HashRequest(q)
@@ -366,7 +369,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			}
 			// Old runtimes may archive evidence for their own Run; they cannot
 			// mutate any current authority. All other actions require generation.
-			if q.Action != "archive.stale" {
+			if q.Action != "archive.stale" && q.Action != "session.policy" {
 				if err := currentRuntime(tx, q.Runtime); err != nil {
 					return err
 				}
@@ -770,9 +773,18 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		}
 		return Result{}, nil
 	}
+	if q.Action == "session.policy" {
+		return setTransportPolicy(state, caller, q, now)
+	}
 	c, err := boundCopy(tx, state, q)
 	if err != nil {
 		return Result{}, err
+	}
+	if state.ConnectOnly() && connectOnlyContentAction(q.Action) {
+		return Result{}, ErrTransportPolicy
+	}
+	if connectOnlyContentAction(q.Action) && s.remoteControlPaused(state.ID) {
+		return Result{}, ErrRemoteControl
 	}
 	if q.Action == "checkpoint.put" {
 		decision, handled, err := DecideCheckpointPut(*state, q, c, func(records int64) (Head, error) {

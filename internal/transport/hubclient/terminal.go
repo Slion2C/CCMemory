@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	wire "agentrepo/internal/protocol/terminal"
@@ -58,10 +59,18 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 		return err
 	}
 	readyCtx, done := context.WithTimeout(ctx, 5*time.Second)
-	_, _, err = remote.Read(readyCtx)
+	_, ready, err := remote.Read(readyCtx)
 	done()
 	if err != nil {
 		return err
+	}
+	// A Hub that asks for demand gating gets it. An older Hub sends a plain
+	// ready frame, and this Runner keeps streaming exactly as before.
+	gated := false
+	var watched atomic.Bool
+	if frame, ok := wire.RelayReady(ready); ok && frame.Demand {
+		gated = true
+		watched.Store(frame.Active)
 	}
 	worker, _, err := websocket.Dial(ctx, "ws://"+ep.Address+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + ep.Token}}})
 	if err != nil {
@@ -79,6 +88,11 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 		for {
 			kind, data, err := worker.Read(ctx)
 			if err == nil {
+				// The worker still has to be drained while nobody watches, or the
+				// Agent's PTY would block. Only the network hop is skipped.
+				if kind == websocket.MessageBinary && gated && !watched.Load() {
+					continue
+				}
 				wctx, stop := context.WithTimeout(ctx, wire.WriteTimeout)
 				err = remote.Write(wctx, kind, data)
 				stop()
@@ -95,6 +109,16 @@ func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessi
 		kind, data, err := remote.Read(ctx)
 		if err != nil {
 			return err
+		}
+		// A demand frame is control, never terminal input. Forwarding it would
+		// type the JSON into the Agent's prompt.
+		if kind == websocket.MessageText {
+			if active, ok := wire.DemandActive(data); ok {
+				if gated {
+					watched.Store(active)
+				}
+				continue
+			}
 		}
 		wctx, stop := context.WithTimeout(ctx, wire.WriteTimeout)
 		err = worker.Write(wctx, kind, data)

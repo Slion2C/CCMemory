@@ -95,11 +95,14 @@ func TestLivePrefixFenceWireNamesAndCapabilityAreAdvertised(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"capabilities":["live-prefix-fence/v1","live-quota-status/v1"]`) {
+	if !strings.Contains(string(raw), `"capabilities":["live-prefix-fence/v1","live-quota-status/v1","connect-only/v1"]`) {
 		t.Fatalf("snapshot JSON does not carry the capabilities: %s", raw)
 	}
 	if !slices.Contains(snap.Capabilities, lineage.CapabilityLiveQuotaStatus) || lineage.CapabilityLiveQuotaStatus != "live-quota-status/v1" {
 		t.Fatalf("snapshot does not advertise the quota status: %+v", snap.Capabilities)
+	}
+	if !slices.Contains(snap.Capabilities, lineage.CapabilityConnectOnly) {
+		t.Fatalf("snapshot does not advertise connect-only: %+v", snap.Capabilities)
 	}
 }
 

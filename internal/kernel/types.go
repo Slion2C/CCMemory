@@ -141,11 +141,55 @@ type WarningDetail struct {
 	Message string `json:"message"`
 }
 
+// BlockKind classifies one decoded block for structured rendering.
+type BlockKind string
+
+const (
+	BlockText            BlockKind = "text"
+	BlockToolCall        BlockKind = "tool_call"
+	BlockToolResult      BlockKind = "tool_result"
+	BlockPlan            BlockKind = "plan"
+	BlockQuestion        BlockKind = "question"
+	BlockApprovalRequest BlockKind = "approval_request"
+	BlockSystemNotice    BlockKind = "system_notice"
+)
+
+type DiffFileSummary struct {
+	Path      string `json:"path"`
+	Additions int    `json:"additions,omitempty"`
+	Deletions int    `json:"deletions,omitempty"`
+	Preview   string `json:"preview,omitempty"`
+}
+
+type PlanStep struct {
+	Step   string `json:"step"`
+	Status string `json:"status"`
+}
+
+type QuestionItem struct {
+	Header  string   `json:"header,omitempty"`
+	Prompt  string   `json:"prompt"`
+	Options []string `json:"options,omitempty"`
+}
+
+type StructuredMeta struct {
+	Kind        BlockKind         `json:"kind"`
+	CallID      string            `json:"callId,omitempty"`
+	ToolName    string            `json:"toolName,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	IsError     bool              `json:"isError,omitempty"`
+	BodyOmitted bool              `json:"bodyOmitted,omitempty"`
+	Files       []DiffFileSummary `json:"files,omitempty"`
+	Plan        []PlanStep        `json:"plan,omitempty"`
+	Questions   []QuestionItem    `json:"questions,omitempty"`
+}
+
 // Message is one displayable turn decoded from a native record.
 type Message struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
-	Time string `json:"time,omitempty"`
+	Role string          `json:"role"`
+	Text string          `json:"text"`
+	Time string          `json:"time,omitempty"`
+	Meta *StructuredMeta `json:"meta,omitempty"`
 }
 
 // History is one page of a native conversation, decoded for the web API.
@@ -161,13 +205,14 @@ type History struct {
 
 // SyncedMessage is one decoded record uploaded from a native transcript.
 type SyncedMessage struct {
-	LineOffset    int64  `json:"lineOffset"`
-	LineEndOffset int64  `json:"lineEndOffset"`
-	MsgIndex      int    `json:"msgIndex"`
-	Role          string `json:"role"`
-	Kind          string `json:"kind"`
-	Text          string `json:"text"`
-	Timestamp     string `json:"timestamp,omitempty"`
+	LineOffset    int64           `json:"lineOffset"`
+	LineEndOffset int64           `json:"lineEndOffset"`
+	MsgIndex      int             `json:"msgIndex"`
+	Role          string          `json:"role"`
+	Kind          string          `json:"kind"`
+	Text          string          `json:"text"`
+	Timestamp     string          `json:"timestamp,omitempty"`
+	Meta          *StructuredMeta `json:"meta,omitempty"`
 }
 
 // HistoryCursor is the Hub's durable resume point for one native transcript.

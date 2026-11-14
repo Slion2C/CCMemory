@@ -33,20 +33,26 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
-	relayMu       sync.Mutex
-	relays        map[string]*remoteRun
-	remoteSockets map[*websocket.Conn]bool
-	Executions    *sessions.Executions
-	Protocol      *lineage.Service
-	Recovery      *lineage.RecoveryService
-	StateEngine   *agentstate.Engine
+	bindingMu       sync.Mutex
+	lastBindingScan time.Time
+	relayMu         sync.Mutex
+	relays          map[string]*remoteRun
+	relaySessions   map[string]*remoteRun
+	remoteSockets   map[*websocket.Conn]bool
+	Executions      *sessions.Executions
+	Approvals       ApprovalService
+	Protocol        *lineage.Service
+	Recovery        *lineage.RecoveryService
+	StateEngine     *agentstate.Engine
 	// NativeStateCapabilities names optional native-state behavior this process
 	// implements. app sets it from the engine it actually built; a v1 engine
 	// leaves it empty so an unsupported manifest is rejected explicitly.
 	NativeStateCapabilities []string
 	Sessions                SessionDirectory
+	Streams                 sessions.StreamOpener
 	Blobs                   ContentService
 	Terminal                TerminalService
+	Activity                ActivityReader
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
 	Handoffs HandoffService
@@ -242,14 +248,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/executions/{key}/package/{sha256}", s.transferPackage)
 	mux.HandleFunc("GET /api/hub/executions/{key}/relay", s.remoteRelay)
 	mux.HandleFunc("GET /api/hub/executions/{key}/terminal", s.remoteTerminal)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals", s.approvalCreate)
+	mux.HandleFunc("GET /api/hub/executions/{key}/approvals", s.approvalList)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals/{id}/decision", s.approvalDecision)
+	mux.HandleFunc("POST /api/hub/executions/{key}/approvals/{id}/confirm", s.approvalConfirm)
+	mux.HandleFunc("GET /api/client-policy", s.clientPolicy)
+	mux.HandleFunc("POST /api/client-policy", s.clientPolicy)
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("GET /api/repos", s.listRepositories)
 	mux.HandleFunc("GET /api/sessions/{key}/history", s.history)
+	mux.HandleFunc("GET /api/sessions/{key}/stream", s.sessionStream)
 	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
 	mux.HandleFunc("POST /api/sessions/{key}/open", s.openSession)
 	mux.HandleFunc("GET /api/launches/{id}/terminal", s.terminal)
 	mux.HandleFunc("POST /api/launches/{id}/acknowledge", s.acknowledge)
+	mux.HandleFunc("POST /api/launches/{id}/input", s.terminalInput)
 	mux.HandleFunc("POST /api/new", s.newSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
@@ -652,6 +666,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	launches := []terminal.Launch{}
 	if s.Terminal != nil {
 		launches = s.Terminal.States()
+		launches = s.bindLaunches(r, launches)
 	}
 	if scoped {
 		visible := make([]terminal.Launch, 0, len(launches))

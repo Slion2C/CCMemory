@@ -39,12 +39,12 @@ func capabilitySnapshot(t *testing.T, opts Options) Snapshot {
 	return snapshot
 }
 
-// Empty extras must reproduce the exact old wire list.
+// Empty extras must reproduce the built-in wire list exactly.
 func TestSnapshotCapabilitiesWithoutExtrasAreUnchanged(t *testing.T) {
 	got := capabilitySnapshot(t, Options{}).Capabilities
-	want := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
+	want := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, CapabilityConnectOnly}
 	if !slices.Equal(got, want) {
-		t.Fatalf("capabilities = %v, want the historical %v", got, want)
+		t.Fatalf("capabilities = %v, want the built-in %v", got, want)
 	}
 }
 
@@ -64,7 +64,7 @@ func TestSnapshotCapabilitiesIncludeValidatedExtrasOnce(t *testing.T) {
 		"a/../b",
 		long,
 	}}).Capabilities
-	want := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, "native-attachments/v2", "feature-x/v1"}
+	want := []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, CapabilityConnectOnly, "native-attachments/v2", "feature-x/v1"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("capabilities = %v, want %v", got, want)
 	}
@@ -84,7 +84,7 @@ func TestSnapshotCapabilitiesAreDefensiveCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(first.Capabilities, []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, "z-last/v1", "a-first/v1"}) {
+	if !slices.Equal(first.Capabilities, []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus, CapabilityConnectOnly, "z-last/v1", "a-first/v1"}) {
 		t.Fatalf("extras changed order or were aliased: %v", first.Capabilities)
 	}
 	first.Capabilities[len(first.Capabilities)-1] = "mutated-snapshot"

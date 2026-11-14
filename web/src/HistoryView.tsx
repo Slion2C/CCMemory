@@ -18,6 +18,7 @@ const roleNames: Record<Message["role"], string> = {
   user: "你",
   assistant: "助手",
   tool: "工具",
+  system: "系统",
 };
 
 function formatStamp(value?: string): string {

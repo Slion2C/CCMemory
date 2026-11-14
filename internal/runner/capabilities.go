@@ -51,6 +51,7 @@ func Probe(agents []AgentBin) Snapshot {
 		Hostname: host,
 		Capabilities: devices.DeviceCapabilities{
 			WorkspaceIntegration: true,
+			TerminalDemand:       true,
 			Agents:               capabilities,
 		},
 	}

@@ -33,6 +33,7 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/storage/gitcheckpoint"
+	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
 	terminal "agentrepo/internal/terminal"
 	httpapi "agentrepo/internal/transport/httpapi"
@@ -139,6 +140,8 @@ type RunnerConfig struct {
 	// new one after a rewrite, automatically. Off by default: without it the
 	// operator must save a full checkpoint, and live capture waits for it.
 	LiveBootstrap bool
+	// SessionPolicy is stamped into new lineages created by this Runner.
+	SessionPolicy string
 }
 
 // Config is the command-line input. Mode-specific fields are embedded so the
@@ -721,12 +724,21 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	}
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
+		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
+		Activity:     sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
 		Events:       svc.Service,
 	}
 	if terminals != nil {
+		terminals.SnapshotNative = func() ([]sessions.Session, error) {
+			if _, _, err := svc.Service.Refresh(); err != nil {
+				return nil, err
+			}
+			items, _, err := svc.Service.List()
+			return items, err
+		}
 		app.Terminal = terminals
 	}
 	if cfg.Kind == Hub {
@@ -743,6 +755,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
+		app.Approvals = svc.db
 		// The store resolves accepted recovery evidence only while this switch
 		// is on. Set it before the first protocol read in Hub mode, and set it
 		// explicitly even when false so a future default cannot turn it on.
@@ -755,6 +768,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		app.Protocol = lineage.New(svc.db, lineage.Options{
 			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
 			ExtraCapabilities: nativeStateCapabilities(engine),
+			RemoteControl:     app.RemoteControlActive,
 			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
 			HandoffAgents:     agentCatalog,
 		})
