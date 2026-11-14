@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/checkpointengine"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

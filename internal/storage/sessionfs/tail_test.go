@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/sessions"
 )
 
@@ -95,7 +95,7 @@ func TestOversizedLineWarningIsGeneratedOnceAcrossDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	var adapter sessions.TranscriptAdapter
-	for _, candidate := range agents.Transcripts() {
+	for _, candidate := range agentcatalog.Default().Transcripts() {
 		if candidate.Name() == "codex" {
 			adapter = candidate
 			break

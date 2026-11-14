@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/content"
@@ -32,7 +32,7 @@ const maxCheckpointMetadataBytes = safefs.MaxMetadataBytes
 const manifestFileName = "manifest.json"
 
 func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
-	return protocolCheckpointVerifierWithEngine(dataDir, agents.StateEngine())
+	return protocolCheckpointVerifierWithEngine(dataDir, agentcatalog.Default().StateEngine())
 }
 
 // protocolCheckpointVerifierWithEngine is the production verifier over the
@@ -41,7 +41,7 @@ func protocolCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
 // explicitly instead of ignoring its fields.
 func protocolCheckpointVerifierWithEngine(dataDir string, engine *agentstate.Engine) lineage.CheckpointVerifier {
 	if engine == nil {
-		engine = agents.StateEngine()
+		engine = agentcatalog.Default().StateEngine()
 	}
 	return func(ctx context.Context, copy lineage.Copy, cp lineage.Checkpoint) error {
 		// A "verified" label is never proof, and this verifier holds no trusted native resume
@@ -141,7 +141,7 @@ func verifyNativeObject(ctx context.Context, obj *casObject, main bool, transcri
 
 // transcriptFor returns the transcript parser registered for agent, or nil when none is.
 func transcriptFor(agent string) sessions.TranscriptAdapter {
-	for _, t := range agents.Transcripts() {
+	for _, t := range agentcatalog.Default().Transcripts() {
 		if t.Name() == agent {
 			return t
 		}
@@ -158,7 +158,7 @@ var testVerifierFactory func(dataDir string) lineage.CheckpointVerifier
 // hubCheckpointVerifier returns the verifier the Hub uses with the v1 engine.
 // It is kept for protocol-flow tests and for the text-only recovery callback.
 func hubCheckpointVerifier(dataDir string) lineage.CheckpointVerifier {
-	return hubCheckpointVerifierWithEngine(dataDir, agents.StateEngine())
+	return hubCheckpointVerifierWithEngine(dataDir, agentcatalog.Default().StateEngine())
 }
 
 // hubCheckpointVerifierWithEngine returns the verifier for the Hub's configured

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 // Exercise the filesystem-facing planner: a shorter replacement must reach the

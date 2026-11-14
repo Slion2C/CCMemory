@@ -8,9 +8,9 @@ import (
 	"os"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

@@ -272,6 +272,11 @@ type State struct {
 	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder       string                 `json:"inputHolder,omitempty"`
+
+	// MaintenanceDeviceID survives lease expiry and runtime replacement. Only
+	// successful managed activation transfers an established responsibility.
+	MaintenanceDeviceID string `json:"maintenanceDeviceId,omitempty"`
+
 	// TransportPolicy selects what this lineage may upload. Empty means "sync",
 	// the historical behaviour. "connect-only" limits the session to live remote
 	// control: no history, projection, delta, dependency or checkpoint uploads.
@@ -422,18 +427,26 @@ type Snapshot struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
-// Transaction includes every condition and durable write, including receipt
-// publication. Implementations must roll back ALL writes on callback error.
-type Transaction interface {
+// WorkspaceTx is the workspace catalogue slice of a protocol transaction.
+type WorkspaceTx interface {
 	WorkspaceCatalog() (WorkspaceCatalog, error)
 	PutWorkspaceCatalog(WorkspaceCatalog) error
+}
+
+// RuntimeTx is the runtime, replacement and listening slice.
+type RuntimeTx interface {
 	Runtime(string) (Runtime, error)
 	PutRuntime(Runtime) error
 	Replacement(string) (RuntimeReplacement, error)
 	Replacements(device string, after time.Time) ([]RuntimeReplacement, error)
 	PutReplacement(RuntimeReplacement) error
-	Copy(string) (Copy, error)
-	PutCopy(Copy) error
+	// Listening returns typed Runner discovery rows. An empty device returns all.
+	Listening(string) ([]Listening, error)
+	PutListening(Listening) error
+}
+
+// StateTx is the lineage state slice.
+type StateTx interface {
 	State(string) (State, error)
 	PutState(State) error
 	// DeleteState removes a lineage and every protocol row it owns. Callers
@@ -441,12 +454,23 @@ type Transaction interface {
 	// on it.
 	DeleteState(string) error
 	States() ([]State, error)
+}
+
+// CopyTx is the native-copy slice.
+type CopyTx interface {
+	Copy(string) (Copy, error)
+	PutCopy(Copy) error
 	Copies() ([]Copy, error)
-	// Listening returns typed Runner discovery rows. An empty device returns all.
-	Listening(string) ([]Listening, error)
-	PutListening(Listening) error
+}
+
+// ReceiptTx is the idempotency receipt slice.
+type ReceiptTx interface {
 	Receipt(string, string, string) (Receipt, error)
 	PutReceipt(string, string, string, Receipt) error
+}
+
+// HistoryTx is the canonical history chain slice.
+type HistoryTx interface {
 	HeadAt(string, int64) (Head, error)
 	History(string, int64, int) ([]string, error)
 	Append(string, Head, []string) (*sessions.HubEvent, error)
@@ -455,8 +479,11 @@ type Transaction interface {
 	// references. A missing closure fails the entire checkpoint/fork operation.
 	Pin(State, Copy, Checkpoint) error
 	UnpinWorkspace(State, Checkpoint) error
-	// LiveHead returns the independent projection or delta head of one copy.
-	// It never reads or writes the canonical HistoryHead.
+}
+
+// LiveTx is the projection/delta slice. It never reads or writes the canonical
+// HistoryHead.
+type LiveTx interface {
 	LiveStatus(lineage string) (LiveStatusRecord, error)
 	PutLiveStatus(LiveStatusRecord) error
 	LiveHead(lineage, copy, kind string) (LiveHead, error)
@@ -478,6 +505,24 @@ type Transaction interface {
 	// PinLive retains the CAS objects an accepted live batch names, in the same
 	// transaction as the batch. Its rows block object deletion while the batch exists.
 	PinLive(state State, kind, batch string, shas []string) error
+}
+
+// StateRuntimeTx is the slice expiry needs: lineage state plus runtime fences.
+type StateRuntimeTx interface {
+	StateTx
+	RuntimeTx
+}
+
+// Transaction is the composite used by cross-aggregate protocol actions.
+// Single-aggregate helpers take the narrow interface they actually use.
+type Transaction interface {
+	WorkspaceTx
+	RuntimeTx
+	StateTx
+	CopyTx
+	ReceiptTx
+	HistoryTx
+	LiveTx
 }
 
 type Store interface {

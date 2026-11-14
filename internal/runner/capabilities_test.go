@@ -22,7 +22,7 @@ func TestProbeReportsVersionWithoutCredentialFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	snap := Probe(exe, filepath.Join(dir, "missing-claude.exe"))
+	snap := Probe([]AgentBin{{Name: "codex", Bin: exe}, {Name: "claude", Bin: filepath.Join(dir, "missing-claude.exe")}})
 	body, err := json.Marshal(snap)
 	if err != nil {
 		t.Fatal(err)

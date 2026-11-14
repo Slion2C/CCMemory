@@ -110,7 +110,7 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 		}
 		return nil
 	}
-	if base != s.HistoryHead || (s.Lease != nil && (s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID)) {
+	if base != s.HistoryHead || (s.Lease != nil && (s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID)) || (s.Lease == nil && !s.CanObserve(p.device)) {
 		if local == base {
 			return nil
 		}

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -53,7 +53,7 @@ func main(){if len(os.Args)>1 && os.Args[1]=="child" {time.Sleep(time.Minute);re
 		t.Fatal(err)
 	}
 	cfg := Config{DataDir: dir, AgentConfig: AgentConfig{ClaudeHome: home, ClaudeBin: fakeBin}}
-	scanner := sessionfs.WorkspaceScanner{Catalog: sessionfs.New([]sessions.Root{{Agent: "claude", Home: home}}, agents.Transcripts()...), Enrich: gitmeta.Enrich}
+	scanner := sessionfs.WorkspaceScanner{Catalog: sessionfs.New([]sessions.Root{{Agent: "claude", Home: home}}, agentcatalog.Default().Transcripts()...), Enrich: gitmeta.Enrich}
 	x, err := runnerExecutor(cfg, scanner, &hubclient.ControlClient{}, workerBin)
 	if err != nil {
 		t.Fatal(err)

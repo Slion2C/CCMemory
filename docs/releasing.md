@@ -2,7 +2,7 @@
 
 对应 [#64](https://github.com/Slion2C/CCMemory/issues/64)，属于 [#61](https://github.com/Slion2C/CCMemory/issues/61)。本任务交付发布工具、版本入口和**仅手动触发**的工作流。
 
-**本次未运行构建、测试、版本命令、工作流或实际发布，没有创建 tag/Release，也没有生成可下载的六平台二进制。以下命令均为后续人工操作示例。** 代码合并不等于平台验收通过，#64 在具备实际证据前保持开放。
+尚未创建 tag/Release，也没有可下载的六平台二进制；以下命令是人工操作步骤。代码合并不等于平台验收通过，#64 在具备实际证据前保持开放。
 
 ## 1. 范围
 
@@ -16,7 +16,7 @@
 
 这不是“构建脚本能在六个平台原生运行”的承诺。正式 builder 需要 Linux（默认 Ubuntu 24.04）、Python 3.12+、Git，以及[工具链策略](<../scripts/release/toolchain.json>)规定的 Go `1.27.3`、Node `24.22.2`。Node 版本来源可查[官方发行清单](https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt)。npm 与 Python 实际版本记入清单，不能据此承诺跨不同宿主的位级可复现性。
 
-软件版本不等于协议版本，也不证明 Agent CLI 兼容、执行独占或原生恢复可信。协议门禁见 [#66](https://github.com/Slion2C/CCMemory/issues/66)；部署/Runner 自启见 [#62](https://github.com/Slion2C/CCMemory/issues/62)、[#63](https://github.com/Slion2C/CCMemory/issues/63)。本发行包不混入它们尚未合并的脚本。
+软件版本不等于协议版本，也不证明 Agent CLI 兼容、执行独占或原生恢复可信。协议门禁见 [#66](https://github.com/Slion2C/CCMemory/issues/66)；部署/Runner 自启见 [#62](https://github.com/Slion2C/CCMemory/issues/62)、[#63](https://github.com/Slion2C/CCMemory/issues/63)。发行归档只含程序、`BUILDINFO.json`、`INSTALL.txt`；`deploy/` 与 `scripts/runner/` 需从同一源码 commit 取得。
 
 ## 2. 版本命令
 
@@ -137,7 +137,7 @@ Linux/macOS 使用 `./agentrepo --version --json`。版本命令成功只证明�
 
 维护者在 Actions 页面选工作流，填写 source_ref，并保持 publish=false。build job 用 contents:read、非持久化 checkout 凭据，读取固定工具链策略，然后调用同一个 Python builder。六归档与清单保存为当前 run/attempt 的 Actions artifact，保留 14 天；不是公开 Release。
 
-Action 依赖固定到官方标签已解析的完整提交，更新时需要重新核对来源；本次只解析了依赖引用，没有运行它们。CI 的 Linux 构建 job 不执行下载后的目标程序，不自动把任何平台/真实 Agent 验收标记为通过。
+Action 依赖固定到官方标签已解析的完整提交，更新时需要重新核对来源。CI 的 Linux 构建 job 不执行下载后的目标程序，不自动把任何平台/真实 Agent 验收标记为通过。
 
 ### 受控 draft 上传（显式选择）
 
@@ -152,12 +152,11 @@ workflow 输入只通过环境变量/参数传递，不拼成 shell 代码；pub
 
 macOS 产物未签名、未公证，Windows 产物没有代码签名；本任务不提供自动取消 quarantine、关闭 Gatekeeper 或全局执行策略的命令。应使用可信来源并按系统正常批准流程处理，签名发布另行设计。
 
-## 7. 未运行测试与验收
+## 7. 测试与验收
 
-测试源码已提供但本次没有运行。后续可在独立环境执行：
+Go 测试由 CI `go-test` 覆盖；Python 发布测试未纳入 CI，需手动运行：
 
 ```sh
-# 只列命令，不代表已执行。
 go test ./cmd/agentrepo
 python3 -m unittest discover -s scripts/release -p 'test_*.py'
 ```

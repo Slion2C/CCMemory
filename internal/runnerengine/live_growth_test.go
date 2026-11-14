@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -250,7 +252,7 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	// LiveBootstrap is explicit: the first full baseline is a visible, authorised step.
-	cfg := Config{DataDir: t.TempDir(), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30, LiveBootstrap: true}
+	cfg := Config{DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30, LiveBootstrap: true}
 	src := fixedSource{items: []sessions.Session{item}}
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
 	p := runnerProtocol(cfg, src, nil, nil, adapters)

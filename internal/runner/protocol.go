@@ -237,14 +237,21 @@ func (p *ProtocolRunner) save(r ProtocolReceipt) error {
 	return err
 }
 func (p *ProtocolRunner) action(ctx context.Context, q lineage.Request) (lineage.Result, error) {
+	if q.Runtime.ID == "" {
+		q.Runtime = p.runtime
+	}
+	return p.Send(ctx, p.token, q)
+}
+
+// Send is the single protocol write entry point for every Runner worker. It
+// fills the wire envelope but never mutates Runner state, so the live worker
+// and the Step path share one writer without sharing mutable fields.
+func (p *ProtocolRunner) Send(ctx context.Context, token string, q lineage.Request) (lineage.Result, error) {
 	q.Version = lineage.Version
 	if q.RequestID == "" {
 		q.RequestID = protocolID()
 	}
-	if q.Runtime.ID == "" {
-		q.Runtime = p.runtime
-	}
-	return p.Transport.ProtocolAction(ctx, p.token, q)
+	return p.Transport.ProtocolAction(ctx, token, q)
 }
 func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) error {
 	if snap.Runtime.ID == p.runtimeID {

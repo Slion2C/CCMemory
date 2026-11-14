@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
@@ -14,17 +14,18 @@ import (
 // Both the compatibility directory and the protocol view share discovery.
 // Snapshot is memory-only. Only Scan discovers files and probes Git.
 type Source struct {
-	Roots     []sessions.Root
-	Dir       string
-	All       bool
-	Fast      bool
-	discovery *discovery
-	once      sync.Once
+	Roots       []sessions.Root
+	Transcripts []sessions.TranscriptAdapter
+	Dir         string
+	All         bool
+	Fast        bool
+	discovery   *discovery
+	once        sync.Once
 }
 
 // ProtocolView returns the protocol-facing view over the same discovery cache.
 func (s *Source) ProtocolView() *Source {
-	return &Source{Roots: s.Roots, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
+	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
 }
 
 type discovery struct {
@@ -71,7 +72,7 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 		key := root.Agent + "\x00" + root.Home
 		catalog := d.catalogs[key]
 		if catalog == nil {
-			catalog = sessionfs.New([]sessions.Root{root}, agents.Transcripts()...)
+			catalog = sessionfs.New([]sessions.Root{root}, s.Transcripts...)
 			d.catalogs[key] = catalog
 		}
 		items, _ := catalog.Refresh()
@@ -130,7 +131,10 @@ func (s *Source) Remember(item sessions.Session) {
 	defer d.mu.Unlock()
 	put := func(items []sessions.Session, item sessions.Session) []sessions.Session {
 		for i := range items {
-			if items[i].File == item.File {
+			// Match the catalog's one-session-per-home rule. A restore can move
+			// the same UUID to another project directory (including a Windows
+			// long-path spelling), while retaining the old native file on disk.
+			if items[i].File == item.File || (items[i].Key == item.Key && pathidentity.SameExisting(items[i].Home, item.Home)) {
 				items[i] = item
 				return items
 			}

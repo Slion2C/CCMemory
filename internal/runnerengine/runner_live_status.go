@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
 )
 
 type liveSourceError struct{ err error }
@@ -19,27 +19,10 @@ type liveSourceError struct{ err error }
 func (e *liveSourceError) Error() string { return e.err.Error() }
 func (e *liveSourceError) Unwrap() error { return e.err }
 
-// Diagnostic state is not an upload cursor or a user-facing real-time API.
-// SourceOffset is observed source size; HasMore means unacknowledged source bytes
-// or a pending sender task, never the Hub API's page.hasMore pagination field.
-type liveChannelStatus struct {
-	Pending         string     `json:"pending"`
-	LastAck         *time.Time `json:"lastAck,omitempty"`
-	AckOffset       int64      `json:"ackOffset"`
-	SourceOffset    int64      `json:"sourceOffset"`
-	Generation      int64      `json:"generation"`
-	GenerationKnown bool       `json:"generationKnown"`
-	BaselineID      string     `json:"baselineId,omitempty"`
-	HasMore         bool       `json:"hasMore"`
-	Error           string     `json:"error,omitempty"`
-}
-
-type liveStatus struct {
-	Version    int               `json:"version"`
-	Lineage    string            `json:"lineage"`
-	Projection liveChannelStatus `json:"projection"`
-	Delta      liveChannelStatus `json:"delta"`
-}
+// Diagnostic state is owned by internal/live; these aliases keep the existing
+// runnerengine call sites and tests on the same shape.
+type liveChannelStatus = livesync.ChannelStatus
+type liveStatus = livesync.Status
 
 func (l *LiveSync) statusPath(id string) string {
 	sum := sha256.Sum256([]byte(id))

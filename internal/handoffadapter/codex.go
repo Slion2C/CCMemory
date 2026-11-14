@@ -15,6 +15,7 @@ import (
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -310,7 +311,7 @@ func seedCodexSummaryHome(explicit, isolated string) error {
 	if err != nil {
 		return err
 	}
-	if samePath(source, isolated) {
+	if pathidentity.SameNative(source, isolated) {
 		return nil
 	}
 	for _, name := range []string{"auth.json", "config.toml"} {

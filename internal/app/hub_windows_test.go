@@ -285,12 +285,16 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 						copyHome = copy.HomeID
 					}
 				}
-				file := filepath.Join(copyHome, "projects", claude.EncodeProjectDir(targetRepo), "11111111-1111-4111-8111-111111111111.jsonl")
+				nativeCWD, err := filepath.EvalSymlinks(targetRepo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(copyHome, "projects", claude.EncodeProjectDir(nativeCWD), "11111111-1111-4111-8111-111111111111.jsonl")
 				stream, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0600)
 				if err != nil {
 					t.Fatal(err)
 				}
-				cwdJSON, _ := json.Marshal(targetRepo)
+				cwdJSON, _ := json.Marshal(nativeCWD)
 				_, err = fmt.Fprintf(stream, "{\"type\":\"user\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\",\"cwd\":%s,\"version\":\"2.1.316\",\"message\":{\"role\":\"user\",\"content\":\"continue with conflict present\"}}\n", cwdJSON)
 				stream.Close()
 				if err != nil {

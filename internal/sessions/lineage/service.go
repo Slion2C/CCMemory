@@ -25,7 +25,7 @@ type Service struct {
 	// cascade so a concurrently created handoff cannot leak a body.
 	summaryCleanup func(context.Context, []string) error
 	// agents is the injected Agent catalogue for cross-agent handoff targets.
-	agents HandoffAgents
+	agents AgentLookup
 }
 
 type Options struct {
@@ -46,7 +46,7 @@ type Options struct {
 	SummaryCleanup func(ctx context.Context, digests []string) error
 	// HandoffAgents is the injected Agent catalogue used to validate and name
 	// cross-agent handoff targets. Nil rejects every handoff target.
-	HandoffAgents HandoffAgents
+	HandoffAgents AgentLookup
 }
 
 func New(store Store, opts Options) *Service {
@@ -256,7 +256,7 @@ func allowed(c Caller, repo string) bool {
 	return false
 }
 func runtimeEqual(a, b Runtime) bool { return a == b && a.Generation > 0 }
-func currentRuntime(tx Transaction, r Runtime) error {
+func currentRuntime(tx RuntimeTx, r Runtime) error {
 	stored, err := tx.Runtime(r.DeviceID)
 	if errors.Is(err, ErrMissing) || (err == nil && !runtimeEqual(stored, r)) {
 		return ErrFenced
@@ -550,7 +550,9 @@ func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
 }
 
 // Expire applies clock/runtime fences without claiming that a process stopped.
-func Expire(tx Transaction, state *State, now time.Time) error {
+func Expire(tx StateRuntimeTx, state *State, now time.Time) error {
+	// Persist legacy ownership before dropping an expired runtime or lease.
+	state.MaintenanceDeviceID = state.MaintenanceDevice()
 	for id, run := range state.Runs {
 		if run.State != "pending" || run.Runtime.Generation == 0 {
 			continue
@@ -571,7 +573,7 @@ func Expire(tx Transaction, state *State, now time.Time) error {
 		if err != nil && !errors.Is(err, ErrFenced) {
 			return err
 		}
-		if !now.Before(l.ExpiresAt) || err != nil {
+		if !now.Before(l.ExpiresAt) || err != nil || (l.Mode == "observed" && !state.CanObserve(l.Runtime.DeviceID)) {
 			if r, ok := state.Runs[l.RunID]; ok && r.State != "stopped" {
 				r.State = "stop_unknown"
 				state.Runs[r.ID] = r
@@ -606,7 +608,7 @@ func owns(state *State, q Request) error {
 	return nil
 }
 
-func boundCopy(tx Transaction, state *State, q Request) (Copy, error) {
+func boundCopy(tx CopyTx, state *State, q Request) (Copy, error) {
 	c, err := tx.Copy(q.Copy.ID)
 	if err != nil {
 		return c, err
@@ -625,7 +627,7 @@ func boundCopy(tx Transaction, state *State, q Request) (Copy, error) {
 	return c, nil
 }
 
-func prefix(tx Transaction, id string, head Head) (bool, error) {
+func prefix(tx HistoryTx, id string, head Head) (bool, error) {
 	if !head.Valid() {
 		return false, ErrConflict
 	}
@@ -637,6 +639,10 @@ func prefix(tx Transaction, id string, head Head) (bool, error) {
 }
 
 func grant(state *State, q Request, mode string, now time.Time) {
+	state.MaintenanceDeviceID = state.MaintenanceDevice()
+	if mode == "managed" || state.MaintenanceDeviceID == "" {
+		state.MaintenanceDeviceID = q.Runtime.DeviceID
+	}
 	state.Epoch++
 	state.Lease = &Lease{Claim: Claim{LeaseID: newID(), Epoch: state.Epoch, Runtime: q.Runtime, CopyID: q.Copy.ID}, Mode: mode, Base: state.HistoryHead, ExpiresAt: now.Add(leaseDuration)}
 	state.IssuedClaims[state.Lease.LeaseID] = state.Lease.Claim
@@ -873,7 +879,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			func(id string) (State, error) { return tx.State(id) },
 			func(id string) (Copy, error) { return tx.Copy(id) },
 			func(records int64) (Head, error) { return tx.HeadAt(state.ID, records) },
-			rows)
+			rows, s.agents)
 		if handled {
 			if err != nil {
 				return Result{}, err

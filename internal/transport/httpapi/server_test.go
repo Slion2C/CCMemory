@@ -16,7 +16,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/testsupport"
 	"agentrepo/internal/testsupport/legacyjson"
@@ -82,7 +82,7 @@ func testServerWithData(t *testing.T, codexHome, dataDir string) *Server {
 	var assets fs.FS = fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentRepo</title>")},
 	}
-	return &Server{Sessions: legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
+	return &Server{Sessions: legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
 }
 
 func serve(t *testing.T, s *Server, method, path, host, origin, secFetchSite, contentType, body string) *httptest.ResponseRecorder {
@@ -237,7 +237,7 @@ func TestListSessionsIncludesBothAgents(t *testing.T) {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
 	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
-	s := &Server{Sessions: legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: catalog}, Assets: assets, AllowedHosts: Hosts("7433")}
+	s := &Server{Sessions: legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: catalog}, Assets: assets, AllowedHosts: Hosts("7433")}
 
 	w := serve(t, s, "GET", "/api/sessions", "127.0.0.1:7433", "", "", "", "")
 	if w.Code != http.StatusOK {
@@ -296,7 +296,7 @@ func searchServer(t *testing.T, dataDir string) *Server {
 		t.Fatalf("open metadata: %v", err)
 	}
 	assets := fs.FS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}})
-	return &Server{Sessions: legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
+	return &Server{Sessions: legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: catalog, Metadata: metadata}, Assets: assets, AllowedHosts: Hosts("7433")}
 }
 
 func searchIDs(t *testing.T, s *Server, query string) []string {

@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agentstate"
 )
 
@@ -20,7 +21,7 @@ func TestCaptureWithoutResumeProbeIsNeverVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []agentstate.SourceFile{{NativePath: main, Logical: "projects/p/session.jsonl", Kind: agentstate.KindTranscript}}
-	report, err := agents.StateEngine().InspectRecovery(context.Background(), "claude", agentstate.Layout{Home: home, MainFile: main}, files, nil, "", "")
+	report, err := agentstate.New(claude.State{}, codex.State{}).InspectRecovery(context.Background(), "claude", agentstate.Layout{Home: home, MainFile: main}, files, nil, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

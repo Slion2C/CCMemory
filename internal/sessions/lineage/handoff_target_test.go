@@ -2,6 +2,7 @@ package lineage
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,6 +30,13 @@ type testHandoffAgents struct{}
 
 func (testHandoffAgents) Supported(agent string) bool {
 	return agent == "claude" || agent == "codex"
+}
+
+func (testHandoffAgents) InferAgent(id string) string {
+	if strings.Contains(id, "claude") {
+		return "claude"
+	}
+	return "codex"
 }
 
 func (testHandoffAgents) Display(agent string) string {

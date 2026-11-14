@@ -34,9 +34,25 @@ type Checkpoints interface {
 // Options are the Runner-side paths and Hub endpoint the engine needs. It is
 // intentionally smaller than app.Config; test-only hooks are added as the
 // engine's Run loop moves here.
+// AgentCapabilities is the catalogue surface the Runner needs. app injects the
+// concrete catalogue; the engine never imports app or a global Agent list.
+type AgentCapabilities interface {
+	Transcripts() []sessions.TranscriptAdapter
+	StateEngine() *agentstate.Engine
+	HistoryBase(path, agent string) (string, error)
+	Occupied(home string, item sessions.Session) bool
+	HomeFiles(agent string) []string
+	Home(agent string) string
+	Executable(agent string) string
+	InferAgent(id string) string
+	Names() []string
+}
+
 type Options struct {
 	DataDir string
 	HubURL  string
+
+	Agents AgentCapabilities
 
 	PairToken  string
 	DeviceName string

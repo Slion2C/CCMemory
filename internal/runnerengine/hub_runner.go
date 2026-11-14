@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -95,7 +95,7 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 	auditAfter := map[string]time.Time{}
 	var workspaceReportAfter time.Time
 	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
-		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, agents.Transcripts()...).Refresh()
+		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...).Refresh()
 		if len(items) > 1 {
 			return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
 		}
@@ -319,7 +319,10 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			return err
 		}
 	}
-	agent := hubAgent(state)
+	agent := state.Agent
+	if agent == "" && cfg.Agents != nil {
+		agent = cfg.Agents.InferAgent(state.ID)
+	}
 	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", ManagedDirectoryKey(state.ID))
 	home := filepath.Join(cfg.DataDir, "runner", "homes", ManagedDirectoryKey(state.ID), agent)
 	for _, c := range snap.Copies {
@@ -337,6 +340,12 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		case "pending", "starting", "initializing", "running", "stopping":
 			return fmt.Errorf("会话尚未确认停止，不能更新绑定目录")
 		case "stop_unknown":
+			// Confirmed cross-device recovery prepares this device's isolated
+			// native home/workspace, without changing the unknown source process.
+			// Hub checks policy before issuing the intent and again at reserve.
+			if run.RecoveryConfirmed && previous.Runtime.DeviceID != run.Runtime.DeviceID {
+				continue
+			}
 			// A local resume or an observed copy is current even when an older
 			// runtime left an unknown run. The old process is not this runtime;
 			// the local copy is the binding authority.
@@ -501,9 +510,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	if manifest.Agent != agent {
 		return fmt.Errorf("检查点 Agent 类型不匹配")
 	}
-	bin := cfg.CodexBin
-	if agent == "claude" {
-		bin = cfg.ClaudeBin
+	bin := ""
+	if cfg.Agents != nil {
+		bin = cfg.Agents.Executable(agent)
 	}
 	target, err := engine.ProbeTargetFor(ctx, agent, bin, home)
 	if err != nil {
@@ -534,10 +543,10 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			}
 		}
 	}
-	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, agents.Transcripts()...).Refresh()
+	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...).Refresh()
 	var item sessions.Session
 	for _, v := range restored {
-		if v.ID == manifest.NativeSessionID && filepath.Clean(v.CWD) == filepath.Clean(target.CWD) {
+		if v.ID == manifest.NativeSessionID && pathidentity.SameExisting(v.CWD, target.CWD) {
 			item = v
 			break
 		}
@@ -603,23 +612,14 @@ func CheckpointRepository(ctx context.Context, dataDir, lineageID, device, path 
 	return w.WorktreeRoot, nil
 }
 
-func hubAgent(state lineage.State) string {
-	if state.Agent != "" {
-		return state.Agent
-	}
-	if strings.Contains(state.ID, "claude") {
-		return "claude"
-	}
-	return "codex"
-}
-
 // Only this Runner's own configuration is reused. These files never enter CAS.
 func prepareNativeHome(cfg Options, agent, home string) error {
-	source := cfg.CodexHome
-	if agent == "claude" {
-		source = cfg.ClaudeHome
+	source := ""
+	names := []string(nil)
+	if cfg.Agents != nil {
+		source = cfg.Agents.Home(agent)
+		names = cfg.Agents.HomeFiles(agent)
 	}
-	names := agents.NativeHomeFiles(agent)
 	if source == "" || len(names) == 0 {
 		return nil
 	}

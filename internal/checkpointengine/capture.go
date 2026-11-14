@@ -12,13 +12,13 @@ import (
 	"sort"
 	"strings"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/content"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -58,8 +58,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	}
 	var item sessions.Session
 	for _, v := range items {
-		home, _ := filepath.EvalSymlinks(v.Home)
-		if v.Key == r.Copy.NativeKey && home == r.Copy.HomeID {
+		if v.Key == r.Copy.NativeKey && pathidentity.SameExisting(v.Home, r.Copy.HomeID) {
 			item = v
 			break
 		}
@@ -73,7 +72,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	}
 	engine := e.opts.State
 	if engine == nil {
-		engine = agents.StateEngine()
+		return lineage.Checkpoint{}, fmt.Errorf("检查点引擎缺少原生状态引擎")
 	}
 	stateAdapter, _ := engine.For(item.Agent)
 	ws := e.opts.Workspaces

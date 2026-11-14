@@ -47,7 +47,7 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			}
 			view := SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
 			view.ID = state.ID
-			view.Title, view.Agent = sessionMetadata(state)
+			view.Title, view.Agent = sessionMetadata(state, s.agents)
 			view.UpdatedAt = state.UpdatedAt
 			for _, copy := range copies {
 				if copy.LineageID == state.ID {
@@ -102,7 +102,7 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 			return err
 		}
 		view = SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), ID: state.ID, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), State: state, Copies: []Copy{}}
-		view.Title, view.Agent = sessionMetadata(state)
+		view.Title, view.Agent = sessionMetadata(state, s.agents)
 		view.UpdatedAt = state.UpdatedAt
 		for _, copy := range copies {
 			if copy.LineageID == state.ID {
@@ -116,7 +116,7 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 
 // CreateSession creates an empty logical session. It does not start anything.
 func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string) (SessionView, error) {
-	if !caller.Admin || !productID(id) || (agent != "claude" && agent != "codex") {
+	if !caller.Admin || !productID(id) || agent == "" || (s.agents != nil && !s.agents.Supported(agent)) {
 		return SessionView{}, ErrForbidden
 	}
 	if title == "" {
@@ -126,7 +126,7 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, a
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		old, err := tx.State(id)
 		if err == nil {
-			wantTitle, wantAgent := sessionMetadata(old)
+			wantTitle, wantAgent := sessionMetadata(old, s.agents)
 			if wantAgent != agent || wantTitle != title {
 				return ErrConflict
 			}
@@ -204,7 +204,7 @@ func (s *Service) replaceListening(tx Transaction, caller Caller, device string,
 		if !validID(v.ID) || len(v.ID) > 128 || !sessionsNativeKey(v.NativeKey) || !visible(caller, v.RepoKey) {
 			continue
 		}
-		if v.Agent != "claude" && v.Agent != "codex" {
+		if v.Agent == "" || (s.agents != nil && !s.agents.Supported(v.Agent)) {
 			continue
 		}
 		seen[v.ID] = true
@@ -402,12 +402,11 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			if run.AbortIntegration == "pending" {
 				return ErrConflict
 			}
-			if run.State == "stop_unknown" && hasWorkspaceCheckpoint(state) &&
-				!observedStart(state, device) && state.DeviceCopies[device] == "" {
-				return ErrConflict
-			}
 			if run.State == "stop_unknown" && !recovery {
 				return ErrRecoveryConfirmation
+			}
+			if run.State == "stop_unknown" && !s.allowRecovery(state.RepoKey) {
+				return ErrForbidden
 			}
 			if run.State == "pending" {
 				return ErrConflict
@@ -713,7 +712,7 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		if err != nil {
 			return err
 		}
-		title, agent := sessionMetadata(state)
+		title, agent := sessionMetadata(state, s.agents)
 		now := s.now().UTC()
 		// The child starts with no proof context and no derived recovery hint. Its Recoverable
 		// stays false until a fresh challenge authorizes this lineage. Copying the parent's
@@ -832,18 +831,13 @@ func inheritForkMetadata(tx Transaction, state *State) error {
 	return nil
 }
 
-func sessionMetadata(state State) (title, agent string) {
+func sessionMetadata(state State, agents AgentLookup) (title, agent string) {
 	title, agent = state.Title, state.Agent
 	if title == "" {
 		title = state.ID
 	}
-	if agent == "" {
-		switch {
-		case strings.HasPrefix(state.ID, "platform-claude-"), strings.Contains(state.ID, "claude"):
-			agent = "claude"
-		default:
-			agent = "codex"
-		}
+	if agent == "" && agents != nil {
+		agent = agents.InferAgent(state.ID)
 	}
 	return title, agent
 }

@@ -28,7 +28,7 @@ func TestRunnerDiscoveryRequiresExplicitScan(t *testing.T) {
 	}
 	first := "11111111-1111-4111-8111-111111111111"
 	write(first)
-	source := &Source{Roots: []sessions.Root{{Agent: "claude", Home: nativeHome}}, Dir: t.TempDir(), All: true, Fast: true}
+	source := &Source{Roots: []sessions.Root{{Agent: "claude", Home: nativeHome}}, Transcripts: []sessions.TranscriptAdapter{claude.Transcript{}}, Dir: t.TempDir(), All: true, Fast: true}
 	items, _, err := source.Snapshot(ctx, "device")
 	if err != nil || len(items) != 0 {
 		t.Fatalf("Snapshot discovered files without Hub scan request: %d %v", len(items), err)
@@ -67,5 +67,30 @@ func TestRunnerDiscoveryRequiresExplicitScan(t *testing.T) {
 	items, _, err = source.Snapshot(ctx, "device")
 	if err != nil || len(items) != 3 {
 		t.Fatalf("managed file registration discovered an unrelated neighbor: %d %v", len(items), err)
+	}
+}
+
+func TestRememberReplacesRestoredSessionWithinHome(t *testing.T) {
+	home, otherHome := t.TempDir(), t.TempDir()
+	id := "11111111-1111-4111-8111-111111111111"
+	key := sessions.Key("claude", id)
+	old := sessions.Session{ID: id, Key: key, Agent: "claude", Home: home, File: filepath.Join(home, "old-project", id+".jsonl")}
+	other := old
+	other.Home, other.File = otherHome, filepath.Join(otherHome, id+".jsonl")
+	restored := old
+	restored.File = filepath.Join(home, "restored-project", id+".jsonl")
+	source := &Source{All: true, Fast: true}
+	source.Remember(old)
+	source.Remember(other)
+	source.Remember(restored)
+	for _, fast := range []bool{true, false} {
+		source.Fast = fast
+		items, _, err := source.Snapshot(context.Background(), "device")
+		if err != nil || len(items) != 2 {
+			t.Fatalf("restored registration must replace the old file without dropping another home: %v %v", items, err)
+		}
+		if items[0].File != restored.File || items[1].File != other.File {
+			t.Fatalf("snapshot retained the stale native file: %+v", items)
+		}
 	}
 }

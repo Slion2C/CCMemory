@@ -16,9 +16,11 @@ import {
   agentName,
   type Agent,
   type DeviceInfo,
-  type Message,
   type RepoWorkspace,
 } from "./api";
+import { sendHubSessionCommand } from "./hubCommands";
+import { failure } from "./hubFailure";
+import HubSessionHistory from "./HubSessionHistory";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
@@ -269,20 +271,6 @@ function repoLabel(key: string) {
   }
   return key || "未归属仓库";
 }
-const failure = (e: unknown) => {
-  const text = e instanceof Error ? e.message : String(e);
-  return text.includes("checkpoint_unverified")
-    ? "上次启动被旧版恢复校验阻止，可以重新尝试恢复。"
-    : text.includes("checkpoint_lag")
-      ? "该 Runner 没有此会话的本地原生副本；请先上传覆盖当前历史头的检查点，或选择持有该副本的 Runner。"
-      : text.includes("recovery_confirmation_required")
-        ? "旧运行尚无停止证明，需要显式确认异常恢复。"
-        : text.includes("fenced")
-          ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
-          : text.includes("protocol_conflict")
-            ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
-            : text;
-};
 export default function HubWorkspace({
   admin,
   onLogout,
@@ -412,10 +400,7 @@ export default function HubWorkspace({
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ id?: string }>(
-        `/hub/sessions/${encodeURIComponent(v.id)}/commands`,
-        "POST",
-        {
+      const result = await sendHubSessionCommand(v.id, {
           action,
           deviceId: target,
           requestId:
@@ -1589,7 +1574,7 @@ export default function HubWorkspace({
                 </section>
               )}
               {tab === "history" ? (
-                <SessionHistory
+                <HubSessionHistory
                   id={v.id}
                   count={v.state.historyHead.recordCount}
                 />
@@ -1758,53 +1743,5 @@ export default function HubWorkspace({
       {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
       {admin && tokensOpen && <TokenDrawer onClose={() => setTokensOpen(false)} />}
     </div>
-  );
-}
-function SessionHistory({ id, count }: { id: string; count: number }) {
-  const [messages, setMessages] = useState<Message[]>([]),
-    [error, setError] = useState(""),
-    [limit, setLimit] = useState(128);
-  const load = useCallback(
-    async (current: () => boolean) => {
-      try {
-        const start = Math.max(0, count - limit);
-        const out: Message[] = [];
-        for (let after = start; after < count;) {
-          const page = await api<{ lines: string[] }>(
-            `/hub/protocol/lineages/${encodeURIComponent(id)}/history?after=${after}`,
-          );
-          if (!current()) return;
-          if (!page.lines.length) break;
-          for (const line of page.lines) {
-            const row = JSON.parse(line) as { messages: Message[] };
-            out.push(...row.messages);
-          }
-          after += page.lines.length;
-        }
-        if (current()) {
-          setMessages(out);
-          setError("");
-        }
-      } catch (e) {
-        if (current()) setError(failure(e));
-      }
-    },
-    [id, count, limit],
-  );
-  useLiveRefresh(load, "history");
-  return (
-    <section className="hub-history" aria-label="会话历史">
-      {error && <p role="alert">{error}</p>}
-      {limit < count && (
-        <button onClick={() => setLimit((n) => n + 128)}>加载更早历史</button>
-      )}
-      {messages.map((m, i) => (
-        <article key={i}>
-          <strong>{m.role}</strong>
-          <pre>{m.text}</pre>
-        </article>
-      ))}
-      {!messages.length && <p className="panel-hint">暂无已同步历史。</p>}
-    </section>
   );
 }

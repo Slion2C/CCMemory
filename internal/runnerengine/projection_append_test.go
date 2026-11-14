@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 // Freezing a generation's head sample must not weaken the acknowledged prefix

@@ -289,13 +289,17 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 	if !lost.Load() {
 		t.Fatal("response-loss fault was not exercised")
 	}
-	targetPath := filepath.Join(done.Runs[done.CurrentRun].Home, "projects", claude.EncodeProjectDir(cwdB), nativeID+".jsonl")
+	nativeCWD, err := filepath.EvalSymlinks(cwdB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(done.Runs[done.CurrentRun].Home, "projects", claude.EncodeProjectDir(nativeCWD), nativeID+".jsonl")
 	restored, err := os.ReadFile(targetPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc map[string]any
-	if json.Unmarshal(restored, &doc) != nil || doc["cwd"] != cwdB {
+	if json.Unmarshal(restored, &doc) != nil || doc["cwd"] != nativeCWD {
 		t.Fatalf("restore %s", restored)
 	}
 	// The production importing preflight must skip the identical staged bytes,

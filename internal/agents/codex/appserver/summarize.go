@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"agentrepo/internal/platform/pathidentity"
 	"context"
 	"encoding/json"
 	"errors"
@@ -76,7 +77,7 @@ func (c *Client) ResumeTurn(ctx context.Context, req ResumeTurnRequest) (ResumeT
 	if resume.Thread.ID != req.ThreadID {
 		return ResumeTurnResult{}, &ProtocolError{Reason: "thread/resume 返回了不同的线程 ID", Detail: resume.Thread.ID}
 	}
-	if !samePath(threadCWD(resume), absCWD) {
+	if !pathidentity.SameNative(threadCWD(resume), absCWD) {
 		return ResumeTurnResult{}, &ProtocolError{
 			Reason: "thread/resume 返回了不同的工作目录",
 			Detail: fmt.Sprintf("请求 %s，返回 %s", absCWD, threadCWD(resume)),

@@ -55,7 +55,7 @@ func TestWorkspaceCheckpointDisasterRecovery(t *testing.T) {
 	if err = os.WriteFile(file, append(record, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
-	source := &runnerengine.Source{Dir: data, Roots: []sessions.Root{{Agent: "claude", Home: home}}}
+	source := &runnerengine.Source{Dir: data, Roots: []sessions.Root{{Agent: "claude", Home: home}}, Transcripts: []sessions.TranscriptAdapter{claude.Transcript{}}}
 	if err = source.Scan(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package testsupport
 
 import (
-	"agentrepo/internal/agents"
 	claude "agentrepo/internal/agents/claude"
 	codex "agentrepo/internal/agents/codex"
 	"agentrepo/internal/sessions"
@@ -10,7 +9,7 @@ import (
 )
 
 func NewCatalog(roots []sessions.Root) *sessionfs.Catalog {
-	return sessionfs.New(roots, agents.Transcripts()...)
+	return sessionfs.New(roots, claude.Transcript{}, codex.Transcript{})
 }
 
 func NewTerminal(dir string) (*terminal.Manager, error) {

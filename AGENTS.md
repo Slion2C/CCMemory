@@ -1,21 +1,21 @@
 # AgentRepo
 
-Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/cross-agent-handoff.md` (design only), `docs/adr/`.
+Repository-centric manager for Codex / Claude Code sessions across devices: one Go binary (module `agentrepo`) with an embedded Vite/React frontend. M1.0 local session management runs; Hub/Runner, the content store and the native-state engine exist, but cross-machine handoff is not fully verified. For package ownership or runtime file paths, read `docs/directory-structure.md`. Product docs (Chinese): `PRODUCT.md`, `DESIGN.md`, `docs/requirements.md`, `docs/milestones.md`, `docs/architecture.md` (target design, partly unimplemented), `docs/design/` (current feature design; index in `docs/design/README.md`), `docs/adr/`. `docs/archive/` holds superseded process records; do not treat it as current rules.
 
 ## Architecture
 
 ### Process modes
 
-`cmd/agentrepo` parses `local` (default), `hub`, `runner` or `verify`; `internal/app/mode.go` wires each mode.
+`cmd/agentrepo` parses `local` (default), `hub`, `runner` and `verify`, plus the maintenance commands `runner-stop`, `code-reclaim`, `backup`, `restore` and `migrate`; `internal/app/mode.go` wires each mode.
 
 - **local**: scans native Codex/Claude homes, persists a session snapshot, serves HTTP API, WebSocket terminal and UI.
 - **hub**: multi-device server with admin password, device pairing, `PublicOrigins`, and a CAS under `<data-dir>/hub/` (`agentrepo.db`, `objects/<sha256[:2]>/<sha256>`).
 - **runner**: connects to a hub with a one-time `arp_` code or a saved device token.
 - **verify**: checks a stopped hub's SQLite references against its CAS files.
 
-`local`, `hub` and `verify` take the data-directory lock (`internal/platform/datalock`) before opening SQLite and close the database before releasing the lock. `runner` also holds that lock, stores its identity in `runner/device.json` and start receipts in `runner/runs/`, and opens no SQLite database.
+`local`, `hub` and `verify` take the data-directory lock (`internal/platform/datalock`) before opening SQLite and close the database before releasing the lock. `runner` also holds that lock, stores its identity in `runner/device.json` and protocol stop evidence and receipts in `runner/protocol-runs/` (`runner/runs/` is the legacy executor path), and opens no SQLite database.
 
-For execution ownership, stop evidence, restart fencing or the #25 handoff integration, read `docs/m1.1/execution-ownership.md`.
+For execution ownership, leases, stop evidence and restart fencing, read `docs/design/execution-protocol.md` and `docs/design/lineage-protocol.md`; for same-Agent relay, `docs/design/same-agent-handoff.md`.
 
 Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): one worker per launch drives one PTY and one Agent process, holds the session lock, and logs to `<data-dir>/logs/<id>.log`. The browser terminal, and the optional `--native-terminal` console, share that PTY. Closing the browser does not stop the Agent. Platform code lives in `*_windows.go` / `*_other.go` pairs.
 
@@ -23,13 +23,14 @@ Hidden entry `agentrepo __terminal <launch-spec>` (`internal/terminal/worker`): 
 
 `internal/architecture/tests_test.go` fails on forbidden imports and cycles across all build tags. Check it before adding an import.
 
-Target module boundaries (capability modules + read models) are recorded in `docs/module-architecture.md`; the five-slice composition-root migration is in `docs/app-orchestration.md`. The architecture test enforces the current tree; new module rules are added as each phase lands.
+Target module boundaries (capability modules + read models) are recorded in `docs/module-architecture.md`; the completed five-slice composition-root migration is archived in `docs/archive/app-orchestration.md`. The architecture test enforces the current tree; new module rules are added as each phase lands.
 
-- **Core** (`sessions`, `auth`, `devices`, `content`, `agentstate`, `terminal`, `runner`): business logic and interfaces (e.g. `sessions.TranscriptAdapter`). Must not import `app`, `transport/*`, `storage/*`, `terminal/worker`, `agents/*` (except `agents/command`), `database/sql`, `net/http`, websocket or sqlite.
-- **Orchestration** (`runnerengine`, `checkpointengine`): device-side workflows that may span core, agents, storage and transport. Only `app` may import them, and they never import each other. See `docs/module-architecture.md`.
+- **Core** (`sessions`, `auth`, `devices`, `content`, `agentstate`, `terminal`, `runner`, `handoff`, `handoffhub`): business logic and interfaces (e.g. `sessions.TranscriptAdapter`). Must not import `app`, `transport/*`, `storage/*`, `terminal/worker`, `agents/*` (except `agents/command`), `database/sql`, `net/http`, websocket or sqlite.
+- **Orchestration** (`runnerengine`, `checkpointengine`, `handoffengine`): device-side workflows that may span core, agents, storage and transport. Only `app` may import them, and they never import each other. See `docs/module-architecture.md`.
 - **Agent handoff adapter** (`handoffadapter`): the shared summary and target-creation pipelines plus the per-Agent native seam. Only `app` may import it; it may import `handoffengine` and `agents/*`, but never storage, transport or a sibling engine. See ADR-0006.
+- **Agent catalogue** (`agentcatalog`): the single source of Agent identity, display name, default home/env, binaries, transcript/state adapters, probe facts and handoff factories. Only `app` and `cmd/agentrepo` may import it; engines receive narrow ports instead. Adding an Agent means one descriptor file.
 - **Capability modules** (`kernel`, `access`, `catalog`, `execution`, `workspace`): kernel holds shared value types and imports nothing; access owns repository/project/session authorization; catalog owns directory/history/attribute use cases; execution owns the legacy handoff state machine and its read projection; workspace owns project/workspace values and pure rules. `sessions` keeps compatibility aliases and repository identity rules.
-- **Agents** (`internal/agents/{claude,codex}`): native formats, layout, state export, cwd rewriting. Factory helpers in `internal/agents/adapters.go` supply explicit adapter instances; there is no global registry.
+- **Agents** (`internal/agents/{claude,codex}`): native formats, layout, state export, cwd rewriting. `internal/agentcatalog` supplies the explicit adapter instances and is the only Agent registry; there is no global mutable registry.
 - **Storage** (`storage/{sqlite,sessionfs,contentfs,gitmeta}`): must not import transport or agents.
 - Repository identity and alias rules live in `sessions`; `storage/gitmeta` performs read-only Git probes. `app` injects the probe into local and Runner scans.
 - **Transport** (`transport/httpapi`, `transport/hubclient`): gets capabilities from `app`, never opens stores.

@@ -1,7 +1,7 @@
 package runnerengine
 
 import (
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 	"path/filepath"
 )
@@ -24,38 +24,15 @@ func (l *LiveSync) legacyLiveOutbox(source string) bool {
 	return false
 }
 
-func supportsLivePrefixFence(snap lineage.Snapshot) bool {
-	for _, capability := range snap.Capabilities {
-		if capability == lineage.CapabilityLivePrefixFence {
-			return true
-		}
-	}
-	return false
-}
-
-func supportsLiveQuotaStatus(snap lineage.Snapshot) bool {
-	for _, capability := range snap.Capabilities {
-		if capability == lineage.CapabilityLiveQuotaStatus {
-			return true
-		}
-	}
-	return false
-}
-
 func (l *LiveSync) learnLiveCapabilities(snap lineage.Snapshot) {
-	l.mu.Lock()
-	l.livePrefixFence = supportsLivePrefixFence(snap)
-	l.liveQuotaStatus = supportsLiveQuotaStatus(snap)
-	l.mu.Unlock()
+	l.offer.Learn(snap)
 }
 
 // Only new requests opt in. Persisted outboxes are never re-stamped. Their
 // exact-head semantics stay intact when replayed to either old or new Hubs.
 func (l *LiveSync) liveRequest(s lineage.State, c lineage.Copy, kind, batchID string, manifest []byte, rebase bool, baseline string) lineage.Request {
 	q := liveRequest(s, c, kind, batchID, manifest, rebase, baseline)
-	l.mu.Lock()
-	enabled := l.livePrefixFence
-	l.mu.Unlock()
+	enabled := l.offer.PrefixFence()
 	if enabled {
 		q.Live.FenceMode = lineage.LiveFenceModePrefix
 	}

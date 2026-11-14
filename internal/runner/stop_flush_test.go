@@ -39,7 +39,7 @@ func startManagedRun(t *testing.T, p *runner.ProtocolRunner, rec *recordingTrans
 	}
 }
 
-// A managed stop releases the lease together with the evidence it reports. The
+// A managed stop downgrades the lease together with the evidence it reports. The
 // step path defers record bodies to the live worker, so the stop path itself must
 // flush the exact local tail first. The evidence then names the real final head,
 // never the old Hub head the deferred tail never reached.
@@ -68,8 +68,8 @@ func TestManagedStopFlushesExactFinalTailBeforeEvidence(t *testing.T) {
 	if run.Evidence.FinalHistory != s.HistoryHead || run.Evidence.FinalHistory.Records != 2 {
 		t.Fatalf("evidence final history %+v does not cover the final head %+v", run.Evidence.FinalHistory, s.HistoryHead)
 	}
-	if s.Lease != nil {
-		t.Fatal("a stopped run kept the lease")
+	if s.Lease == nil || s.Lease.Mode != "observed" || s.Lease.RunID != "" || s.Lease.Runtime != p.Runtime() {
+		t.Fatal("a stopped run did not retain observation on its device")
 	}
 	if len(rec.bodyBatches()) == 0 {
 		t.Fatal("the deferred tail was not flushed on the stop path")
@@ -110,7 +110,7 @@ func TestManagedStopKeepsEvidenceAndLeaseWhenTailFlushFails(t *testing.T) {
 		t.Fatalf("retry stop: %v", err)
 	}
 	s = snapshotState(t, rec.inner, id)
-	if s.Runs["stop-retry"].State != "stopped" || s.Lease != nil {
+	if s.Runs["stop-retry"].State != "stopped" || s.Lease == nil || s.Lease.Mode != "observed" || s.Lease.Runtime != p.Runtime() {
 		t.Fatalf("retry did not finish the stop: %+v", s.Runs["stop-retry"])
 	}
 	if s.Runs["stop-retry"].Evidence == nil || s.Runs["stop-retry"].Evidence.FinalHistory != s.HistoryHead {
@@ -239,8 +239,8 @@ func TestManagedStopCommitsFinalCheckpointAfterTailFlush(t *testing.T) {
 		receipt.Checkpoint == nil || !lineage.SameCheckpointContent(*receipt.Checkpoint, cp) {
 		t.Fatalf("checkpoint receipt does not name the exact final package: %+v", receipt)
 	}
-	if s.Lease != nil {
-		t.Fatal("a stopped run kept the lease")
+	if s.Lease == nil || s.Lease.Mode != "observed" || s.Lease.RunID != "" || s.Lease.Runtime != p.Runtime() {
+		t.Fatal("a stopped run did not retain observation on its device")
 	}
 }
 

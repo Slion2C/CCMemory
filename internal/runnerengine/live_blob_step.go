@@ -10,8 +10,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/transport/hubclient"
 )

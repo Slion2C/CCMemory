@@ -242,7 +242,7 @@ func TestProtocolRunnerStopsAfterLostActivationResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := transport.service.Get(context.Background(), protocolActor(), id)
-	if starts != 1 || s.Runs["lost-activation"].Evidence == nil || s.Runs["lost-activation"].State != "stopped" || s.Lease != nil {
+	if starts != 1 || s.Runs["lost-activation"].Evidence == nil || s.Runs["lost-activation"].State != "stopped" || s.Lease == nil || s.Lease.Mode != "observed" || s.Lease.Runtime != p.Runtime() {
 		t.Fatalf("receipt reconciliation: starts=%d %+v", starts, s)
 	}
 }

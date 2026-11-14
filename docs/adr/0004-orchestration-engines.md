@@ -1,6 +1,6 @@
 # ADR-0004：Runner 与 Checkpoint 编排引擎
 
-状态：接受，待实施。日期：2026-11-06。
+状态：接受，Phase A 已实施。日期：2026-11-06。
 
 ## 背景
 
@@ -49,7 +49,7 @@
 
 - `internal/architecture/tests_test.go` 增加 orchestration 层的 import 规则与 engine 互斥规则。
 - `docs/directory-structure.md`、`AGENTS.md` 增加新层说明。
-- 迁移分五刀，每刀行为不变、可独立合并；详见 [app 拆分设计](../app-orchestration.md)。
+- 迁移分五刀，每刀行为不变、可独立合并；迁移记录见 [app 拆分设计](../archive/app-orchestration.md)。
 
 ## 被否决的方案
 

@@ -16,6 +16,7 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		DataDir:          cfg.DataDir,
 		HubURL:           cfg.HubURL,
 		State:            cfg.recoveryEngine(),
+		TurnEnded:        cfg.agentCatalog().TurnEnded,
 		Source:           source,
 		Adapters:         adapters,
 		Workspaces:       workspaceSnapshotAdapter{},
@@ -29,12 +30,14 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 	})
 	return runnerengine.NewProtocolRunner(runnerengine.Options{
 		DataDir:            cfg.DataDir,
+		Agents:             cfg.agentCatalog(),
+		State:              cfg.recoveryEngine(),
 		CodexHome:          cfg.CodexHome,
 		SessionAcquisition: cfg.SessionAcquisition,
 		Checkpoints:        checkpointService{engine: checkpoints},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
 			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
-				return captureQuiescence{receipt: r}
+				return captureQuiescence{receipt: r, turnEnded: cfg.agentCatalog().TurnEnded}
 			}
 			return nil
 		},

@@ -13,8 +13,8 @@ import (
 	"path/filepath"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

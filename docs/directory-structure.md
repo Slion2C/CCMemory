@@ -2,7 +2,7 @@
 
 说明仓库各目录和 Go 包的职责，以及运行时数据目录的布局。包之间允许和禁止的依赖由 `internal/architecture/tests_test.go` 强制检查，新增 import 前先看该测试。
 
-本文描述**当前**目录。目标模块结构（能力模块与读写分离）见 [module-architecture.md](module-architecture.md)；Phase A 的 app 拆分见 [app-orchestration.md](app-orchestration.md)。
+本文描述**当前**目录。目标模块结构（能力模块与读写分离）见 [module-architecture.md](module-architecture.md)；Phase A 的 app 拆分记录见[归档](archive/app-orchestration.md)。
 
 ## 顶层
 
@@ -32,7 +32,7 @@ internal/
 ├── kernel/history/       协议历史链原语：Head、EmptyHead、ValidHash、Advance
 │
 ├── sessions/             会话目录、历史、管理属性、仓库身份与授权别名匹配、归组与告警；平台会话执行权状态机
-│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容；纯决策见 [lineage-decision.md](lineage-decision.md)
+│   ├── lineage/          ADR-0003 协议框架：lineage/copy、runtime、写租约、历史链、启动/停止/分叉；统一执行事实；不含 Handoff 实体，旧 API 通过投影兼容；纯决策见 [lineage-decision.md](design/lineage-decision.md)
 │   └── redact/           Runner 上传历史前对内存中的消息和标题做凭据脱敏
 ├── workspace/            项目与工作区目录类型、稳定身份与纯规则；事务仍由 lineage 持有
 ├── catalog/              会话目录、历史分页、属性与遗留注释导入；类型仍由 sessions 提供
@@ -50,10 +50,12 @@ internal/
 │
 ├── runnerengine/         设备侧编排：Source、Process、ProtocolRunner、Hub start、live sync、恢复与 runner-stop
 ├── checkpointengine/     设备端 Checkpoint 生命周期：采集、发布、恢复、退役、回收
+├── live/                 投影/增量/基线/预算规划、依赖闭包与诊断；不持有 Runner 生命周期
 ├── handoff/              跨 Agent 交接纯状态机、失败码/重试计划、摘要结构与注入消息；不接触存储与 Agent
 ├── handoffhub/           Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 与目标谱系/绑定端口
 ├── handoffengine/        设备侧交接编排：预检、停止、本地切点、摘要运行与目标创建；能力全部由 app 注入
 ├── handoffadapter/       设备侧 Agent 适配：共享摘要/目标创建管线、per-Agent native seam、cut/receipt 与 registry
+├── agentcatalog/         Agent 身份、配置、adapter、probe 与 handoff 工厂的唯一目录
 │
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
@@ -82,7 +84,7 @@ internal/
 │   ├── atomicfile/       原子写文件
 │   ├── safefs/           文件冻结、有界读取、哈希、路径包含与明文路径规则
 │   ├── datalock/         数据目录进程锁（server.lock）
-│   └── processjob/       Windows 受管进程树创建、终止与活跃进程归零核验
+│   └── processjob/       受管进程树（Windows Job / Linux PID namespace）创建、终止与归零核验
 │
 ├── architecture/         只有测试：检查包依赖规则与循环依赖
 └── testsupport/          测试夹具；生产代码不得引用
@@ -99,6 +101,36 @@ internal/
 - `protocol`、`platform` 只放通信格式和底层工具，不引用 `app`、`transport`、`storage`。
 - 平台差异代码使用 `*_windows.go` / `*_other.go` 成对文件。
 - 每个含测试的包都保留 `tests_test.go`，用 `make tests-entry` 补齐，`make tests-entry-check` 检查是否存在。脚本生成的是 `package` 骨架；`architecture/tests_test.go` 同时承载依赖检查。
+
+### 双 Runner 集成测试
+
+这套测试留在 `internal/app`，通过真实组装入口运行 Hub/Runner，只替换 Agent 可执行文件。文件使用 `runnerintegration` build tag；入口只登记场景和执行顺序，场景不承担公共环境搭建。
+
+| 文件（`internal/app/` 下） | 职责 |
+| --- | --- |
+| `runner_integration_test.go` | 唯一入口、场景名称和顺序；Worker/fake 二进制只编译一次 |
+| `runner_integration_lifecycle_test.go` | 配对、监听、启动停止、恢复、跨 Agent 交接 |
+| `runner_integration_ownership_test.go` | 维护归属、重连、原维护端分叉、两种租约下的分歧 |
+| `runner_integration_recovery_test.go` | 准备失败、停止尾部、检查点覆盖、激活 ACK 丢失 |
+| `runner_integration_resilience_test.go` | 离线停止、迟到证据、Hub 断连、输入期间崩溃 |
+| `runner_integration_fixture_test.go` | 隔离环境、进程生命周期、API/终端操作与公共断言 |
+| `runner_integration_faults_test.go` | HTTP 故障代理：提交前阻塞、提交后丢 ACK、断网 |
+
+fake CLI 位于 `tests/runner-integration/fake-agent/`。新增行为放入相应场景文件并在唯一入口登记，子场景按行为命名，不使用递增编号；仅一个场景使用的步骤留在场景内。细粒度协议规则仍放在 `sessions/lineage`，SQLite 持久化行为放在 `storage/sqlite`。
+
+运行全套使用 `make test-runner-integration`。例如只检查崩溃后的输入归属：
+
+```sh
+go test -tags=runnerintegration -count=1 -timeout=5m ./internal/app -run '^TestRunnerIntegration$/^input_crash$'
+```
+
+### 宿主机 Hub 与双容器 Runner 测试
+
+`make e2e-containers`（或 `node scripts/container-e2e.mjs test|up|logs|down`）在宿主机运行 Hub、在两个 Linux 容器运行 Runner，端口 17433（`E2E_PORT`）；`E2E_RUN` 决定隔离的项目与数据目录，每次需要新值。需要 Go、Node、`web/node_modules`、Chrome（`PLAYWRIGHT_CHANNEL`）与 Docker Desktop 的 Linux 引擎。结果保留在 `work/container-e2e/<E2E_RUN>/`，不自动删除数据库或卷。
+
+它走真实的 Hub HTTP、控制连接、浏览器 WebSocket、Worker/PTY、SQLite、CAS 与原生恢复链路，Agent 是写 Claude JSONL 的假程序，不代表真实 Codex/Claude 登录、续聊或原生占用识别已验证。
+
+Linux 进程树监督回归：在允许 namespace 的容器里设 `AGENTREPO_TEST_PID_NAMESPACE=1` 运行 `go test ./internal/platform/processjob`，覆盖强制停止、自然退出与脱离进程组的后代。
 
 ## 前端 `web/`
 
@@ -124,23 +156,7 @@ e2e 测试使用合成的原生记录和 PTY 回显程序，不调用真实 Agen
 
 ## 文档 `docs/`
 
-```text
-docs/
-├── requirements.md         需求待办：领域对象、切片任务、约束与验收
-├── milestones.md           里程碑与发布切片：总览、依赖与交付顺序
-├── architecture.md         总体目标架构（含尚未实现的部分）
-├── technology-stack.md     技术栈选择与验证门槛
-├── directory-structure.md  本文档
-├── execution-protocol.md   总体协议说明：结论、术语、不变量与状态模型
-├── adr/                    架构决策记录
-│   ├── 0001-first-agent-combination.md
-│   ├── 0002-codex-native-state.md
-│   ├── 0003-session-execution-protocol-details.md   协议细节：时序、特例、动作与验收
-│   └── discussions/        协议讨论与审查记录
-├── m1.1/                   M1.1 切片的实现说明，如跨设备仓库身份
-├── research/               外部方案调研
-└── agents/                 供 AI Agent 使用的协作约定（Issue、分诊标签、领域文档）
-```
+文档目录见 [README](../README.md#文档目录)；核心设计索引见 [design/README.md](design/README.md)。
 
 ## 运行时数据目录
 
@@ -185,4 +201,4 @@ docs/
 
 ## Hub 会话补充
 
-Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/runnerengine/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/m1.1/hub-sessions.md`。
+Hub 会话就是 lineage，不另存元数据、历史或运行权。`internal/sessions/lineage/sessions.go` 在协议事务里完成会话列表、候选选择、pending Run 启动意图、停止与分叉；`storage/sqlite/listening.go` 用 `protocol_listening` 保存候选与监听关系。`internal/transport/httpapi/hub_sessions.go` 提供 Hub 会话接口，`internal/runnerengine/hub_runner.go` 负责 Runner 侧的候选上报与启动准备。Runner 运行目录新增 `runner/listening.json`、`runner/workspaces/<lineageId>` 和 `runner/homes/<lineageId>/<agent>`；本地登录配置只由目标 Runner 复用，不进入恢复包。接口和验证边界见 `docs/design/hub-sessions.md`。

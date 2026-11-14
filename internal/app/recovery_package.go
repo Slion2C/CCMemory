@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agentstate"
@@ -135,7 +135,7 @@ func verifyTextOnlyRecoveryPackage(ctx context.Context, dataDir string, state li
 	if err != nil {
 		return pkg, err
 	}
-	engine := agents.StateEngine()
+	engine := agentcatalog.Default().StateEngine()
 	manifest, err := engine.ReadManifest(rawManifest)
 	if err != nil {
 		// An unknown format, an unknown Agent or a malformed manifest is outside

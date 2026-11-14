@@ -10,7 +10,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/testsupport"
 	"agentrepo/internal/testsupport/legacyjson"
@@ -25,7 +25,7 @@ func robustnessServer(t *testing.T, roots []sessions.Root) *Server {
 		t.Fatalf("open metadata: %v", err)
 	}
 	return &Server{
-		Sessions:     legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: testsupport.NewCatalog(roots), Metadata: metadata},
+		Sessions:     legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: testsupport.NewCatalog(roots), Metadata: metadata},
 		Assets:       fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}},
 		AllowedHosts: Hosts("7433"),
 	}

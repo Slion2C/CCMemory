@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	testsupport "agentrepo/internal/testsupport"
@@ -50,7 +52,7 @@ func StartHubHTTP(t *testing.T, password string) *HubHTTP {
 		Devices:      svc.DeviceHub(),
 		Executions:   sessions.NewExecutions(svc.DB),
 		Protocol:     lineage.New(svc.DB, lineage.Options{}),
-		StateEngine:  agents.StateEngine(),
+		StateEngine:  agentstate.New(claude.State{}, codex.State{}),
 	}
 	server := &http.Server{
 		Handler:           app.Handler(),

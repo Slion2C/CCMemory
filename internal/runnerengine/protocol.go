@@ -10,11 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"agentrepo/internal/agents"
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
@@ -27,7 +26,10 @@ func (c Options) recoveryEngine() *agentstate.Engine {
 	if c.State != nil {
 		return c.State
 	}
-	return agents.StateEngine()
+	if c.Agents != nil {
+		return c.Agents.StateEngine()
+	}
+	return nil
 }
 
 func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
@@ -95,14 +97,14 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 			}
 			home, homeErr := filepath.EvalSymlinks(item.Home)
 			target := r.Home
-			if target == "" {
-				target = cfg.CodexHome
+			if target == "" && cfg.Agents != nil {
+				target = cfg.Agents.Home(item.Agent)
 			}
 			target, targetErr := filepath.EvalSymlinks(target)
 			if homeErr != nil || targetErr != nil || !strings.EqualFold(home, target) {
 				continue
 			}
-			if agents.NativeSessionOccupied(home, item) {
+			if cfg.Agents != nil && cfg.Agents.Occupied(home, item) {
 				return runner.AcquiredProcess{}, &runner.AcquisitionError{
 					Failure: lineage.StartFailure{Reason: "native_busy", ProcessState: "not_created", SessionAcquired: "never"},
 					Err:     fmt.Errorf("会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"),
@@ -217,7 +219,11 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 		if err != nil {
 			return err
 		}
-		m, err := agents.StateEngine().ReadManifest(raw)
+		engine := cfg.recoveryEngine()
+		if engine == nil {
+			return errors.New("Runner 缺少原生状态引擎")
+		}
+		m, err := engine.ReadManifest(raw)
 		if err != nil {
 			return err
 		}

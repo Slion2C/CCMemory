@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,9 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"agentrepo/internal/agents"
-	"agentrepo/internal/agents/claude"
-	"agentrepo/internal/agents/codex"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -25,7 +24,7 @@ import (
 )
 
 func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, workerExecutable string) (*runner.Executor, error) {
-	manager, err := terminal.New(cfg.DataDir, claude.Transcript{}, codex.Transcript{})
+	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +39,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			if r.Agent != "" {
 				roots = []sessions.Root{{Agent: r.Agent, Home: r.Home}}
 			}
-			items, _ := sessionfs.New(roots, agents.Transcripts()...).Refresh()
+			items, _ := sessionfs.New(roots, agentcatalog.Default().Transcripts()...).Refresh()
 			for _, item := range items {
 				if item.Key == r.NativeKey {
 					return item, nil
@@ -75,6 +74,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
+			var creationErr error
 			attempted := false
 			manager.Open = func(self, path string) error {
 				attempted = true
@@ -86,6 +86,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				}
 				var err error
 				job, err = processjob.Start(self, []string{"__terminal", path}, append(env, "AGENTREPO_WORKER_STDIO=1"))
+				creationErr = err
 				return err
 			}
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
@@ -93,7 +94,8 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				if job != nil {
 					return nil, (runnerengine.NewProcess(job, manager, launch.ID)).StartFailure(err)
 				}
-				if !attempted {
+				var notCreated *processjob.NotCreatedError
+				if !attempted || errors.As(creationErr, &notCreated) {
 					return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 				}
 				return nil, err

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agentstate"
 	"context"
 	"encoding/json"
@@ -19,14 +20,10 @@ import (
 	"syscall"
 	"time"
 
-	"agentrepo/internal/agents"
-	"agentrepo/internal/agents/claude"
-	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/checkpointengine"
 	"agentrepo/internal/content"
-	"agentrepo/internal/handoffadapter"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/handoffhub"
 	datalock "agentrepo/internal/platform/datalock"
@@ -72,11 +69,17 @@ type Info struct {
 // Config is the resolved command line. Paths may be relative; Run makes them absolute.
 // AgentConfig is shared by local and runner modes: native homes and binaries.
 type AgentConfig struct {
+	// Legacy per-Agent fields. New Agents use AgentCatalog; these remain as a
+	// compatibility input for existing scripts and tests.
 	CodexHome  string
 	ClaudeHome string
 	CodexBin   string
 	ClaudeBin  string
 }
+
+// AgentCatalog is the generic Agent configuration. Entries here take
+// precedence over the legacy AgentConfig fields.
+type AgentCatalog = agentcatalog.Config
 
 // LocalConfig is local-mode-only configuration.
 type LocalConfig struct {
@@ -148,6 +151,10 @@ type Config struct {
 	LocalConfig
 	HubConfig
 	RunnerConfig
+	AgentCatalog AgentCatalog
+
+	// catalog is the validated Agent catalogue built once by Run.
+	catalog *agentcatalog.Catalog
 
 	// engine is the validated recovery engine built once by Run. It caches the
 	// v1 default or the opt-in v2 attachment engine so every production path
@@ -200,7 +207,7 @@ func (c Config) recoveryEngine() *agentstate.Engine {
 	if c.engine != nil {
 		return c.engine
 	}
-	return agents.StateEngine()
+	return c.agentCatalog().StateEngine()
 }
 
 // buildRecoveryEngine validates the configured attachment policy and constructs
@@ -216,7 +223,7 @@ func (c Config) buildRecoveryEngine() (*agentstate.Engine, error) {
 		return c.engine, nil
 	}
 	if c.AttachmentPolicy == nil {
-		return agents.StateEngine(), nil
+		return c.agentCatalog().StateEngine(), nil
 	}
 	switch c.Kind {
 	case Local, Hub, Runner, Verify:
@@ -241,7 +248,7 @@ func (c Config) buildRecoveryEngine() (*agentstate.Engine, error) {
 	if policy.MaxFileBytes > 0 && policy.MaxTotalBytes > 0 && policy.MaxFileBytes > policy.MaxTotalBytes {
 		return nil, errors.New("单文件附件上限不能超过总量上限")
 	}
-	return agents.StateEngineWithAttachments(policy)
+	return c.agentCatalog().StateEngineWithAttachments(policy)
 }
 
 // nativeStateCapabilities names the native-state behavior this process actually
@@ -273,15 +280,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return fmt.Errorf("无效端口：%d", cfg.Port)
 	}
-	// Build and validate the native state engine before any lock is taken, any
-	// directory is created or any goroutine starts. An invalid attachment policy
-	// must stop startup; it must never silently fall back to the v1 engine.
-	engine, err := cfg.buildRecoveryEngine()
-	if err != nil {
+	if err := cfg.absolutizeAgentPaths(); err != nil {
 		return err
 	}
-	cfg.engine = engine
-	for _, dir := range []*string{&cfg.DataDir, &cfg.CodexHome, &cfg.ClaudeHome, &cfg.BackupPath, &cfg.RestorePath} {
+	for _, dir := range []*string{&cfg.DataDir, &cfg.BackupPath, &cfg.RestorePath} {
 		if *dir == "" {
 			continue
 		}
@@ -291,9 +293,22 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		*dir = abs
 	}
+	catalog, err := cfg.buildAgentCatalog()
+	if err != nil {
+		return err
+	}
+	cfg.catalog = catalog
 	if cfg.DataDir == "" {
 		return errors.New("缺少数据目录")
 	}
+	// Build and validate the native state engine before any lock is taken, any
+	// directory is created or any goroutine starts. An invalid attachment policy
+	// must stop startup; it must never silently fall back to the v1 engine.
+	engine, err := cfg.buildRecoveryEngine()
+	if err != nil {
+		return err
+	}
+	cfg.engine = engine
 	switch cfg.Kind {
 	case Local:
 		return runLocal(ctx, cfg)
@@ -341,10 +356,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, []sessions.Root{
-		{Agent: "codex", Home: cfg.CodexHome},
-		{Agent: "claude", Home: cfg.ClaudeHome},
-	}, true, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, cfg.agentCatalog().Roots(), true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -368,13 +380,12 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	log.Printf("已发现 %d 个本地会话", len(items))
 
 	// The process owns the lease; the manager only owns launch registration.
-	terminals, err := terminal.New(cfg.DataDir, claude.Transcript{}, codex.Transcript{})
+	terminals, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
 		return err
 	}
 	terminals.SetPreflight(localSessionPreflight(nil))
-	terminals.Executables["codex"] = cfg.CodexBin
-	terminals.Executables["claude"] = cfg.ClaudeBin
+	cfg.configureTerminal(terminals)
 	if cfg.NativeTerminal {
 		terminals.Open = terminal.OpenNative
 		log.Print("已启用可见原生终端窗口（--native-terminal）：网页终端仍共享同一 PTY 与同一 Agent 进程")
@@ -575,18 +586,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 	if err := validateHubURL(cfg.HubURL); err != nil {
 		return err
 	}
-	roots := []sessions.Root{}
-	if cfg.CodexHome != "" {
-		roots = append(roots, sessions.Root{Agent: "codex", Home: cfg.CodexHome})
-	}
-	if cfg.ClaudeHome != "" {
-		roots = append(roots, sessions.Root{Agent: "claude", Home: cfg.ClaudeHome})
-	}
+	catalog := cfg.agentCatalog()
+	roots := catalog.Roots()
 	adapterMap := map[string]sessions.TranscriptAdapter{}
-	for _, adapter := range agents.Transcripts() {
+	for _, adapter := range catalog.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	source := &runnerengine.Source{Roots: roots, Dir: cfg.DataDir}
+	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir}
 	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
 	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
@@ -597,6 +603,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		DataDir:          cfg.DataDir,
 		HubURL:           cfg.HubURL,
 		State:            cfg.recoveryEngine(),
+		TurnEnded:        catalog.TurnEnded,
 		Source:           protocolSource,
 		Adapters:         adapterMap,
 		Workspaces:       workspaceSnapshotAdapter{},
@@ -624,12 +631,13 @@ func runRunner(ctx context.Context, cfg Config) error {
 		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
+		Agents:             catalog,
 		Ready:              markReady,
 		Checkpoints:        checkpointService{engine: checkpoints},
 		CheckpointRestorer: checkpointRestorer{},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {
 			if process, _ := r.CaptureProcess.(*runnerengine.Process); process != nil {
-				return captureQuiescence{receipt: r}
+				return captureQuiescence{receipt: r, turnEnded: cfg.agentCatalog().TurnEnded}
 			}
 			return nil
 		},
@@ -645,44 +653,17 @@ func runRunner(ctx context.Context, cfg Config) error {
 	device := &handoffRunner{
 		dataDir: cfg.DataDir, client: transport,
 		engine: cfg.recoveryEngine(),
+		source: source,
 		stop:   handoffStop, ready: runnerReady,
 	}
-	deviceConfig := func(display string) handoffadapter.DeviceConfig {
-		return handoffadapter.DeviceConfig{
-			DataDir: cfg.DataDir,
-			Display: display,
-			Token:   device.token,
-			Environ: os.Environ,
-		}
-	}
-	claudeDevice, codexDevice := deviceConfig("Claude"), deviceConfig("Codex")
-	sourceConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.SourceConfig {
-		return handoffadapter.SourceConfig{
-			DeviceConfig: deviceCfg,
-			Engine:       cfg.recoveryEngine(),
-			Upload:       transport,
-		}
-	}
-	targetConfig := func(deviceCfg handoffadapter.DeviceConfig) handoffadapter.TargetConfig {
-		return handoffadapter.TargetConfig{DeviceConfig: deviceCfg, Download: device.summaryContent}
-	}
-	claudeNative := handoffadapter.ClaudeConfig{
-		Bin: cfg.ClaudeBin, Home: cfg.ClaudeHome, Environ: os.Environ,
-	}
-	codexNative := handoffadapter.CodexConfig{
-		Bin: cfg.CodexBin, Home: cfg.CodexHome, Environ: os.Environ,
-	}
-	device.adapters = handoffadapter.NewRegistry(
-		[]handoffadapter.SourceRole{
-			handoffadapter.NewClaudeSource(sourceConfig(claudeDevice), claudeNative),
-			handoffadapter.NewCodexSource(sourceConfig(codexDevice), codexNative),
-		},
-		[]handoffadapter.TargetRole{
-			handoffadapter.NewCodexTarget(targetConfig(codexDevice), codexNative),
-			handoffadapter.NewClaudeTarget(targetConfig(claudeDevice), claudeNative),
-		},
-		handoffAgentInfos(),
-	)
+	device.adapters = cfg.agentCatalog().Handoff(agentcatalog.HandoffDeps{
+		DataDir:  cfg.DataDir,
+		Token:    device.token,
+		Upload:   transport,
+		Download: device.summaryContent,
+		Engine:   cfg.recoveryEngine(),
+		Environ:  os.Environ,
+	})
 	handoffEngine := handoffengine.New(handoffengine.Options{
 		Tasks:     device,
 		Preflight: device,
@@ -743,8 +724,8 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	}
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
-		Streams:      sessionfs.Streamer{Adapters: agents.Transcripts()},
-		Activity:     sessionfs.Streamer{Adapters: agents.Transcripts()},
+		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
+		Activity:     sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
@@ -783,7 +764,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		summaries := contentfs.NewSummaryStore(cfg.DataDir)
 		// The Hub has no device adapters, but it validates handoff Agents
 		// through the same composition-root catalogue a Runner uses.
-		agentCatalog := newHandoffAgentCatalog()
+		agentCatalog := cfg.agentCatalog()
 		app.Protocol = lineage.New(svc.db, lineage.Options{
 			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
 			ExtraCapabilities: nativeStateCapabilities(engine),

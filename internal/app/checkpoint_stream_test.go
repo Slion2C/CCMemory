@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/codecheckpoint"
@@ -202,7 +202,7 @@ func newStreamFixture(t *testing.T, dataDir string, writeMain func(io.Writer) er
 		},
 		CreatedAt: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC),
 	}
-	raw, err := agents.StateEngine().MarshalManifest(m)
+	raw, err := agentcatalog.Default().StateEngine().MarshalManifest(m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func goldenNativeVerdict(dataDir string, copyRec lineage.Copy, cp lineage.Checkp
 	if err != nil {
 		return err
 	}
-	engine := agents.StateEngine()
+	engine := agentcatalog.Default().StateEngine()
 	manifest, err := engine.ReadManifest(raw)
 	if err != nil {
 		return err
@@ -282,7 +282,7 @@ func goldenNativeVerdict(dataDir string, copyRec lineage.Copy, cp lineage.Checkp
 		if file.Kind != adapter.MainKind() {
 			continue
 		}
-		for _, transcript := range agents.Transcripts() {
+		for _, transcript := range agentcatalog.Default().Transcripts() {
 			if transcript.Name() != manifest.Agent {
 				continue
 			}

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 

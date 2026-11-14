@@ -17,3 +17,9 @@
 认证只读执行 `codex login status`，识别 ChatGPT/API key 就绪状态；不读取或传输凭据，报告不回显可能含掩码密钥的原始输出。版本和认证沿用有界探针。目标闭包之外的文件占用同一稳定/物理 ID，或目标已有不同内容时，计划与应用均阻断。
 
 本地验证：Windows 上真实 `0.163.0-alpha.11` 的三层、三个文件基底链，经完整服务流程恢复，由 `0.166.0` app-server 读回原 ID 和 7 轮历史。对原始文件隔离副本与恢复副本分别恢复、分页读取全部 full items，逐项比较轮次 ID 和所有条目内容完全一致，规范化历史 SHA-256 为 `d163a6838ae8ce29c771bd293b9eaf556cdb43129ebb549400e864ba2519ef0d`。源链每个文件的哈希及 mtime 不变。离线探针明确模拟认证门禁，不发送模型请求；尚未证明登录后续聊、物理双机接力或 Linux/macOS 的 Codex 恢复，不得据此关闭 #28 的全部验收项。
+
+受管 Codex 在本机 CLI `--help` 列出 `--no-daemon` 时，新建与恢复都加该参数，使用 Worker 下的前台进程，避免连接共享后台服务，也避免深层 home 下 Unix socket 路径超长；旧 CLI 保持原调用。
+
+原生校验边界（0.164.0 探针，[记录](../archive/m1.1/native-probe-matrix.md)）：app-server 拒绝越界基底偏移、缺失基底、循环、空主文件、无 `session_meta` 以及位于 `archived_sessions` 的主会话，但接受 ordinal 与偏移不一致、ordinal 断档和非分页模式下的 `history_base`，因此本地结构校验必须保留。该版本 `thread/turns/list` 对链只返回物理 rollout 自身的轮次；上文 0.166.0 的结果读回了全部轮次，行为随版本不同。
+
+**备选方案**：Happier 不改写 rollout、不重算 `history_base` 偏移，而把目标 cwd 作为 `thread/resume` 参数交给 app-server，并校验返回的 thread ID；目标已有共享基底时，被引用前缀的 SHA-256 一致即复用并保留目标尾部。本项目改写 cwd 与偏移、目标已有不同内容即阻断，选择理由尚未记录。

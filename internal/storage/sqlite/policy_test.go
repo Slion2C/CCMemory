@@ -154,8 +154,8 @@ func TestConnectOnlyStopEvidenceRecordsUnsyncedHistory(t *testing.T) {
 	if state.HistoryHead != head {
 		t.Fatal("a connect-only stop moved the canonical head")
 	}
-	if state.Lease != nil {
-		t.Fatal("a connect-only stop did not release the lease")
+	if state.Lease == nil || state.Lease.Mode != "observed" || state.Lease.RunID != "" {
+		t.Fatalf("a connect-only stop did not retain observation: %+v", state.Lease)
 	}
 
 	// The same evidence cannot name a checkpoint, because none was uploaded.

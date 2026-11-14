@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	agents "agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	sessions "agentrepo/internal/sessions"
 )
 
@@ -33,7 +33,7 @@ func claudeTurn(text string) string {
 
 func openStream(t *testing.T, path string) sessions.SessionStream {
 	t.Helper()
-	stream, err := Streamer{Adapters: agents.Transcripts()}.OpenStream(streamSession(t, path), 0)
+	stream, err := Streamer{Adapters: agentcatalog.Default().Transcripts()}.OpenStream(streamSession(t, path), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

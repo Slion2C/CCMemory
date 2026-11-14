@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/runner"
@@ -87,7 +87,7 @@ func attachmentJSON(t *testing.T, value any) string {
 // process would use after Run.
 func attachmentConfig(t *testing.T, policy *agentstate.AttachmentPolicy) Config {
 	t.Helper()
-	engine, err := agents.StateEngineWithAttachments(*policy)
+	engine, err := agentcatalog.Default().StateEngineWithAttachments(*policy)
 	if err != nil {
 		t.Fatal(err)
 	}

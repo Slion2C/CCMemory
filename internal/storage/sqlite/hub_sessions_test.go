@@ -441,7 +441,7 @@ func TestLateFinalCheckpointAfterOrdinaryStop(t *testing.T) {
 	q.Claim = claim
 	q.Evidence = &lineage.Evidence{ID: "stop-no-package", RunID: "run-a", EpochAtStop: claim.Epoch, Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: f.state().HistoryHead}
 	f.apply(q)
-	if f.state().Lease != nil || f.state().Recoverable {
+	if f.state().Lease == nil || f.state().Lease.Mode != "observed" || f.state().Recoverable {
 		t.Fatal("ordinary stop required checkpoint or claimed recovery")
 	}
 	f.apply(cp)
@@ -466,9 +466,11 @@ func TestLateFinalCheckpointAfterStopAndObservedResumption(t *testing.T) {
 	q.Claim = claim
 	q.Evidence = &lineage.Evidence{ID: "stop-no-package", RunID: "run-a", EpochAtStop: claim.Epoch, Supervisor: "windows-job", InputClosed: true, ActiveProcesses: &zero, FinalHistory: f.state().HistoryHead}
 	f.apply(q)
-	if f.state().Lease != nil || f.state().Recoverable {
+	if f.state().Lease == nil || f.state().Lease.Mode != "observed" || f.state().Recoverable {
 		t.Fatal("ordinary stop required checkpoint or claimed recovery")
 	}
+	// Expire the downgraded lease before resuming observation with a new epoch.
+	f.clock.Add(61)
 	observer := f.q("observer.register", f.a)
 	observer.Base = f.state().HistoryHead
 	observer.LocalHead = observer.Base

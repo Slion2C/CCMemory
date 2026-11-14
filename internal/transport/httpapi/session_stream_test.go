@@ -14,7 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"agentrepo/internal/agents"
+	"agentrepo/internal/agentcatalog"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/storage/sessionfs"
 	testsupport "agentrepo/internal/testsupport"
@@ -32,8 +32,8 @@ func streamTestServer(t *testing.T, home string) (*Server, string) {
 	t.Cleanup(srv.Close)
 	host := strings.TrimPrefix(srv.URL, "http://")
 	s := &Server{
-		Sessions:     legacyjson.Legacy{Adapters: agents.Transcripts(), Catalog: catalog},
-		Streams:      sessionfs.Streamer{Adapters: agents.Transcripts()},
+		Sessions:     legacyjson.Legacy{Adapters: agentcatalog.Default().Transcripts(), Catalog: catalog},
+		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
 		Assets:       assets,
 		AllowedHosts: map[string]bool{host: true, "localhost:" + strings.Split(host, ":")[1]: true},
 	}

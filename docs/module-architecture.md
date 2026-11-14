@@ -1,8 +1,8 @@
 # 目标模块架构：能力模块与读写分离
 
-状态：目标设计（2026-11-06）。对应 [ADR-0005](adr/0005-capability-modules.md)。当前目录见 [directory-structure.md](directory-structure.md)；Phase A 的拆分细节见 [app-orchestration.md](app-orchestration.md)。
+状态：目标设计，部分已实施。决策见 [ADR-0005](adr/0005-capability-modules.md)；当前目录见 [directory-structure.md](directory-structure.md)；Phase A 的拆分记录已[归档](archive/app-orchestration.md)。
 
-实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；`lineage` 的所有协议动作已迁入纯决策模块（见 [lineage-decision.md](lineage-decision.md)），历史链原语已进入 `kernel/history`，项目与工作区类型及纯规则已进入 `workspace`，目录/历史/属性用例已进入 `catalog`（类型仍由 `sessions` 提供）。Phase B–E 的 legacy 兼容窗口仍未结束；`access` 已成为独立授权模块，`execution` 已承载 legacy execution/handoff 状态机（仍待改为 lineage 读投影），`protocol/live` 已共享常量与 fence/cursor/dependency 类型。当前 `app` 只保留组合、local 胶水、Hub maintenance/backup/verify、legacy executor adapter、CLI，非测试代码约 1565 行。
+实施进度：Phase A（组合根 + `runnerengine` + `checkpointengine`）已完成；`lineage` 的所有协议动作已迁入纯决策模块（见 [lineage-decision.md](design/lineage-decision.md)），历史链原语已进入 `kernel/history`，项目与工作区类型及纯规则已进入 `workspace`，目录/历史/属性用例已进入 `catalog`（类型仍由 `sessions` 提供）。Phase B–E 的 legacy 兼容窗口仍未结束；`access` 已成为独立授权模块，`execution` 已承载 legacy execution/handoff 状态机（仍待改为 lineage 读投影），`protocol/live` 已共享常量与 fence/cursor/dependency 类型。`internal/live` 已承接原 `runner/livesync` 的纯规划，live 的协议写入也统一走 `ProtocolRunner.Send`；runnerengine 中的 live 编排仍待迁移。
 
 ## 1. 判定标准
 
@@ -21,11 +21,11 @@ flowchart TB
   cmd["cmd/agentrepo"] --> app["app · 组合根"]
   app --> re["runnerengine"]
   app --> ce["checkpointengine"]
-  app --> ho["handoffengine · 规划"]
+  app --> ho["handoffengine"]
   app --> hh["handoffhub · Hub 用例"]
   app --> hp["httpapi / cmd"]
   ho --> lineage
-  ho --> hd["handoff · 规划"]
+  ho --> hd["handoff"]
   hh --> hd
   hd --> kernel
   re --> catalog["catalog"]
@@ -52,9 +52,9 @@ flowchart TB
   hp --> lineage
   hp --> execution
   storage["storage/* · transport/* · agents/*<br/>implement module ports; composed by app"]
-  classDef comp fill:#0f172a,color:#fff,stroke:#0f172a
-  classDef mod fill:#ecfdf5,stroke:#059669
-  classDef wire fill:#fef3c7,stroke:#d97706
+  classDef comp fill:#1e3a8a,color:#ffffff,stroke:#93c5fd,stroke-width:2px
+  classDef mod fill:#d1fae5,color:#064e3b,stroke:#059669
+  classDef wire fill:#fef3c7,color:#78350f,stroke:#d97706
   class app comp
   class re,ce,ho,hh,hd,catalog,lineage,execution,live,workspace,access,content mod
   class wl wire
@@ -74,13 +74,14 @@ flowchart TB
 | `workspace` | 项目目录、默认工作区、会话绑定、Git 探测与合并 | `Catalog` / `Bind` / `Integrate` | `lineage/projects.go`、`gitmeta`、`app/project_workspaces.go` |
 | `execution` | Run 生命周期读模型、Handoff 读模型、stop evidence 展示 | `View` / `HandoffView`（写入仍经 lineage） | legacy `sessions/execution.go`、`transfer.go` 转投影 |
 | `checkpointengine` | 设备端原生 + 代码检查点生命周期 | `Capture` / `Publish` / `Restore` / `Retire` / `Reclaim` | `app/code_*`、`agentstate`、`codecheckpoint`、`gitcheckpoint` 的编排 |
-| `live` | 投影 / 增量规划、诊断 | `Plan` / `Diagnostics` | `runner/livesync`、`lineage/live.go` 的规划部分、`app/runner_live.go` 纯规划 |
+| `live` | 投影 / 增量规划、诊断 | `Plan` / `Diagnostics` | `internal/live`（原 `runner/livesync`）、`lineage/live.go` 的规划部分 |
 | `terminal` | 启动登记、会话锁、PTY | `Manager` | 现有 `terminal` |
 | `runnerengine` | 设备侧一条 Runner 生命周期 | `New` / `Run` / `Close` | `app/runner_*` |
-| `handoff` | 跨 Agent 交接的纯状态机、记录类型、摘要结构校验与失败码 | `Decide*` / `ValidateSummary` | 规划（ADR-0006） |
-| `handoffhub` | Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 复核与目标谱系/绑定端口 | `New` / `NewDevice` | 规划（ADR-0006） |
-| `handoffengine` | 源端预检/停止/摘要与目标端创建/绑定的设备侧编排 | `New` / `Run` | 规划（ADR-0006） |
+| `handoff` | 跨 Agent 交接的纯状态机、记录类型、摘要结构校验与失败码 | `Decide*` / `ValidateSummary` | 已实现（ADR-0006） |
+| `handoffhub` | Hub 侧交接用例：管理员动作、设备阶段上报、摘要 CAS 复核与目标谱系/绑定端口 | `New` / `NewDevice` | 已实现（ADR-0006） |
+| `handoffengine` | 源端预检/停止/摘要与目标端创建/绑定的设备侧编排 | `New` / `Run` | 已实现（ADR-0006） |
 | `handoffadapter` | 跨 Agent 交接的设备侧共享管线与 per-Agent native seam：摘要、目标创建、cut/receipt 存储、Agent registry | `Source` / `Target` / `Registry` | `app/handoff_*` |
+| `agentcatalog` | Agent 身份、显示名、默认 home/env、可执行文件、transcript/state adapter、probe 与 handoff 工厂的唯一目录 | `Agent` / `Catalog` / `Config` | `agents/*` + `handoffadapter` |
 | `app` | 组合根 | `Run(Config)` | `app/mode.go`、`resources.go` |
 | `protocol/live` | Hub 与 Runner 共用的 live 线格式 | 纯类型与常量 | 消灭 `lineage/live.go` 与 `livesync` 的手工镜像 |
 
@@ -93,7 +94,7 @@ flowchart TB
 1. `kernel` 不引用任何 `internal/` 包（除标准库）。
 2. domain 模块（`auth`、`devices`、`catalog`、`access`、`content`、`lineage`、`workspace`、`execution`、`live`、`terminal`、`handoff`、`handoffhub`）不得引用 `app`、`runnerengine`、`checkpointengine`、`handoffengine`、`storage/*`、`transport/*`、`agents/*`。`handoffhub` 只组合 `handoff` 与 app 注入的端口（记录、源会话解析、摘要 CAS、目标谱系创建/绑定），不打开存储或 HTTP。
 3. `storage/*`、`transport/*`、`agents/*` 只能引用它们实现的 port 与 `kernel`/`protocol/*`，不得引用 `app` 或 engine。
-4. `runnerengine`、`checkpointengine`、`handoffengine` 可以引用 domain 模块，但不得互相 import；`runnerengine` 需要的 Checkpoint 能力、`handoffengine` 需要的停止与上报能力由 app 注入 consumer-side port。`handoffadapter` 只能被 `app` import；它可以引用 `handoffengine`、`agents/*`、domain 与 `platform`，但不得引用 `storage/*`、`transport/*`、`handoffhub` 或兄弟 engine。
+4. `runnerengine`、`checkpointengine`、`handoffengine` 可以引用 domain 模块，但不得互相 import；`runnerengine` 需要的 Checkpoint 能力、`handoffengine` 需要的停止与上报能力由 app 注入 consumer-side port。`handoffadapter` 只能被 `app` import；它可以引用 `handoffengine`、`agents/*`、domain 与 `platform`，但不得引用 `storage/*`、`transport/*`、`handoffhub` 或兄弟 engine。`agentcatalog` 只能被 `app` 与 `cmd/agentrepo` import；它可以引用 `agents/*`、`agentstate`、`sessions`、`handoffadapter` 与 `platform`，但不得引用 `storage/*`、`transport/*`、`handoffhub` 或 engine。
 5. `app` 可以引用所有层，是唯一构造具体 adapter 的地方。
 6. 不允许循环依赖；`protocol/live` 不得引用 domain 模块。
 7. 新包名不得落入 legacy 名单（`service`、`repository`、`handler`、`mode`、`model`、`adapters`）。
@@ -122,7 +123,7 @@ flowchart TB
 
 ## 5. 与 Phase A 的关系
 
-[app-orchestration.md](app-orchestration.md) 的五刀是 **Phase A**：
+[app 拆分记录](archive/app-orchestration.md) 的五刀是 **Phase A**（已完成）：
 
 1. 先抽 `runnerengine` / `checkpointengine`，app 退回组合根。
 2. 同时删除生产不可达的 legacy canonical 发送路径与 Agent 格式泄漏。

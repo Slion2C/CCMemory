@@ -31,9 +31,9 @@ import (
 	"strings"
 	"time"
 
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/datalock"
 	"agentrepo/internal/platform/safefs"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
 

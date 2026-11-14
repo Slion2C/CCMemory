@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"agentrepo/internal/agents/claude"
+	"agentrepo/internal/live"
 	"agentrepo/internal/runner"
-	"agentrepo/internal/runner/livesync"
 	"agentrepo/internal/sessions/lineage"
 )
 

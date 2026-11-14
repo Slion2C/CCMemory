@@ -234,21 +234,22 @@ func TestProtocolLeaseExpiryRecoveryAndOldEvidence(t *testing.T) {
 	if f.state().Runs["run-a"].State != "stop_unknown" {
 		t.Fatal("expiry invented stop")
 	}
-	newClaim := f.observe(f.b)
 	q := f.q("start.reserve", f.b)
-	q.Claim, q.RunID, q.ReservationID, q.ExpectedHead = newClaim, "run-b", "res-b", lineage.EmptyHead()
+	q.RunID, q.ReservationID, q.ExpectedHead = "run-b", "res-b", lineage.EmptyHead()
 	f.reject(q, lineage.ErrRecoveryConfirmation)
 	admin := lineage.Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}
 	q.RecoveryConfirmed = true
 	if _, err := f.svc.Apply(context.Background(), admin, q); err != nil {
 		t.Fatal(err)
 	}
+	q.Action, q.RequestID, q.SessionAcquired, q.ProcessHandle = "lease.activate", "activate-b", "yes", "job-b"
+	newClaim := f.apply(q).State.Lease.Claim
 	zero := uint32(0)
 	evidence := f.q("stop.evidence", f.a)
 	evidence.RunID, evidence.Claim = "run-a", old
 	evidence.Evidence = &lineage.Evidence{ID: "stop-a", RunID: "run-a", EpochAtStop: old.Epoch, InputClosed: true, Supervisor: "windows-job", ActiveProcesses: &zero, FinalHistory: lineage.EmptyHead()}
 	result := f.apply(evidence)
-	if !result.Archived || result.State.Lease.Claim != newClaim || result.State.Runs["run-a"].State != "stopped" {
+	if !result.Archived || result.State.Lease.Claim != newClaim || result.State.MaintenanceDeviceID != "b" || result.State.Runs["run-a"].State != "stopped" {
 		t.Fatalf("old proof changed new owner: %+v", result)
 	}
 }
@@ -265,9 +266,12 @@ func TestProtocolNormalStopDoesNotRequireCheckpoint(t *testing.T) {
 	f.reject(q, lineage.ErrConflict)
 	q.Evidence.FinalHistory = batch.ResultingHead
 	r := f.apply(q).State
-	if r.Lease != nil || r.Recoverable || r.Runs["run-a"].State != "stopped" {
+	if r.Lease == nil || r.Lease.Mode != "observed" || r.Recoverable || r.Runs["run-a"].State != "stopped" {
 		t.Fatalf("stop: %+v", r)
 	}
+	release := f.q("observer.release", f.a)
+	release.Claim = r.Lease.Claim
+	f.apply(release)
 	q = f.q("start.reserve", f.b)
 	q.RunID, q.ReservationID, q.ExpectedHead = "run-b", "res-b", r.HistoryHead
 	f.reject(q, lineage.ErrCheckpointLag)
@@ -490,13 +494,18 @@ func TestProtocolRecoveryPolicyOverridesAdministrator(t *testing.T) {
 	f := newProtocolFixture(t)
 	f.managed()
 	f.clock.Add(61)
-	claim := f.observe(f.b)
 	f.svc = lineage.New(f.store, lineage.Options{Now: func() time.Time { return time.Unix(f.clock.Load(), 0) }, AllowRecovery: func(string) bool { return false }})
 	q := f.q("start.reserve", f.b)
-	q.Claim, q.RunID, q.ReservationID, q.ExpectedHead, q.RecoveryConfirmed = claim, "run-b", "res-b", lineage.EmptyHead(), true
+	q.RunID, q.ReservationID, q.ExpectedHead, q.RecoveryConfirmed = "run-b", "res-b", lineage.EmptyHead(), true
 	_, err := f.svc.Apply(context.Background(), lineage.Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}, q)
 	if !errors.Is(err, lineage.ErrForbidden) {
 		t.Fatalf("policy bypass: %v", err)
+	}
+	// Reject at intent creation too, before a target Runner restores or updates
+	// its workspace. The reservation check remains a second transaction fence.
+	_, err = f.svc.RequestStart(context.Background(), lineage.Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}, "x0", "b", "policy-blocked-intent", true)
+	if !errors.Is(err, lineage.ErrForbidden) {
+		t.Fatalf("policy allowed preparation: %v", err)
 	}
 }
 
@@ -507,7 +516,7 @@ func TestProtocolOldCheckpointArchivesWithoutChangingNewLease(t *testing.T) {
 	f.apply(batch)
 	checkpoint := f.checkpoint(old, batch.ResultingHead)
 	f.clock.Add(61)
-	q := f.q("observer.register", f.b)
+	q := f.q("observer.register", f.a)
 	q.Base, q.LocalHead, q.WantLease = batch.ResultingHead, batch.ResultingHead, true
 	current := f.apply(q).State.Lease.Claim
 	f.apply(f.batch(current, batch.ResultingHead, "[]\n"))
@@ -571,6 +580,13 @@ func (testLineageHandoffAgents) Supported(agent string) bool {
 	return agent == "claude" || agent == "codex"
 }
 
+func (testLineageHandoffAgents) InferAgent(id string) string {
+	if strings.Contains(id, "claude") {
+		return "claude"
+	}
+	return "codex"
+}
+
 func (testLineageHandoffAgents) Display(agent string) string {
 	switch agent {
 	case "claude":
@@ -579,5 +595,34 @@ func (testLineageHandoffAgents) Display(agent string) string {
 		return "Codex"
 	default:
 		return agent
+	}
+}
+
+func TestCheckpointAheadCannotInventMissingCanonicalPrefix(t *testing.T) {
+	f := newProtocolFixture(t)
+	claim := f.observe(f.a)
+	lines := make([]string, 120)
+	for i := range lines {
+		lines[i] = "{}\n"
+	}
+	batch := f.batch(claim, lineage.EmptyHead(), lines...)
+	f.apply(batch)
+	more := make([]string, 10)
+	for i := range more {
+		more[i] = "[]\n"
+	}
+	h130, err := lineage.Advance(batch.ResultingHead, more)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := f.checkpoint(claim, h130)
+	f.reject(q, lineage.ErrConflict)
+	if f.state().HistoryHead != batch.ResultingHead {
+		t.Fatal("C130 invented history 121..130")
+	}
+	f.apply(f.batch(claim, batch.ResultingHead, more...))
+	f.apply(q)
+	if s := f.state(); s.HistoryHead != h130 || !s.Restorable {
+		t.Fatal("complete prefix did not permit covering checkpoint")
 	}
 }

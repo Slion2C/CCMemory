@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 )

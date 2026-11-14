@@ -1,8 +1,6 @@
 # Hub 认证安全、代理信任与升级
 
-对应 [#65](https://github.com/Slion2C/CCMemory/issues/65)，属于 [#61](https://github.com/Slion2C/CCMemory/issues/61)。本次只交付源码与未运行的测试源码，**没有运行构建、测试、格式/脚本检查、数据库迁移、浏览器验证或真实服务操作**，也没有修改 Tailscale。
-
-前端源码已经调整，但已提交的 web/dist 没有重建。部署前必须在独立环境完成前后端构建和安全回归，不能只编译 Go 后将旧界面当成新管理界面使用。#65 在取得验收证据前保持开放。
+对应 [#65](https://github.com/Slion2C/CCMemory/issues/65)，属于 [#61](https://github.com/Slion2C/CCMemory/issues/61)。Go 测试由 CI 覆盖；实际部署回归、真实 Tailscale HTTPS 与浏览器行为尚未验收，#65 在取得证据前保持开放。
 
 ## 1. 首先明确边界
 
@@ -14,7 +12,7 @@
 
 ## 2. 升级会使旧网页登录与访问令牌失效
 
-这是本任务已确认的迁移决策。旧 auth_sessions 将 browser/access 两类混存且无法可靠补回父子关系，所以新增 [0018 迁移](<../internal/storage/sqlite/migrations/0018_auth_token_lineage.sql>)：
+这是本任务已确认的迁移决策。旧 auth_sessions 将 browser/access 两类混存且无法可靠补回父子关系，所以新增 [0020 迁移](<../internal/storage/sqlite/migrations/0020_auth_token_lineage.sql>)：
 
 1. 保留旧行用于审计，标为 legacy，并统一撤销。
 2. 管理员必须用原管理口令重新登录。

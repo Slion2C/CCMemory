@@ -9,10 +9,11 @@ import (
 	"strconv"
 	"strings"
 
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agentstate"
 	app "agentrepo/internal/app"
 	"agentrepo/internal/content"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
 )
 
@@ -70,6 +71,9 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs.StringVar(&cfg.CodexHome, "codex-home", defaultHome("CODEX_HOME", ".codex"), "Codex 原生会话目录")
 	fs.StringVar(&cfg.ClaudeHome, "claude-home", defaultHome("CLAUDE_CONFIG_DIR", ".claude"), "Claude 原生会话目录")
 	fs.StringVar(&cfg.CodexBin, "codex-bin", "", "Codex 可执行文件或入口脚本")
+	var agentHomes, agentBins agentPaths
+	fs.Var(&agentHomes, "agent-home", "通用 Agent 原生目录，格式 name=path，可重复；优先于 --codex-home/--claude-home")
+	fs.Var(&agentBins, "agent-bin", "通用 Agent 可执行文件，格式 name=path，可重复；优先于 --codex-bin/--claude-bin")
 	fs.StringVar(&cfg.ClaudeBin, "claude-bin", "", "Claude 可执行文件或入口脚本")
 	fs.StringVar(&cfg.WebDir, "web-dir", "", "使用外部静态资源目录（开发调试）")
 	fs.BoolVar(&cfg.NativeTerminal, "native-terminal", false, "为每次启动打开可见的原生控制台窗口；默认不打开，只使用网页终端")
@@ -140,6 +144,15 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	}
 	if err := fs.Parse(rest); err != nil {
 		return app.Config{}, err
+	}
+	cfg.AgentCatalog = agentcatalog.NewConfig()
+	for name, path := range agentHomes {
+		cfg.AgentCatalog.Set(name, path, "")
+	}
+	for name, path := range agentBins {
+		entry := cfg.AgentCatalog.Get(name)
+		entry.Bin = path
+		cfg.AgentCatalog.Set(name, entry.Home, entry.Bin)
 	}
 	if kind == app.Hub && cfg.AdminPassword == "" {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
@@ -248,6 +261,36 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
 	return cfg, nil
+}
+
+// agentPaths accepts repeated name=path values for generic Agent homes or bins.
+type agentPaths map[string]string
+
+func (a *agentPaths) String() string {
+	if a == nil || len(*a) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(*a))
+	for name, path := range *a {
+		parts = append(parts, name+"="+path)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (a *agentPaths) Set(value string) error {
+	name, path, ok := strings.Cut(value, "=")
+	name, path = strings.TrimSpace(name), strings.TrimSpace(path)
+	if !ok || name == "" || path == "" {
+		return fmt.Errorf("需要 name=path 格式：%s", value)
+	}
+	if !agentcatalog.Default().Supported(name) {
+		return fmt.Errorf("不支持的 Agent：%s", name)
+	}
+	if *a == nil {
+		*a = map[string]string{}
+	}
+	(*a)[name] = path
+	return nil
 }
 
 // attachmentFlags groups the opt-in attachment closure switches. Roots are kept

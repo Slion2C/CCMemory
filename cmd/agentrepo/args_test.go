@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	app "agentrepo/internal/app"
-	"agentrepo/internal/runner/livesync"
+	"agentrepo/internal/live"
 )
 
 func TestLegacyFlagsSelectLocalMode(t *testing.T) {

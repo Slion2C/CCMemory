@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"agentrepo/internal/platform/pathidentity"
 )
 
 type Snapshot struct {
@@ -501,7 +503,7 @@ func Remove(ctx context.Context, repo, dest, commit string, discard bool) error 
 	if discard {
 		// Confirm this is still a linked worktree before an explicit discard.
 		root, err := (repository{dir: dest}).run(ctx, nil, "rev-parse", "--show-toplevel")
-		if err != nil || filepath.Clean(root) != filepath.Clean(dest) {
+		if err != nil || !pathidentity.SameExisting(root, dest) {
 			return errors.New("隔离目录登记不符")
 		}
 		args = append(args, "--force")
@@ -548,7 +550,7 @@ func verifyRegistration(ctx context.Context, repo, w repository, commit string) 
 		return err
 	}
 	actual, err := w.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || actual != common {
+	if err != nil || !pathidentity.SameExisting(actual, common) {
 		return errors.New("隔离目录不属于目标仓库")
 	}
 	list, err := repo.run(ctx, nil, "worktree", "list", "--porcelain", "-z")
@@ -557,7 +559,7 @@ func verifyRegistration(ctx context.Context, repo, w repository, commit string) 
 	}
 	found := false
 	for _, field := range strings.Split(list, "\x00") {
-		if path, ok := strings.CutPrefix(field, "worktree "); ok && filepath.Clean(path) == filepath.Clean(dest) {
+		if path, ok := strings.CutPrefix(field, "worktree "); ok && pathidentity.SameExisting(path, dest) {
 			found = true
 		}
 	}
