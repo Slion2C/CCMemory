@@ -259,13 +259,32 @@ export function spawnWorker(launchSpec: string, nativeLog: string): WorkerHandle
   };
 }
 
+/**
+ * Executable descriptors a real launch records at build time (mirrors
+ * internal/agents/{claude,codex}/cli.go). The worker refuses a launch spec
+ * without one, so hand-written fixtures carry the same field.
+ */
+const launchCLI: Record<string, Record<string, unknown>> = {
+  codex: { name: "codex", homeVars: [{ name: "CODEX_HOME" }] },
+  claude: {
+    name: "claude",
+    homeVars: [{ name: "CLAUDE_CONFIG_DIR" }],
+    hooks: "settings-json",
+  },
+};
+
 /** Write one launch spec JSON record. */
 export function writeLaunchSpec(
   file: string,
   spec: Record<string, unknown>,
 ): void {
+  const agent = typeof spec.agent === "string" ? spec.agent : "";
+  const record =
+    spec.cli === undefined && launchCLI[agent]
+      ? { ...spec, cli: launchCLI[agent] }
+      : spec;
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(spec));
+  writeFileSync(file, JSON.stringify(record));
 }
 
 /**

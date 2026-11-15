@@ -1,11 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FolderGit2, Play, SquareTerminal, X } from "lucide-react";
-import { api, type Agent, type Launch } from "./api";
+import {
+  api,
+  resolveAgentOptions,
+  type Agent,
+  type AgentInfo,
+  type Launch,
+} from "./api";
 import { isActiveLaunch, launchStatusLabels, useLaunchPoll } from "./launches";
 
 type Props = {
   /** Existing native project directories, offered as input suggestions. */
   projects: string[];
+  /** Backend catalogue Agents from /api/status, falling back when absent. */
+  agents?: AgentInfo[];
   onClose: () => void;
   /** Open the live browser terminal for a launch this dialog just created. */
   onViewTerminal?: (launch: Launch) => void;
@@ -22,10 +30,25 @@ type Props = {
  */
 export default function NewSessionDialog({
   projects,
+  agents,
   onClose,
   onViewTerminal,
 }: Props) {
-  const [agent, setAgent] = useState<Agent>("codex");
+  const agentOptions = useMemo(() => resolveAgentOptions(agents), [agents]);
+  const [agent, setAgent] = useState<Agent>(() =>
+    agentOptions.some((item) => item.name === "codex")
+      ? "codex"
+      : (agentOptions[0]?.name ?? "codex"),
+  );
+  useEffect(() => {
+    if (agentOptions.length === 0) return;
+    setAgent((current) => {
+      if (agentOptions.some((item) => item.name === current)) return current;
+      return agentOptions.some((item) => item.name === "codex")
+        ? "codex"
+        : agentOptions[0].name;
+    });
+  }, [agentOptions]);
   const [cwd, setCwd] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -162,8 +185,11 @@ export default function NewSessionDialog({
                 value={agent}
                 onChange={(event) => setAgent(event.target.value as Agent)}
               >
-                <option value="codex">Codex</option>
-                <option value="claude">Claude Code</option>
+                {agentOptions.map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {item.display}
+                  </option>
+                ))}
               </select>
             </label>
             <label>

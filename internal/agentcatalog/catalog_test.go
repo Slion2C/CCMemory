@@ -67,6 +67,8 @@ func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {
 
 func TestDefaultConfigUsesEnvironmentAndUserHome(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "claude-env"))
 	t.Setenv("CODEX_HOME", "")
 	cfg := agentcatalog.DefaultConfig(home)

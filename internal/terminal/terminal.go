@@ -294,8 +294,8 @@ func Build(agent, id, cwd, home, executable string, adapters ...CommandAdapter) 
 		return spec, Launchf("%s", err)
 	}
 	spec.CWD = cwd
-	if id != "" && !sessions.ValidSessionID(id) {
-		return spec, Launchf("原生会话 ID 不是有效的 UUID，无法恢复：%s", id)
+	if id != "" && !sessions.ValidSessionIDFor(adapter, id) {
+		return spec, Launchf("原生会话 ID 格式无效，无法恢复：%s", id)
 	}
 	cli := adapter.CLI()
 	if cli.Name == "" {

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,18 +11,34 @@ import (
 	"strings"
 )
 
+// HomeVar is one environment variable derived from a native home. Its value is
+// filepath.Join(home, Rel); an empty Rel means the home itself.
+type HomeVar struct {
+	Name string `json:"name"`
+	Rel  string `json:"rel,omitempty"`
+}
+
+// DefaultHome describes where the CLI looks when none of HomeVars is set:
+// $Env (or <user home>/<Fallback> when Env is unset or empty) joined with Sub.
+type DefaultHome struct {
+	Env      string `json:"env,omitempty"`
+	Fallback string `json:"fallback"`
+	Sub      string `json:"sub,omitempty"`
+}
+
 // CLI is the launch-time knowledge of one Agent executable. Each Agent package
 // exports its own value; this package holds no list of Agents.
 type CLI struct {
 	// Name is the PATH lookup name, the Agent identifier and the stem of the
 	// legacy --<name>-bin flag.
 	Name string `json:"name"`
-	// HomeEnv names the environment variable that points the CLI at a native
-	// home. Empty means the CLI has no home override.
-	HomeEnv string `json:"homeEnv,omitempty"`
-	// HomeParent marks a variable that names the directory containing the
-	// native home rather than the home itself (Gemini's GEMINI_CLI_HOME).
-	HomeParent bool `json:"homeParent,omitempty"`
+	// HomeVars names environment variables derived from a native home.
+	HomeVars []HomeVar `json:"homeVars,omitempty"`
+	// Unset names variables removed whenever HomeVars are applied.
+	Unset []string `json:"unset,omitempty"`
+	// SkipDefault, when set, leaves the environment untouched for a home equal
+	// to the CLI's own default, so the user's real configuration keeps working.
+	SkipDefault *DefaultHome `json:"skipDefault,omitempty"`
 	// Entries are npm global-layout entry points, relative to a shim's
 	// directory, used when a wrapper's contents cannot be understood.
 	Entries []string `json:"entries,omitempty"`
@@ -31,6 +48,29 @@ type CLI struct {
 	// Hooks names the launch-scoped hook injection the terminal worker uses.
 	// Empty means the CLI has no process-scoped hook configuration.
 	Hooks string `json:"hooks,omitempty"`
+}
+
+// UnmarshalJSON accepts both the current HomeVars shape and legacy launch
+// records written with homeEnv/homeParent.
+func (c *CLI) UnmarshalJSON(data []byte) error {
+	type cliAlias CLI
+	var aux struct {
+		cliAlias
+		HomeEnv    string `json:"homeEnv,omitempty"`
+		HomeParent bool   `json:"homeParent,omitempty"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = CLI(aux.cliAlias)
+	if len(c.HomeVars) == 0 && aux.HomeEnv != "" {
+		hv := HomeVar{Name: aux.HomeEnv}
+		if aux.HomeParent {
+			hv.Rel = ".."
+		}
+		c.HomeVars = []HomeVar{hv}
+	}
+	return nil
 }
 
 // HookSettingsJSON injects hooks as a JSON string passed with --settings.
@@ -165,25 +205,108 @@ func Program(executable string, args ...string) (string, []string, error) {
 	}
 }
 
-// Environment replaces (never duplicates) the Agent's native home variable.
+// Environment returns base with the Agent's native home variables applied and
+// any Unset variables removed. When SkipDefault is set and home equals the
+// CLI's default home resolved from base, base is returned unchanged.
 func Environment(cli CLI, home string, base []string) []string {
-	name := cli.HomeEnv
-	if home == "" || name == "" {
+	if home == "" || len(cli.HomeVars) == 0 {
 		return base
 	}
-	if cli.HomeParent {
-		home = filepath.Dir(home)
+	if cli.SkipDefault != nil {
+		if def, ok := resolveDefaultHome(cli.SkipDefault, base); ok && sameCleanPath(home, def) {
+			return base
+		}
 	}
-	out := make([]string, 0, len(base)+1)
+	drop := make([]string, 0, len(cli.HomeVars)+len(cli.Unset))
+	for _, hv := range cli.HomeVars {
+		if hv.Name != "" {
+			drop = append(drop, hv.Name)
+		}
+	}
+	drop = append(drop, cli.Unset...)
+	out := make([]string, 0, len(base)+len(cli.HomeVars))
 	for _, value := range base {
 		key := value
 		if index := strings.IndexByte(value, '='); index >= 0 {
 			key = value[:index]
 		}
-		if strings.EqualFold(key, name) {
+		if matchesAnyFold(key, drop) {
 			continue
 		}
 		out = append(out, value)
 	}
-	return append(out, name+"="+home)
+	for _, hv := range cli.HomeVars {
+		if hv.Name == "" {
+			continue
+		}
+		val := home
+		if hv.Rel != "" {
+			val = filepath.Join(home, filepath.FromSlash(hv.Rel))
+		}
+		out = append(out, hv.Name+"="+val)
+	}
+	return out
+}
+
+func resolveDefaultHome(def *DefaultHome, base []string) (string, bool) {
+	if def == nil {
+		return "", false
+	}
+	root := lookupEnv(base, def.Env)
+	if root == "" {
+		if def.Fallback == "" && def.Sub == "" {
+			return "", false
+		}
+		userHome, err := os.UserHomeDir()
+		if err != nil || userHome == "" {
+			return "", false
+		}
+		root = userHome
+		if def.Fallback != "" {
+			root = filepath.Join(userHome, filepath.FromSlash(def.Fallback))
+		}
+	}
+	if def.Sub != "" {
+		root = filepath.Join(root, filepath.FromSlash(def.Sub))
+	}
+	return filepath.Clean(root), true
+}
+
+func lookupEnv(base []string, name string) string {
+	if name == "" {
+		return ""
+	}
+	val := ""
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		match := k == name
+		if runtime.GOOS == "windows" {
+			match = strings.EqualFold(k, name)
+		}
+		if match {
+			val = v
+		}
+	}
+	return val
+}
+
+func sameCleanPath(a, b string) bool {
+	ca := filepath.Clean(filepath.FromSlash(a))
+	cb := filepath.Clean(filepath.FromSlash(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func matchesAnyFold(key string, names []string) bool {
+	for _, name := range names {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }

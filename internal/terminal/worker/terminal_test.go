@@ -78,9 +78,9 @@ func TestBuildValidatesIdentityAndWorkingDirectory(t *testing.T) {
 		wantErr string
 	}{
 		{name: "unsupported agent", agent: "cursor", id: testSessionID, cwd: cwd, wantErr: "不支持"},
-		{name: "non uuid", agent: "codex", id: "not-a-uuid", cwd: cwd, wantErr: "UUID"},
-		{name: "flag injection", agent: "codex", id: "--last", cwd: cwd, wantErr: "UUID"},
-		{name: "traversal", agent: "codex", id: "../../auth.json", cwd: cwd, wantErr: "UUID"},
+		{name: "non uuid", agent: "codex", id: "not-a-uuid", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
+		{name: "flag injection", agent: "codex", id: "--last", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
+		{name: "traversal", agent: "codex", id: "../../auth.json", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
 		{name: "missing cwd", agent: "codex", id: testSessionID, cwd: filepath.Join(cwd, "missing"), wantErr: "工作目录"},
 		{name: "relative cwd", agent: "codex", id: testSessionID, cwd: "relative", wantErr: "绝对路径"},
 		{name: "empty cwd", agent: "codex", id: testSessionID, cwd: "", wantErr: "工作目录"},

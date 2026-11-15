@@ -1,6 +1,9 @@
 package sessions
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // Info is the Agent-neutral identity the catalog needs from one transcript.
 type TranscriptInfo struct {
@@ -35,6 +38,38 @@ type TranscriptAdapter interface {
 	// ResumeArgs returns the native CLI arguments that resume a session by ID.
 	// A new session (empty ID) needs no resume arguments.
 	ResumeArgs(id string) []string
+}
+
+// SessionIDValidator optionally overrides the default UUID check for an Agent
+// whose native session IDs use a different safe identifier format.
+type SessionIDValidator interface {
+	ValidSessionID(id string) bool
+}
+
+// ValidSessionIDFor validates a native session ID for one Agent adapter
+// (transcript, state or command adapter). It uses the adapter's
+// SessionIDValidator when implemented and the UUID rule otherwise, and always
+// rejects empty, oversized, path-like or NUL-containing IDs, because IDs end up
+// in file names and session keys.
+func ValidSessionIDFor(adapter any, id string) bool {
+	v := adapter
+	if !safeSessionID(id) {
+		return false
+	}
+	if validator, ok := v.(SessionIDValidator); ok {
+		return validator.ValidSessionID(id)
+	}
+	return ValidSessionID(id)
+}
+
+func safeSessionID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, "/\\\x00") {
+		return false
+	}
+	return true
 }
 
 // TranscriptMaterializer is implemented by a TranscriptAdapter whose native

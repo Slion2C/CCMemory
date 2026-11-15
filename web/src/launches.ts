@@ -2,11 +2,20 @@ import { notifyResource, useLiveRefresh } from "./liveRefresh";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
+  type AgentInfo,
   type Launch,
   type LaunchStatus,
   type Session,
   type Status,
 } from "./api";
+
+let cachedAgents: AgentInfo[] = [];
+
+function publishAgents(agents?: AgentInfo[]) {
+  if (!agents || agents.length === 0) return;
+  cachedAgents = agents;
+  window.dispatchEvent(new CustomEvent("agentrepo-agents", { detail: agents }));
+}
 
 /**
  * Shared launch presentation, resolution and actions. The session card, the
@@ -131,6 +140,7 @@ export function useStatusLaunches(enabled = true): Launch[] {
     try {
       const result = await api<Status>("/status");
       if (!isCurrent()) return;
+      publishAgents(result.agents);
       setLaunches(result.launches);
       window.dispatchEvent(
         new CustomEvent("agentrepo-launch-status", { detail: result.launches }),
@@ -146,6 +156,39 @@ export function useStatusLaunches(enabled = true): Launch[] {
     launches.some(isActiveLaunch) ? LAUNCH_POLL_MS : 30000,
   );
   return launches;
+}
+
+/**
+ * Return catalogue Agents populated by /api/status, optionally fetching /status
+ * once when no status loop has populated the cache yet (e.g. in Hub mode).
+ */
+export function useAgents(fetchIfEmpty = false): AgentInfo[] {
+  const [agents, setAgents] = useState<AgentInfo[]>(() => cachedAgents);
+  useEffect(() => {
+    const onAgents = (event: Event) => {
+      setAgents((event as CustomEvent<AgentInfo[]>).detail);
+    };
+    window.addEventListener("agentrepo-agents", onAgents);
+    if (cachedAgents.length > 0) {
+      setAgents(cachedAgents);
+    } else if (fetchIfEmpty) {
+      let cancelled = false;
+      void api<Status>("/status")
+        .then((result) => {
+          if (cancelled || !result.agents || result.agents.length === 0) return;
+          publishAgents(result.agents);
+        })
+        .catch(() => {
+          /* fallback options handle absent backend list */
+        });
+      return () => {
+        cancelled = true;
+        window.removeEventListener("agentrepo-agents", onAgents);
+      };
+    }
+    return () => window.removeEventListener("agentrepo-agents", onAgents);
+  }, [fetchIfEmpty]);
+  return agents;
 }
 
 /** Fetch the authoritative record for one launch, or undefined when absent. */

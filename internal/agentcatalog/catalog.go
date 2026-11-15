@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -22,7 +20,6 @@ type Agent interface {
 	Name() string
 	Display() string
 	DefaultHomeDir() string
-	HomeEnv() string
 	LegacyHomeFlag() string
 	LegacyBinFlag() string
 	// MatchTokens identify legacy records whose Agent field is empty.
@@ -80,15 +77,23 @@ func (c Config) Get(name string) AgentConfig {
 	return c.Agents[name]
 }
 
-// DefaultConfig resolves each descriptor's default home from its environment
-// variable or user home. Only the CLI uses it; app tests that construct Config
-// directly keep empty homes disabled.
-func DefaultConfig(userHome string) Config {
+// DefaultConfig resolves each descriptor's default home using its state
+// adapter's ResolveHome(""). Only the CLI uses it; app tests that construct
+// Config directly keep empty homes disabled.
+func DefaultConfig(_ string) Config {
+	return defaultConfigForAgents(DefaultAgents())
+}
+
+func defaultConfigForAgents(agents []Agent) Config {
 	cfg := NewConfig()
-	for _, agent := range DefaultAgents() {
-		home := os.Getenv(agent.HomeEnv())
-		if home == "" {
-			home = filepath.Join(userHome, agent.DefaultHomeDir())
+	for _, agent := range agents {
+		state := agent.State()
+		if state == nil {
+			continue
+		}
+		home, err := state.ResolveHome("")
+		if err != nil || home == "" {
+			continue
 		}
 		cfg.Set(agent.Name(), home, "")
 	}

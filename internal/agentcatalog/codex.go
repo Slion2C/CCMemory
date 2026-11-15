@@ -15,7 +15,6 @@ type codexAgent struct{}
 func (codexAgent) Name() string           { return codex.CodexAgent }
 func (codexAgent) Display() string        { return "Codex" }
 func (codexAgent) DefaultHomeDir() string { return ".codex" }
-func (codexAgent) HomeEnv() string        { return "CODEX_HOME" }
 func (codexAgent) LegacyHomeFlag() string { return "codex-home" }
 func (codexAgent) LegacyBinFlag() string  { return "codex-bin" }
 func (codexAgent) MatchTokens() []string  { return nil }

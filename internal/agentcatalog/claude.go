@@ -14,7 +14,6 @@ type claudeAgent struct{}
 func (claudeAgent) Name() string           { return claude.Agent }
 func (claudeAgent) Display() string        { return "Claude" }
 func (claudeAgent) DefaultHomeDir() string { return ".claude" }
-func (claudeAgent) HomeEnv() string        { return "CLAUDE_CONFIG_DIR" }
 func (claudeAgent) LegacyHomeFlag() string { return "claude-home" }
 func (claudeAgent) LegacyBinFlag() string  { return "claude-bin" }
 func (claudeAgent) MatchTokens() []string  { return []string{"claude"} }

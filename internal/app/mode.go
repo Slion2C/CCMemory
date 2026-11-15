@@ -721,8 +721,17 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		return err
 	}
 	derivedDir := sessionfs.DerivedBase(cfg.DataDir)
-	transcripts := cfg.agentCatalog().Transcripts()
+	catalog := cfg.agentCatalog()
+	transcripts := catalog.Transcripts()
+	agents := make([]httpapi.AgentInfo, 0, len(catalog.Agents()))
+	for _, agent := range catalog.Agents() {
+		agents = append(agents, httpapi.AgentInfo{
+			Name:    agent.Name(),
+			Display: agent.Display(),
+		})
+	}
 	app := &httpapi.Server{
+		Agents:       agents,
 		Sessions:     svc.Service,
 		Streams:      sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
 		Activity:     sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},

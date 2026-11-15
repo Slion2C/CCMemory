@@ -60,6 +60,10 @@ type AuthStatus struct {
 	Detail string
 }
 
+// SessionIDValidator is an optional interface implemented by an Adapter whose
+// native session IDs use a safe non-UUID format.
+type SessionIDValidator = sessions.SessionIDValidator
+
 // Adapter owns every native-format detail. The engine owns the manifest, CAS
 // transport, two-phase planning and atomic writes, so adding an Agent means
 // implementing this interface, not branching in the engine.

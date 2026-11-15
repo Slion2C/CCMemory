@@ -114,8 +114,8 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 	if !ok {
 		return fmt.Errorf("%w：Agent 为 %q", ErrUnsupportedAgent, m.Agent)
 	}
-	if !sessions.ValidSessionID(m.NativeSessionID) {
-		return ManifestError("原生会话 ID 不是有效的 UUID：%s", m.NativeSessionID)
+	if !sessions.ValidSessionIDFor(adapter, m.NativeSessionID) {
+		return ManifestError("原生会话 ID 格式无效：%s", m.NativeSessionID)
 	}
 	if m.SessionKey != sessions.Key(m.Agent, m.NativeSessionID) {
 		return ManifestError("会话键与原生会话 ID 不匹配")

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,8 +12,8 @@ import (
 // Test descriptors mirror the Agent packages' exported CLI values; this
 // package cannot import them without a cycle.
 var (
-	codexCLI  = CLI{Name: "codex", HomeEnv: "CODEX_HOME", Entries: []string{"node_modules/@openai/codex/bin/codex.js"}, DaemonOptOut: "--no-daemon"}
-	claudeCLI = CLI{Name: "claude", HomeEnv: "CLAUDE_CONFIG_DIR", Entries: []string{"node_modules/@anthropic-ai/claude-code/bin/claude.exe"}, Hooks: HookSettingsJSON}
+	codexCLI  = CLI{Name: "codex", HomeVars: []HomeVar{{Name: "CODEX_HOME"}}, Entries: []string{"node_modules/@openai/codex/bin/codex.js"}, DaemonOptOut: "--no-daemon"}
+	claudeCLI = CLI{Name: "claude", HomeVars: []HomeVar{{Name: "CLAUDE_CONFIG_DIR"}}, Entries: []string{"node_modules/@anthropic-ai/claude-code/bin/claude.exe"}, Hooks: HookSettingsJSON}
 )
 
 func WriteTestFile(t *testing.T, path, content string) {
@@ -141,13 +142,113 @@ func TestEnvironmentReplacesHomeVariable(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 	if got := Environment(CLI{Name: "plain"}, "/new", base); len(got) != len(base) {
-		t.Fatalf("CLI without HomeEnv changed env: %v", got)
+		t.Fatalf("CLI without HomeVars changed env: %v", got)
 	}
-	parent := CLI{Name: "gemini", HomeEnv: "GEMINI_CLI_HOME", HomeParent: true}
+	parent := CLI{Name: "gemini", HomeVars: []HomeVar{{Name: "GEMINI_CLI_HOME", Rel: ".."}}}
 	got = Environment(parent, filepath.Join("u", ".gemini"), nil)
 	if len(got) != 1 || got[0] != "GEMINI_CLI_HOME=u" {
 		t.Fatalf("parent home = %v", got)
 	}
+
+	t.Run("multi-var and unset", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "isolated")
+		nativeHome := filepath.Join(root, "data", "opencode")
+		cli := CLI{
+			Name: "opencode",
+			HomeVars: []HomeVar{
+				{Name: "XDG_DATA_HOME", Rel: ".."},
+				{Name: "XDG_CONFIG_HOME", Rel: "../../config"},
+				{Name: "XDG_STATE_HOME", Rel: "../../state"},
+			},
+			Unset: []string{"OPENCODE_DB", "OTHER_UNSET"},
+		}
+		in := []string{
+			"KEEP=yes",
+			"xdg_data_home=/stale/data",
+			"opencode_db=/real/opencode.db",
+			"OTHER_UNSET=1",
+		}
+		got := Environment(cli, nativeHome, in)
+		want := []string{
+			"KEEP=yes",
+			"XDG_DATA_HOME=" + filepath.Join(root, "data"),
+			"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
+			"XDG_STATE_HOME=" + filepath.Join(root, "state"),
+		}
+		if strings.Join(got, ";") != strings.Join(want, ";") {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("skip default", func(t *testing.T) {
+		userHome := t.TempDir()
+		t.Setenv("HOME", userHome)
+		t.Setenv("USERPROFILE", userHome)
+		cli := CLI{
+			Name:     "opencode",
+			HomeVars: []HomeVar{{Name: "XDG_DATA_HOME", Rel: ".."}},
+			Unset:    []string{"OPENCODE_DB"},
+			SkipDefault: &DefaultHome{
+				Env:      "XDG_DATA_HOME",
+				Fallback: ".local/share",
+				Sub:      "opencode",
+			},
+		}
+		fallbackDefault := filepath.Join(userHome, ".local", "share", "opencode")
+		baseFallback := []string{"KEEP=1", "OPENCODE_DB=/custom/db"}
+		if got := Environment(cli, fallbackDefault, baseFallback); strings.Join(got, ";") != strings.Join(baseFallback, ";") {
+			t.Fatalf("fallback default should be untouched: got %v, want %v", got, baseFallback)
+		}
+		if runtime.GOOS == "windows" {
+			upper := strings.ToUpper(fallbackDefault)
+			if got := Environment(cli, upper, baseFallback); strings.Join(got, ";") != strings.Join(baseFallback, ";") {
+				t.Fatalf("case-insensitive Windows default should be untouched: got %v", got)
+			}
+		}
+
+		xdgBaseDir := filepath.Join(t.TempDir(), "xdg")
+		envDefault := filepath.Join(xdgBaseDir, "opencode")
+		baseWithEnv := []string{"xdg_data_home=" + xdgBaseDir, "OPENCODE_DB=/custom/db"}
+		if runtime.GOOS != "windows" {
+			baseWithEnv[0] = "XDG_DATA_HOME=" + xdgBaseDir
+		}
+		if got := Environment(cli, envDefault, baseWithEnv); strings.Join(got, ";") != strings.Join(baseWithEnv, ";") {
+			t.Fatalf("env default should be untouched: got %v, want %v", got, baseWithEnv)
+		}
+
+		otherHome := filepath.Join(t.TempDir(), "isolated", "data", "opencode")
+		got := Environment(cli, otherHome, baseWithEnv)
+		want := []string{"XDG_DATA_HOME=" + filepath.Dir(otherHome)}
+		if strings.Join(got, ";") != strings.Join(want, ";") {
+			t.Fatalf("non-default home should inject HomeVars and drop Unset: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("legacy JSON unmarshal", func(t *testing.T) {
+		var legacyCodex CLI
+		if err := json.Unmarshal([]byte(`{"name":"codex","homeEnv":"CODEX_HOME","daemonOptOut":"--no-daemon"}`), &legacyCodex); err != nil {
+			t.Fatal(err)
+		}
+		if len(legacyCodex.HomeVars) != 1 || legacyCodex.HomeVars[0] != (HomeVar{Name: "CODEX_HOME"}) {
+			t.Fatalf("legacy codex HomeVars = %+v", legacyCodex.HomeVars)
+		}
+		got := Environment(legacyCodex, "/legacy", []string{"CODEX_HOME=/old"})
+		if len(got) != 1 || got[0] != "CODEX_HOME=/legacy" {
+			t.Fatalf("legacy codex env = %v", got)
+		}
+
+		var legacyParent CLI
+		if err := json.Unmarshal([]byte(`{"name":"gemini","homeEnv":"GEMINI_CLI_HOME","homeParent":true}`), &legacyParent); err != nil {
+			t.Fatal(err)
+		}
+		if len(legacyParent.HomeVars) != 1 || legacyParent.HomeVars[0] != (HomeVar{Name: "GEMINI_CLI_HOME", Rel: ".."}) {
+			t.Fatalf("legacy parent HomeVars = %+v", legacyParent.HomeVars)
+		}
+		got = Environment(legacyParent, filepath.Join("u", ".gemini"), nil)
+		if len(got) != 1 || got[0] != "GEMINI_CLI_HOME=u" {
+			t.Fatalf("legacy parent env = %v", got)
+		}
+	})
 }
 
 func TestNodeRuntimeMissingIsReadable(t *testing.T) {

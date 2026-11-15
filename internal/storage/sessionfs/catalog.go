@@ -296,9 +296,9 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 				// Sub-agent transcripts are internal and never warned about.
 				return nil
 			}
-			if !sessions.ValidSessionID(info.ID) {
-				// The session key and resume command require a UUID; a native
-				// file with any other identity stays untouched but unlisted.
+			if !sessions.ValidSessionIDFor(adapter, info.ID) {
+				// The session key and resume command require a valid native ID;
+				// a native file with any other identity stays untouched but unlisted.
 				warnings = append(warnings, problemMessages...)
 				details = append(details, problemDetails...)
 				problem := sessions.NewInvalidIDWarning(info.ID)

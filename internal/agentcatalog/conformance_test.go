@@ -47,40 +47,52 @@ func TestDefaultAgentsConformance(t *testing.T) {
 			if cli.Name != name {
 				t.Fatalf("State().CLI().Name = %q, want %q", cli.Name, name)
 			}
-			if cli.HomeEnv != agent.HomeEnv() {
-				t.Fatalf("State().CLI().HomeEnv = %q, want %q", cli.HomeEnv, agent.HomeEnv())
-			}
 
-			if homeEnv := agent.HomeEnv(); homeEnv != "" {
+			if len(cli.HomeVars) > 0 {
 				home := filepath.Join(t.TempDir(), "native-home")
-				wantHome := home
-				if cli.HomeParent {
-					wantHome = filepath.Dir(home)
-				}
 				base := []string{
 					"PATH=/usr/bin",
-					strings.ToLower(homeEnv) + "=/stale/home",
 					"KEEP=1",
 				}
+				for _, hv := range cli.HomeVars {
+					base = append(base, strings.ToLower(hv.Name)+"=/stale/home")
+				}
+				for _, u := range cli.Unset {
+					base = append(base, strings.ToLower(u)+"=/stale/unset")
+				}
 				env := command.Environment(cli, home, base)
-				matches := 0
-				for _, entry := range env {
-					key, val, ok := strings.Cut(entry, "=")
-					if !ok {
-						continue
+				for _, hv := range cli.HomeVars {
+					wantHome := home
+					if hv.Rel != "" {
+						wantHome = filepath.Join(home, filepath.FromSlash(hv.Rel))
 					}
-					if strings.EqualFold(key, homeEnv) {
-						matches++
-						if val == "/stale/home" {
-							t.Fatalf("stale %s entry was kept: %v", homeEnv, env)
+					matches := 0
+					for _, entry := range env {
+						key, val, ok := strings.Cut(entry, "=")
+						if !ok {
+							continue
 						}
-						if val != wantHome || key != homeEnv {
-							t.Fatalf("env entry = %q, want %s=%s", entry, homeEnv, wantHome)
+						if strings.EqualFold(key, hv.Name) {
+							matches++
+							if val == "/stale/home" {
+								t.Fatalf("stale %s entry was kept: %v", hv.Name, env)
+							}
+							if val != wantHome || key != hv.Name {
+								t.Fatalf("env entry = %q, want %s=%s", entry, hv.Name, wantHome)
+							}
 						}
+					}
+					if matches != 1 {
+						t.Fatalf("%s count = %d, want 1 in %v", hv.Name, matches, env)
 					}
 				}
-				if matches != 1 {
-					t.Fatalf("%s count = %d, want 1 in %v", homeEnv, matches, env)
+				for _, u := range cli.Unset {
+					for _, entry := range env {
+						key, _, ok := strings.Cut(entry, "=")
+						if ok && strings.EqualFold(key, u) {
+							t.Fatalf("unset %s entry was kept: %v", u, env)
+						}
+					}
 				}
 				if !slices.Contains(env, "KEEP=1") {
 					t.Fatalf("unrelated env entry dropped: %v", env)

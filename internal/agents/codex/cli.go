@@ -6,7 +6,7 @@ import command "agentrepo/internal/agents/command"
 // directory, so it has no process-scoped hook injection.
 var CLI = command.CLI{
 	Name:         CodexAgent,
-	HomeEnv:      "CODEX_HOME",
+	HomeVars:     []command.HomeVar{{Name: "CODEX_HOME"}},
 	Entries:      []string{"node_modules/@openai/codex/bin/codex.js"},
 	DaemonOptOut: "--no-daemon",
 }

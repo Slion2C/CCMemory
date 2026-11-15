@@ -12,7 +12,9 @@ type preflightCommand struct{}
 
 func (preflightCommand) Name() string                  { return "codex" }
 func (preflightCommand) ResumeArgs(id string) []string { return []string{"resume", id} }
-func (preflightCommand) CLI() command.CLI              { return command.CLI{Name: "codex", HomeEnv: "CODEX_HOME"} }
+func (preflightCommand) CLI() command.CLI {
+	return command.CLI{Name: "codex", HomeVars: []command.HomeVar{{Name: "CODEX_HOME"}}}
+}
 
 func TestManagerPreflightRunsBeforeReservationAndNewSessionSkips(t *testing.T) {
 	m, err := New(t.TempDir(), preflightCommand{})
