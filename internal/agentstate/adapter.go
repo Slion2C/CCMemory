@@ -133,6 +133,22 @@ type PackageRestorer interface {
 	PrepareRestore(m Manifest, staged Staged, target Target) (RestorePreparation, error)
 }
 
+// OpaquePackageAdapter is implemented by an Adapter whose native session
+// state is one opaque payload instead of transcript files. The engine stores
+// and stages that payload; the adapter captures it from and applies it to
+// the native store.
+type OpaquePackageAdapter interface {
+	// ExportPackage serializes the session and uploads every object it
+	// needs, returning the manifest the engine publishes. It must not modify
+	// the native store. The manifest must satisfy ValidateManifest.
+	ExportPackage(ctx context.Context, session sessions.Session, upload UploadFunc) (ExportResult, error)
+	// RestorePackage applies the staged payload to target. The engine has
+	// already validated the manifest, target OS, CLI version, auth and cwd;
+	// the adapter must still verify every staged object hash it reads and
+	// must not write outside target.Home.
+	RestorePackage(ctx context.Context, staged Staged, target Target) error
+}
+
 // AttachmentDiscoverer is optional. An adapter implements it to recognise the
 // known structured local image/audio reference shapes of its native format.
 // Discovery must fail closed on any local reference shape it does not fully

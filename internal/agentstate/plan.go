@@ -40,7 +40,8 @@ type Plan struct {
 	CreateDirs []string
 	// Warnings are non-blocking notes, such as a target CLI older than the
 	// source. Callers should surface them but must still apply the plan.
-	Warnings []string
+	Warnings   []string
+	stagedRoot string
 }
 
 // verifiedTargetOS lists the platforms the real probe has covered. A macOS
@@ -128,7 +129,10 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	if err != nil {
 		return plan, err
 	}
-	if projectDir == target.Home || !safefs.WithinOrEqual(target.Home, projectDir) {
+	_, isOpaque := adapter.(OpaquePackageAdapter)
+	// An opaque adapter's restore target is the home itself; per-file
+	// containment is the adapter's responsibility.
+	if (!isOpaque && projectDir == target.Home) || !safefs.WithinOrEqual(target.Home, projectDir) {
 		return plan, fmt.Errorf("%w：目标根目录越界：%s", ErrUnsafePath, projectDir)
 	}
 	attachmentRewrites, err := AttachmentRewritesFor(manifest, projectDir)
@@ -329,6 +333,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	plan.Files = planned
 	plan.CreateDirs = dirList
 	plan.Warnings = warnings
+	plan.stagedRoot = staged.Root
 	return plan, nil
 }
 

@@ -25,6 +25,9 @@ const (
 	// KindAttachment is only valid in a v2 manifest. It never appears in the
 	// adapter file-kind map, so a v1 reader rejects it instead of ignoring it.
 	KindAttachment = "attachment"
+	// KindOpaque is emitted only by an OpaquePackageAdapter through its own
+	// FileKinds map. The global FileKinds map stays transcript-only.
+	KindOpaque = "opaque-package"
 )
 
 var FileKinds = map[string]bool{
@@ -150,6 +153,29 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 	}
 
 	kinds := adapter.FileKinds()
+	if _, isOpaque := adapter.(OpaquePackageAdapter); isOpaque {
+		if m.Format != ManifestFormat || len(m.Attachments) != 0 || len(m.References) != 0 {
+			return ManifestError("不透明状态包不支持附件闭包")
+		}
+		if len(m.Files) != 1 {
+			return ManifestError("不透明状态包必须恰好包含一个文件，实际 %d 个", len(m.Files))
+		}
+		f := m.Files[0]
+		if err := ValidateLogicalPath(f.Path); err != nil {
+			return err
+		}
+		if f.Kind != KindOpaque {
+			return ManifestError("不透明状态包文件类型必须为 %q，实际 %q", KindOpaque, f.Kind)
+		}
+		if !kinds[f.Kind] {
+			return ManifestError("未知的文件类型 %q", f.Kind)
+		}
+		if !validSHA256(f.SHA256) {
+			return ManifestError("%s 的哈希无效", f.Path)
+		}
+		return adapter.ValidateFile(m, f)
+	}
+
 	mainKind := adapter.MainKind()
 	seen := make(map[string]bool, len(m.Files))
 	attachmentFiles := make(map[string]File)
@@ -169,7 +195,7 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 			attachmentFiles[f.Path] = f
 			continue
 		}
-		if !kinds[f.Kind] {
+		if f.Kind == KindOpaque || !kinds[f.Kind] {
 			return ManifestError("未知的文件类型 %q", f.Kind)
 		}
 		if !validSHA256(f.SHA256) {

@@ -232,8 +232,14 @@ func textOnlyAdapter(engine *agentstate.Engine, manifest agentstate.Manifest) (a
 	if !ok {
 		return nil, recoveryScopeError("native state agent is not supported")
 	}
+	if _, isOpaque := adapter.(agentstate.OpaquePackageAdapter); isOpaque {
+		return nil, recoveryScopeError("opaque package verification is not supported")
+	}
 	if len(manifest.Files) != 1 {
 		return nil, recoveryScopeError("native package must contain exactly one file")
+	}
+	if manifest.Files[0].Kind == agentstate.KindOpaque {
+		return nil, recoveryScopeError("opaque package verification is not supported")
 	}
 	if manifest.Files[0].Kind != adapter.MainKind() {
 		return nil, recoveryScopeError("native package file is not the main transcript")

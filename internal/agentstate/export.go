@@ -51,6 +51,19 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 	if !ok {
 		return result, fmt.Errorf("%w：%s", ErrUnsupportedAgent, session.Agent)
 	}
+	if opaque, isOpaque := adapter.(OpaquePackageAdapter); isOpaque {
+		result, err := opaque.ExportPackage(ctx, session, upload)
+		if err != nil {
+			return ExportResult{}, err
+		}
+		if result.Manifest.Agent != session.Agent || result.Manifest.NativeSessionID != session.ID {
+			return ExportResult{}, ManifestError("导出清单的会话身份与请求不匹配")
+		}
+		if err := e.ValidateManifest(result.Manifest); err != nil {
+			return ExportResult{}, err
+		}
+		return result, nil
+	}
 	layout, err := adapter.Layout(session)
 	if err != nil {
 		return result, err

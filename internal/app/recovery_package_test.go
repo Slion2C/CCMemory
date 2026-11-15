@@ -723,3 +723,87 @@ func (t *recoveryTestTx) PutRecoveryTask(task lineage.RecoveryTask) error {
 	t.store.tasks[task.ID] = task
 	return nil
 }
+
+type recoveryOpaqueStateAdapter struct {
+	agentstate.Adapter
+	name string
+}
+
+func (a recoveryOpaqueStateAdapter) Name() string { return a.name }
+func (a recoveryOpaqueStateAdapter) VersionRange() (agentstate.Version, agentstate.Version) {
+	return agentstate.Version{Major: 1}, agentstate.Version{Major: 2}
+}
+func (a recoveryOpaqueStateAdapter) FileKinds() map[string]bool {
+	return map[string]bool{agentstate.KindOpaque: true}
+}
+func (a recoveryOpaqueStateAdapter) ValidateManifest(agentstate.Manifest) error { return nil }
+func (a recoveryOpaqueStateAdapter) ValidateData(json.RawMessage) error         { return nil }
+func (a recoveryOpaqueStateAdapter) ValidateFile(agentstate.Manifest, agentstate.File) error {
+	return nil
+}
+func (a recoveryOpaqueStateAdapter) ExportPackage(context.Context, sessions.Session, agentstate.UploadFunc) (agentstate.ExportResult, error) {
+	return agentstate.ExportResult{}, nil
+}
+func (a recoveryOpaqueStateAdapter) RestorePackage(context.Context, agentstate.Staged, agentstate.Target) error {
+	return nil
+}
+
+type recoveryOpaqueCatalogAgent struct {
+	agentcatalog.Agent
+	state agentstate.Adapter
+}
+
+func (a recoveryOpaqueCatalogAgent) Name() string              { return a.state.Name() }
+func (a recoveryOpaqueCatalogAgent) State() agentstate.Adapter { return a.state }
+
+func TestTextOnlyRecoveryPackageRejectsOpaqueManifest(t *testing.T) {
+	dataDir := t.TempDir()
+	payloadSHA := writeCAS(t, dataDir, []byte(`{"info":{"id":"`+recoveryTestSessionID+`"},"messages":[]}`))
+	adapter := recoveryOpaqueStateAdapter{Adapter: claude.State{}, name: "fake-opaque"}
+	catalog := agentcatalog.New(agentcatalog.NewConfig(), []agentcatalog.Agent{
+		recoveryOpaqueCatalogAgent{Agent: agentcatalog.Default().Agents()[0], state: adapter},
+	})
+	m := agentstate.Manifest{
+		Format:          agentstate.ManifestFormat,
+		Agent:           adapter.Name(),
+		CLIVersion:      "1.2.3",
+		NativeSessionID: recoveryTestSessionID,
+		SessionKey:      sessions.Key(adapter.Name(), recoveryTestSessionID),
+		SourceOS:        "linux",
+		SourceCWD:       recoveryTestCWD,
+		Files: []agentstate.File{{
+			Path:   "package.json",
+			Kind:   agentstate.KindOpaque,
+			SHA256: payloadSHA,
+		}},
+		CreatedAt: time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),
+	}
+	rawManifest, err := catalog.StateEngine().MarshalManifest(m)
+	if err != nil {
+		t.Fatalf("MarshalManifest failed: %v", err)
+	}
+	manifestSHA := writeCAS(t, dataDir, rawManifest)
+
+	cp := lineage.Checkpoint{
+		ID:             recoveryTestCheckpoint,
+		Manifest:       manifestSHA,
+		Objects:        []string{payloadSHA},
+		Recoverability: "partial",
+		CaptureMode:    "live",
+	}
+	c := lineage.Copy{ID: "copy-recovery", NativeKey: m.SessionKey}
+	state := lineage.State{
+		ID:          "lineage-recovery",
+		RepoKey:     "git:host/org/recovery",
+		Agent:       adapter.Name(),
+		Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp},
+	}
+
+	_, err = recoveryPackageVerifier(dataDir, catalog)(context.Background(), state, c, cp)
+	if !errors.Is(err, lineage.ErrUnsupported) {
+		t.Fatalf("opaque manifest err = %v, want ErrUnsupported", err)
+	}
+	if !strings.Contains(err.Error(), "opaque package verification is not supported") {
+		t.Fatalf("opaque manifest err = %v, want opaque package verification message", err)
+	}
+}

@@ -29,6 +29,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 - **用户默认 home**：AgentRepo 不注入任何 XDG 或数据库环境变量，使 `~/.config/opencode` 等用户既有配置继续生效。
 - **AgentRepo 隔离 home 根 `R`**：原生 home 为 `R/data/opencode`；启动子进程时设置 `XDG_DATA_HOME=R/data`、`XDG_CONFIG_HOME=R/config`、`XDG_STATE_HOME=R/state`、`XDG_CACHE_HOME=R/cache`，并取消设置 `OPENCODE_DB`（避免指向默认或外部库）。
 - **风险记录**：上述 `XDG_*` 变量会透传给 OpenCode 派生的子工具进程，可能影响同样遵循 XDG 规范的外部工具。
+- **Runner 侧决定：不建隔离 home**（2026-11-15 决策，理由见第 8 节凭据存放位置）。Runner 上的 OpenCode 恢复、执行、检查点与交接摘要都使用用户默认 home，即共享的 `opencode.db` 与登录凭据；隔离仅靠 `--standalone` 保证进程受管，不靠目录隔离。恢复与导入会把会话写进用户日常使用的 OpenCode，这与 Claude/Codex 写入独立 Runner home 的行为不同，按此记录接受。
 
 ### 4. 与共享后台服务的隔离
 
@@ -67,6 +68,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 - **路径重写**：`cwd` 迁移动作由 `import --directory` 完成；工具输出中的嵌套绝对路径不做启发式重写（沿用 ADR-0001 政策）。
 - **凭据排除**：`session export` 按设计不包含 provider 凭据；仍明文约定数据目录下的 `auth.json` 等凭据形状文件绝不进入状态包。
 - **凭据存放位置（实测/源码）**：provider 凭据存在 `opencode.db` 的 `credential` 表（`packages/core/src/credential.ts`，迁移 `20261007190000_azure_cli_external_credential` 等），不是 home 下的文件。因此 Runner 的登录文件复用（`HomeFiles`）对 OpenCode 无效：AgentRepo 自建的隔离 home 里没有凭据，任何回合都会因未登录被阻断。隔离 home 的凭据来源尚未决定，见“后果”。
+- **引擎接缝（不透明状态包）**：OpenCode 通过 `agentstate` 的不透明状态包（`OpaquePackageAdapter`）复用现有的 `Manifest`（`agentrepo.native-state/1`）与 CAS 传输/暂存管线，包内仅携带单个 `opaque-package` 对象（`package.json`）；`Engine.ApplyRestore` 校验暂存对象哈希后直接委托适配器执行恢复，而不由引擎写文件；Hub 侧仅限纯文本的恢复校验（`recovery_package`）不覆盖不透明状态包，对其显式 fail closed（`ErrUnsupported`）。
 
 ### 9. 认证就绪探针
 
@@ -100,7 +102,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 - 需要扩展 `command.CLI` 以支持单 home 根派生多个环境变量，并允许 `opencode` 默认 home 保持环境变量为空。
 - 需要将会话 ID 校验下沉到 `TranscriptAdapter`，取消全局 `^UUID$` 假定，并在 `agentcatalog` 登记 `opencode`。
 - `opencode.db` 与后台服务的升级变化全部由 CLI 门面吸收，代价是发现与派生导出依赖进程调用开销。
-- **隔离 home 的凭据问题（待决策）**：凭据在数据库里，AgentRepo 自建的隔离 home（Runner 恢复 home、交接摘要 home）缺少登录信息。可选方向：经 CLI 把凭据从默认 home 搬到隔离 home（`auth export`/`auth import` 管道，AgentRepo 不落盘不解析，与本文“绝不调用 auth export”的约定冲突，需修订）；或 Runner 侧 OpenCode 直接使用用户默认 home、只保证进程受管；或本轮不支持 OpenCode 的跨设备恢复与交接。
+- **隔离 home 的凭据问题（已决策：Runner 不隔离）**：凭据在数据库里，AgentRepo 自建的隔离 home 缺少登录信息，因此 Runner 侧 OpenCode 直接使用用户默认 home，只保证进程受管（`--standalone`）。代价是恢复的会话进入用户日常数据库、并发访问同一数据库的风险由第 4 节记录；AgentRepo 不再为 OpenCode 创建 `runner/homes/.../opencode`。
 - 活动态可由派生 transcript 推算；是否结合 `experimental.session.log` 中的 `busy`/`idle` 事件（`packages/cli` 未见进程级 hook 参数）属于`待探针`。
 
 ## 版本升级复测清单
