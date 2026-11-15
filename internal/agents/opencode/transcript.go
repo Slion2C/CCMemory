@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,13 @@ import (
 const (
 	indexFileName     = ".index.json"
 	maxDerivedToolLen = 64 << 10
+	// exportBudgetPerScan bounds how many full session exports one directory
+	// scan performs. A real opencode api --standalone call costs the CLI's
+	// server start, so exporting every session in one scan would exceed the
+	// materialize timeout on a home with many sessions. Sessions that miss the
+	// budget are listed from the session list immediately (title, directory)
+	// and gain their messages on a later scan or on demand from history.
+	exportBudgetPerScan = 8
 )
 
 var (
@@ -520,6 +528,7 @@ func (t Transcript) Materialize(ctx context.Context, home, dir string) ([]sessio
 	keep := make(map[string]struct{}, len(listed))
 	var warnings []sessions.Warning
 
+	var stale []SessionInfo
 	for _, info := range listed {
 		if !ValidSessionID(info.ID) {
 			warnings = append(warnings, sessions.NewInvalidIDWarning(info.ID))
@@ -527,28 +536,51 @@ func (t Transcript) Materialize(ctx context.Context, home, dir string) ([]sessio
 		}
 		keep[info.ID] = struct{}{}
 		derivedPath := filepath.Join(cleanDir, info.ID+".jsonl")
+		existed := fileExistsRegular(derivedPath)
+		if !existed {
+			// List the session now from the list call alone; its messages are
+			// exported within the budget below or on demand from history.
+			if err := writeMetaDerived(derivedPath, info); err != nil {
+				warnings = append(warnings, sessions.Warning{
+					Detail: fmt.Sprintf("写入派生会话 %s 失败：%v", info.ID, err),
+				})
+				continue
+			}
+		}
 		prevUpdated, hasPrev := prevIndex[info.ID]
-		if hasPrev && prevUpdated == info.Time.Updated && fileExistsRegular(derivedPath) {
+		if existed && hasPrev && prevUpdated == info.Time.Updated && fileExistsRegular(derivedPath) {
 			nextIndex[info.ID] = info.Time.Updated
 			continue
 		}
-
+		stale = append(stale, info)
+	}
+	sort.SliceStable(stale, func(i, j int) bool { return stale[i].Time.Updated > stale[j].Time.Updated })
+	for i, info := range stale {
+		if i >= exportBudgetPerScan {
+			// Remainder: keep the previous index entry when there is one so the
+			// next scan does not redo a completed export; otherwise stay stale.
+			if prev, ok := prevIndex[info.ID]; ok {
+				nextIndex[info.ID] = prev
+			}
+			continue
+		}
+		derivedPath := filepath.Join(cleanDir, info.ID+".jsonl")
 		exported, err := exportSession(ctx, runner, home, info.ID)
 		if err != nil {
 			warnings = append(warnings, sessions.Warning{
 				Detail: fmt.Sprintf("导出会话 %s 失败：%v", info.ID, err),
 			})
-			if hasPrev {
-				nextIndex[info.ID] = prevUpdated
+			if prev, ok := prevIndex[info.ID]; ok {
+				nextIndex[info.ID] = prev
 			}
 			continue
 		}
-		if err := writeExportedDerived(derivedPath, exported); err != nil {
+		if err := writeExportedDerived(derivedPath, info, exported); err != nil {
 			warnings = append(warnings, sessions.Warning{
 				Detail: fmt.Sprintf("写入派生会话 %s 失败：%v", info.ID, err),
 			})
-			if hasPrev {
-				nextIndex[info.ID] = prevUpdated
+			if prev, ok := prevIndex[info.ID]; ok {
+				nextIndex[info.ID] = prev
 			}
 			continue
 		}
@@ -589,7 +621,7 @@ func (t Transcript) MaterializeSession(ctx context.Context, home, dir, id string
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := writeExportedDerived(derivedPath, exported); err != nil {
+	if err := writeExportedDerived(derivedPath, exported.Info, exported); err != nil {
 		return nil, err
 	}
 	indexPath := filepath.Join(cleanDir, indexFileName)
@@ -605,16 +637,32 @@ func (t Transcript) runner() Runner {
 	return ExecRunner{}
 }
 
-func writeExportedDerived(derivedPath string, exported ExportData) error {
-	meta := metaLine{
+// metaJSON renders the stable first line of one derived transcript. Every
+// writer uses it, so a meta-only file and the same file after an export share
+// a byte-identical prefix and WriteDerived can append instead of rewriting.
+func metaJSON(info SessionInfo) ([]byte, error) {
+	return json.Marshal(metaLine{
 		Kind:      "meta",
-		ID:        exported.Info.ID,
-		Directory: filepath.FromSlash(exported.Info.Location.Directory),
-		Title:     exported.Info.Title,
-		ParentID:  exported.Info.ParentID,
-		Created:   exported.Info.Time.Created,
+		ID:        info.ID,
+		Directory: filepath.FromSlash(info.Location.Directory),
+		Title:     info.Title,
+		ParentID:  info.ParentID,
+		Created:   info.Time.Created,
+	})
+}
+
+// writeMetaDerived lists a session before any export: one stable meta line.
+func writeMetaDerived(derivedPath string, info SessionInfo) error {
+	meta, err := metaJSON(info)
+	if err != nil {
+		return err
 	}
-	metaBytes, err := json.Marshal(meta)
+	_, err = transcript.WriteDerived(derivedPath, [][]byte{meta})
+	return err
+}
+
+func writeExportedDerived(derivedPath string, info SessionInfo, exported ExportData) error {
+	metaBytes, err := metaJSON(info)
 	if err != nil {
 		return err
 	}

@@ -478,3 +478,121 @@ func TestListSessionsCursorPagination(t *testing.T) {
 		t.Fatalf("unexpected sessions: %+v", sessions)
 	}
 }
+
+// A home with more sessions than one scan's export budget must still list every
+// session from the list call alone, exporting newest first and gaining the rest
+// on later scans without rewriting what it already has.
+func TestMaterializeBoundsExportsPerScanAcrossScans(t *testing.T) {
+	total := exportBudgetPerScan + 3
+	list := make([]SessionInfo, 0, total)
+	exports := map[string][]byte{}
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("ses_budget%02d", i)
+		info := SessionInfo{
+			ID:       id,
+			Title:    fmt.Sprintf("Session %d", i),
+			Time:     SessionTime{Created: float64(1700000000000 + i), Updated: float64(1700000000000 + i)},
+			Location: LocationRef{Directory: "/repo"},
+		}
+		list = append(list, info)
+		data, err := json.Marshal(map[string]any{"data": map[string]any{
+			"info": info,
+			"messages": []map[string]any{
+				{"id": "m1", "type": "user", "time": map[string]any{"created": 1700000000000 + i}, "text": "hi"},
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exports[id] = data
+	}
+	var exportCalls []string
+	runner := &fakeRunner{handler: func(_ context.Context, _ string, _ string, path string) ([]byte, error) {
+		if strings.HasPrefix(path, "/api/session?") {
+			return json.Marshal(struct {
+				Data []SessionInfo `json:"data"`
+			}{Data: list})
+		}
+		for id, raw := range exports {
+			if path == "/api/experimental/session/"+id+"/export" {
+				exportCalls = append(exportCalls, id)
+				return raw, nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected path %s", path)
+	}}
+	tr := Transcript{Runner: runner}
+	ctx := context.Background()
+	home := t.TempDir()
+	dir := t.TempDir()
+	oldest := fmt.Sprintf("ses_budget%02d", 0)
+
+	if warns, err := tr.Materialize(ctx, home, dir); err != nil || len(warns) != 0 {
+		t.Fatalf("first scan warns=%+v err=%v", warns, err)
+	}
+	if len(exportCalls) != exportBudgetPerScan {
+		t.Fatalf("first scan exported %d sessions, want budget %d", len(exportCalls), exportBudgetPerScan)
+	}
+	if exportCalls[0] != fmt.Sprintf("ses_budget%02d", total-1) {
+		t.Fatalf("first export = %s, want newest session", exportCalls[0])
+	}
+	for _, info := range list {
+		path := filepath.Join(dir, info.ID+".jsonl")
+		if st, err := os.Stat(path); err != nil || st.Size() == 0 {
+			t.Fatalf("session %s not listed after first scan: %v", info.ID, err)
+		}
+	}
+	oldestPath := filepath.Join(dir, oldest+".jsonl")
+	before, err := os.Stat(oldestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := countLines(oldestPath); lines != 1 {
+		t.Fatalf("unexported session should be meta-only, got %d lines", lines)
+	}
+
+	exportCalls = nil
+	if warns, err := tr.Materialize(ctx, home, dir); err != nil || len(warns) != 0 {
+		t.Fatalf("second scan warns=%+v err=%v", warns, err)
+	}
+	if len(exportCalls) != total-exportBudgetPerScan {
+		t.Fatalf("second scan exported %d, want remaining %d", len(exportCalls), total-exportBudgetPerScan)
+	}
+	// The meta-only file was appended in place, not replaced: live streams and
+	// history keep one file identity while a session only grows.
+	after, err := os.Stat(oldestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatalf("derived file identity changed when the export arrived")
+	}
+	if lines := countLines(oldestPath); lines != 2 {
+		t.Fatalf("exported session should have meta + 1 message, got %d lines", lines)
+	}
+
+	exportCalls = nil
+	if warns, err := tr.Materialize(ctx, home, dir); err != nil || len(warns) != 0 {
+		t.Fatalf("third scan warns=%+v err=%v", warns, err)
+	}
+	if len(exportCalls) != 0 {
+		t.Fatalf("third scan re-exported %v", exportCalls)
+	}
+}
+
+func countLines(path string) int {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	return strings.Count(string(raw), string(rune(10)))
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}

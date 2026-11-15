@@ -23,7 +23,7 @@ var CLI = command.CLI{
 	},
 	Unset:        []string{"OPENCODE_DB", "OPENCODE_CONFIG_DIR"},
 	SkipDefault:  &command.DefaultHome{Env: "XDG_DATA_HOME", Fallback: ".local/share", Sub: "opencode"},
-	Entries:      []string{"node_modules/opencode-ai/bin/opencode.cjs", "node_modules/@opencode/cli/bin/opencode.cjs"}, // 待探针
+	Entries:      []string{"node_modules/@opencode/cli/bin/opencode.exe", "node_modules/@opencode/cli/bin/opencode.cjs"},
 	DaemonOptOut: "--standalone",
 }
 

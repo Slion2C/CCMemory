@@ -1,8 +1,8 @@
 # ADR-0007：OpenCode Agent 接入边界与原生状态策略
 
-状态：提议（未经真实探针验证）。更新日期：2026-11-15。
+状态：提议（只读路径已探针，状态导出与恢复未经探针验证）。更新日期：2026-11-15。
 
-本文基于 `anomalyco/opencode`（`dev @ d432a06`，2026-11-15；最新发行版 `v1.19.5`，2026-10-28）源码与 OpenAPI 规范（`packages/protocol/openapi.json`）制定；所有依赖真实 CLI 运行确认的行为均标为`待探针`。
+本文基于 `anomalyco/opencode`（`dev @ d432a06`，2026-11-15；最新发行版 `v1.19.5`，2026-10-28）源码与 OpenAPI 规范（`packages/protocol/openapi.json`）制定，并于 2026-11-15 在 Windows 11 上用真实 CLI（npm `@opencode/cli` 2.3.0，`opencode v2.3.0`）对只读发现、历史解码与启动参数做了探针（`internal/agents/opencode/real_opencode_test.go`，需 `AGENTREPO_REAL_OPENCODE=1` 才运行）。依赖一次真实回合或状态包往返的行为仍标为`待探针`。
 
 ## 背景
 
@@ -13,8 +13,8 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 ### 1. Agent 标识与版本硬锁
 
 - Agent 名称固定为 `opencode`，显示名为 `OpenCode`。
-- 支持的 CLI 版本区间为`待探针`。在实测锁定区间前，导出与恢复按 ADR-0001 规则显式阻断，返回既有的 `ErrCLIVersionUnsupported` / `ErrCLIVersionIncompatible`。
-- 会话发现、历史读取与本地终端启动不搬移原生状态，允许在不依赖版本锁定状态下运行。
+- 支持的 CLI 版本区间为 `>= 2.3.0` 且 `< 2.4.0`（按 v2.3.0 实测；区间在阶段 6 写入代码前，导出与恢复仍显式阻断）。越界返回既有的 `ErrCLIVersionUnsupported` / `ErrCLIVersionIncompatible`。
+- 会话发现、历史读取与本地终端启动不搬移原生状态，允许在不依赖版本锁定状态下运行。v2.3.0 上已验证两条真实会话的发现与历史解码，以及受管启动参数 `--standalone --session <id>`；在浏览器终端里真实续接并完成一个回合仍待人工确认（会消耗模型额度）。
 
 ### 2. 禁止直接读写 `opencode.db`，全部经由官方 CLI
 
@@ -24,7 +24,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 ### 3. 原生 home 映射与多环境变量隔离
 
-- `opencode` 的原生 home 定义为其数据目录（`data` dir，默认 `$XDG_DATA_HOME/opencode` 或 `~/.local/share/opencode`；Windows 同样基于 `os.homedir()` 拼接，`packages/util/src/global-roots.ts`）。路径解析可通过 `opencode debug paths` 检查。
+- `opencode` 的原生 home 定义为其数据目录（`data` dir，默认 `$XDG_DATA_HOME/opencode` 或 `~/.local/share/opencode`；Windows 同样基于 `os.homedir()` 拼接，`packages/util/src/global-roots.ts`）。路径解析可通过 `opencode debug paths` 检查：Windows 11 + v2.3.0 实测输出 `home`、`data`（`<home>/.local/share/opencode`）、`cache`、`config`、`state`、`tmp`、`bin`、`log`、`repos`、`db`，与上述推导一致。
 - 因单个 OpenCode home 跨越多个 XDG 环境变量及 `OPENCODE_DB`（`packages/cli/src/database-path.ts`），`command.CLI` 可执行文件描述符需支持从一个 home 根派生并设置多组环境变量。
 - **用户默认 home**：AgentRepo 不注入任何 XDG 或数据库环境变量，使 `~/.config/opencode` 等用户既有配置继续生效。
 - **AgentRepo 隔离 home 根 `R`**：原生 home 为 `R/data/opencode`；启动子进程时设置 `XDG_DATA_HOME=R/data`、`XDG_CONFIG_HOME=R/config`、`XDG_STATE_HOME=R/state`、`XDG_CACHE_HOME=R/cache`，并取消设置 `OPENCODE_DB`（避免指向默认或外部库）。
@@ -41,7 +41,12 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 - 第 1 行为稳定的 `meta` 行（不含每轮变化的 `time.updated`），其后仅写入**已落定（settled）**消息——若最后一条消息为 `type:"assistant"` 且缺少 `time.completed`（仍在流式输出），暂不写入派生文件，直至其完成。
 - 派生目录下维护侧车索引 `.index.json`（`{"<id>": <time.updated>}`）：`time.updated` 未变且派生文件存在时跳过导出；若新导出结果不是前一次派生文件内容的字节追加（例如发生 `revert` 或 `compaction`），则通过 `WriteDerived` 整份原子重写；列表不再包含的会话会同步移除其派生 `.jsonl` 文件及索引项。
 - 使用 `experimental.session.log`（`GET /api/experimental/session/{id}/log?after=<seq>&follow=true|false`）做按序增量同步列为后续优化，`待探针`（该端点仍为实验接口）。
-- **性能风险**：每次 `opencode api --standalone` 调用都会启动一个私有服务器。每次扫描至少一次列表调用，首次扫描还要逐个导出全部会话；单次扫描受 30 秒同步超时约束，未完成的会话在后续扫描中继续导出，侧车索引只记录已成功导出的会话，因此结果逐步收敛。若实测单次调用开销过大，改为由适配器维持一个按 home 复用、空闲自动退出的私有 `opencode serve` 进程，`待探针`。
+- **性能实测与导出预算**：每次 `opencode api --standalone` 调用都要启动私有服务器，v2.3.0 实测单次约 1.0–1.8 秒（列表 1.7 秒、导出 1.2 秒）；两个会话的首轮扫描 3.5 秒，无变化的次轮扫描 1.9 秒。若一次扫描导出全部会话，会话较多的 home 会超过 30 秒同步超时且一个都列不出来，因此：
+  - 列表调用覆盖全部会话，尚未导出的会话立即按列表信息写出仅含 `meta` 行的派生文件（标题与目录即可用）；
+  - 每次扫描最多完整导出 8 个会话（`exportBudgetPerScan`），按 `time.updated` 倒序；
+  - 其余会话在后续扫描补齐，历史与 live 读取时也会按需调用 `MaterializeSession`；
+  - `meta` 行只由列表信息生成，导出到达时由 `WriteDerived` 原地追加，文件身份不变。
+  若实测单次调用开销仍不可接受，改为由适配器维持一个按 home 复用、空闲自动退出的私有 `opencode serve` 进程，`待探针`。
 
 ### 6. 会话列举口径与非 UUID 会话 ID
 
@@ -51,32 +56,35 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 ### 7. 终端启动与 `--standalone` 监督
 
 - OpenCode 支持 `opencode [directory] --session <id>` 在 ID 不存在时直接以该 ID 创建会话（`packages/cli/src/commands/handlers/default.ts`）。决定：**本地终端新建会话不预分配 ID**，由 OpenCode 自行生成；**跨 Agent 交接目标创建时预分配 ID**，保证重试幂等。
-- 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。决策：所有由 AgentRepo 启动的 OpenCode 进程（受管终端与 CLI 只读发现）均使用 `--standalone`，因为若 TUI 附着到用户共享后台服务，回合会在 AgentRepo 监督的进程树之外继续运行，导致停止证据失真；在已有外部共享服务运行的用户默认 home 上另起私有服务器并发访问同一数据库是否安全标为`待探针`。
+- 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。Windows 上 npm 全局安装经 `opencode.cmd` 找到真实入口 `node_modules/@opencode/cli/bin/opencode.exe`；受管启动参数实测为 `--standalone --session <id>`，新建会话为 `--standalone`。决策：所有由 AgentRepo 启动的 OpenCode 进程（受管终端与 CLI 只读发现）均使用 `--standalone`，因为若 TUI 附着到用户共享后台服务，回合会在 AgentRepo 监督的进程树之外继续运行，导致停止证据失真；在已有外部共享服务运行的用户默认 home 上另起私有服务器并发访问同一数据库是否安全标为`待探针`。
 - 隐藏的权限绕过参数（`--yolo`、`--dangerously-skip-permissions`）AgentRepo **绝不**传递。
 
 ### 8. 状态包、恢复与凭据排除
 
 - **导出状态包**：内容为 `opencode session export <id>` 输出的原始 JSON（**不传 `--sanitize`**，脱敏会破坏恢复）与清单。
-- **恢复**：在目标 home 中执行 `opencode session import <file> --directory <targetCWD>`（`packages/cli/src/commands/handlers/session/import.ts`）。若服务端返回 409（CLI 输出 `Session already exists`），**绝不覆盖**：目标会话的导出内容与状态包一致时视为同一次恢复的重试，按已恢复处理；不一致时由恢复计划器（`PlanRestore`）作为“目标已存在”显式阻断并上报。一致性的比较口径`待探针`。
+- **导出与导入的形状不一致（实测）**：`session export` 输出 `{"data":{"info":…,"messages":[…]}}`，而 `session import` 只接受**内层**对象 `{"info":…,"messages":[…]}`（CLI 会在其外层补 `location`）。直接导入导出文件会得到 `Bad Request`。状态包保存内层对象；恢复时不要再包一层 `data`。
+- **恢复**：在目标 home 中执行 `opencode session import <file> --directory <targetCWD>`（`packages/cli/src/commands/handlers/session/import.ts`），并带 `--standalone`。v2.3.0 在隔离 home 中实测：导入成功并打印 `Imported session: <id>`；`--directory` 生效，导出回来的 `location.directory` 已是目标目录；消息 ID 保持不变。对同一内容重复导入同样成功，未出现 409；目标已存在且内容不同时的行为`待探针`。因此“绝不覆盖”由 AgentRepo 侧保证：恢复前先导出目标会话，内容与状态包一致则按已恢复处理，不一致则阻断并上报，绝不依赖服务端的冲突返回。
 - **路径重写**：`cwd` 迁移动作由 `import --directory` 完成；工具输出中的嵌套绝对路径不做启发式重写（沿用 ADR-0001 政策）。
 - **凭据排除**：`session export` 按设计不包含 provider 凭据；仍明文约定数据目录下的 `auth.json` 等凭据形状文件绝不进入状态包。
+- **凭据存放位置（实测/源码）**：provider 凭据存在 `opencode.db` 的 `credential` 表（`packages/core/src/credential.ts`，迁移 `20261007190000_azure_cli_external_credential` 等），不是 home 下的文件。因此 Runner 的登录文件复用（`HomeFiles`）对 OpenCode 无效：AgentRepo 自建的隔离 home 里没有凭据，任何回合都会因未登录被阻断。隔离 home 的凭据来源尚未决定，见“后果”。
 
 ### 9. 认证就绪探针
 
-- 只读执行 `opencode auth list --format json`（`packages/cli/src/commands/handlers/auth/list.ts`），至少存在一个 `connections` 非空的 integration 时判为就绪。
+- 只读执行 `opencode auth list --format json`（`packages/cli/src/commands/handlers/auth/list.ts`），至少存在一个 `connections` 非空的 integration 时判为就绪。v2.3.0 上未登录时输出 `[]` 且退出码 0，按未就绪处理并提示先登录，不报错。
 - 绝不读取凭据文件，也绝不调用会输出密钥的 `opencode auth export`。
-- 输出 JSON 的精确结构及无后台服务时（配合 `--standalone`）的退出行为：`待探针`。
+- 已登录时的 `connections` 结构尚未实测（本机未登录），`待探针`；解析只取 integration 标识，不输出连接内容。
 
 ### 10. 跨 Agent 交接（ADR-0006 适配）
 
 - **源端摘要回合**：将源码切点恢复至隔离 home，随后执行 `opencode run --standalone --session <id> --format json <摘要 skill>`；绝不传递 `--yolo`、`--dangerously-skip-permissions` 等越权参数。只读约束由摘要 skill 与 `--agent`/权限选择共同保障，具体只读 agent 或权限参数选择`待探针`。
 - **目标端创建**：在目标 home（非隔离）执行 `opencode run --standalone --session <预分配 id> --format json <注入消息>`，使创建重试复用同一会话 ID；首轮结束后使用原生查询校验注入消息落盘（具体输出解析与恢复校验`待探针`）。
+- **`run --format json` 实测形状**（v2.3.0，一次真实回合）：stdout 为逐事件 NDJSON，每行含 `type`（如 `step_start`、`tool_use`、文本事件）、`timestamp`、`sessionID` 与 `part`；会话 ID 出现在每一行，因此目标端可在回合结束前就记录身份。`session export` 的 `info` 在会话无标题时不输出 `title` 字段，列表接口同样如此，派生 `meta` 行以列表信息为准。
 
 ### 11. 平台矩阵
 
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
-| Windows | 待实测 | 数据库内路径归一化为正斜杠，恢复与 `--standalone` 行为待验证。 |
+| Windows | 只读路径已实测 | v2.3.0：发现、历史解码、`--standalone` 只读查询、受管启动参数与 npm 入口解析通过（`real_opencode_test.go`）。状态包恢复与浏览器终端续接待验证。 |
 | Linux | 待实测 | 需验证 XDG 隔离、派生同步与 `session import` 恢复。 |
 | macOS | 不支持 | 未经实测不得对外宣称已支持（沿用 ADR-0001 规则）。 |
 
@@ -91,15 +99,16 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 - 需要扩展 `command.CLI` 以支持单 home 根派生多个环境变量，并允许 `opencode` 默认 home 保持环境变量为空。
 - 需要将会话 ID 校验下沉到 `TranscriptAdapter`，取消全局 `^UUID$` 假定，并在 `agentcatalog` 登记 `opencode`。
-- `opencode.db` 与后台服务的升级变化全部由 CLI 门面吸收，代价是发现与派生导出依赖进程调用开销，未完成真机探针前状态导出/恢复保持硬阻断。
+- `opencode.db` 与后台服务的升级变化全部由 CLI 门面吸收，代价是发现与派生导出依赖进程调用开销。
+- **隔离 home 的凭据问题（待决策）**：凭据在数据库里，AgentRepo 自建的隔离 home（Runner 恢复 home、交接摘要 home）缺少登录信息。可选方向：经 CLI 把凭据从默认 home 搬到隔离 home（`auth export`/`auth import` 管道，AgentRepo 不落盘不解析，与本文“绝不调用 auth export”的约定冲突，需修订）；或 Runner 侧 OpenCode 直接使用用户默认 home、只保证进程受管；或本轮不支持 OpenCode 的跨设备恢复与交接。
 - 活动态可由派生 transcript 推算；是否结合 `experimental.session.log` 中的 `busy`/`idle` 事件（`packages/cli` 未见进程级 hook 参数）属于`待探针`。
 
 ## 版本升级复测清单
 
 锁定或升级 `opencode` 支持版本区间前，逐项完成：
 
-1. 在源设备与目标设备确认 `opencode --version`、`opencode debug paths` 与 `opencode auth list --format json`（含 `--standalone`）的输出结构未变。
-2. 验证默认 home 下查询对共享后台服务的影响，决定默认 home 发现是否加 `--standalone`。
+1. 在源设备与目标设备确认 `opencode --version`、`opencode debug paths` 与 `opencode auth list --format json`（含 `--standalone`）的输出结构未变，并重跑 `AGENTREPO_REAL_OPENCODE=1 go test ./internal/agents/opencode/`。
+2. 验证默认 home 下 `--standalone` 查询与外部共享服务并存时的行为；本机无共享服务运行，该组合`待探针`。
 3. 跑通 `session list`（`parentID=null`）、`session export`、`session import --directory`（含 409 冲突阻断）与非交互恢复续聊的真实探针。
 4. 验证 `opencode run --standalone --format json` 的只读摘要 agent/权限参数与目标端预分配 `--session` 创建幂等性。
 5. 在 Windows 与 Linux 完成上述实测后，更新本 ADR 的版本区间、平台矩阵与 `待探针` 项，并在代码登记后运行全套单元测试。
