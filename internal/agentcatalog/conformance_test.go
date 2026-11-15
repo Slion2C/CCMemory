@@ -8,10 +8,12 @@ import (
 
 	"agentrepo/internal/agentcatalog"
 	command "agentrepo/internal/agents/command"
+	"agentrepo/internal/sessions"
 )
 
 func TestDefaultAgentsConformance(t *testing.T) {
 	const sampleUUID = "0194b4d2-8c7a-7b30-9f11-123456789abc"
+	const sampleOpenCodeID = "ses_0123456789abcdef"
 
 	agents := agentcatalog.DefaultAgents()
 	if len(agents) == 0 {
@@ -97,21 +99,40 @@ func TestDefaultAgentsConformance(t *testing.T) {
 				if !slices.Contains(env, "KEEP=1") {
 					t.Fatalf("unrelated env entry dropped: %v", env)
 				}
+				if cli.SkipDefault != nil {
+					userHome := t.TempDir()
+					t.Setenv("HOME", userHome)
+					t.Setenv("USERPROFILE", userHome)
+					defRoot := filepath.Join(userHome, "xdg-data")
+					defHome := filepath.Join(defRoot, cli.SkipDefault.Sub)
+					defaultBase := []string{"PATH=/usr/bin", "KEEP=1"}
+					if cli.SkipDefault.Env != "" {
+						defaultBase = append(defaultBase, cli.SkipDefault.Env+"="+defRoot)
+					}
+					gotDefault := command.Environment(cli, defHome, defaultBase)
+					if !slices.Equal(gotDefault, defaultBase) {
+						t.Fatalf("Environment(%s, defaultHome) mutated env: got %v, want %v", name, gotDefault, defaultBase)
+					}
+				}
 			}
 
+			sampleID := sampleUUID
+			if v, ok := agent.Transcript().(sessions.SessionIDValidator); ok && !v.ValidSessionID(sampleUUID) {
+				sampleID = sampleOpenCodeID
+			}
 			if got := agent.Transcript().ResumeArgs(""); len(got) != 0 {
 				t.Fatalf("ResumeArgs(\"\") = %v, want empty", got)
 			}
-			args := agent.Transcript().ResumeArgs(sampleUUID)
-			containsUUID := false
+			args := agent.Transcript().ResumeArgs(sampleID)
+			containsID := false
 			for _, arg := range args {
-				if strings.Contains(arg, sampleUUID) {
-					containsUUID = true
+				if strings.Contains(arg, sampleID) {
+					containsID = true
 					break
 				}
 			}
-			if !containsUUID {
-				t.Fatalf("ResumeArgs(%q) = %v, missing uuid", sampleUUID, args)
+			if !containsID {
+				t.Fatalf("ResumeArgs(%q) = %v, missing session id", sampleID, args)
 			}
 
 			// Zero AgentConfig and zero HandoffDeps must not panic.

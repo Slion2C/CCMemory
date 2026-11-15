@@ -56,6 +56,10 @@ type launchAdapter struct {
 
 func (a launchAdapter) CLI() command.CLI { return a.cli }
 
+func (a launchAdapter) ValidSessionID(id string) bool {
+	return sessions.ValidSessionIDFor(a.TranscriptAdapter, id)
+}
+
 // commandAdapters returns each Agent's terminal command adapter.
 func (c Config) commandAdapters() []terminal.CommandAdapter {
 	catalog := c.agentCatalog()

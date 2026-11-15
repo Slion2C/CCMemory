@@ -4,6 +4,8 @@ export type Agent = string;
 export type AgentInfo = {
   name: string;
   display: string;
+  /** Whether the Hub accepts this Agent in a cross-Agent handoff. */
+  handoff?: boolean;
 };
 
 /** Fallback Agent names; used when backend Agent descriptors are absent. */
@@ -51,6 +53,7 @@ export function targetAgentOptions(
   const source = (sourceAgent ?? "").toLowerCase();
   if (agents && agents.length > 0) {
     return agents
+      .filter((item) => item.handoff !== false)
       .map((item) => item.name)
       .filter((name) => name.toLowerCase() !== source);
   }

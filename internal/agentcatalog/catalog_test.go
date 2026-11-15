@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"agentrepo/internal/agentcatalog"
+	"agentrepo/internal/agents/opencode"
 	"agentrepo/internal/handoff"
 )
 
@@ -36,14 +37,46 @@ func TestConfigControlsRootsAndExecutables(t *testing.T) {
 	if catalog.Executable("codex") != "/codex-bin" || catalog.Executable("claude") != "" {
 		t.Fatal("executables drifted")
 	}
-	if len(catalog.Transcripts()) != 2 {
-		t.Fatalf("transcripts = %d", len(catalog.Transcripts()))
+	if len(catalog.Transcripts()) != 3 {
+		t.Fatalf("transcripts = %d, want 3", len(catalog.Transcripts()))
 	}
 	if catalog.StateEngine() == nil {
 		t.Fatal("state engine missing")
 	}
 	if catalog.HomeFiles("codex") == nil || catalog.HomeFiles("claude") == nil {
 		t.Fatal("home files missing")
+	}
+	if catalog.HomeFiles("opencode") != nil {
+		t.Fatalf("opencode HomeFiles = %v, want nil", catalog.HomeFiles("opencode"))
+	}
+}
+
+func TestConfigurablePassesBinToOpenCodeTranscript(t *testing.T) {
+	cfg := agentcatalog.NewConfig()
+	customBin := filepath.Join(t.TempDir(), "custom-opencode")
+	cfg.Set("opencode", t.TempDir(), customBin)
+	catalog := agentcatalog.New(cfg, nil)
+
+	var found bool
+	for _, tr := range catalog.Transcripts() {
+		if tr.Name() != "opencode" {
+			continue
+		}
+		found = true
+		ot, ok := tr.(opencode.Transcript)
+		if !ok {
+			t.Fatalf("transcript type = %T, want opencode.Transcript", tr)
+		}
+		runner, ok := ot.Runner.(opencode.ExecRunner)
+		if !ok {
+			t.Fatalf("runner type = %T, want opencode.ExecRunner", ot.Runner)
+		}
+		if runner.Bin != customBin {
+			t.Fatalf("ExecRunner.Bin = %q, want %q", runner.Bin, customBin)
+		}
+	}
+	if !found {
+		t.Fatal("opencode transcript missing from catalog")
 	}
 }
 
@@ -60,8 +93,19 @@ func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {
 	if !registry.Supported("claude") || !registry.Supported("codex") {
 		t.Fatal("handoff registry lost an Agent")
 	}
+	if registry.Supported("opencode") {
+		t.Fatal("handoff registry unexpectedly marked opencode as supported")
+	}
 	if registry.Display("claude") != "Claude" {
 		t.Fatal("handoff display drifted")
+	}
+	hubAgents := catalog.HandoffAgents()
+	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || hubAgents.Supported("opencode") {
+		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v",
+			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"))
+	}
+	if hubAgents.Display("opencode") != "OpenCode" {
+		t.Fatalf("HandoffAgents display = %q, want OpenCode", hubAgents.Display("opencode"))
 	}
 }
 

@@ -12,9 +12,12 @@ import (
 
 func TestServeStatusIncludesCatalogAgentsInLocalAndHubModes(t *testing.T) {
 	catalog := agentcatalog.DefaultAgents()
+	// OpenCode has no handoff roles until phase 6, so the UI must not offer it
+	// as a handoff target.
+	handoff := map[string]bool{"claude": true, "codex": true, "opencode": false}
 	want := make([]httpapi.AgentInfo, 0, len(catalog))
 	for _, agent := range catalog {
-		want = append(want, httpapi.AgentInfo{Name: agent.Name(), Display: agent.Display()})
+		want = append(want, httpapi.AgentInfo{Name: agent.Name(), Display: agent.Display(), Handoff: handoff[agent.Name()]})
 	}
 
 	assertAgents := func(t *testing.T, body []byte) {

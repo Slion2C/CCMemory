@@ -28,6 +28,9 @@ import (
 type AgentInfo struct {
 	Name    string `json:"name"`
 	Display string `json:"display"`
+	// Handoff reports whether the Agent can take part in a cross-Agent
+	// handoff, so the UI offers only targets the Hub accepts.
+	Handoff bool `json:"handoff"`
 }
 
 // Server wires the session directory to the local HTTP surface.

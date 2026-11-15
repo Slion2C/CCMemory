@@ -6,21 +6,31 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-func TestCatalogAgentsEnforceUUIDSessionIDs(t *testing.T) {
-	const validUUID = "11111111-1111-4111-8111-111111111111"
+func TestCatalogAgentsEnforceSessionIDs(t *testing.T) {
+	const (
+		validUUID     = "11111111-1111-4111-8111-111111111111"
+		validOpenCode = "ses_123456"
+	)
 	for _, ag := range DefaultAgents() {
 		name := ag.Name()
-		if !sessions.ValidSessionIDFor(ag.Transcript(), validUUID) {
-			t.Fatalf("%s transcript adapter rejected valid UUID", name)
+		isOpenCode := name == "opencode"
+		wantUUID := !isOpenCode
+		wantSes := isOpenCode
+
+		if got := sessions.ValidSessionIDFor(ag.Transcript(), validUUID); got != wantUUID {
+			t.Fatalf("%s transcript adapter ValidSessionID(%q) = %v, want %v", name, validUUID, got, wantUUID)
 		}
-		if sessions.ValidSessionIDFor(ag.Transcript(), "ses_123456") {
-			t.Fatalf("%s transcript adapter unexpectedly accepted ses_ ID", name)
+		if got := sessions.ValidSessionIDFor(ag.Transcript(), validOpenCode); got != wantSes {
+			t.Fatalf("%s transcript adapter ValidSessionID(%q) = %v, want %v", name, validOpenCode, got, wantSes)
 		}
-		if !sessions.ValidSessionIDFor(ag.State(), validUUID) {
-			t.Fatalf("%s state adapter rejected valid UUID", name)
+		if got := sessions.ValidSessionIDFor(ag.State(), validUUID); got != wantUUID {
+			t.Fatalf("%s state adapter ValidSessionID(%q) = %v, want %v", name, validUUID, got, wantUUID)
 		}
-		if sessions.ValidSessionIDFor(ag.State(), "ses_123456") {
-			t.Fatalf("%s state adapter unexpectedly accepted ses_ ID", name)
+		if got := sessions.ValidSessionIDFor(ag.State(), validOpenCode); got != wantSes {
+			t.Fatalf("%s state adapter ValidSessionID(%q) = %v, want %v", name, validOpenCode, got, wantSes)
+		}
+		if sessions.ValidSessionIDFor(ag.Transcript(), "../escape") || sessions.ValidSessionIDFor(ag.State(), "../escape") {
+			t.Fatalf("%s accepted path traversal session ID", name)
 		}
 	}
 }

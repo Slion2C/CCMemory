@@ -32,14 +32,16 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 ### 4. 与共享后台服务的隔离
 
-- 所有在隔离 home 中由 AgentRepo 启动的 OpenCode 进程，以及对非默认 home 的每次只读查询，都**必须**附带 `--standalone`（`packages/cli/src/commands/commands.ts`），防止 CLI 连接用户默认后台服务并读写真实数据库。
-- 对于用户默认 home，发现读取应复用运行中的后台服务还是使用 `--standalone` 标为`待探针`：复用后台服务可避免并发访问，但未运行服务时可能受版本检查影响；使用 `--standalone` 则存在两个服务器进程同时操作同一数据库的风险。
+- 所有由 AgentRepo 启动的 OpenCode 进程（包括终端会话与 `opencode api` 只读发现读取，覆盖隔离 home 与用户默认 home）均附带 `--standalone`（`DaemonOptOut: "--standalone"`，`packages/cli/src/commands/commands.ts`）：防止 CLI 附着到外部共享后台服务并在 AgentRepo 受管进程树之外继续运行回合，从而破坏停止证据与隔离控制。
+- 在用户默认 home 上已有外部共享服务运行时，再启一个私有 `--standalone` 服务器并发操作同一数据库是否安全标为`待探针`。
 
 ### 5. 派生只读 Transcript（Phase 3 能力）
 
-- 每个会话在 `<data-dir>/derived/<agent>/<home-hash>/` 下维护一份派生只读 JSONL，由 `experimental.session.export`（`GET /api/experimental/session/{id}/export`，返回 `{data:{info, messages}}` 权威投影记录）物化生成。
-- 若新导出的结果不是前一次派生文件内容的字节追加（例如发生 `revert` 或 `compaction`），则整份重写派生文件。
+- 每个会话在 `<data-dir>/derived/<agent>/<home-hash>/<sessionID>.jsonl` 下维护一份派生只读 JSONL，由 `experimental.session.export`（`GET /api/experimental/session/{id}/export`，返回 `{data:{info, messages}}` 权威投影记录）物化生成。
+- 第 1 行为稳定的 `meta` 行（不含每轮变化的 `time.updated`），其后仅写入**已落定（settled）**消息——若最后一条消息为 `type:"assistant"` 且缺少 `time.completed`（仍在流式输出），暂不写入派生文件，直至其完成。
+- 派生目录下维护侧车索引 `.index.json`（`{"<id>": <time.updated>}`）：`time.updated` 未变且派生文件存在时跳过导出；若新导出结果不是前一次派生文件内容的字节追加（例如发生 `revert` 或 `compaction`），则通过 `WriteDerived` 整份原子重写；列表不再包含的会话会同步移除其派生 `.jsonl` 文件及索引项。
 - 使用 `experimental.session.log`（`GET /api/experimental/session/{id}/log?after=<seq>&follow=true|false`）做按序增量同步列为后续优化，`待探针`（该端点仍为实验接口）。
+- **性能风险**：每次 `opencode api --standalone` 调用都会启动一个私有服务器。每次扫描至少一次列表调用，首次扫描还要逐个导出全部会话；单次扫描受 30 秒同步超时约束，未完成的会话在后续扫描中继续导出，侧车索引只记录已成功导出的会话，因此结果逐步收敛。若实测单次调用开销过大，改为由适配器维持一个按 home 复用、空闲自动退出的私有 `opencode serve` 进程，`待探针`。
 
 ### 6. 会话列举口径与非 UUID 会话 ID
 
@@ -49,7 +51,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 ### 7. 终端启动与 `--standalone` 监督
 
 - OpenCode 支持 `opencode [directory] --session <id>` 在 ID 不存在时直接以该 ID 创建会话（`packages/cli/src/commands/handlers/default.ts`）。决定：**本地终端新建会话不预分配 ID**，由 OpenCode 自行生成；**跨 Agent 交接目标创建时预分配 ID**，保证重试幂等。
-- 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。隔离 home 中必须使用；用户默认 home 中是否使用与第 4 条的发现读取口径一致，`待探针`（共享服务已运行时再起一个私有服务，会出现两个服务器访问同一数据库）。
+- 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。决策：所有由 AgentRepo 启动的 OpenCode 进程（受管终端与 CLI 只读发现）均使用 `--standalone`，因为若 TUI 附着到用户共享后台服务，回合会在 AgentRepo 监督的进程树之外继续运行，导致停止证据失真；在已有外部共享服务运行的用户默认 home 上另起私有服务器并发访问同一数据库是否安全标为`待探针`。
 - 隐藏的权限绕过参数（`--yolo`、`--dangerously-skip-permissions`）AgentRepo **绝不**传递。
 
 ### 8. 状态包、恢复与凭据排除

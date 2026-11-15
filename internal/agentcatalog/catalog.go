@@ -122,26 +122,37 @@ type Catalog struct {
 	state    *agentstate.Engine
 }
 
+type configurable interface {
+	withConfig(AgentConfig) Agent
+}
+
 // New builds a catalogue. Empty agents selects DefaultAgents.
 func New(cfg Config, agents []Agent) *Catalog {
 	if len(agents) == 0 {
 		agents = DefaultAgents()
 	}
+	configured := make([]Agent, 0, len(agents))
+	for _, agent := range agents {
+		if cAgent, ok := agent.(configurable); ok {
+			agent = cAgent.withConfig(cfg.Get(agent.Name()))
+		}
+		configured = append(configured, agent)
+	}
 	c := &Catalog{
-		agents: append([]Agent(nil), agents...),
-		byName: make(map[string]Agent, len(agents)),
+		agents: configured,
+		byName: make(map[string]Agent, len(configured)),
 		config: cfg,
 	}
-	adapters := make([]agentstate.Adapter, 0, len(agents))
-	for _, agent := range agents {
+	adapters := make([]agentstate.Adapter, 0, len(configured))
+	for _, agent := range configured {
 		c.byName[agent.Name()] = agent
 		adapters = append(adapters, agent.State())
 		if agent.Fallback() {
 			c.fallback = agent
 		}
 	}
-	if c.fallback == nil && len(agents) > 0 {
-		c.fallback = agents[0]
+	if c.fallback == nil && len(configured) > 0 {
+		c.fallback = configured[0]
 	}
 	c.state = agentstate.New(adapters...)
 	return c
@@ -325,6 +336,29 @@ func (c *Catalog) TextOnlyRecordType(agent, typ string) bool {
 	return false
 }
 
+// HandoffCatalog exposes only handoff-capable Agents while keeping the
+// catalogue's display labels.
+type HandoffCatalog struct {
+	catalog *Catalog
+	capable map[string]bool
+}
+
+func (h HandoffCatalog) Supported(agent string) bool { return h.capable[agent] }
+func (h HandoffCatalog) Display(agent string) string { return h.catalog.Display(agent) }
+
+// HandoffAgents returns the subset of Agents that implement at least one
+// handoff role for Hub-side validation.
+func (c *Catalog) HandoffAgents() HandoffCatalog {
+	capable := make(map[string]bool, len(c.agents))
+	for _, agent := range c.agents {
+		cfg := c.config.Get(agent.Name())
+		if agent.HandoffSource(cfg, HandoffDeps{}) != nil || agent.HandoffTarget(cfg, HandoffDeps{}) != nil {
+			capable[agent.Name()] = true
+		}
+	}
+	return HandoffCatalog{catalog: c, capable: capable}
+}
+
 // Handoff builds the registry from every descriptor. app supplies runtime
 // dependencies once; adding an Agent does not touch app's handoff wiring.
 func (c *Catalog) Handoff(deps HandoffDeps) *handoffadapter.Registry {
@@ -333,13 +367,17 @@ func (c *Catalog) Handoff(deps HandoffDeps) *handoffadapter.Registry {
 	infos := make([]handoffadapter.AgentInfo, 0, len(c.agents))
 	for _, agent := range c.agents {
 		cfg := c.config.Get(agent.Name())
-		if source := agent.HandoffSource(cfg, deps); source != nil {
+		source := agent.HandoffSource(cfg, deps)
+		if source != nil {
 			sources = append(sources, source)
 		}
-		if target := agent.HandoffTarget(cfg, deps); target != nil {
+		target := agent.HandoffTarget(cfg, deps)
+		if target != nil {
 			targets = append(targets, target)
 		}
-		infos = append(infos, handoffadapter.AgentInfo{Name: agent.Name(), Display: agent.Display()})
+		if source != nil || target != nil {
+			infos = append(infos, handoffadapter.AgentInfo{Name: agent.Name(), Display: agent.Display()})
+		}
 	}
 	return handoffadapter.NewRegistry(sources, targets, infos)
 }

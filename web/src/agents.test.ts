@@ -8,9 +8,9 @@ import {
 } from "./agentCatalog.ts";
 
 const backendAgents: AgentInfo[] = [
-  { name: "claude", display: "Claude" },
-  { name: "codex", display: "Codex" },
-  { name: "opencode", display: "OpenCode" },
+  { name: "claude", display: "Claude", handoff: true },
+  { name: "codex", display: "Codex", handoff: true },
+  { name: "opencode", display: "OpenCode", handoff: true },
 ];
 
 test("agentName keeps the UI wording for known Agents and uses backend labels for others", () => {
@@ -50,4 +50,11 @@ test("targetAgentOptions returns every listed agent except source and falls back
     "claude",
     "codex",
   ]);
+
+  const withoutHandoff: AgentInfo[] = [
+    { name: "claude", display: "Claude", handoff: true },
+    { name: "codex", display: "Codex", handoff: true },
+    { name: "opencode", display: "OpenCode", handoff: false },
+  ];
+  assert.deepEqual(targetAgentOptions("claude", withoutHandoff), ["codex"]);
 });

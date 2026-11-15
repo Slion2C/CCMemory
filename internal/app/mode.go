@@ -723,11 +723,13 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	derivedDir := sessionfs.DerivedBase(cfg.DataDir)
 	catalog := cfg.agentCatalog()
 	transcripts := catalog.Transcripts()
+	handoffAgents := catalog.HandoffAgents()
 	agents := make([]httpapi.AgentInfo, 0, len(catalog.Agents()))
 	for _, agent := range catalog.Agents() {
 		agents = append(agents, httpapi.AgentInfo{
 			Name:    agent.Name(),
 			Display: agent.Display(),
+			Handoff: handoffAgents.Supported(agent.Name()),
 		})
 	}
 	app := &httpapi.Server{
@@ -785,7 +787,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},
 			Redactor:  handoffRedactor{},
-			Agents:    agentCatalog,
+			Agents:    agentCatalog.HandoffAgents(),
 		})
 		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
 			Summaries: summaries,

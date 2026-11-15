@@ -1,0 +1,54 @@
+package agentcatalog
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"agentrepo/internal/agents/opencode"
+	"agentrepo/internal/agentstate"
+	"agentrepo/internal/handoffadapter"
+	"agentrepo/internal/sessions"
+)
+
+type opencodeAgent struct {
+	bin string
+}
+
+func (a opencodeAgent) withConfig(cfg AgentConfig) Agent {
+	a.bin = cfg.Bin
+	return a
+}
+
+func (opencodeAgent) Name() string           { return opencode.Agent }
+func (opencodeAgent) Display() string        { return "OpenCode" }
+func (opencodeAgent) DefaultHomeDir() string { return ".local/share/opencode" }
+func (opencodeAgent) LegacyHomeFlag() string { return "" }
+func (opencodeAgent) LegacyBinFlag() string  { return "" }
+func (opencodeAgent) MatchTokens() []string  { return nil }
+func (opencodeAgent) Fallback() bool         { return false }
+
+func (a opencodeAgent) Transcript() sessions.TranscriptAdapter {
+	return opencode.Transcript{
+		Runner: opencode.ExecRunner{
+			Bin:     a.bin,
+			Environ: os.Environ,
+		},
+	}
+}
+
+func (opencodeAgent) State() agentstate.Adapter              { return opencode.State{} }
+func (opencodeAgent) NativeHome(root string) string          { return opencode.NativeHome(root) }
+func (opencodeAgent) TurnEnded(raw []byte) bool              { return opencode.TurnEnded(raw) }
+func (opencodeAgent) HistoryBase(string) (string, error)     { return "", nil }
+func (opencodeAgent) Occupied(string, sessions.Session) bool { return false }
+func (opencodeAgent) WriterLockPath(string, string) string   { return "" }
+func (opencodeAgent) WriterHeld(string) (bool, error)        { return false, nil }
+func (opencodeAgent) RecoveryRewriteData(agentstate.Manifest) (json.RawMessage, error) {
+	return nil, fmt.Errorf("%w：OpenCode 原生状态包尚未支持（见 ADR-0007）", agentstate.ErrUnsupported)
+}
+func (opencodeAgent) TextOnlyRecordType(string) bool { return false }
+func (opencodeAgent) HomeFiles() []string            { return nil }
+
+func (opencodeAgent) HandoffSource(AgentConfig, HandoffDeps) handoffadapter.SourceRole { return nil }
+func (opencodeAgent) HandoffTarget(AgentConfig, HandoffDeps) handoffadapter.TargetRole { return nil }
