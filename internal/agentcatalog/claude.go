@@ -1,6 +1,8 @@
 package agentcatalog
 
 import (
+	"encoding/json"
+
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoffadapter"
@@ -23,7 +25,13 @@ func (claudeAgent) State() agentstate.Adapter              { return claude.State
 func (claudeAgent) TurnEnded(raw []byte) bool              { return claude.TurnEnded(raw) }
 func (claudeAgent) HistoryBase(string) (string, error)     { return "", nil }
 func (claudeAgent) Occupied(string, sessions.Session) bool { return false }
-func (claudeAgent) HomeFiles() []string                    { return claude.NativeHomeFiles() }
+func (claudeAgent) WriterLockPath(string, string) string   { return "" }
+func (claudeAgent) WriterHeld(string) (bool, error)        { return false, nil }
+func (claudeAgent) RecoveryRewriteData(m agentstate.Manifest) (json.RawMessage, error) {
+	return m.AgentData, nil
+}
+func (claudeAgent) TextOnlyRecordType(typ string) bool { return claude.ClaudeRecordTypes[typ] }
+func (claudeAgent) HomeFiles() []string                { return claude.NativeHomeFiles() }
 
 func (claudeAgent) HandoffSource(cfg AgentConfig, deps HandoffDeps) handoffadapter.SourceRole {
 	return handoffadapter.NewClaudeSource(

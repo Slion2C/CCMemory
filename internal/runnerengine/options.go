@@ -59,11 +59,6 @@ type Options struct {
 	PairToken  string
 	DeviceName string
 
-	CodexHome  string
-	ClaudeHome string
-	CodexBin   string
-	ClaudeBin  string
-
 	RefreshInterval    time.Duration
 	CheckpointInterval time.Duration
 

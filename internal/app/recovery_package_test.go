@@ -190,7 +190,7 @@ func TestTextOnlyRecoveryPackageReturnsServerDerivedFacts(t *testing.T) {
 	f := newRecoveryPackageFixture(t, recoveryTextTranscript(t))
 	beforeCAS := casSnapshot(t, f.dataDir)
 
-	pkg, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, f.cp)
+	pkg, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, f.cp)
 	if err != nil {
 		t.Fatalf("valid text-only package rejected: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestTextOnlyRecoveryPackageAcceptsCodexMainTranscript(t *testing.T) {
 		ID: "lineage-recovery", RepoKey: "git:host/org/recovery", Agent: codex.CodexAgent,
 		HistoryHead: cp.CoversThrough, Checkpoints: map[string]lineage.Checkpoint{cp.ID: cp},
 	}
-	pkg, err := recoveryPackageVerifier(dataDir)(context.Background(), state, c, cp)
+	pkg, err := recoveryPackageVerifier(dataDir, agentcatalog.Default())(context.Background(), state, c, cp)
 	if err != nil {
 		t.Fatalf("valid Codex text-only package rejected: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestTextOnlyRecoveryPackageFactsAreNotClientControlled(t *testing.T) {
 	state.RecoverableCheckpoint = f.cp.ID
 	state.Checkpoints = map[string]lineage.Checkpoint{f.cp.ID: f.cp}
 
-	pkg, err := recoveryPackageVerifier(f.dataDir)(context.Background(), state, c, f.cp)
+	pkg, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), state, c, f.cp)
 	if err != nil {
 		t.Fatalf("valid package rejected after unrelated claim changes: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestTextOnlyRecoveryPackageRejectsMissingCodeEvidence(t *testing.T) {
 	f := newRecoveryPackageFixture(t, recoveryTextTranscript(t))
 	cp := f.cp
 	cp.Code = nil
-	_, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, cp)
+	_, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, cp)
 	if !errors.Is(err, lineage.ErrUnsupported) {
 		t.Fatalf("missing code evidence: %v, want ErrUnsupported", err)
 	}
@@ -337,7 +337,7 @@ func TestTextOnlyRecoveryPackageRejectsMissingCodeEvidence(t *testing.T) {
 func TestTextOnlyRecoveryPackageRejectsTamperedNativeObject(t *testing.T) {
 	f := newRecoveryPackageFixture(t, recoveryTextTranscript(t))
 	flipCASByte(t, f.dataDir, f.mainSHA, 0, 'X')
-	_, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, f.cp)
+	_, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, f.cp)
 	if err == nil {
 		t.Fatal("tampered native object was accepted")
 	}
@@ -347,7 +347,7 @@ func TestTextOnlyRecoveryPackageRejectsNativeIdentityMismatch(t *testing.T) {
 	f := newRecoveryPackageFixture(t, recoveryTextTranscript(t))
 	copy := f.copy
 	copy.NativeKey = sessions.Key(claude.Agent, "00000000-0000-4000-8000-000000000000")
-	_, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, copy, f.cp)
+	_, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, copy, f.cp)
 	if !errors.Is(err, lineage.ErrConflict) {
 		t.Fatalf("native identity mismatch: %v, want ErrConflict", err)
 	}
@@ -379,7 +379,7 @@ func TestTextOnlyRecoveryPackageRejectsEveryCompanionKind(t *testing.T) {
 			cp := f.cp
 			cp.Manifest = writeCAS(t, f.dataDir, raw)
 			cp.Objects = append(append([]string(nil), f.cp.Objects...), companionSHA)
-			_, err = recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, cp)
+			_, err = recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, cp)
 			if !errors.Is(err, lineage.ErrUnsupported) {
 				t.Fatalf("%s: %v, want ErrUnsupported", kind, err)
 			}
@@ -395,7 +395,7 @@ func TestTextOnlyRecoveryPackageRejectsUnknownManifestFormat(t *testing.T) {
 	}
 	cp := f.cp
 	cp.Manifest = writeCAS(t, f.dataDir, bad)
-	_, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, cp)
+	_, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, cp)
 	if !errors.Is(err, lineage.ErrUnsupported) {
 		t.Fatalf("unknown manifest format: %v, want ErrUnsupported", err)
 	}
@@ -451,7 +451,7 @@ func TestTextOnlyRecoveryPackageRejectsTypedContent(t *testing.T) {
 	for name, content := range blocked {
 		t.Run(name, func(t *testing.T) {
 			f := newRecoveryPackageFixture(t, recoveryContentTranscript(t, content))
-			_, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, f.cp)
+			_, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, f.cp)
 			if !errors.Is(err, lineage.ErrUnsupported) {
 				t.Fatalf("%s: %v, want ErrUnsupported", name, err)
 			}
@@ -461,7 +461,7 @@ func TestTextOnlyRecoveryPackageRejectsTypedContent(t *testing.T) {
 	t.Run("prose path allowed", func(t *testing.T) {
 		content := []any{map[string]any{"type": "text", "text": `open E:\图片\a.png and /home/用户/a.png`}}
 		f := newRecoveryPackageFixture(t, recoveryContentTranscript(t, content))
-		if _, err := recoveryPackageVerifier(f.dataDir)(context.Background(), f.state, f.copy, f.cp); err != nil {
+		if _, err := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())(context.Background(), f.state, f.copy, f.cp); err != nil {
 			t.Fatalf("prose path was blocked: %v", err)
 		}
 	})
@@ -482,6 +482,7 @@ func TestProductionCheckpointVerifierStillRejectsBareVerifiedClaim(t *testing.T)
 }
 
 func TestTextOnlyAuditRejectsMalformedAndUnknownShapes(t *testing.T) {
+	catalog := agentcatalog.Default()
 	blocked := map[string]string{
 		"malformed json":          `{"type":"user","message":`,
 		"not an object":           `[]`,
@@ -498,31 +499,43 @@ func TestTextOnlyAuditRejectsMalformedAndUnknownShapes(t *testing.T) {
 	}
 	for name, record := range blocked {
 		t.Run(name, func(t *testing.T) {
-			if err := auditTextOnlyRecord([]byte(record), ""); !errors.Is(err, lineage.ErrUnsupported) {
+			agent := claude.Agent
+			if strings.HasPrefix(name, "codex ") {
+				agent = codex.CodexAgent
+			}
+			if err := auditTextOnlyRecord([]byte(record), agent, catalog); !errors.Is(err, lineage.ErrUnsupported) {
 				t.Fatalf("%s: %v, want ErrUnsupported", name, err)
 			}
 		})
 	}
 
-	allowed := map[string]string{
-		"plain text content":            `{"type":"assistant","message":{"content":"open /home/用户/a.png"}}`,
-		"text block":                    `{"type":"assistant","message":{"content":[{"type":"text","text":"open /x.png"}]}}`,
-		"codex source metadata":         `{"type":"session_meta","payload":{"source":"cli","cwd":"/srv/x"}}`,
-		"path member on a plain object": `{"type":"event_msg","payload":{"path":"/srv/x","message":"prose"}}`,
+	allowed := map[string]struct {
+		agent  string
+		record string
+	}{
+		"plain text content":            {claude.Agent, `{"type":"assistant","message":{"content":"open /home/用户/a.png"}}`},
+		"text block":                    {claude.Agent, `{"type":"assistant","message":{"content":[{"type":"text","text":"open /x.png"}]}}`},
+		"codex source metadata":         {codex.CodexAgent, `{"type":"session_meta","payload":{"source":"cli","cwd":"/srv/x"}}`},
+		"path member on a plain object": {codex.CodexAgent, `{"type":"event_msg","payload":{"path":"/srv/x","message":"prose"}}`},
 	}
-	for name, record := range allowed {
+	for name, tc := range allowed {
 		t.Run(name, func(t *testing.T) {
-			if err := auditTextOnlyRecord([]byte(record), ""); err != nil {
+			if err := auditTextOnlyRecord([]byte(tc.record), tc.agent, catalog); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
 		})
 	}
 
+	// Unknown agent fails closed.
+	if err := auditTextOnlyRecord([]byte(`{"type":"user","message":{"content":"ok"}}`), "", catalog); !errors.Is(err, lineage.ErrUnsupported) {
+		t.Fatalf("unknown agent: %v, want ErrUnsupported", err)
+	}
+
 	// A Claude record type outside the adapter's known set is an unknown shape.
-	if err := auditTextOnlyRecord([]byte(`{"type":"future-claude-record","payload":{}}`), claude.Agent); !errors.Is(err, lineage.ErrUnsupported) {
+	if err := auditTextOnlyRecord([]byte(`{"type":"future-claude-record","payload":{}}`), claude.Agent, catalog); !errors.Is(err, lineage.ErrUnsupported) {
 		t.Fatalf("unknown Claude record type: %v, want ErrUnsupported", err)
 	}
-	if err := auditTextOnlyRecord([]byte(`{"type":"user","message":{"content":"ok"}}`), claude.Agent); err != nil {
+	if err := auditTextOnlyRecord([]byte(`{"type":"user","message":{"content":"ok"}}`), claude.Agent, catalog); err != nil {
 		t.Fatalf("known Claude record type rejected: %v", err)
 	}
 }
@@ -532,7 +545,7 @@ func TestTextOnlyAuditRejectsMalformedAndUnknownShapes(t *testing.T) {
 // stored checkpoint label.
 func TestRecoveryIssueRequiresEnabledFlag(t *testing.T) {
 	f, store, req := newRecoveryIssueWorld(t, recoveryTextTranscript(t))
-	callback := recoveryPackageVerifier(f.dataDir)
+	callback := recoveryPackageVerifier(f.dataDir, agentcatalog.Default())
 	if _, err := callback(context.Background(), f.state, f.copy, f.cp); err != nil {
 		t.Fatalf("fixture package is not structurally valid: %v", err)
 	}

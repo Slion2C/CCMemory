@@ -1,6 +1,7 @@
 package architecture
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -199,5 +200,75 @@ func TestProductionDependencies(t *testing.T) {
 	}
 	for pkg := range graph {
 		visit(pkg)
+	}
+}
+
+// TestAgentNamesStayInCatalogue ensures concrete Agent names and concrete Agent
+// package imports stay confined to the Agent implementations, catalogue,
+// handoff adapter, test helpers, and the legacy-flag bridge.
+func TestAgentNamesStayInCatalogue(t *testing.T) {
+	_, here, _, _ := runtime.Caller(0)
+	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
+	allowedFile := func(rel string) bool {
+		return strings.HasPrefix(rel, "internal/agents/") ||
+			strings.HasPrefix(rel, "internal/agentcatalog/") ||
+			strings.HasPrefix(rel, "internal/handoffadapter/") ||
+			strings.HasPrefix(rel, "internal/testsupport/") ||
+			rel == "internal/app/agent_catalog.go"
+	}
+	fset := token.NewFileSet()
+	for _, base := range []string{"internal", "cmd"} {
+		err := filepath.WalkDir(filepath.Join(root, base), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				if entry.Name() == "node_modules" || entry.Name() == "dist" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if allowedFile(rel) {
+				return nil
+			}
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			for _, spec := range file.Imports {
+				imp, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					return err
+				}
+				if strings.HasPrefix(imp, "agentrepo/internal/agents/") && imp != "agentrepo/internal/agents/command" {
+					pos := fset.Position(spec.Pos())
+					t.Errorf("%s:%d: forbidden concrete agent import %q", rel, pos.Line, imp)
+				}
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err == nil && (val == "claude" || val == "codex") {
+					pos := fset.Position(lit.Pos())
+					t.Errorf("%s:%d: forbidden agent name literal %q outside catalogue", rel, pos.Line, val)
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

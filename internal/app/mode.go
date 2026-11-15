@@ -384,7 +384,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	if err != nil {
 		return err
 	}
-	terminals.SetPreflight(localSessionPreflight(nil))
+	terminals.SetPreflight(localSessionPreflight(cfg.agentCatalog(), nil))
 	cfg.configureTerminal(terminals)
 	if cfg.NativeTerminal {
 		terminals.Open = terminal.OpenNative
@@ -627,8 +627,6 @@ func runRunner(ctx context.Context, cfg Config) error {
 	engine := runnerengine.New(runnerengine.Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
 		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
-		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
-		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
 		Agents:             catalog,
@@ -792,7 +790,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// separate switch that lets it issue or submit.
 		app.Recovery = lineage.NewRecoveryService(svc.db, lineage.RecoveryOptions{
 			Enabled:       cfg.RecoveryVerificationEnabled,
-			VerifyPackage: recoveryPackageVerifier(cfg.DataDir),
+			VerifyPackage: recoveryPackageVerifier(cfg.DataDir, agentCatalog),
 		})
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

@@ -27,10 +27,6 @@ type Client struct {
 	PairToken       string
 	DeviceName      string
 	AgentBins       []AgentBin
-	CodexBin        string
-	ClaudeBin       string
-	CodexHome       string
-	ClaudeHome      string
 	RedactText      func(string) string
 	Heartbeat       time.Duration
 	// ScanReport refreshes the Hub's listening candidates after a directory

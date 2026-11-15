@@ -2,6 +2,8 @@ package agentcatalog
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +35,10 @@ type Agent interface {
 	TurnEnded(raw []byte) bool
 	HistoryBase(path string) (string, error)
 	Occupied(home string, item sessions.Session) bool
+	WriterLockPath(home, sessionID string) string
+	WriterHeld(path string) (bool, error)
+	RecoveryRewriteData(manifest agentstate.Manifest) (json.RawMessage, error)
+	TextOnlyRecordType(typ string) bool
 	HomeFiles() []string
 
 	HandoffSource(cfg AgentConfig, deps HandoffDeps) handoffadapter.SourceRole
@@ -263,6 +269,41 @@ func (c *Catalog) HistoryBase(path, name string) (string, error) {
 func (c *Catalog) Occupied(home string, item sessions.Session) bool {
 	if agent, ok := c.byName[item.Agent]; ok {
 		return agent.Occupied(home, item)
+	}
+	return false
+}
+
+// WriterLockPath returns the native writer lock path for a session, or "" when
+// the Agent cannot detect another native writer.
+func (c *Catalog) WriterLockPath(agent, home, id string) string {
+	if a, ok := c.byName[agent]; ok {
+		return a.WriterLockPath(home, id)
+	}
+	return ""
+}
+
+// WriterHeld reports whether another native client holds the writer lock at path.
+func (c *Catalog) WriterHeld(agent, path string) (bool, error) {
+	if a, ok := c.byName[agent]; ok {
+		return a.WriterHeld(path)
+	}
+	return false, nil
+}
+
+// RecoveryRewriteData returns the adapter-owned rewrite parameters derived from
+// a server-side manifest for text-only recovery verification.
+func (c *Catalog) RecoveryRewriteData(manifest agentstate.Manifest) (json.RawMessage, error) {
+	if agent, ok := c.byName[manifest.Agent]; ok {
+		return agent.RecoveryRewriteData(manifest)
+	}
+	return nil, fmt.Errorf("%w: unsupported agent %q", agentstate.ErrUnsupported, manifest.Agent)
+}
+
+// TextOnlyRecordType reports whether typ is an accepted top-level transcript
+// record type for agent under text-only recovery verification.
+func (c *Catalog) TextOnlyRecordType(agent, typ string) bool {
+	if a, ok := c.byName[agent]; ok {
+		return a.TextOnlyRecordType(typ)
 	}
 	return false
 }

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -31,15 +30,19 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 	if workerExecutable != "" {
 		manager.Self = workerExecutable
 	}
-	manager.Executables["codex"] = cfg.CodexBin
-	manager.Executables["claude"] = cfg.ClaudeBin
+	cfg.configureTerminal(manager)
 	find := func(ctx context.Context, r sessions.RunView) (sessions.Session, error) {
 		if r.Home != "" {
-			roots := []sessions.Root{{Agent: "claude", Home: r.Home}, {Agent: "codex", Home: r.Home}}
+			catalog := cfg.agentCatalog()
+			var roots []sessions.Root
 			if r.Agent != "" {
 				roots = []sessions.Root{{Agent: r.Agent, Home: r.Home}}
+			} else {
+				for _, name := range catalog.Names() {
+					roots = append(roots, sessions.Root{Agent: name, Home: r.Home})
+				}
 			}
-			items, _ := sessionfs.New(roots, agentcatalog.Default().Transcripts()...).Refresh()
+			items, _ := sessionfs.New(roots, catalog.Transcripts()...).Refresh()
 			for _, item := range items {
 				if item.Key == r.NativeKey {
 					return item, nil

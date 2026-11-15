@@ -55,9 +55,15 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 	if err != nil {
 		return err
 	}
+	known := make(map[string]bool, len(s.Transcripts))
+	for _, adapter := range s.Transcripts {
+		if adapter != nil {
+			known[adapter.Name()] = true
+		}
+	}
 	for _, path := range paths {
 		agent := filepath.Base(path)
-		if agent == "codex" || agent == "claude" {
+		if known[agent] {
 			roots = append(roots, sessions.Root{Agent: agent, Home: path})
 		}
 	}
