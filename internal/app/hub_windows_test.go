@@ -121,7 +121,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 		defer seedCancel()
 		seed := exec.CommandContext(seedCtx, fake, "--print", "--session-id", "11111111-1111-4111-8111-111111111111", "Reply exactly workspace-test-ready. Do not use tools.")
 		seed.Dir = cwd
-		seed.Env = agentcommand.Environment("claude", homeA, os.Environ())
+		seed.Env = agentcommand.Environment(claude.CLI, homeA, os.Environ())
 		if _, err := seed.Output(); err != nil {
 			t.Fatalf("real Claude seed failed: %v", err)
 		}
@@ -319,7 +319,7 @@ func main(){a:=strings.Join(os.Args[1:]," ");if strings.Contains(a,"--version"){
 				defer finish()
 				cli := exec.CommandContext(resolveCtx, fake, "--print", "--resume", "11111111-1111-4111-8111-111111111111", "--dangerously-skip-permissions", "This is an isolated integration test repository. Resolve the conflict in wip.txt by writing exactly resolved by Claude followed by a newline. Use a file editing tool. Do not run git add or git commit. Then reply done.")
 				cli.Dir = targetRepo
-				cli.Env = agentcommand.Environment("claude", nativeHome, os.Environ())
+				cli.Env = agentcommand.Environment(claude.CLI, nativeHome, os.Environ())
 				if _, err := cli.Output(); err != nil {
 					t.Fatalf("real Claude conflict resolution failed: %v", err)
 				}

@@ -61,7 +61,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	bins := make([]runner.AgentBin, 0)
 	if cfg.Agents != nil {
 		for _, name := range cfg.Agents.Names() {
-			bins = append(bins, runner.AgentBin{Name: name, Bin: cfg.Agents.Executable(name)})
+			bins = append(bins, runner.AgentBin{CLI: cfg.Agents.CLI(name), Bin: cfg.Agents.Executable(name)})
 		}
 	}
 	client := &runner.Client{
@@ -72,8 +72,6 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		PairToken:       cfg.PairToken,
 		DeviceName:      cfg.DeviceName,
 		AgentBins:       bins,
-		CodexBin:        cfg.CodexBin,
-		ClaudeBin:       cfg.ClaudeBin,
 		RedactText:      redact.Text,
 		Executor:        cfg.Executor,
 	}

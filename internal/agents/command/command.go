@@ -10,16 +10,43 @@ import (
 	"strings"
 )
 
+// CLI is the launch-time knowledge of one Agent executable. Each Agent package
+// exports its own value; this package holds no list of Agents.
+type CLI struct {
+	// Name is the PATH lookup name, the Agent identifier and the stem of the
+	// legacy --<name>-bin flag.
+	Name string `json:"name"`
+	// HomeEnv names the environment variable that points the CLI at a native
+	// home. Empty means the CLI has no home override.
+	HomeEnv string `json:"homeEnv,omitempty"`
+	// HomeParent marks a variable that names the directory containing the
+	// native home rather than the home itself (Gemini's GEMINI_CLI_HOME).
+	HomeParent bool `json:"homeParent,omitempty"`
+	// Entries are npm global-layout entry points, relative to a shim's
+	// directory, used when a wrapper's contents cannot be understood.
+	Entries []string `json:"entries,omitempty"`
+	// DaemonOptOut is a flag prepended to a terminal launch when the CLI's
+	// --help lists it, keeping the TUI inside the supervised process tree.
+	DaemonOptOut string `json:"daemonOptOut,omitempty"`
+	// Hooks names the launch-scoped hook injection the terminal worker uses.
+	// Empty means the CLI has no process-scoped hook configuration.
+	Hooks string `json:"hooks,omitempty"`
+}
+
+// HookSettingsJSON injects hooks as a JSON string passed with --settings.
+const HookSettingsJSON = "settings-json"
+
 // Resolve finds the real entry point for an Agent CLI. empty override means
-// "look on PATH"; a non-empty override is --codex-bin / --claude-bin.
+// "look on PATH"; a non-empty override is --<agent>-bin or --agent-bin.
 //
 // On Windows, PATH hits npm's .cmd / .ps1 shims, which cannot carry a PTY.
 // Looking only at exec.LookPath would pass unit tests and fail against a real
 // Codex install, so wrapper contents and the standard vendor layout are both
 // consulted.
-func Resolve(agent, override string) (string, error) {
-	if agent != "codex" && agent != "claude" {
-		return "", fmt.Errorf("不支持的 Agent：%s", agent)
+func Resolve(cli CLI, override string) (string, error) {
+	agent := cli.Name
+	if agent == "" {
+		return "", fmt.Errorf("缺少 Agent 名称")
 	}
 	if override != "" {
 		absolute, err := filepath.Abs(override)
@@ -30,30 +57,24 @@ func Resolve(agent, override string) (string, error) {
 		if err != nil || st.IsDir() {
 			return "", fmt.Errorf("--%s-bin 指定的可执行文件不存在：%s", agent, override)
 		}
-		return realEntry(agent, absolute)
+		return realEntry(cli, absolute)
 	}
 	found, err := exec.LookPath(agent)
 	if err != nil {
 		return "", fmt.Errorf("未找到 %s；请先安装并加入 PATH，或用 --%s-bin 指定可执行文件", agent, agent)
 	}
-	return realEntry(agent, found)
+	return realEntry(cli, found)
 }
 
 var nodeModulesEntry = regexp.MustCompile(`node_modules[\\/][^"'\s)]+`)
 
-// knownEntries is the standard npm global layout, used when a wrapper's
-// contents cannot be understood. Keep in sync with the wrapper scan above.
-var knownEntries = map[string][]string{
-	"codex":  {"node_modules/@openai/codex/bin/codex.js"},
-	"claude": {"node_modules/@anthropic-ai/claude-code/bin/claude.exe"},
-}
-
 // realEntry turns a PATH hit or an override into something a PTY can start.
-func realEntry(agent, path string) (string, error) {
+func realEntry(cli CLI, path string) (string, error) {
+	agent := cli.Name
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".cmd", ".bat", ".ps1":
-		entry, err := wrapperEntry(agent, path)
+		entry, err := wrapperEntry(cli, path)
 		if err != nil {
 			return "", err
 		}
@@ -74,7 +95,8 @@ func realEntry(agent, path string) (string, error) {
 
 // wrapperEntry reads an npm shim and resolves the package entry it references.
 // Falling back to the known vendor layout keeps hand-written shims working.
-func wrapperEntry(agent, wrapper string) (string, error) {
+func wrapperEntry(cli CLI, wrapper string) (string, error) {
+	agent := cli.Name
 	dir := filepath.Dir(wrapper)
 	if data, err := os.ReadFile(wrapper); err == nil {
 		for _, match := range nodeModulesEntry.FindAllString(string(data), -1) {
@@ -84,7 +106,7 @@ func wrapperEntry(agent, wrapper string) (string, error) {
 			}
 		}
 	}
-	for _, rel := range knownEntries[agent] {
+	for _, rel := range cli.Entries {
 		candidate := filepath.Join(dir, filepath.FromSlash(rel))
 		if supportedEntry(candidate) {
 			return candidate, nil
@@ -124,7 +146,7 @@ func nodeRuntime(entry string) (string, error) {
 	if node, err := exec.LookPath("node"); err == nil {
 		return node, nil
 	}
-	return "", fmt.Errorf("已找到 JavaScript 入口 %s，但未找到 Node.js 运行时；请安装 Node.js 或改用 --codex-bin/--claude-bin 指定可执行文件", filepath.Base(entry))
+	return "", fmt.Errorf("已找到 JavaScript 入口 %s，但未找到 Node.js 运行时；请安装 Node.js 或改用 --agent-bin 指定可执行文件", filepath.Base(entry))
 }
 
 // Program is the command line used to start an agent entry. JavaScript
@@ -143,14 +165,14 @@ func Program(executable string, args ...string) (string, []string, error) {
 	}
 }
 
-// environment replaces (never duplicates) the Agent's native home variable.
-func Environment(agent, home string, base []string) []string {
-	if home == "" {
+// Environment replaces (never duplicates) the Agent's native home variable.
+func Environment(cli CLI, home string, base []string) []string {
+	name := cli.HomeEnv
+	if home == "" || name == "" {
 		return base
 	}
-	name := "CODEX_HOME"
-	if agent == "claude" {
-		name = "CLAUDE_CONFIG_DIR"
+	if cli.HomeParent {
+		home = filepath.Dir(home)
 	}
 	out := make([]string, 0, len(base)+1)
 	for _, value := range base {

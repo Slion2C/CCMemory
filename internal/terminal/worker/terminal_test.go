@@ -1,6 +1,7 @@
 package worker
 
 import (
+	claude "agentrepo/internal/agents/claude"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -140,12 +141,24 @@ func TestCommandPointsAtNativeCWDAndHome(t *testing.T) {
 	}
 }
 
+func TestCommandRejectsLaunchWithoutMatchingDescriptor(t *testing.T) {
+	exe := selfExecutable(t)
+	for name, spec := range map[string]terminal.Spec{
+		"missing":  {Agent: "codex", CWD: t.TempDir(), Executable: exe},
+		"mismatch": {Agent: "codex", CLI: claude.CLI, CWD: t.TempDir(), Executable: exe},
+	} {
+		if _, err := Command(spec); err == nil {
+			t.Fatalf("%s descriptor accepted", name)
+		}
+	}
+}
+
 func TestCommandRejectsShellWrappers(t *testing.T) {
 	cwd := t.TempDir()
 	for _, name := range []string{"codex.cmd", "codex.ps1", "codex.bat"} {
 		exe := filepath.Join(t.TempDir(), name)
 		WriteTestFile(t, exe, "")
-		spec := terminal.Spec{Agent: "codex", CWD: cwd, Executable: exe}
+		spec := withCLI(terminal.Spec{Agent: "codex", CWD: cwd, Executable: exe})
 		if _, err := Command(spec); err == nil {
 			t.Fatalf("%s accepted for PTY execution", name)
 		}

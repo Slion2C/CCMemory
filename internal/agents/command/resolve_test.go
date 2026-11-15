@@ -8,6 +8,13 @@ import (
 	"testing"
 )
 
+// Test descriptors mirror the Agent packages' exported CLI values; this
+// package cannot import them without a cycle.
+var (
+	codexCLI  = CLI{Name: "codex", HomeEnv: "CODEX_HOME", Entries: []string{"node_modules/@openai/codex/bin/codex.js"}, DaemonOptOut: "--no-daemon"}
+	claudeCLI = CLI{Name: "claude", HomeEnv: "CLAUDE_CONFIG_DIR", Entries: []string{"node_modules/@anthropic-ai/claude-code/bin/claude.exe"}, Hooks: HookSettingsJSON}
+)
+
 func WriteTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -33,7 +40,7 @@ func TestResolveFindsNpmEntryPoints(t *testing.T) {
 	WriteTestFile(t, codexEntry, "")
 	t.Setenv("PATH", bin)
 
-	got, err := Resolve("codex", "")
+	got, err := Resolve(codexCLI, "")
 	if err != nil {
 		t.Fatalf("resolve codex: %v", err)
 	}
@@ -48,7 +55,7 @@ func TestResolveFindsNpmEntryPoints(t *testing.T) {
 	WriteTestFile(t, claudeEntry, "")
 	t.Setenv("PATH", claudeBin)
 
-	got, err = Resolve("claude", "")
+	got, err = Resolve(claudeCLI, "")
 	if err != nil {
 		t.Fatalf("resolve claude: %v", err)
 	}
@@ -59,7 +66,7 @@ func TestResolveFindsNpmEntryPoints(t *testing.T) {
 
 func TestResolveMissingAgentExplainsInstallAndOverride(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	_, err := Resolve("codex", "")
+	_, err := Resolve(codexCLI, "")
 	if err == nil {
 		t.Fatal("missing codex resolved")
 	}
@@ -77,7 +84,7 @@ func TestResolveWrapperWithoutEntryPointAsksForOverride(t *testing.T) {
 	bin := t.TempDir()
 	WriteTestFile(t, filepath.Join(bin, "codex.cmd"), "echo not a real wrapper\r\n")
 	t.Setenv("PATH", bin)
-	_, err := Resolve("codex", "")
+	_, err := Resolve(codexCLI, "")
 	if err == nil {
 		t.Fatal("unresolvable wrapper accepted")
 	}
@@ -91,7 +98,7 @@ func TestResolveOverride(t *testing.T) {
 	real := filepath.Join(dir, "codex-real.exe")
 	WriteTestFile(t, real, "")
 
-	got, err := Resolve("codex", real)
+	got, err := Resolve(codexCLI, real)
 	if err != nil {
 		t.Fatalf("override: %v", err)
 	}
@@ -99,7 +106,7 @@ func TestResolveOverride(t *testing.T) {
 		t.Fatalf("override resolved to %q, want %q", got, real)
 	}
 
-	if _, err = Resolve("codex", filepath.Join(dir, "missing.exe")); err == nil {
+	if _, err = Resolve(codexCLI, filepath.Join(dir, "missing.exe")); err == nil {
 		t.Fatal("missing override accepted")
 	} else if !strings.Contains(err.Error(), "不存在") {
 		t.Fatalf("missing override error = %q", err)
@@ -110,7 +117,7 @@ func TestResolveOverride(t *testing.T) {
 		wrapper := filepath.Join(dir, "codex.cmd")
 		WriteTestFile(t, wrapper, "& \"$basedir/node_modules/@openai/codex/bin/codex.js\" %*\r\n")
 		WriteTestFile(t, filepath.Join(dir, "node_modules", "@openai", "codex", "bin", "codex.js"), "")
-		got, err = Resolve("codex", wrapper)
+		got, err = Resolve(codexCLI, wrapper)
 		if err != nil {
 			t.Fatalf("wrapper override: %v", err)
 		}
@@ -120,9 +127,26 @@ func TestResolveOverride(t *testing.T) {
 	}
 }
 
-func TestResolveRejectsUnsupportedAgent(t *testing.T) {
-	if _, err := Resolve("cursor", ""); err == nil {
-		t.Fatal("unsupported agent resolved")
+func TestResolveRejectsUnnamedAgent(t *testing.T) {
+	if _, err := Resolve(CLI{}, ""); err == nil {
+		t.Fatal("unnamed agent resolved")
+	}
+}
+
+func TestEnvironmentReplacesHomeVariable(t *testing.T) {
+	base := []string{"PATH=/bin", "codex_home=/stale"}
+	got := Environment(codexCLI, "/new", base)
+	want := []string{"PATH=/bin", "CODEX_HOME=/new"}
+	if strings.Join(got, ";") != strings.Join(want, ";") {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	if got := Environment(CLI{Name: "plain"}, "/new", base); len(got) != len(base) {
+		t.Fatalf("CLI without HomeEnv changed env: %v", got)
+	}
+	parent := CLI{Name: "gemini", HomeEnv: "GEMINI_CLI_HOME", HomeParent: true}
+	got = Environment(parent, filepath.Join("u", ".gemini"), nil)
+	if len(got) != 1 || got[0] != "GEMINI_CLI_HOME=u" {
+		t.Fatalf("parent home = %v", got)
 	}
 }
 
@@ -135,7 +159,7 @@ func TestNodeRuntimeMissingIsReadable(t *testing.T) {
 	WriteTestFile(t, entry, "")
 	t.Setenv("PATH", t.TempDir())
 	// Resolve must not silently return a .js entry the worker cannot execute.
-	_, err := Resolve("codex", entry)
+	_, err := Resolve(codexCLI, entry)
 	if err == nil {
 		t.Fatal(".js entry without node accepted")
 	}

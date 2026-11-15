@@ -1,6 +1,7 @@
 package codex
 
 import (
+	command "agentrepo/internal/agents/command"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,6 +87,9 @@ func (State) ParseAuth(text string) (agentstate.AuthStatus, error) {
 		return agentstate.AuthStatus{Detail: "无法确认 Codex 登录状态，请在目标设备运行 codex login"}, nil
 	}
 }
+
+// CLI returns the executable descriptor used by readiness probes.
+func (State) CLI() command.CLI { return CLI }
 
 func (State) ResolveHome(explicit string) (string, error) {
 	if explicit != "" {

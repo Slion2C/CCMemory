@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	command "agentrepo/internal/agents/command"
 	sessions "agentrepo/internal/sessions"
 )
 
@@ -108,6 +109,8 @@ type Adapter interface {
 	// Rewrite streams one transformable file to dst.
 	Rewrite(ctx context.Context, dst io.Writer, src io.Reader, opts RewriteOptions) (RewriteStats, error)
 
+	// CLI is the executable descriptor the readiness probes resolve.
+	CLI() command.CLI
 	// ResolveHome returns the Agent's config home, applying an explicit override.
 	ResolveHome(explicit string) (string, error)
 	// ProbeEnv returns base with the Agent's config-home variable set.

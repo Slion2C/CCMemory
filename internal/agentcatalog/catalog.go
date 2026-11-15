@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"agentrepo/internal/agents/command"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffadapter"
@@ -217,6 +218,15 @@ func (c *Catalog) Adapters() []agentstate.Adapter {
 // Agent set.
 func (c *Catalog) StateEngineWithAttachments(policy agentstate.AttachmentPolicy) (*agentstate.Engine, error) {
 	return agentstate.NewWithAttachmentPolicy(policy, c.Adapters()...)
+}
+
+// CLI returns one Agent's executable descriptor. An unknown name yields a
+// descriptor that carries only the name, so Resolve reports a readable error.
+func (c *Catalog) CLI(name string) command.CLI {
+	if agent, ok := c.byName[name]; ok {
+		return agent.State().CLI()
+	}
+	return command.CLI{Name: name}
 }
 
 // Executable returns one Agent's configured binary, or "".

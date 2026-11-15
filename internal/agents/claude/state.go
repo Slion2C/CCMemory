@@ -1,6 +1,7 @@
 package claude
 
 import (
+	command "agentrepo/internal/agents/command"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,9 @@ func (State) Name() string { return Agent }
 func (State) VersionRange() (agentstate.Version, agentstate.Version) {
 	return agentstate.MustParseVersion(MinCLIVersion), agentstate.MustParseVersion(MaxCLIVersion)
 }
+
+// CLI returns the executable descriptor used by readiness probes.
+func (State) CLI() command.CLI { return CLI }
 
 func (State) ResolveHome(explicit string) (string, error) {
 	if explicit != "" {

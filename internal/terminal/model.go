@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	command "agentrepo/internal/agents/command"
 	"time"
 )
 
@@ -30,15 +31,18 @@ type Spec struct {
 	Key string `json:"key"`
 	// LockKey identifies the physical native copy. Key remains the catalog key.
 	// Empty in older records, whose workers still lock Key.
-	LockKey         string   `json:"lockKey,omitempty"`
-	Agent           string   `json:"agent"`
-	SessionID       string   `json:"sessionId"`
-	CWD             string   `json:"cwd"`
-	Home            string   `json:"home"`
-	Executable      string   `json:"executable"`
-	Args            []string `json:"args"`
-	DiscoveryReady  bool     `json:"discoveryReady,omitempty"`
-	KnownSessionIDs []string `json:"knownSessionIds,omitempty"`
+	LockKey    string `json:"lockKey,omitempty"`
+	Agent      string `json:"agent"`
+	SessionID  string `json:"sessionId"`
+	CWD        string `json:"cwd"`
+	Home       string `json:"home"`
+	Executable string `json:"executable"`
+	// CLI is the Agent's executable descriptor, captured when the launch is
+	// built so the worker needs no Agent list of its own.
+	CLI             command.CLI `json:"cli"`
+	Args            []string    `json:"args"`
+	DiscoveryReady  bool        `json:"discoveryReady,omitempty"`
+	KnownSessionIDs []string    `json:"knownSessionIds,omitempty"`
 	// Writable is the protocol-level browser-input switch. It is false unless a
 	// browser explicitly enables it; both the service proxy and the worker drop
 	// browser input while it stays false.

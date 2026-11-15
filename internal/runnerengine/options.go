@@ -1,6 +1,7 @@
 package runnerengine
 
 import (
+	command "agentrepo/internal/agents/command"
 	"context"
 	"time"
 
@@ -44,6 +45,7 @@ type AgentCapabilities interface {
 	HomeFiles(agent string) []string
 	Home(agent string) string
 	Executable(agent string) string
+	CLI(agent string) command.CLI
 	InferAgent(id string) string
 	Names() []string
 }

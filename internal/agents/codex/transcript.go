@@ -1,6 +1,7 @@
 package codex
 
 import (
+	command "agentrepo/internal/agents/command"
 	"bufio"
 	"bytes"
 	"encoding/json"
@@ -34,6 +35,9 @@ func (Transcript) RootDir(home string) string { return filepath.Join(home, "sess
 func (Transcript) Match(rel string) bool {
 	return strings.HasSuffix(strings.ToLower(filepath.ToSlash(rel)), ".jsonl")
 }
+
+// CLI returns the executable descriptor terminal launches use.
+func (Transcript) CLI() command.CLI { return CLI }
 
 func (Transcript) ResumeArgs(id string) []string {
 	if id == "" {

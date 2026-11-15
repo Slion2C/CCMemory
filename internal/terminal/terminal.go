@@ -70,10 +70,12 @@ func conflictFor(launch Launch, message string) error {
 	return &LaunchError{Message: message, LaunchID: launch.ID, Status: launch.Status}
 }
 
-// CommandAdapter supplies Agent-specific resume arguments.
+// CommandAdapter supplies Agent-specific resume arguments and the executable
+// descriptor (home variable, npm entries, hook style).
 type CommandAdapter interface {
 	Name() string
 	ResumeArgs(string) []string
+	CLI() command.CLI
 }
 
 // Manager owns the launch registry under one data directory.
@@ -295,13 +297,18 @@ func Build(agent, id, cwd, home, executable string, adapters ...CommandAdapter) 
 	if id != "" && !sessions.ValidSessionID(id) {
 		return spec, Launchf("原生会话 ID 不是有效的 UUID，无法恢复：%s", id)
 	}
-	resolved, err := command.Resolve(agent, executable)
+	cli := adapter.CLI()
+	if cli.Name == "" {
+		cli.Name = agent
+	}
+	resolved, err := command.Resolve(cli, executable)
 	if err != nil {
 		return spec, Launchf("%s", err)
 	}
 	spec.Executable = resolved
+	spec.CLI = cli
 	spec.Args = append([]string{}, adapter.ResumeArgs(id)...)
-	spec.Args = command.ManagedArgs(agent, resolved, spec.Args)
+	spec.Args = command.ManagedArgs(cli, resolved, spec.Args)
 	return spec, nil
 }
 

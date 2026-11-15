@@ -269,7 +269,7 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	// Launch-scoped hook injection happens after the channel exists because the
 	// Agent must be told where to report. Claude takes the whole configuration
 	// as a command-line JSON string, so nothing global is edited.
-	hookArgs, hookEnv := hookInjection(spec.Agent, endpoint)
+	hookArgs, hookEnv := hookInjection(spec.CLI, endpoint)
 	cmd.Args = append(cmd.Args, hookArgs...)
 	cmd.Env = append(cmd.Env, hookEnv...)
 	if len(hookArgs) > 0 {

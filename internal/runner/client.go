@@ -158,14 +158,8 @@ func (c *Client) ensureToken(ctx context.Context, id *Identity, runtimeID string
 	return nil
 }
 
-// agentBins keeps the legacy two-field configuration working while callers
-// migrate to the catalogue-provided list.
-func (c *Client) agentBins() []AgentBin {
-	if len(c.AgentBins) > 0 {
-		return c.AgentBins
-	}
-	return []AgentBin{{Name: "codex", Bin: c.CodexBin}, {Name: "claude", Bin: c.ClaudeBin}}
-}
+// agentBins is the catalogue-provided Agent list.
+func (c *Client) agentBins() []AgentBin { return c.AgentBins }
 
 func (c *Client) pair(ctx context.Context, id Identity, runtimeID string) (string, error) {
 	snap := Probe(c.agentBins())

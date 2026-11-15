@@ -48,7 +48,7 @@ func (e *Engine) ProbeTargetFor(ctx context.Context, agent, bin, home string) (T
 	}
 	target.Home = resolvedHome
 
-	executable, err := command.Resolve(agent, bin)
+	executable, err := command.Resolve(adapter.CLI(), bin)
 	if err != nil {
 		return target, fmt.Errorf("%w：%v", ErrCLIUnavailable, err)
 	}

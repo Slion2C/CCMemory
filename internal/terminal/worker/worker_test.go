@@ -1,6 +1,8 @@
 package worker
 
 import (
+	claude "agentrepo/internal/agents/claude"
+	codex "agentrepo/internal/agents/codex"
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,8 +24,23 @@ import (
 	"golang.org/x/term"
 )
 
+// withCLI records the executable descriptor a real launch captures at Build time.
+func withCLI(spec terminal.Spec) terminal.Spec {
+	if spec.CLI.Name != "" {
+		return spec
+	}
+	switch spec.Agent {
+	case codex.CodexAgent:
+		spec.CLI = codex.CLI
+	case claude.Agent:
+		spec.CLI = claude.CLI
+	}
+	return spec
+}
+
 func writeLaunchSpec(t *testing.T, dir string, spec terminal.Spec) string {
 	t.Helper()
+	spec = withCLI(spec)
 	if spec.ID == "" {
 		spec.ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	}
