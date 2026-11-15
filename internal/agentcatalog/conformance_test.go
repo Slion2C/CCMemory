@@ -105,10 +105,27 @@ func TestDefaultAgentsConformance(t *testing.T) {
 			// Zero AgentConfig and zero HandoffDeps must not panic.
 			_ = agent.HandoffSource(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{})
 			_ = agent.HandoffTarget(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{})
+
+			isolatedRoot := filepath.Join(t.TempDir(), "isolated-home")
+			mapped := agent.NativeHome(isolatedRoot)
+			if mapped == "" {
+				t.Fatal("NativeHome returned empty")
+			}
+			if !filepath.IsAbs(mapped) {
+				t.Fatalf("NativeHome(%q) = %q, want absolute path", isolatedRoot, mapped)
+			}
+			rel, err := filepath.Rel(isolatedRoot, mapped)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				t.Fatalf("NativeHome(%q) = %q escapes root (rel=%q, err=%v)", isolatedRoot, mapped, rel, err)
+			}
 		})
 	}
 
 	if got := agentcatalog.Default().WriterLockPath("unknown-agent", t.TempDir(), sampleUUID); got != "" {
 		t.Fatalf("WriterLockPath for unknown agent = %q, want empty", got)
+	}
+	unknownRoot := filepath.Join(t.TempDir(), "unknown-home")
+	if got := agentcatalog.Default().NativeHome("unknown-agent", unknownRoot); got != unknownRoot {
+		t.Fatalf("NativeHome for unknown agent = %q, want %q", got, unknownRoot)
 	}
 }

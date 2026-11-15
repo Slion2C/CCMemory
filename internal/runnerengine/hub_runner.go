@@ -95,7 +95,9 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 	auditAfter := map[string]time.Time{}
 	var workspaceReportAfter time.Time
 	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
-		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...).Refresh()
+		cat := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...)
+		cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+		items, _ := cat.Refresh()
 		if len(items) > 1 {
 			return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
 		}
@@ -325,6 +327,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", ManagedDirectoryKey(state.ID))
 	home := filepath.Join(cfg.DataDir, "runner", "homes", ManagedDirectoryKey(state.ID), agent)
+	if cfg.Agents != nil {
+		home = cfg.Agents.NativeHome(agent, home)
+	}
 	for _, c := range snap.Copies {
 		if c.ID == state.DeviceCopies[run.Runtime.DeviceID] && c.DeviceID == run.Runtime.DeviceID && c.LineageID == state.ID && c.HomeID != "" {
 			home = c.HomeID
@@ -543,7 +548,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			}
 		}
 	}
-	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...).Refresh()
+	cat := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...)
+	cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+	restored, _ := cat.Refresh()
 	var item sessions.Session
 	for _, v := range restored {
 		if v.ID == manifest.NativeSessionID && pathidentity.SameExisting(v.CWD, target.CWD) {

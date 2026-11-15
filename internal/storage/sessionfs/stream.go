@@ -31,12 +31,18 @@ const (
 	streamWait = 3 * time.Second
 	// turnTailBytes is how much of the file the turn-state fallback inspects.
 	turnTailBytes = 64 << 10
+	// defaultMaterializeInterval bounds how often live streams refresh a
+	// derived transcript from its native store.
+	defaultMaterializeInterval = 2 * time.Second
+	streamMaterializeTimeout   = 10 * time.Second
 )
 
 // Streamer opens live transcript streams. It is a capability the composition
 // root wires from the same adapter list the catalog uses.
 type Streamer struct {
-	Adapters []sessions.TranscriptAdapter
+	Adapters            []sessions.TranscriptAdapter
+	DerivedDir          string
+	MaterializeInterval time.Duration
 }
 
 // OpenStream starts one live view. The native file is only ever opened for
@@ -61,12 +67,20 @@ func (s Streamer) OpenStream(session sessions.Session, tailBytes int64) (session
 	if tailBytes > maxStreamTail {
 		tailBytes = maxStreamTail
 	}
+	interval := s.MaterializeInterval
+	if interval <= 0 {
+		interval = defaultMaterializeInterval
+	}
 	return &streamSource{
-		path:       session.File,
-		adapter:    adapter,
-		tail:       tailBytes,
-		offset:     -1,
-		lastChange: time.Now(),
+		path:                session.File,
+		home:                session.Home,
+		sessionID:           session.ID,
+		derivedDir:          s.DerivedDir,
+		materializeInterval: interval,
+		adapter:             adapter,
+		tail:                tailBytes,
+		offset:              -1,
+		lastChange:          time.Now(),
 	}, nil
 }
 
@@ -119,18 +133,23 @@ func tailTurnState(path string, inspector interface {
 }
 
 type streamSource struct {
-	path       string
-	adapter    sessions.TranscriptAdapter
-	tail       int64
-	offset     int64
-	headHash   string
-	headLen    int64
-	anchorHash string
-	anchorEnd  int64
-	observed   os.FileInfo
-	started    bool
-	lastChange time.Time
-	closed     bool
+	path                string
+	home                string
+	sessionID           string
+	derivedDir          string
+	materializeInterval time.Duration
+	lastMaterialize     time.Time
+	adapter             sessions.TranscriptAdapter
+	tail                int64
+	offset              int64
+	headHash            string
+	headLen             int64
+	anchorHash          string
+	anchorEnd           int64
+	observed            os.FileInfo
+	started             bool
+	lastChange          time.Time
+	closed              bool
 }
 
 func (s *streamSource) Close() error {
@@ -156,7 +175,7 @@ func (s *streamSource) Next(ctx context.Context) (sessions.StreamFrame, bool, er
 	}
 	deadline := time.Now().Add(streamWait)
 	for {
-		frame, ok, err := s.poll()
+		frame, ok, err := s.poll(ctx)
 		if err != nil || ok {
 			return frame, ok, err
 		}
@@ -316,11 +335,12 @@ func (s *streamSource) windowStart() (int64, int64, error) {
 }
 
 // poll reads records written since the last frame.
-func (s *streamSource) poll() (sessions.StreamFrame, bool, error) {
+func (s *streamSource) poll(ctx context.Context) (sessions.StreamFrame, bool, error) {
 	if s.offset < 0 {
 		frame, err := s.open("backlog")
 		return frame, true, err
 	}
+	s.maybeMaterialize(ctx)
 	info, err := os.Stat(s.path)
 	if err != nil {
 		return sessions.StreamFrame{}, false, err
@@ -368,6 +388,26 @@ func (s *streamSource) poll() (sessions.StreamFrame, bool, error) {
 		FileHeadHash: read.FileHeadHash,
 		TurnState:    s.turnState(),
 	}, true, nil
+}
+
+// maybeMaterialize refreshes the derived log for a materializing adapter at
+// most once per MaterializeInterval. Errors are ignored so the previous valid
+// derived file continues to stream.
+func (s *streamSource) maybeMaterialize(ctx context.Context) {
+	if s.derivedDir == "" || s.home == "" || s.sessionID == "" {
+		return
+	}
+	materializer, ok := s.adapter.(sessions.TranscriptMaterializer)
+	if !ok {
+		return
+	}
+	if !s.lastMaterialize.IsZero() && time.Since(s.lastMaterialize) < s.materializeInterval {
+		return
+	}
+	matCtx, cancel := context.WithTimeout(ctx, streamMaterializeTimeout)
+	defer cancel()
+	_, _ = materializer.MaterializeSession(matCtx, s.home, DerivedRoot(s.derivedDir, s.adapter.Name(), s.home), s.sessionID)
+	s.lastMaterialize = time.Now()
 }
 
 // reopen rebuilds the initial window after the native file changed identity.

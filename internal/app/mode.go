@@ -356,7 +356,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, cfg.agentCatalog().Roots(), true, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, cfg.agentCatalog().Roots(), cfg.agentCatalog().Transcripts(), true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -430,7 +430,7 @@ func runHub(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, nil, false, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, nil, cfg.agentCatalog().Transcripts(), false, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -592,7 +592,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	for _, adapter := range catalog.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir}
+	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir, NativeHome: catalog.NativeHome}
 	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
 	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
@@ -720,10 +720,12 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		_ = listener.Close()
 		return err
 	}
+	derivedDir := sessionfs.DerivedBase(cfg.DataDir)
+	transcripts := cfg.agentCatalog().Transcripts()
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
-		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
-		Activity:     sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
+		Streams:      sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
+		Activity:     sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),

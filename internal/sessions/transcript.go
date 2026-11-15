@@ -1,5 +1,7 @@
 package sessions
 
+import "context"
+
 // Info is the Agent-neutral identity the catalog needs from one transcript.
 type TranscriptInfo struct {
 	ID    string
@@ -33,4 +35,22 @@ type TranscriptAdapter interface {
 	// ResumeArgs returns the native CLI arguments that resume a session by ID.
 	// A new session (empty ID) needs no resume arguments.
 	ResumeArgs(id string) []string
+}
+
+// TranscriptMaterializer is implemented by a TranscriptAdapter whose native
+// store is not an append-only JSONL log. The adapter keeps one derived,
+// append-only JSONL per native session under dir; discovery, history, live
+// streams and checkpoints read those files instead of the native store.
+type TranscriptMaterializer interface {
+	// Materialize brings the derived logs of every session under the native
+	// home up to date in dir. It must never write, migrate or lock the native
+	// store. Non-fatal problems are returned as warnings.
+	Materialize(ctx context.Context, home, dir string) ([]Warning, error)
+	// MaterializeSession refreshes one session's derived log. Live streams and
+	// history reads call it between polls.
+	//
+	// Both methods may be called concurrently for the same dir (a catalog scan,
+	// a live stream and a history read); implementations must serialize their
+	// own writes to one derived file.
+	MaterializeSession(ctx context.Context, home, dir, id string) ([]Warning, error)
 }

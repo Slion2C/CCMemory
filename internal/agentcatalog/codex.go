@@ -23,6 +23,7 @@ func (codexAgent) Fallback() bool         { return true }
 
 func (codexAgent) Transcript() sessions.TranscriptAdapter { return codex.Transcript{} }
 func (codexAgent) State() agentstate.Adapter              { return codex.State{} }
+func (codexAgent) NativeHome(root string) string          { return root }
 func (codexAgent) TurnEnded(raw []byte) bool              { return codex.TurnEnded(raw) }
 func (codexAgent) HistoryBase(path string) (string, error) {
 	return codex.HistoryBase(path)

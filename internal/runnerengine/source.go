@@ -17,6 +17,7 @@ type Source struct {
 	Roots       []sessions.Root
 	Transcripts []sessions.TranscriptAdapter
 	Dir         string
+	NativeHome  func(agent, root string) string
 	All         bool
 	Fast        bool
 	discovery   *discovery
@@ -25,7 +26,7 @@ type Source struct {
 
 // ProtocolView returns the protocol-facing view over the same discovery cache.
 func (s *Source) ProtocolView() *Source {
-	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
+	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, NativeHome: s.NativeHome, All: true, Fast: true, discovery: s.scanCache()}
 }
 
 type discovery struct {
@@ -64,7 +65,11 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 	for _, path := range paths {
 		agent := filepath.Base(path)
 		if known[agent] {
-			roots = append(roots, sessions.Root{Agent: agent, Home: path})
+			home := path
+			if s.NativeHome != nil {
+				home = s.NativeHome(agent, path)
+			}
+			roots = append(roots, sessions.Root{Agent: agent, Home: home})
 		}
 	}
 	if d.catalogs == nil {
@@ -79,6 +84,9 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 		catalog := d.catalogs[key]
 		if catalog == nil {
 			catalog = sessionfs.New([]sessions.Root{root}, s.Transcripts...)
+			if s.Dir != "" {
+				catalog.DerivedDir = sessionfs.DerivedBase(s.Dir)
+			}
 			d.catalogs[key] = catalog
 		}
 		items, _ := catalog.Refresh()

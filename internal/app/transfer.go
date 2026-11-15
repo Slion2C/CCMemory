@@ -82,7 +82,7 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 		bin, home := catalog.Executable(manifest.Agent), catalog.Home(manifest.Agent)
 		if t.Target.RuntimeGeneration > 0 {
 			sum := sha256.Sum256([]byte(t.Target.ID))
-			home = filepath.Join(cfg.DataDir, "runner", "homes", hex.EncodeToString(sum[:]), manifest.Agent)
+			home = catalog.NativeHome(manifest.Agent, filepath.Join(cfg.DataDir, "runner", "homes", hex.EncodeToString(sum[:]), manifest.Agent))
 			if err := os.MkdirAll(home, 0700); err != nil {
 				return report, err
 			}
@@ -111,7 +111,9 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 			}
 			err = engine.ApplyRestore(ctx, plan)
 			if err == nil && t.Target.RuntimeGeneration > 0 {
-				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, catalog.Transcripts()...).Refresh()
+				cat := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, catalog.Transcripts()...)
+				cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+				items, _ := cat.Refresh()
 				for _, item := range items {
 					if item.Key == t.Target.NativeKey {
 						if known, ok := source.(interface{ Remember(sessions.Session) }); ok {

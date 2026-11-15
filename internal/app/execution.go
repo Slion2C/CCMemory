@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-
 	"strings"
 	"time"
 
@@ -42,7 +41,9 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 					roots = append(roots, sessions.Root{Agent: name, Home: r.Home})
 				}
 			}
-			items, _ := sessionfs.New(roots, catalog.Transcripts()...).Refresh()
+			cat := sessionfs.New(roots, catalog.Transcripts()...)
+			cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+			items, _ := cat.Refresh()
 			for _, item := range items {
 				if item.Key == r.NativeKey {
 					return item, nil

@@ -44,6 +44,7 @@ type AgentCapabilities interface {
 	Occupied(home string, item sessions.Session) bool
 	HomeFiles(agent string) []string
 	Home(agent string) string
+	NativeHome(agent, root string) string
 	Executable(agent string) string
 	CLI(agent string) command.CLI
 	InferAgent(id string) string

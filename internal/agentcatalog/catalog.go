@@ -32,6 +32,9 @@ type Agent interface {
 
 	Transcript() sessions.TranscriptAdapter
 	State() agentstate.Adapter
+	// NativeHome maps an isolated home directory chosen by AgentRepo to the
+	// directory used as this Agent's native home.
+	NativeHome(root string) string
 	TurnEnded(raw []byte) bool
 	HistoryBase(path string) (string, error)
 	Occupied(home string, item sessions.Session) bool
@@ -240,6 +243,15 @@ func (c *Catalog) Executable(name string) string { return c.config.Get(name).Bin
 
 // Home returns one Agent's configured native home, or "".
 func (c *Catalog) Home(name string) string { return c.config.Get(name).Home }
+
+// NativeHome maps an isolated home directory chosen for agent to its native
+// home. An unknown agent returns root unchanged.
+func (c *Catalog) NativeHome(agent, root string) string {
+	if a, ok := c.byName[agent]; ok {
+		return a.NativeHome(root)
+	}
+	return root
+}
 
 // HomeFiles returns the login/configuration files a Runner may reuse.
 func (c *Catalog) HomeFiles(name string) []string {
