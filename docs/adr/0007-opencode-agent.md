@@ -63,11 +63,11 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 ### 8. 状态包、恢复与凭据排除
 
 - **导出状态包**：内容为 `opencode session export <id>` 输出的原始 JSON（**不传 `--sanitize`**，脱敏会破坏恢复）与清单。
-- **导出与导入的形状不一致（实测）**：`session export` 输出 `{"data":{"info":…,"messages":[…]}}`，而 `session import` 只接受**内层**对象 `{"info":…,"messages":[…]}`（CLI 会在其外层补 `location`）。直接导入导出文件会得到 `Bad Request`。状态包保存内层对象；恢复时不要再包一层 `data`。
-- **恢复**：在目标 home 中执行 `opencode session import <file> --directory <targetCWD>`（`packages/cli/src/commands/handlers/session/import.ts`），并带 `--standalone`。v2.3.0 在隔离 home 中实测：导入成功并打印 `Imported session: <id>`；`--directory` 生效，导出回来的 `location.directory` 已是目标目录；消息 ID 保持不变。对同一内容重复导入同样成功，未出现 409；目标已存在且内容不同时的行为`待探针`。因此“绝不覆盖”由 AgentRepo 侧保证：恢复前先导出目标会话，内容与状态包一致则按已恢复处理，不一致则阻断并上报，绝不依赖服务端的冲突返回。
+- **导出与导入的形状不一致（实测）**：`session export` 输出 `{"data":{"info":…,"messages":[…]}}`，而 `session import` 只接受**内层**对象 `{"info":…,"messages":[…]}`（CLI 会在其外层补 `location`）。直接导入导出文件会得到 `Bad Request`。已实现的状态包以逻辑路径 `package.json`（文件类型 `opaque-package`）保存压缩后的内层对象 `{"info":…,"messages":[…]}`；恢复时直接写入该内层对象，不再包一层 `data`。
+- **恢复**：在目标 home 中执行 `opencode --standalone session import <file> --directory <targetCWD>`（`packages/cli/src/commands/handlers/session/import.ts`）。v2.3.0 在隔离 home 中实测：导入成功并打印 `Imported session: <id>`；`--directory` 生效，导出回来的 `location.directory` 已是目标目录；消息 ID 保持不变。对同一内容重复导入同样成功，未出现 409；目标已存在且内容不同时的行为`待探针`。因此"绝不覆盖"由 AgentRepo 侧强制保证：恢复前先调用只读导出查询目标 home 中同 ID 会话，仅当确认不存在（404/not found）时才将状态包写入 `target.Home` 内的 `0600` 唯一临时文件（所有正常与异常返回路径均显式清理，仅极端崩溃时可能残留临时路径）并执行导入；若目标已存在，对比 `info.id` 与规范化 `messages` JSON，一致则幂等跳过并成功返回，不一致则以清单冲突错误阻断且绝不覆盖。
 - **路径重写**：`cwd` 迁移动作由 `import --directory` 完成；工具输出中的嵌套绝对路径不做启发式重写（沿用 ADR-0001 政策）。
 - **凭据排除**：`session export` 按设计不包含 provider 凭据；仍明文约定数据目录下的 `auth.json` 等凭据形状文件绝不进入状态包。
-- **凭据存放位置（实测/源码）**：provider 凭据存在 `opencode.db` 的 `credential` 表（`packages/core/src/credential.ts`，迁移 `20261007190000_azure_cli_external_credential` 等），不是 home 下的文件。因此 Runner 的登录文件复用（`HomeFiles`）对 OpenCode 无效：AgentRepo 自建的隔离 home 里没有凭据，任何回合都会因未登录被阻断。隔离 home 的凭据来源尚未决定，见“后果”。
+- **凭据存放位置（实测/源码）**：provider 凭据存在 `opencode.db` 的 `credential` 表（`packages/core/src/credential.ts`，迁移 `20261007190000_azure_cli_external_credential` 等），不是 home 下的文件。因此 Runner 的登录文件复用（`HomeFiles`）对 OpenCode 无效；按第 3 节的决定，Runner 不为 OpenCode 建隔离 home，而是使用设备级的原生 home（配置了 `--agent-home opencode=…` 时以配置为准），凭据随共享数据库可用。
 - **引擎接缝（不透明状态包）**：OpenCode 通过 `agentstate` 的不透明状态包（`OpaquePackageAdapter`）复用现有的 `Manifest`（`agentrepo.native-state/1`）与 CAS 传输/暂存管线，包内仅携带单个 `opaque-package` 对象（`package.json`）；`Engine.ApplyRestore` 校验暂存对象哈希后直接委托适配器执行恢复，而不由引擎写文件；Hub 侧仅限纯文本的恢复校验（`recovery_package`）不覆盖不透明状态包，对其显式 fail closed（`ErrUnsupported`）。
 
 ### 9. 认证就绪探针
@@ -78,7 +78,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 ### 10. 跨 Agent 交接（ADR-0006 适配）
 
-- **源端摘要回合**：将源码切点恢复至隔离 home，随后执行 `opencode run --standalone --session <id> --format json <摘要 skill>`；绝不传递 `--yolo`、`--dangerously-skip-permissions` 等越权参数。只读约束由摘要 skill 与 `--agent`/权限选择共同保障，具体只读 agent 或权限参数选择`待探针`。
+- **源端摘要回合**：`opencode run --standalone --fork --archived --session <id> --format json <摘要 skill>`。v2.3.0 实测：`--fork` 新建一个带 `fork.sessionID`/`boundary` 元数据的独立会话并在其中执行回合，原会话消息数不变；`--archived` 让该会话不出现在 `archived=false` 的列表里（AgentRepo 的发现只查这一种）。因此摘要不写回用户会话，也不进入 AgentRepo 的会话列表；摘要取回后对 fork 执行一次尽力而为的 `session delete`，失败则保留为归档会话。**与 ADR-0006 的差异**：OpenCode 没有可恢复的“源码切点”隔离环境（凭据在共享数据库里），摘要读到的是停止时刻的现有会话；停止证据保证该会话在摘要开始前没有新的受管回合，但无法阻止用户在其他客户端并发写入。绝不传递 `--yolo`、`--dangerously-skip-permissions` 等越权参数。只读约束由摘要 skill 与 `--agent`/权限选择共同保障，具体只读 agent 或权限参数选择`待探针`。
 - **目标端创建**：在目标 home（非隔离）执行 `opencode run --standalone --session <预分配 id> --format json <注入消息>`，使创建重试复用同一会话 ID；首轮结束后使用原生查询校验注入消息落盘（具体输出解析与恢复校验`待探针`）。
 - **`run --format json` 实测形状**（v2.3.0，一次真实回合）：stdout 为逐事件 NDJSON，每行含 `type`（如 `step_start`、`tool_use`、文本事件）、`timestamp`、`sessionID` 与 `part`；会话 ID 出现在每一行，因此目标端可在回合结束前就记录身份。`session export` 的 `info` 在会话无标题时不输出 `title` 字段，列表接口同样如此，派生 `meta` 行以列表信息为准。
 

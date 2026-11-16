@@ -78,6 +78,22 @@ func TestConfigurablePassesBinToOpenCodeTranscript(t *testing.T) {
 	if !found {
 		t.Fatal("opencode transcript missing from catalog")
 	}
+
+	adapter, ok := catalog.StateEngine().For("opencode")
+	if !ok {
+		t.Fatal("opencode state adapter missing from catalog")
+	}
+	st, ok := adapter.(opencode.State)
+	if !ok {
+		t.Fatalf("state adapter type = %T, want opencode.State", adapter)
+	}
+	stateRunner, ok := st.Runner.(opencode.ExecRunner)
+	if !ok {
+		t.Fatalf("state runner type = %T, want opencode.ExecRunner", st.Runner)
+	}
+	if stateRunner.Bin != customBin {
+		t.Fatalf("state ExecRunner.Bin = %q, want %q", stateRunner.Bin, customBin)
+	}
 }
 
 func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {

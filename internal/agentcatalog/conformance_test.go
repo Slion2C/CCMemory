@@ -147,9 +147,18 @@ func TestDefaultAgentsConformance(t *testing.T) {
 			if !filepath.IsAbs(mapped) {
 				t.Fatalf("NativeHome(%q) = %q, want absolute path", isolatedRoot, mapped)
 			}
-			rel, err := filepath.Rel(isolatedRoot, mapped)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-				t.Fatalf("NativeHome(%q) = %q escapes root (rel=%q, err=%v)", isolatedRoot, mapped, rel, err)
+			if agent.IsolatedRunnerHome() {
+				rel, err := filepath.Rel(isolatedRoot, mapped)
+				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					t.Fatalf("NativeHome(%q) = %q escapes root (rel=%q, err=%v)", isolatedRoot, mapped, rel, err)
+				}
+			} else {
+				// A device-wide Agent (ADR-0007 §3) ignores the runner path and
+				// uses its own native home.
+				wantHome, resolveErr := agent.State().ResolveHome("")
+				if resolveErr == nil && mapped != wantHome {
+					t.Fatalf("NativeHome(%q) = %q, want default ResolveHome %q", isolatedRoot, mapped, wantHome)
+				}
 			}
 		})
 	}
@@ -160,5 +169,25 @@ func TestDefaultAgentsConformance(t *testing.T) {
 	unknownRoot := filepath.Join(t.TempDir(), "unknown-home")
 	if got := agentcatalog.Default().NativeHome("unknown-agent", unknownRoot); got != unknownRoot {
 		t.Fatalf("NativeHome for unknown agent = %q, want %q", got, unknownRoot)
+	}
+}
+
+// A configured home wins over the runner path for a device-wide Agent, so
+// --agent-home opencode=<dir> is honoured by Runner restores.
+func TestCatalogNativeHomeHonoursConfiguredHome(t *testing.T) {
+	configured := filepath.Join(t.TempDir(), "custom-opencode")
+	cfg := agentcatalog.NewConfig()
+	cfg.Set("opencode", configured, "")
+	catalog := agentcatalog.New(cfg, nil)
+	got := catalog.NativeHome("opencode", filepath.Join(t.TempDir(), "runner-home"))
+	if got != configured {
+		t.Fatalf("NativeHome = %q, want configured %q", got, configured)
+	}
+	// Isolated Agents keep the runner path even when a home is configured.
+	isolated := filepath.Join(t.TempDir(), "runner-home")
+	cfg.Set("claude", filepath.Join(t.TempDir(), "claude-home"), "")
+	catalog = agentcatalog.New(cfg, nil)
+	if got := catalog.NativeHome("claude", isolated); got != isolated {
+		t.Fatalf("claude NativeHome = %q, want runner path %q", got, isolated)
 	}
 }

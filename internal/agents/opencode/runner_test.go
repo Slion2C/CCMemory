@@ -54,7 +54,7 @@ func TestExecRunnerInvokesStandaloneAndCapturesArgsEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	home := NativeHome(root)
+	home := filepath.Join(root, "data", "opencode")
 
 	runner := ExecRunner{
 		Bin: exe,
@@ -106,6 +106,39 @@ func TestExecRunnerInvokesStandaloneAndCapturesArgsEnv(t *testing.T) {
 	}
 	if got.Env["KEEP_VAR"] != "present" {
 		t.Errorf("KEEP_VAR = %q, want present", got.Env["KEEP_VAR"])
+	}
+
+	importOut, err := runner.ImportSession(context.Background(), home, filepath.Join(home, "pkg.json"), filepath.Join(root, "proj"))
+	if err != nil {
+		t.Fatalf("ExecRunner.ImportSession error: %v", err)
+	}
+	var importPayload struct {
+		Args []string          `json:"args"`
+		Env  map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(importOut, &importPayload); err != nil {
+		t.Fatalf("decode fake import output: %v (raw=%q)", err, importOut)
+	}
+	wantImportArgs := []string{"--standalone", "session", "import", filepath.Join(home, "pkg.json"), "--directory", filepath.Join(root, "proj")}
+	if !slices.Equal(importPayload.Args, wantImportArgs) {
+		t.Fatalf("ImportSession args = %v, want %v", importPayload.Args, wantImportArgs)
+	}
+	if importPayload.Env["XDG_DATA_HOME"] != filepath.Join(root, "data") {
+		t.Fatalf("ImportSession XDG_DATA_HOME = %q, want %q", importPayload.Env["XDG_DATA_HOME"], filepath.Join(root, "data"))
+	}
+
+	verOut, err := runner.Version(context.Background(), home)
+	if err != nil {
+		t.Fatalf("ExecRunner.Version error: %v", err)
+	}
+	var verPayload struct {
+		Args []string `json:"args"`
+	}
+	if err := json.Unmarshal([]byte(verOut), &verPayload); err != nil {
+		t.Fatalf("decode fake version output: %v (raw=%q)", err, verOut)
+	}
+	if !slices.Equal(verPayload.Args, []string{"--version"}) {
+		t.Fatalf("Version args = %v, want [--version]", verPayload.Args)
 	}
 }
 

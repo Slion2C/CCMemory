@@ -22,6 +22,7 @@ func (claudeAgent) Fallback() bool         { return false }
 func (claudeAgent) Transcript() sessions.TranscriptAdapter { return claude.Transcript{} }
 func (claudeAgent) State() agentstate.Adapter              { return claude.State{} }
 func (claudeAgent) NativeHome(root string) string          { return root }
+func (claudeAgent) IsolatedRunnerHome() bool               { return true }
 func (claudeAgent) TurnEnded(raw []byte) bool              { return claude.TurnEnded(raw) }
 func (claudeAgent) HistoryBase(string) (string, error)     { return "", nil }
 func (claudeAgent) Occupied(string, sessions.Session) bool { return false }

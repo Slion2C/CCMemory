@@ -28,17 +28,22 @@ func (opencodeAgent) LegacyBinFlag() string  { return "" }
 func (opencodeAgent) MatchTokens() []string  { return nil }
 func (opencodeAgent) Fallback() bool         { return false }
 
-func (a opencodeAgent) Transcript() sessions.TranscriptAdapter {
-	return opencode.Transcript{
-		Runner: opencode.ExecRunner{
-			Bin:     a.bin,
-			Environ: os.Environ,
-		},
+func (a opencodeAgent) runner() opencode.Runner {
+	return opencode.ExecRunner{
+		Bin:     a.bin,
+		Environ: os.Environ,
 	}
 }
 
-func (opencodeAgent) State() agentstate.Adapter              { return opencode.State{} }
+func (a opencodeAgent) Transcript() sessions.TranscriptAdapter {
+	return opencode.Transcript{Runner: a.runner()}
+}
+
+func (a opencodeAgent) State() agentstate.Adapter {
+	return opencode.State{Runner: a.runner()}
+}
 func (opencodeAgent) NativeHome(root string) string          { return opencode.NativeHome(root) }
+func (opencodeAgent) IsolatedRunnerHome() bool               { return false }
 func (opencodeAgent) TurnEnded(raw []byte) bool              { return opencode.TurnEnded(raw) }
 func (opencodeAgent) HistoryBase(string) (string, error)     { return "", nil }
 func (opencodeAgent) Occupied(string, sessions.Session) bool { return false }

@@ -37,6 +37,24 @@ func (r ExecRunner) API(ctx context.Context, home, method, path string) ([]byte,
 	if method != "GET" {
 		return nil, fmt.Errorf("OpenCode CLI 只读通道拒绝非 GET 请求：%q", method)
 	}
+	return r.run(ctx, home, "api", CLI.DaemonOptOut, method, path)
+}
+
+// Version runs `opencode --version` against home and returns stdout.
+func (r ExecRunner) Version(ctx context.Context, home string) (string, error) {
+	out, err := r.run(ctx, home, State{}.VersionArgs()...)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// ImportSession imports an exported inner session payload JSON file into target directory.
+func (r ExecRunner) ImportSession(ctx context.Context, home, filePath, directory string) ([]byte, error) {
+	return r.run(ctx, home, CLI.DaemonOptOut, "session", "import", filePath, "--directory", directory)
+}
+
+func (r ExecRunner) run(ctx context.Context, home string, cliArgs ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -48,7 +66,7 @@ func (r ExecRunner) API(ctx context.Context, home, method, path string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	prog, args, err := command.Program(exe, "api", CLI.DaemonOptOut, method, path)
+	prog, args, err := command.Program(exe, cliArgs...)
 	if err != nil {
 		return nil, err
 	}

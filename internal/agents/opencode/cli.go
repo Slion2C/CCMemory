@@ -1,8 +1,6 @@
 package opencode
 
 import (
-	"path/filepath"
-
 	command "agentrepo/internal/agents/command"
 )
 
@@ -27,7 +25,13 @@ var CLI = command.CLI{
 	DaemonOptOut: "--standalone",
 }
 
-// NativeHome returns OpenCode's native data home inside an AgentRepo-managed root.
+// NativeHome returns OpenCode's user data home instead of an isolated path
+// under root (see ADR-0007 §3: OpenCode shares one SQLite store + auth store on
+// the device rather than creating per-run isolated homes under Runner). Falls
+// back to root only if the user home directory cannot be resolved.
 func NativeHome(root string) string {
-	return filepath.Join(root, "data", "opencode")
+	if home, err := (State{}).ResolveHome(""); err == nil && home != "" {
+		return home
+	}
+	return root
 }

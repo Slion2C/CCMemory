@@ -32,6 +32,10 @@ type Agent interface {
 	// NativeHome maps an isolated home directory chosen by AgentRepo to the
 	// directory used as this Agent's native home.
 	NativeHome(root string) string
+	// IsolatedRunnerHome reports whether AgentRepo gives each lineage its own
+	// runner home. A device-wide store (OpenCode) returns false, and its
+	// configured home wins over the runner path.
+	IsolatedRunnerHome() bool
 	TurnEnded(raw []byte) bool
 	HistoryBase(path string) (string, error)
 	Occupied(home string, item sessions.Session) bool
@@ -260,13 +264,21 @@ func (c *Catalog) Executable(name string) string { return c.config.Get(name).Bin
 // Home returns one Agent's configured native home, or "".
 func (c *Catalog) Home(name string) string { return c.config.Get(name).Home }
 
-// NativeHome maps an isolated home directory chosen for agent to its native
-// home. An unknown agent returns root unchanged.
+// NativeHome maps a home directory AgentRepo chose for agent to the directory
+// that Agent actually uses. An isolated Agent maps the runner path into its own
+// tree; a device-wide Agent uses its configured home when one is set, because
+// its state is not per-lineage. An unknown agent returns root unchanged.
 func (c *Catalog) NativeHome(agent, root string) string {
-	if a, ok := c.byName[agent]; ok {
-		return a.NativeHome(root)
+	a, ok := c.byName[agent]
+	if !ok {
+		return root
 	}
-	return root
+	if !a.IsolatedRunnerHome() {
+		if home := c.config.Get(agent).Home; home != "" {
+			return home
+		}
+	}
+	return a.NativeHome(root)
 }
 
 // HomeFiles returns the login/configuration files a Runner may reuse.

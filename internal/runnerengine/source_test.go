@@ -136,3 +136,45 @@ func TestSourceScanMapsRunnerHomeWithNativeHome(t *testing.T) {
 		t.Fatalf("mapped scan = %+v, want Home=%q", items, mapped)
 	}
 }
+
+func TestSourceScanSkipsRunnerHomeWhenNativeHomeIsExternal(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	work := t.TempDir()
+	id := "22222222-2222-4222-8222-222222222222"
+	runnerHome := filepath.Join(dataDir, "runner", "homes", "lineage-2", "claude")
+	if err := os.MkdirAll(runnerHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	externalHome := t.TempDir()
+	file := filepath.Join(externalHome, "projects", claude.EncodeProjectDir(work), id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"type": "user", "sessionId": id, "cwd": work, "version": "2.1.316",
+		"message": map[string]string{"role": "user", "content": "external native home"},
+	})
+	if err := os.WriteFile(file, append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := &Source{
+		Transcripts: []sessions.TranscriptAdapter{claude.Transcript{}},
+		Dir:         dataDir,
+		NativeHome: func(agent, root string) string {
+			return externalHome
+		},
+		All:  true,
+		Fast: true,
+	}
+	if err := source.Scan(ctx, "device"); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := source.Snapshot(ctx, "device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("expected external NativeHome runner dir to be skipped, got %+v", items)
+	}
+}

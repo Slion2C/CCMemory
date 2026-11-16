@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -186,7 +187,43 @@ func (d *ExportData) UnmarshalJSON(data []byte) error {
 }
 
 type exportEnvelope struct {
-	Data ExportData `json:"data"`
+	Data json.RawMessage `json:"data"`
+}
+
+func exportSession(ctx context.Context, runner Runner, home, id string) (ExportData, error) {
+	data, _, err := exportSessionRaw(ctx, runner, home, id)
+	return data, err
+}
+
+func exportSessionRaw(ctx context.Context, runner Runner, home, id string) (ExportData, []byte, error) {
+	if !ValidSessionID(id) {
+		return ExportData{}, nil, fmt.Errorf("无效的 OpenCode 会话 ID：%q", id)
+	}
+	path := "/api/experimental/session/" + url.PathEscape(id) + "/export"
+	raw, err := runner.API(ctx, home, "GET", path)
+	if err != nil {
+		return ExportData{}, nil, err
+	}
+	var env exportEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return ExportData{}, nil, fmt.Errorf("解析 OpenCode 会话 %s 导出响应失败：%w", id, err)
+	}
+	trimmed := bytes.TrimSpace(env.Data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ExportData{}, nil, fmt.Errorf("OpenCode 会话 %s 导出响应缺少 data 对象", id)
+	}
+	var data ExportData
+	if err := json.Unmarshal(trimmed, &data); err != nil {
+		return ExportData{}, nil, fmt.Errorf("解析 OpenCode 会话 %s 导出数据失败：%w", id, err)
+	}
+	if data.Info.ID == "" {
+		return ExportData{}, nil, fmt.Errorf("OpenCode 会话 %s 导出响应缺少 info.id", id)
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err != nil {
+		return ExportData{}, nil, fmt.Errorf("压缩 OpenCode 会话 %s 导出数据失败：%w", id, err)
+	}
+	return data, compacted.Bytes(), nil
 }
 
 func listSessions(ctx context.Context, runner Runner, home string) ([]SessionInfo, error) {
@@ -212,23 +249,4 @@ func listSessions(ctx context.Context, runner Runner, home string) ([]SessionInf
 		cursor = *resp.Cursor.Next
 	}
 	return all, nil
-}
-
-func exportSession(ctx context.Context, runner Runner, home, id string) (ExportData, error) {
-	if !ValidSessionID(id) {
-		return ExportData{}, fmt.Errorf("无效的 OpenCode 会话 ID：%q", id)
-	}
-	path := "/api/experimental/session/" + url.PathEscape(id) + "/export"
-	raw, err := runner.API(ctx, home, "GET", path)
-	if err != nil {
-		return ExportData{}, err
-	}
-	var env exportEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return ExportData{}, fmt.Errorf("解析 OpenCode 会话 %s 导出响应失败：%w", id, err)
-	}
-	if env.Data.Info.ID == "" {
-		return ExportData{}, fmt.Errorf("OpenCode 会话 %s 导出响应缺少 info.id", id)
-	}
-	return env.Data, nil
 }

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/platform/pathidentity"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
@@ -68,6 +69,12 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 			home := path
 			if s.NativeHome != nil {
 				home = s.NativeHome(agent, path)
+			}
+			// Agents without per-run isolated homes (e.g. OpenCode per ADR-0007 §3)
+			// resolve NativeHome outside the runner home dir; avoid adding a scan
+			// root per runner/homes/*/<agent> entry.
+			if !safefs.WithinOrEqual(path, home) {
+				continue
 			}
 			roots = append(roots, sessions.Root{Agent: agent, Home: home})
 		}
