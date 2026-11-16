@@ -78,8 +78,8 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 ### 10. 跨 Agent 交接（ADR-0006 适配）
 
-- **源端摘要回合**：`opencode run --standalone --fork --archived --session <id> --format json <摘要 skill>`。v2.3.0 实测：`--fork` 新建一个带 `fork.sessionID`/`boundary` 元数据的独立会话并在其中执行回合，原会话消息数不变；`--archived` 让该会话不出现在 `archived=false` 的列表里（AgentRepo 的发现只查这一种）。因此摘要不写回用户会话，也不进入 AgentRepo 的会话列表；摘要取回后对 fork 执行一次尽力而为的 `session delete`，失败则保留为归档会话。**与 ADR-0006 的差异**：OpenCode 没有可恢复的“源码切点”隔离环境（凭据在共享数据库里），摘要读到的是停止时刻的现有会话；停止证据保证该会话在摘要开始前没有新的受管回合，但无法阻止用户在其他客户端并发写入。绝不传递 `--yolo`、`--dangerously-skip-permissions` 等越权参数。只读约束由摘要 skill 与 `--agent`/权限选择共同保障，具体只读 agent 或权限参数选择`待探针`。
-- **目标端创建**：在目标 home（非隔离）执行 `opencode run --standalone --session <预分配 id> --format json <注入消息>`，使创建重试复用同一会话 ID；首轮结束后使用原生查询校验注入消息落盘（具体输出解析与恢复校验`待探针`）。
+- **源端摘要回合**：`opencode run --standalone --fork --archived --session <id> --format json <摘要 skill>`。v2.3.0 实测：`--fork` 新建一个带 `fork.sessionID`/`boundary` 元数据的独立会话并在其中执行回合，原会话消息数不变；`--archived` 让该会话不出现在 `archived=false` 的列表里（AgentRepo 的发现只查这一种）。因此摘要不写回用户会话，也不进入 AgentRepo 的会话列表；摘要取回后对 fork 执行一次尽力而为的 `session delete`，失败则保留为归档会话。**与 ADR-0006 的差异**：OpenCode 没有可恢复的“源码切点”隔离环境（凭据在共享数据库里），`SharedNativeStore` 显式标记该偏离并跳过隔离切点恢复，摘要直接以归档 fork 方式在设备原生 home 的实时会话上运行；停止证据保证该会话在摘要开始前没有新的受管回合，但无法阻止用户在其他客户端并发写入。绝不传递 `--yolo`、`--dangerously-skip-permissions` 等越权参数。当前摘要回合依赖摘要 skill 约束与 `--fork --archived` 隔离执行，是否追加只读 `--agent` 或权限参数选择仍标为`待探针`。
+- **目标端创建**：在目标 home（非隔离）预分配 `ses_<hex>` 会话 ID 并执行 `opencode run --standalone --session <预分配 id> --format json <注入消息>`，从 NDJSON 流解析 `idle`（`outcome=succeeded`）或最终助手文本判定首轮状态；即使回合失败或超时仍记录预分配 ID 作为幂等回执，使创建重试复用同一会话 ID 而不重建。首轮结束后经只读 `GET /api/experimental/session/<id>/export` 导出会话，编码为脱敏后的 `agentrepo-display-v1` 历史并校验第一条真实用户消息等于注入消息后方才绑定。
 - **`run --format json` 实测形状**（v2.3.0，一次真实回合）：stdout 为逐事件 NDJSON，每行含 `type`（如 `step_start`、`tool_use`、文本事件）、`timestamp`、`sessionID` 与 `part`；会话 ID 出现在每一行，因此目标端可在回合结束前就记录身份。`session export` 的 `info` 在会话无标题时不输出 `title` 字段，列表接口同样如此，派生 `meta` 行以列表信息为准。
 
 ### 11. 平台矩阵

@@ -2,12 +2,16 @@ package agentcatalog_test
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/opencode"
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
+	"agentrepo/internal/handoffadapter"
+	"agentrepo/internal/sessions"
 )
 
 func TestDefaultCatalogSupportsDisplaysAndInfersLegacyIDs(t *testing.T) {
@@ -106,23 +110,68 @@ func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {
 			return handoff.SummaryContent{}, nil
 		},
 	})
-	if !registry.Supported("claude") || !registry.Supported("codex") {
+	if !registry.Supported("claude") || !registry.Supported("codex") || !registry.Supported("opencode") {
 		t.Fatal("handoff registry lost an Agent")
 	}
-	if registry.Supported("opencode") {
-		t.Fatal("handoff registry unexpectedly marked opencode as supported")
-	}
-	if registry.Display("claude") != "Claude" {
+	if registry.Display("claude") != "Claude" || registry.Display("opencode") != "OpenCode" {
 		t.Fatal("handoff display drifted")
 	}
 	hubAgents := catalog.HandoffAgents()
-	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || hubAgents.Supported("opencode") {
+	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || !hubAgents.Supported("opencode") {
 		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v",
 			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"))
 	}
 	if hubAgents.Display("opencode") != "OpenCode" {
 		t.Fatalf("HandoffAgents display = %q, want OpenCode", hubAgents.Display("opencode"))
 	}
+
+	// An Agent descriptor returning nil for both handoff roles remains excluded.
+	withNilAgent := append(agentcatalog.DefaultAgents(), nilHandoffAgent{})
+	customCatalog := agentcatalog.New(agentcatalog.NewConfig(), withNilAgent)
+	customRegistry := customCatalog.Handoff(agentcatalog.HandoffDeps{DataDir: t.TempDir()})
+	if !customRegistry.Supported("opencode") || customRegistry.Supported("nil-handoff") {
+		t.Fatalf("registry supported unexpected: opencode=%v nil-handoff=%v",
+			customRegistry.Supported("opencode"), customRegistry.Supported("nil-handoff"))
+	}
+	customHubAgents := customCatalog.HandoffAgents()
+	if !customHubAgents.Supported("opencode") || customHubAgents.Supported("nil-handoff") {
+		t.Fatalf("HandoffAgents unexpected: opencode=%v nil-handoff=%v",
+			customHubAgents.Supported("opencode"), customHubAgents.Supported("nil-handoff"))
+	}
+}
+
+type nilStateAdapter struct{ opencode.State }
+
+func (nilStateAdapter) Name() string { return "nil-handoff" }
+
+type nilHandoffAgent struct{}
+
+func (nilHandoffAgent) Name() string                           { return "nil-handoff" }
+func (nilHandoffAgent) Display() string                        { return "NilHandoff" }
+func (nilHandoffAgent) DefaultHomeDir() string                 { return ".nil" }
+func (nilHandoffAgent) LegacyHomeFlag() string                 { return "" }
+func (nilHandoffAgent) LegacyBinFlag() string                  { return "" }
+func (nilHandoffAgent) MatchTokens() []string                  { return nil }
+func (nilHandoffAgent) Fallback() bool                         { return false }
+func (nilHandoffAgent) Transcript() sessions.TranscriptAdapter { return nil }
+func (nilHandoffAgent) State() agentstate.Adapter              { return nilStateAdapter{} }
+func (nilHandoffAgent) NativeHome(root string) string          { return root }
+func (nilHandoffAgent) IsolatedRunnerHome() bool               { return true }
+func (nilHandoffAgent) TurnEnded([]byte) bool                  { return false }
+func (nilHandoffAgent) HistoryBase(string) (string, error)     { return "", nil }
+func (nilHandoffAgent) Occupied(string, sessions.Session) bool { return false }
+func (nilHandoffAgent) WriterLockPath(string, string) string   { return "" }
+func (nilHandoffAgent) WriterHeld(string) (bool, error)        { return false, nil }
+func (nilHandoffAgent) RecoveryRewriteData(agentstate.Manifest) (json.RawMessage, error) {
+	return nil, nil
+}
+func (nilHandoffAgent) TextOnlyRecordType(string) bool { return false }
+func (nilHandoffAgent) HomeFiles() []string            { return nil }
+func (nilHandoffAgent) HandoffSource(agentcatalog.AgentConfig, agentcatalog.HandoffDeps) handoffadapter.SourceRole {
+	return nil
+}
+func (nilHandoffAgent) HandoffTarget(agentcatalog.AgentConfig, agentcatalog.HandoffDeps) handoffadapter.TargetRole {
+	return nil
 }
 
 func TestDefaultConfigUsesEnvironmentAndUserHome(t *testing.T) {

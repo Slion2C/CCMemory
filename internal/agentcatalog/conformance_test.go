@@ -135,9 +135,14 @@ func TestDefaultAgentsConformance(t *testing.T) {
 				t.Fatalf("ResumeArgs(%q) = %v, missing session id", sampleID, args)
 			}
 
-			// Zero AgentConfig and zero HandoffDeps must not panic.
-			_ = agent.HandoffSource(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{})
-			_ = agent.HandoffTarget(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{})
+			// Zero AgentConfig and zero HandoffDeps must not panic, and every
+			// built-in Agent provides both handoff roles.
+			if src := agent.HandoffSource(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{}); src == nil {
+				t.Fatalf("HandoffSource() = nil for %s", name)
+			}
+			if tgt := agent.HandoffTarget(agentcatalog.AgentConfig{}, agentcatalog.HandoffDeps{}); tgt == nil {
+				t.Fatalf("HandoffTarget() = nil for %s", name)
+			}
 
 			isolatedRoot := filepath.Join(t.TempDir(), "isolated-home")
 			mapped := agent.NativeHome(isolatedRoot)

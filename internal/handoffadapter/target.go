@@ -75,7 +75,8 @@ func (t *Target) CreateTarget(ctx context.Context, task handoffengine.Task) (han
 			}
 		}
 		if found {
-			if loaded.NativePath == "" {
+			pathless, _ := t.native.(TargetNativePathlessRetry)
+			if loaded.NativePath == "" && (pathless == nil || !pathless.PathlessRetry()) {
 				return handoffengine.TargetCreation{}, targetBindError(loaded.ThreadID, "",
 					errors.New("本地目标会话记录缺少原生路径，拒绝重新创建"))
 			}

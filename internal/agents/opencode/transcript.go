@@ -618,16 +618,43 @@ func (t Transcript) MaterializeSession(ctx context.Context, home, dir, id string
 		}
 		return nil, err
 	}
-	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return nil, err
+	return nil, writeExportedLocked(cleanDir, exported)
+}
+
+// WriteDerivedFromExport records one already-fetched export as the derived
+// transcript, so a caller that had to export the session anyway (handoff target
+// binding) does not issue the same CLI call twice. It returns the file path.
+func WriteDerivedFromExport(dataDir, home string, exported ExportData) (string, error) {
+	if dataDir == "" {
+		return "", fmt.Errorf("未配置 AgentRepo 数据目录")
 	}
-	if err := writeExportedDerived(derivedPath, exported.Info, exported); err != nil {
-		return nil, err
+	if !ValidSessionID(exported.Info.ID) {
+		return "", fmt.Errorf("无效的 OpenCode 会话 ID：%q", exported.Info.ID)
+	}
+	dir := sessions.DerivedRoot(sessions.DerivedBase(dataDir), Agent, home)
+	mu := lockDir(cleanAbsDir(dir))
+	mu.Lock()
+	defer mu.Unlock()
+	if err := writeExportedLocked(cleanAbsDir(dir), exported); err != nil {
+		return "", err
+	}
+	return filepath.Join(cleanAbsDir(dir), exported.Info.ID+".jsonl"), nil
+}
+
+// writeExportedLocked writes one derived file and its index entry; the caller
+// holds the directory lock.
+func writeExportedLocked(cleanDir string, exported ExportData) error {
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return err
+	}
+	id := exported.Info.ID
+	if err := writeExportedDerived(filepath.Join(cleanDir, id+".jsonl"), exported.Info, exported); err != nil {
+		return err
 	}
 	indexPath := filepath.Join(cleanDir, indexFileName)
 	index := readIndex(indexPath)
 	index[id] = exported.Info.Time.Updated
-	return nil, writeIndex(indexPath, index)
+	return writeIndex(indexPath, index)
 }
 
 func (t Transcript) runner() Runner {

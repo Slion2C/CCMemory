@@ -190,6 +190,12 @@ type exportEnvelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// ExportSession fetches and decodes one session's export payload through the
+// read-only CLI API runner.
+func ExportSession(ctx context.Context, runner Runner, home, id string) (ExportData, error) {
+	return exportSession(ctx, runner, home, id)
+}
+
 func exportSession(ctx context.Context, runner Runner, home, id string) (ExportData, error) {
 	data, _, err := exportSessionRaw(ctx, runner, home, id)
 	return data, err

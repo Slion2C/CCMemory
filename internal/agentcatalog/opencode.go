@@ -55,5 +55,34 @@ func (opencodeAgent) RecoveryRewriteData(agentstate.Manifest) (json.RawMessage, 
 func (opencodeAgent) TextOnlyRecordType(string) bool { return false }
 func (opencodeAgent) HomeFiles() []string            { return nil }
 
-func (opencodeAgent) HandoffSource(AgentConfig, HandoffDeps) handoffadapter.SourceRole { return nil }
-func (opencodeAgent) HandoffTarget(AgentConfig, HandoffDeps) handoffadapter.TargetRole { return nil }
+func (opencodeAgent) HandoffSource(cfg AgentConfig, deps HandoffDeps) handoffadapter.SourceRole {
+	return handoffadapter.NewOpenCodeSource(
+		handoffadapter.SourceConfig{
+			DeviceConfig: handoffadapter.DeviceConfig{
+				DataDir: deps.DataDir, Display: "OpenCode", Token: deps.Token,
+				Environ: deps.Environ, Timeout: deps.Timeout, MaxOutput: deps.MaxOutput,
+			},
+			Engine: deps.Engine, Upload: deps.Upload,
+		},
+		handoffadapter.OpenCodeConfig{
+			DataDir: deps.DataDir, Bin: cfg.Bin, Home: cfg.Home, Environ: deps.Environ,
+			Timeout: deps.Timeout, MaxOutput: deps.MaxOutput,
+		},
+	)
+}
+
+func (opencodeAgent) HandoffTarget(cfg AgentConfig, deps HandoffDeps) handoffadapter.TargetRole {
+	return handoffadapter.NewOpenCodeTarget(
+		handoffadapter.TargetConfig{
+			DeviceConfig: handoffadapter.DeviceConfig{
+				DataDir: deps.DataDir, Display: "OpenCode", Token: deps.Token,
+				Environ: deps.Environ, Timeout: deps.Timeout, MaxOutput: deps.MaxOutput,
+			},
+			Download: deps.Download,
+		},
+		handoffadapter.OpenCodeConfig{
+			DataDir: deps.DataDir, Bin: cfg.Bin, Home: cfg.Home, Environ: deps.Environ,
+			Timeout: deps.Timeout, MaxOutput: deps.MaxOutput,
+		},
+	)
+}

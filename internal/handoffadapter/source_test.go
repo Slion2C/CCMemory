@@ -21,17 +21,19 @@ import (
 
 type fakeSourceNative struct {
 	agent     string
+	home      string
 	probe     handoffadapter.NativeProbe
 	probeErr  error
 	body      string
 	runErr    error
 	users     []string
+	usersHome string
 	seedCalls int
 	turn      handoffadapter.SummaryTurn
 }
 
 func (f *fakeSourceNative) Agent() string         { return f.agent }
-func (f *fakeSourceNative) Home() (string, error) { return "", nil }
+func (f *fakeSourceNative) Home() (string, error) { return f.home, nil }
 func (f *fakeSourceNative) Probe(context.Context, handoff.Record) (handoffadapter.NativeProbe, error) {
 	return f.probe, f.probeErr
 }
@@ -43,9 +45,17 @@ func (f *fakeSourceNative) RunSummaryTurn(_ context.Context, turn handoffadapter
 	f.turn = turn
 	return f.body, f.runErr
 }
-func (f *fakeSourceNative) UserMessages(string, string) ([]string, error) {
+func (f *fakeSourceNative) UserMessages(home, _ string) ([]string, error) {
+	f.usersHome = home
 	return f.users, nil
 }
+
+type fakeSharedSourceNative struct {
+	fakeSourceNative
+	shared bool
+}
+
+func (f *fakeSharedSourceNative) SharedNativeStore() bool { return f.shared }
 
 type recordingUploader struct {
 	body   string
@@ -277,5 +287,57 @@ func TestSourceProbeFormatsNativeFacts(t *testing.T) {
 	if outcome := pipeline.Probe(context.Background(), sourceTask(fixture)); outcome.Passed ||
 		!strings.Contains(outcome.Message, "未安装") {
 		t.Fatalf("missing version probe = %+v", outcome)
+	}
+}
+
+func TestSourceSharedNativeStoreSkipsCutRestoreAndSeedHome(t *testing.T) {
+	fixture := newSourceFixture(t)
+	sharedHome := t.TempDir()
+
+	// Remove the staged blob from cutDir/objects: any attempt by Source.Summarize
+	// to run restoreSummaryCut would fail immediately.
+	cutDir := (handoffadapter.CutStore{DataDir: fixture.dataDir}).Dir(fixture.handoffID, 1)
+	if err := os.RemoveAll(filepath.Join(cutDir, "objects")); err != nil {
+		t.Fatal(err)
+	}
+
+	shared := &fakeSharedSourceNative{
+		fakeSourceNative: fakeSourceNative{
+			agent: "claude",
+			home:  sharedHome,
+			probe: handoffadapter.NativeProbe{AgentVersion: "2.1.316", AuthReady: true},
+			body:  targetBody,
+			users: []string{"请实现摘要"},
+		},
+		shared: true,
+	}
+	upload := &recordingUploader{}
+	pipeline := handoffadapter.NewSource(handoffadapter.SourceConfig{
+		DeviceConfig: handoffadapter.DeviceConfig{
+			DataDir: fixture.dataDir,
+			Display: "Claude",
+			Token:   func() (string, bool) { return "ard_test", true },
+			Environ: func() []string { return []string{"PATH=/bin"} },
+		},
+		Engine: fixture.engine,
+		Upload: upload,
+		Skill:  func() []byte { return []byte("# 摘要技能") },
+	}, shared)
+
+	if _, err := pipeline.Summarize(context.Background(), sourceTask(fixture)); err != nil {
+		t.Fatalf("shared-store Summarize failed: %v", err)
+	}
+	if shared.seedCalls != 0 {
+		t.Fatalf("SeedHome called %d times, want 0", shared.seedCalls)
+	}
+	if shared.turn.Home != sharedHome || shared.usersHome != sharedHome {
+		t.Fatalf("homes = (turn=%q, users=%q), want %q", shared.turn.Home, shared.usersHome, sharedHome)
+	}
+
+	// When SharedNativeStore returns false, the isolated cut restore path runs
+	// and fails because the cut object is missing.
+	shared.shared = false
+	if _, err := pipeline.Summarize(context.Background(), sourceTask(fixture)); err == nil {
+		t.Fatal("expected restoreSummaryCut failure when SharedNativeStore() == false")
 	}
 }

@@ -2,14 +2,11 @@ package sessionfs
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -20,28 +17,12 @@ import (
 
 const defaultMaterializeTimeout = 30 * time.Second
 
-// DerivedBase is the directory under an AgentRepo data directory that holds
-// every derived transcript. It is rebuildable and never a second authority.
-func DerivedBase(dataDir string) string { return filepath.Join(dataDir, "derived") }
-
-// DerivedRoot returns the per-Agent, per-native-home directory under base
-// where materializing adapters store derived JSONL transcripts.
-func DerivedRoot(base, agent, home string) string {
-	if base == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(home)
-	if err != nil {
-		abs = filepath.Clean(home)
-	} else {
-		abs = filepath.Clean(abs)
-	}
-	if runtime.GOOS == "windows" {
-		abs = strings.ToLower(abs)
-	}
-	sum := sha256.Sum256([]byte(abs))
-	return filepath.Join(base, agent, hex.EncodeToString(sum[:])[:16])
-}
+// DerivedBase and DerivedRoot are owned by sessions; these wrappers keep the
+// storage callers unchanged.
+var (
+	DerivedBase = sessions.DerivedBase
+	DerivedRoot = sessions.DerivedRoot
+)
 
 // Catalog is a concurrency-safe, read-only index of native sessions.
 type Catalog struct {
