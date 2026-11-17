@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -26,7 +27,10 @@ import (
 	"agentrepo/internal/content"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/handoffhub"
+	"agentrepo/internal/hubctl"
 	datalock "agentrepo/internal/platform/datalock"
+	"agentrepo/internal/platform/dirpicker"
+	"agentrepo/internal/promptattachments"
 	runner "agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
 	sessions "agentrepo/internal/sessions"
@@ -722,6 +726,11 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		_ = listener.Close()
 		return err
 	}
+	boundPort, err := strconv.Atoi(port)
+	if err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("无法解析监听端口：%w", err)
+	}
 	app := &httpapi.Server{
 		Sessions:     svc.Service,
 		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
@@ -730,6 +739,32 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
 		Events:       svc.Service,
+	}
+	if cfg.Kind == Hub {
+		app.PromptAttachments = promptattachments.New(filepath.Join(cfg.DataDir, "hub", "prompt-attachments"))
+	}
+	var hubLauncher *hubctl.Manager
+	if cfg.Kind == Local {
+		self, err := os.Executable()
+		if err != nil {
+			_ = listener.Close()
+			return fmt.Errorf("无法定位 AgentRepo 可执行文件：%w", err)
+		}
+		hubLauncher, err = hubctl.New(hubctl.Options{
+			Self:         self,
+			LocalPort:    boundPort,
+			LocalDataDir: cfg.DataDir,
+		})
+		if err != nil {
+			_ = listener.Close()
+			return fmt.Errorf("无法准备 Hub 启动器：%w", err)
+		}
+		app.HubLauncher = hubLauncher
+	}
+	if cfg.Kind == Local {
+		// The native chooser belongs to this machine. Hub mode leaves it nil so
+		// the picker routes stay unavailable to remote browsers.
+		app.DirectoryPicker = dirpicker.Pick
 	}
 	if terminals != nil {
 		terminals.SnapshotNative = func() ([]sessions.Session, error) {
@@ -830,6 +865,11 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			}
 			app.WaitRunners()
 			app.WaitHandlers()
+			if hubLauncher != nil {
+				if err := hubLauncher.Close(); err != nil {
+					log.Printf("停止 Hub 失败：%v", err)
+				}
+			}
 		})
 	}
 	serveDone := make(chan struct{})

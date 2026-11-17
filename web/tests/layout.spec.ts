@@ -70,7 +70,7 @@ test("左侧项目会话 + 右侧工作区保持两栏，搜索不会关闭当�
   const panel = page.getByTestId("session-panel");
   const sidebarBounds = (await nav.boundingBox())!;
   const panelBounds = (await panel.boundingBox())!;
-  expect(sidebarBounds.width).toBe(300);
+  expect(sidebarBounds.width).toBe(380);
   expect(panelBounds.x).toBe(sidebarBounds.width);
   expect(panelBounds.width).toBe(1440 - sidebarBounds.width);
   await expect(card.locator(".session-select")).toHaveAttribute(
@@ -116,7 +116,12 @@ test("项目独立折叠，搜索自动展开匹配，筛选仍以完整路径�
   await group
     .getByRole("button", { name: "展开项目 app", exact: true })
     .click();
-  await page.getByRole("combobox", { name: "筛选项目" }).selectOption(project);
+  await page.getByRole("button", { name: "筛选项目" }).click();
+  const projectLabel = `${path.basename(project)} · ${path.basename(path.dirname(project))}`;
+  await page
+    .locator('.project-filter-popover [role="option"]')
+    .filter({ hasText: projectLabel })
+    .click();
   await expect(page.getByTestId("session-card")).toHaveCount(2);
 });
 
@@ -156,7 +161,7 @@ test("窄屏会话导航作为抽屉；键盘可退出，选中后右侧占满�
   await expect(nav).toBeVisible();
   await expect(nav.getByRole("button", { name: "收起会话导航" })).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  await expect(nav.locator("button:visible").last()).toBeFocused();
+  await expect(nav.locator(".sidebar-help > summary")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(nav).toBeHidden();
   await expect(toggle).toBeFocused();

@@ -1,6 +1,11 @@
-import { useState } from "react";
-import { ChevronDown, Folder, MoreHorizontal, Star } from "lucide-react";
-import { agentName, type Launch, type Session, type RepositorySummary } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { ChevronDown, Folder, MoreHorizontal, Star, X } from "lucide-react";
+import {
+  agentName,
+  type Launch,
+  type RepositorySummary,
+  type Session,
+} from "./api";
 import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
 import { launchStatusLabels, pickSessionLaunch } from "./launches";
@@ -64,7 +69,21 @@ export default function SessionList({
   onError,
 }: Props) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [detailsKey, setDetailsKey] = useState("");
+  const detailsRef = useRef<HTMLElement>(null);
   const [menuKey, setMenuKey] = useState("");
+
+  useEffect(() => {
+    detailsRef.current?.focus();
+  }, [detailsKey]);
+
+  const closeDetails = (element: HTMLElement) => {
+    element
+      .closest(".project-group")
+      ?.querySelector<HTMLElement>(".project-menu > summary")
+      ?.focus();
+    setDetailsKey("");
+  };
   if (sessions.length === 0) {
     return (
       <div
@@ -110,8 +129,11 @@ export default function SessionList({
   return (
     <div className="session-groups">
       {groupByProject(sessions).map(([project, items]) => {
-        const repository = repositories.find((repo) => repo.repoKey === project);
-        const name = repository?.name || items[0]?.repoName || projectName(project);
+        const repository = repositories.find(
+          (repo) => repo.repoKey === project,
+        );
+        const name =
+          repository?.name || items[0]?.repoName || projectName(project);
         // Search always reveals results, without discarding the user's folds.
         const folded = !query && collapsed.has(project);
         return (
@@ -121,50 +143,153 @@ export default function SessionList({
             aria-label={`项目 ${repository?.localOnly ? items[0]?.project : project}`}
             key={project}
           >
-            <button
-              className="project-heading"
-              type="button"
-              aria-expanded={!folded}
-              aria-label={`${folded ? "展开" : "折叠"}项目 ${name}`}
-              title={repository?.localOnly ? items[0]?.project : project}
-              onClick={() =>
-                setCollapsed((previous) => {
-                  const next = new Set(previous);
-                  if (next.has(project)) next.delete(project);
-                  else next.add(project);
-                  return next;
-                })
-              }
+            <div className="project-header">
+              <button
+                className="project-heading"
+                type="button"
+                aria-expanded={!folded}
+                aria-label={`${folded ? "展开" : "折叠"}项目 ${name}`}
+                title={repository?.localOnly ? items[0]?.project : project}
+                onClick={() =>
+                  setCollapsed((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(project)) next.delete(project);
+                    else next.add(project);
+                    return next;
+                  })
+                }
+              >
+                <ChevronDown
+                  size={13}
+                  className={folded ? "folded" : ""}
+                  aria-hidden
+                />
+                <Folder size={15} aria-hidden />
+                <span className="project-name">{name}</span>
+                <span className="project-count">{items.length} 个会话</span>
+                <span className="sr-only" data-testid="project-path">
+                  {repository?.localOnly ? items[0]?.project : project}
+                </span>
+              </button>
+              <details
+                className="project-menu"
+                onBlur={(event) => {
+                  if (
+                    !event.currentTarget.contains(
+                      event.relatedTarget as Node | null,
+                    )
+                  ) {
+                    event.currentTarget.open = false;
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.currentTarget.open = false;
+                    event.currentTarget.querySelector("summary")?.focus();
+                  }
+                }}
+              >
+                <summary
+                  className="icon-button"
+                  aria-label={`项目选项：${name}`}
+                >
+                  <MoreHorizontal size={16} aria-hidden />
+                </summary>
+                <div className="project-menu-popover">
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      const menu = event.currentTarget.closest("details");
+                      if (menu) menu.open = false;
+                      setDetailsKey(project);
+                    }}
+                  >
+                    项目详情
+                  </button>
+                </div>
+              </details>
+            </div>
+            <section
+              className="project-details"
+              aria-label={`项目详情：${name}`}
+              hidden={detailsKey !== project}
+              tabIndex={-1}
+              ref={detailsKey === project ? detailsRef : undefined}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeDetails(event.currentTarget);
+                }
+              }}
             >
-              <ChevronDown
-                size={13}
-                className={folded ? "folded" : ""}
-                aria-hidden
-              />
-              <Folder size={15} aria-hidden />
-              <span className="project-name">{name}</span>
-              {repository?.localOnly && <span className="repo-local-only" data-testid="repo-local-only">仅限本机</span>}
-              <span className="project-count">{items.length}</span>
-              <span className="sr-only" data-testid="project-path">
-                {repository?.localOnly ? items[0]?.project : project}
-              </span>
-            </button>
-            {!folded && repository && (
+              <header>
+                <strong>项目详情</strong>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="关闭项目详情"
+                  onClick={(event) => closeDetails(event.currentTarget)}
+                >
+                  <X size={14} aria-hidden />
+                </button>
+              </header>
+              <p className="project-details-name">{name}</p>
+              <p>
+                仓库身份：<code>{project}</code>
+              </p>
+              {repository?.localOnly && (
+                <p>
+                  <span
+                    className="repo-local-only"
+                    data-testid="repo-local-only"
+                  >
+                    仅限本机
+                  </span>
+                  ：未识别到可归并的远程仓库身份，不是访问权限设置。
+                </p>
+              )}
+              <h3>目录报告 · {repository?.workspaces.length ?? 0} 个目录</h3>
+              <p className="project-details-hint">
+                以下为最近一次扫描结果；仅展示状态，不修改文件。
+              </p>
               <div className="repo-workspaces" data-testid="repo-workspaces">
-                {repository.workspaces.map((workspace) => (
-                  <div className="repo-workspace" key={`${workspace.deviceId}:${workspace.cwd}`}>
-                    <div><strong>{workspace.deviceName || workspace.deviceId}</strong> · {workspace.online ? "在线" : "离线"}</div>
-                    <code title={workspace.cwd}>{workspace.cwd || "未知工作目录"}</code>
+                {repository?.workspaces.map((workspace) => (
+                  <div
+                    className="repo-workspace"
+                    key={`${workspace.deviceId}:${workspace.cwd}`}
+                  >
+                    <div>
+                      <strong>
+                        {workspace.deviceName || workspace.deviceId}
+                      </strong>{" "}
+                      · {workspace.online ? "在线" : "离线"}
+                    </div>
+                    <code>{workspace.cwd || "未知工作目录"}</code>
                     {workspace.isGit ? (
                       <div>
-                        <code title={workspace.headSha}>{workspace.headSha ? workspace.headSha.slice(0, 12) : "无 HEAD"}</code>
-                        {" · "}{workspace.statusKnown ? (workspace.clean ? "干净" : "有未提交改动") : "状态未知"}
+                        <code>
+                          {workspace.headSha
+                            ? workspace.headSha.slice(0, 12)
+                            : "无 HEAD"}
+                        </code>
+                        {" · "}
+                        {workspace.statusKnown
+                          ? workspace.clean
+                            ? "干净"
+                            : "有未提交改动"
+                          : "状态未知"}
                       </div>
-                    ) : <div>Git 元数据不可用</div>}
+                    ) : (
+                      <div>Git 元数据不可用</div>
+                    )}
                   </div>
                 ))}
+                {!repository?.workspaces.length && <p>暂无目录报告。</p>}
               </div>
-            )}
+            </section>
             {!folded && (
               <div className="session-cards">
                 {[...items]
@@ -235,7 +360,11 @@ export default function SessionList({
                           <span className={`session-agent ${session.agent}`}>
                             {agentName(session.agent)}
                           </span>
-                          {session.deviceName && <span title={session.cwd}>{session.deviceName}</span>}
+                          {session.deviceName && (
+                            <span title={session.cwd}>
+                              {session.deviceName}
+                            </span>
+                          )}
                           <span
                             className={`session-status-summary ${launch?.status ?? ""}`}
                           >

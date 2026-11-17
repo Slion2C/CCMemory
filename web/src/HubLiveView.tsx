@@ -6,6 +6,7 @@ import {
   type LiveMessage,
   type LivePage,
 } from "./api";
+import FoldableText from "./FoldableText";
 import { useLiveRefresh } from "./liveRefresh";
 
 // One page per explicit user action. Never auto-walk the whole projection: the
@@ -46,6 +47,46 @@ function short(value: string): string {
   return value.length > 12 ? value.slice(0, 12) : value;
 }
 
+function itemText(item: LiveItem): string {
+  return (item.projection?.messages ?? []).map(liveText).join("\n");
+}
+
+function shouldFoldBatch(item: LiveItem): boolean {
+  const messages = item.projection?.messages ?? [];
+  return messages.length > 4 || itemText(item).length > 1200;
+}
+
+function emptyRecord(item: LiveItem): boolean {
+  return !item.projection?.omitted && !item.projection?.messages?.length;
+}
+
+function emptyRecordText(item: LiveItem): string {
+  if (!item.projection) {
+    return "该记录是事件增量/非投影记录，仅包含位置与摘要，没有正文。";
+  }
+  return `该投影记录没有消息正文（会话元数据、上下文切换或工具结构等非消息事件）。位置 ${item.projection.offset}–${item.projection.endOffset} B。`;
+}
+
+function LiveMessageView({ message }: { message: LiveMessage }) {
+  return (
+    <div className={`live-text ${message.role}`}>
+      <div className="live-text-meta">
+        <span className="live-role">
+          {roleNames[message.role] ?? message.role}
+        </span>
+        {message.timestamp && (
+          <time dateTime={message.timestamp}>{stamp(message.timestamp)}</time>
+        )}
+      </div>
+      <FoldableText
+        text={liveText(message)}
+        previewLines={6}
+        className="live-fold-text"
+      />
+    </div>
+  );
+}
+
 /**
  * Read-only history projection of one lineage. Projection items are the Runner's
  * redacted message text; they are history-only evidence and never advance the
@@ -63,6 +104,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
   const [hits, setHits] = useState<LiveItem[]>([]);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState("");
+  const [showEmpty, setShowEmpty] = useState(false);
   // Search has no relationship to the sequential list's cursor or busy state.
   // Its request serial also fences a cleared/replaced query in the same lineage.
   const searchRequest = useRef(0);
@@ -213,12 +255,14 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
     new Set(items.map((item) => item.generation)),
   ).sort((a, b) => a - b);
   const copies = Array.from(new Set(items.map((item) => item.copyId)));
+  const emptyCount = items.filter(emptyRecord).length;
+  const visibleCount = items.length - emptyCount;
 
   return (
-    <section className="hub-live" aria-label="历史投影">
+    <section className="hub-live" aria-label="实时投影">
       <div className="hub-live-head">
-        <strong>历史投影</strong>
-        <span className="live-badge live-history-only">仅历史投影</span>
+        <strong>实时投影</strong>
+        <span className="live-badge live-history-only">仅实时投影</span>
         {!searchedQuery && (
           <button
             className="live-refresh"
@@ -237,6 +281,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
       <p className="live-notice">
         这是 Runner
         实时上传的脱敏投影正文，只用于查看与搜索；不推进规范历史，不构成原生恢复证明。
+        投影只包含消息正文；会话元数据、上下文切换、工具结构等记录没有正文，默认隐藏，可在列表上方显示。
         事件增量只有字节位置与摘要，本视图不会自动读取其正文。
       </p>
       <form
@@ -281,7 +326,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
       </form>
       {searchedQuery && (
         <section className="live-search-results" aria-label="投影搜索结果">
-          <h3>投影搜索结果 · 仅历史投影</h3>
+          <h3>投影搜索结果 · 仅实时投影</h3>
           <p className="live-hint">
             查询“{searchedQuery}” · 每次最多返回 {SEARCH_LIMIT}{" "}
             条已上传投影的命中。
@@ -316,19 +361,7 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
                       <span title={item.copyId}>copy {short(item.copyId)}</span>
                     </div>
                     {item.projection?.messages?.map((message, index) => (
-                      <div className={`live-text ${message.role}`} key={index}>
-                        <div className="live-text-meta">
-                          <span className="live-role">
-                            {roleNames[message.role] ?? message.role}
-                          </span>
-                          {message.timestamp && (
-                            <time dateTime={message.timestamp}>
-                              {stamp(message.timestamp)}
-                            </time>
-                          )}
-                        </div>
-                        <p>{liveText(message)}</p>
-                      </div>
+                      <LiveMessageView message={message} key={index} />
                     ))}
                     <details className="live-provenance">
                       <summary>命中来源</summary>
@@ -366,6 +399,24 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
               : ""}
           </p>
         )}
+        {!loading && items.length > 0 && (
+          <div className="live-empty-summary">
+            <span>
+              本页 {items.length} 条记录：{visibleCount} 条有正文，{emptyCount}{" "}
+              条无正文（非消息事件）。
+            </span>
+            {emptyCount > 0 && (
+              <button
+                type="button"
+                data-testid="live-empty-toggle"
+                onClick={() => setShowEmpty((value) => !value)}
+              >
+                {showEmpty ? "隐藏无正文记录" : "显示无正文记录"}（{emptyCount}
+                ）
+              </button>
+            )}
+          </div>
+        )}
         {error && (
           <p className="banner error" role="alert">
             {error}
@@ -379,78 +430,86 @@ export default function HubLiveView({ lineageId }: { lineageId: string }) {
           </p>
         ) : (
           <ol className="live-messages" data-testid="live-messages">
-            {items.map((item) => (
-              <li
-                className="live-message"
-                data-testid="live-message"
-                key={item.seq}
-              >
-                <div className="live-message-meta">
-                  <span>#{item.seq}</span>
-                  <span>generation {item.generation}</span>
-                  <span title={item.copyId}>copy {short(item.copyId)}</span>
-                </div>
-                {item.projection?.omitted ? (
-                  <p className="live-omitted" data-testid="live-omitted">
-                    记录过长，仅保留位置与哈希，未上传正文。
-                  </p>
-                ) : item.projection?.messages?.length ? (
-                  item.projection.messages.map(
-                    (message: LiveMessage, index: number) => (
-                      <div className={`live-text ${message.role}`} key={index}>
-                        <div className="live-text-meta">
-                          <span className="live-role">
-                            {roleNames[message.role] ?? message.role}
-                          </span>
-                          {message.timestamp && (
-                            <time dateTime={message.timestamp}>
-                              {stamp(message.timestamp)}
-                            </time>
-                          )}
+            {items.map((item) => {
+              if (emptyRecord(item) && !showEmpty) return null;
+              return (
+                <li
+                  className="live-message"
+                  data-testid="live-message"
+                  key={item.seq}
+                >
+                  <div className="live-message-meta">
+                    <span>#{item.seq}</span>
+                    <span>generation {item.generation}</span>
+                    <span title={item.copyId}>copy {short(item.copyId)}</span>
+                  </div>
+                  {item.projection?.omitted ? (
+                    <p className="live-omitted" data-testid="live-omitted">
+                      记录过长，仅保留位置与哈希，未上传正文。
+                    </p>
+                  ) : item.projection?.messages?.length ? (
+                    shouldFoldBatch(item) ? (
+                      <details className="live-batch" data-testid="live-batch">
+                        <summary>
+                          展开 {item.projection.messages.length} 条消息 ·{" "}
+                          {itemText(item).length} 字
+                        </summary>
+                        {item.projection.messages.map((message, index) => (
+                          <LiveMessageView message={message} key={index} />
+                        ))}
+                      </details>
+                    ) : (
+                      item.projection.messages.map((message, index) => (
+                        <LiveMessageView message={message} key={index} />
+                      ))
+                    )
+                  ) : (
+                    <p className="live-empty-record">{emptyRecordText(item)}</p>
+                  )}
+                  {item.projection && (
+                    <details className="live-provenance">
+                      <summary>来源</summary>
+                      <dl>
+                        <div>
+                          <dt>generation</dt>
+                          <dd>{item.generation}</dd>
                         </div>
-                        <p>{liveText(message)}</p>
-                      </div>
-                    ),
-                  )
-                ) : (
-                  <p className="live-omitted">该记录没有可展示的文本。</p>
-                )}
-                {item.projection && (
-                  <details className="live-provenance">
-                    <summary>来源</summary>
-                    <dl>
-                      <div>
-                        <dt>generation</dt>
-                        <dd>{item.generation}</dd>
-                      </div>
-                      <div>
-                        <dt>copy</dt>
-                        <dd>{item.copyId}</dd>
-                      </div>
-                      <div>
-                        <dt>batch</dt>
-                        <dd>{item.batchId}</dd>
-                      </div>
-                      <div>
-                        <dt>manifest</dt>
-                        <dd>{item.manifestSha256}</dd>
-                      </div>
-                      <div>
-                        <dt>原生范围</dt>
-                        <dd>
-                          {item.projection.offset}–{item.projection.endOffset} B
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>记录哈希</dt>
-                        <dd>{item.projection.rawHash}</dd>
-                      </div>
-                    </dl>
-                  </details>
-                )}
-              </li>
-            ))}
+                        <div>
+                          <dt>copy</dt>
+                          <dd>{item.copyId}</dd>
+                        </div>
+                        <div>
+                          <dt>batch</dt>
+                          <dd>{item.batchId}</dd>
+                        </div>
+                        <div>
+                          <dt>manifest</dt>
+                          <dd>{item.manifestSha256}</dd>
+                        </div>
+                        <div>
+                          <dt>原生范围</dt>
+                          <dd>
+                            {item.projection.offset}–{item.projection.endOffset}{" "}
+                            B
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>记录哈希</dt>
+                          <dd>{item.projection.rawHash}</dd>
+                        </div>
+                      </dl>
+                    </details>
+                  )}
+                </li>
+              );
+            })}
           </ol>
+        )}
+        {!loading && items.length > 0 && visibleCount === 0 && !showEmpty && (
+          <p className="panel-hint">
+            当前页没有带正文的投影记录；{emptyCount}{" "}
+            条无正文记录已隐藏，可点击上方按钮查看其位置与哈希。
+          </p>
         )}
         {!loading && items.length > 0 && (
           <div className="live-footer">

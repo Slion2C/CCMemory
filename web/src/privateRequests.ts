@@ -56,9 +56,12 @@ export function useRetryCooldown() {
 export function usePrivateDialog(onClose: () => void) {
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
+  // Remember the opener during render. The effect runs after autoFocus, so
+  // reading document.activeElement there would restore a control inside the dialog.
+  const previous = useRef<Element | null>(null);
+  if (previous.current === null) previous.current = document.activeElement;
   close.current = onClose;
   useEffect(() => {
-    const previous = document.activeElement;
     const elements = () => Array.from(dialog.current?.querySelectorAll<HTMLElement>(
       'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]',
     ) ?? []).filter((element) => !element.closest("[hidden]"));
@@ -77,7 +80,8 @@ export function usePrivateDialog(onClose: () => void) {
     document.addEventListener("keydown", keydown);
     return () => {
       document.removeEventListener("keydown", keydown);
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      const opener = previous.current;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
   }, []);
   return dialog;

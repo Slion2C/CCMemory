@@ -179,6 +179,9 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 	refreshDone := make(chan struct{})
 	commandReady := make(chan struct{})
 	commandsStarted := false
+	promptCommands := make(chan devices.Presence, 8)
+	s.registerPromptCommands(device.ID, promptCommands)
+	defer s.unregisterPromptCommands(device.ID, promptCommands)
 	go func() {
 		defer close(refreshDone)
 		select {
@@ -188,15 +191,20 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		for {
 			kind := "refresh"
+			var payload []byte
 			select {
 			case <-ctx.Done():
 				return
 			case <-refresh:
 			case <-scans:
 				kind = "scan"
+			case frame := <-promptCommands:
+				payload, _ = json.Marshal(frame)
 			}
 			writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-			payload, _ := json.Marshal(map[string]string{"type": kind})
+			if payload == nil {
+				payload, _ = json.Marshal(map[string]string{"type": kind})
+			}
 			err := conn.Write(writeCtx, websocket.MessageText, payload)
 			stop()
 			if err != nil {
@@ -216,6 +224,11 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch frame.Type {
+		case "attachment.result":
+			if frame.PromptAttachment != nil {
+				s.resolvePromptAttachment(*frame.PromptAttachment)
+			}
+			continue
 		case "hello", "heartbeat", "capabilities":
 			if s.Executions != nil && frame.Type == "hello" {
 				if err := s.Devices.WithGeneration(device.ID, generation, func() error {

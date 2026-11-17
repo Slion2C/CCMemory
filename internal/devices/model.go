@@ -68,29 +68,43 @@ type PairInput struct {
 	Capabilities DeviceCapabilities `json:"capabilities"`
 }
 
+// PromptAttachment asks a Runner to materialize one uploaded prompt image in
+// the active session workspace. The Hub is the only sender.
+type PromptAttachment struct {
+	RequestID     string `json:"requestId"`
+	SessionKey    string `json:"sessionKey"`
+	RunID         string `json:"runId"`
+	WorkspacePath string `json:"workspacePath"`
+	SHA256        string `json:"sha256"`
+	Name          string `json:"name"`
+	Path          string `json:"path,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
 type Presence struct {
-	RunClaim        *sessions.RunClaim                `json:"runClaim,omitempty"`
-	Workspaces      []sessions.RepoWorkspace          `json:"workspaces,omitempty"`
-	Sessions        []sessions.Session                `json:"sessions,omitempty"`
-	Type            string                            `json:"type"`
-	ScanRequested   bool                              `json:"scanRequested,omitempty"`
-	DeviceID        string                            `json:"deviceId,omitempty"`
-	RuntimeID       string                            `json:"runtimeId,omitempty"`
-	OS              string                            `json:"os,omitempty"`
-	Arch            string                            `json:"arch,omitempty"`
-	Hostname        string                            `json:"hostname,omitempty"`
-	Capabilities    DeviceCapabilities                `json:"capabilities"`
-	SessionKey      string                            `json:"sessionKey,omitempty"`
-	RepoKey         string                            `json:"repoKey,omitempty"`
-	FileHeadHash    string                            `json:"fileHeadHash,omitempty"`
-	StartOffset     int64                             `json:"startOffset,omitempty"`
-	EndOffset       int64                             `json:"endOffset,omitempty"`
-	SyncedRecords   int64                             `json:"syncedRecords,omitempty"`
-	Reset           bool                              `json:"reset,omitempty"`
-	Messages        []sessions.SyncedMessage          `json:"messages,omitempty"`
-	Warnings        []sessions.WarningDetail          `json:"warnings,omitempty"`
-	Error           string                            `json:"error,omitempty"`
-	CommittedOffset int64                             `json:"committedOffset,omitempty"`
-	EventSeq        int64                             `json:"eventSeq,omitempty"`
-	HistoryCursors  map[string]sessions.HistoryCursor `json:"historyCursors,omitempty"`
+	PromptAttachment *PromptAttachment                 `json:"promptAttachment,omitempty"`
+	RunClaim         *sessions.RunClaim                `json:"runClaim,omitempty"`
+	Workspaces       []sessions.RepoWorkspace          `json:"workspaces,omitempty"`
+	Sessions         []sessions.Session                `json:"sessions,omitempty"`
+	Type             string                            `json:"type"`
+	ScanRequested    bool                              `json:"scanRequested,omitempty"`
+	DeviceID         string                            `json:"deviceId,omitempty"`
+	RuntimeID        string                            `json:"runtimeId,omitempty"`
+	OS               string                            `json:"os,omitempty"`
+	Arch             string                            `json:"arch,omitempty"`
+	Hostname         string                            `json:"hostname,omitempty"`
+	Capabilities     DeviceCapabilities                `json:"capabilities"`
+	SessionKey       string                            `json:"sessionKey,omitempty"`
+	RepoKey          string                            `json:"repoKey,omitempty"`
+	FileHeadHash     string                            `json:"fileHeadHash,omitempty"`
+	StartOffset      int64                             `json:"startOffset,omitempty"`
+	EndOffset        int64                             `json:"endOffset,omitempty"`
+	SyncedRecords    int64                             `json:"syncedRecords,omitempty"`
+	Reset            bool                              `json:"reset,omitempty"`
+	Messages         []sessions.SyncedMessage          `json:"messages,omitempty"`
+	Warnings         []sessions.WarningDetail          `json:"warnings,omitempty"`
+	Error            string                            `json:"error,omitempty"`
+	CommittedOffset  int64                             `json:"committedOffset,omitempty"`
+	EventSeq         int64                             `json:"eventSeq,omitempty"`
+	HistoryCursors   map[string]sessions.HistoryCursor `json:"historyCursors,omitempty"`
 }

@@ -80,6 +80,14 @@ func isBlobPartUpload(r *http.Request) bool {
 		strings.Contains(r.URL.Path, "/parts/")
 }
 
+// Prompt images are the only raw-body write under the session API. The suffix
+// is exact so the JSON materialize route stays on the JSON-only path.
+func isPromptAttachmentUpload(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		strings.HasPrefix(r.URL.Path, "/api/hub/sessions/") &&
+		strings.HasSuffix(r.URL.Path, "/attachments")
+}
+
 func publicRoute(r *http.Request) bool {
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api/auth/status", "POST /api/auth/login", "POST /api/hub/devices/pair":
