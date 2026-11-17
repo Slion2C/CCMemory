@@ -4971,6 +4971,23 @@ code {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.repo-chip.repo-switch {
+  padding: 0 4px 0 8px;
+}
+.repo-chip.repo-switch select {
+  min-width: 0;
+  max-width: 180px;
+  padding: 3px 2px;
+  border: 0;
+  background: transparent;
+  color: #e4e4e7;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.repo-chip.repo-switch select:focus {
+  outline: none;
+}
 .runner-chip {
   max-width: 320px;
   font-family: inherit;

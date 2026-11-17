@@ -8,8 +8,16 @@ import {
   UserRound,
 } from "lucide-react";
 
+type TopbarProject = {
+  value: string;
+  label: string;
+  count: number;
+};
+
 type TopbarProps = {
-  repoLabel: string;
+  projectValue: string;
+  projectOptions: TopbarProject[];
+  onProjectChange: (value: string) => void;
   host: string;
   busy: boolean;
   navExpanded: boolean;
@@ -38,7 +46,9 @@ function hubStateLabel(state: TopbarProps["hubState"]): string {
 
 /** Local workbench chrome from the Obsidian workbench screen. */
 export function WorkbenchTopbar({
-  repoLabel,
+  projectValue,
+  projectOptions,
+  onProjectChange,
   host,
   busy,
   navExpanded,
@@ -82,10 +92,21 @@ export function WorkbenchTopbar({
           {hubStateLabel(hubState)}
         </button>
       </div>
-      <span className="repo-chip">
+      <label className="repo-chip repo-switch">
         <FolderOpen size={14} aria-hidden />
-        <span>{repoLabel}</span>
-      </span>
+        <select
+          aria-label="切换项目"
+          value={projectValue}
+          onChange={(event) => onProjectChange(event.target.value)}
+        >
+          <option value="all">全部项目</option>
+          {projectOptions.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label} ({option.count})
+            </option>
+          ))}
+        </select>
+      </label>
       <div className="topbar-cluster runner-chip">
         <span className="live-dot" />
         <span>本机守护进程</span>
