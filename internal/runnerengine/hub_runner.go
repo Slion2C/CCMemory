@@ -441,11 +441,8 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("目标 Runner 上的工作区目录不存在，请重新选择")
 		}
-		if run.WorkspacePath != "" || strings.HasPrefix(state.RepoKey, "git:") {
-			w := gitmeta.ProbeDirectory(ctx, run.Runtime.DeviceID, path)
-			if !w.IsGit || (strings.HasPrefix(state.RepoKey, "git:") && w.RepoKey != state.RepoKey) {
-				return fmt.Errorf("请选择与会话匹配的本地 Git 仓库")
-			}
+		if err := checkWorkspaceRepo(ctx, run.Runtime.DeviceID, state.RepoKey, path); err != nil {
+			return err
 		}
 		cwd = filepath.Clean(path)
 	}
@@ -596,6 +593,23 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	state = fresh
 	return p.Reserve(ctx, state, c, run.ID, run.RecoveryConfirmed)
+}
+
+// checkWorkspaceRepo validates one explicitly chosen workspace directory
+// against the session's repository identity. Only a Git session requires a
+// Git directory: its workspace must be the same repository (a subdirectory is
+// accepted through the worktree root). A session without a Git repository
+// (for example one created on the Hub) may use any existing plain directory,
+// which is what the workspace design allows.
+func checkWorkspaceRepo(ctx context.Context, device, repoKey, path string) error {
+	if !strings.HasPrefix(repoKey, "git:") {
+		return nil
+	}
+	w := gitmeta.ProbeDirectory(ctx, device, path)
+	if !w.IsGit || w.RepoKey != repoKey {
+		return fmt.Errorf("请选择与会话匹配的本地 Git 仓库")
+	}
+	return nil
 }
 
 func CheckpointRepository(ctx context.Context, dataDir, lineageID, device, path string, cp sessions.WorkspaceCheckpoint) (string, error) {
