@@ -18,7 +18,10 @@ test.afterAll(async () => {
   if (server) await stopServer(server);
   if (workspace) removeWorkspace(workspace);
 });
-async function mount(page: Page, options: { recovery?: boolean; offlineWorkspace?: boolean } = {}) {
+async function mount(
+  page: Page,
+  options: { recovery?: boolean; offlineWorkspace?: boolean } = {},
+) {
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
   let recoveryFailure = "";
@@ -516,6 +519,7 @@ test("项目默认按 Runner 共享，分支无需重选目录；工作区显示
   await page
     .getByRole("button", { name: "分支 · 分支会话", exact: false })
     .click();
+  await page.locator("details.hub-ops > summary").click();
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
   await expect(
     page.getByRole("combobox", { name: "会话工作区" }),
@@ -656,7 +660,9 @@ test("只有手动刷新请求 Runner 扫描，SSE 和页面重载只读缓存",
   await signal(page, "directory", 3);
   await page.waitForTimeout(700);
   expect(f.counts["/api/hub/scan"] ?? 0).toBe(0);
-  await page.getByRole("button", { name: "刷新会话", exact: true }).click();
+  await page
+    .getByRole("button", { name: "刷新会话并扫描 Runner 新会话" })
+    .click();
   await expect.poll(() => f.counts["/api/hub/scan"] ?? 0).toBe(1);
   await signal(page, "directory", 3);
   await page.waitForTimeout(700);
@@ -964,11 +970,8 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   await expect(
     page.getByText("Runner A · 已确认停止", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page
-      .getByRole("region", { name: "会话租约" })
-      .getByText("观察租约 · Runner A", { exact: true }),
-  ).toBeVisible();
+  // Lease state belongs on the session card; the detail pane no longer repeats it.
+  await expect(page.getByRole("region", { name: "会话租约" })).toHaveCount(0);
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
   const request = page.waitForRequest(
     (r) =>
@@ -1011,6 +1014,24 @@ test("会话按目标设备复用目录，首次可指定已有仓库", async ({
   expect(body).toMatchObject({ deviceId: "b", workspacePath: "D:/repos/demo" });
   expect(body.createWorkspace).toBeUndefined();
 });
+test("工作区按继续/换目录分组，重复路径只显示一次", async ({ page }) => {
+  await mount(page);
+  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
+  await expect(page.getByRole("group", { name: "继续这条会话" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "换一个目录" })).toBeVisible();
+  const selected = page.locator(".workspace-option.selected");
+  await expect(selected).toContainText("原会话目录");
+  await expect(selected).toContainText("推荐");
+  await expect(
+    page.locator(".workspace-option").filter({ hasText: "E:/project/demo" }),
+  ).toHaveCount(1);
+  await page
+    .locator(".workspace-option")
+    .filter({ hasText: "指定本地仓库" })
+    .click();
+  await expect(page.getByLabel("Runner A 上的仓库绝对路径")).toBeVisible();
+});
+
 test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ page }) => {
   await mount(page);
   await page.screenshot({ path: "../work/hub-desktop.png" });
@@ -1036,11 +1057,12 @@ test("运行中先停止才能换 Runner，终端保留操作高度", async ({ p
   await expect(page.getByRole("combobox", { name: "执行 Runner" })).toHaveCount(
     0,
   );
+  await page.getByRole("button", { name: "终端", exact: true }).click();
   const box = await page.getByTestId("terminal-host").boundingBox();
   expect(box?.height).toBeGreaterThan(250);
 });
 
-test("观察租约蓝色，执行租约绿色，到期后不显示有效租约", async ({ page }) => {
+test("观察租约紫罗兰，执行租约翠绿，到期后不显示有效租约", async ({ page }) => {
   const f = await mount(page);
   const row = page
     .locator(".hub-session-button")
@@ -1049,7 +1071,7 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
   await expect(row.locator(".lease-badge")).toHaveText("观察租约 · Runner A");
   await expect(row.locator(".lease-badge")).toHaveCSS(
     "color",
-    "rgb(24, 90, 157)",
+    "rgb(196, 181, 253)",
   );
   f.setRunning();
   await signal(page, "executions");
@@ -1057,7 +1079,7 @@ test("观察租约蓝色，执行租约绿色，到期后不显示有效租约",
   await expect(row.locator(".lease-badge")).toHaveText("执行租约 · Runner A");
   await expect(row.locator(".lease-badge")).toHaveCSS(
     "color",
-    "rgb(35, 90, 72)",
+    "rgb(52, 211, 153)",
   );
   await page.screenshot({ path: "../work/hub-managed-lease.png" });
   f.expireLease();
@@ -1070,16 +1092,14 @@ test("手动保存代码与会话检查点发送请求并显示等待", async ({
   const f = await mount(page);
   f.setRunning();
   await signal(page, "executions");
-  await page.getByRole("button", { name: "保存代码与会话检查点" }).click();
-  await expect(
-    page.getByRole("region", { name: "原生检查点" }).getByRole("status"),
-  ).toContainText("已请求保存");
+  await page.getByTestId("hub-save-checkpoint").click();
+  await expect(page.getByTestId("hub-checkpoint-status")).toContainText(
+    "已请求保存",
+  );
   expect(f.commands).toContainEqual(
     expect.objectContaining({ action: "checkpoint" }),
   );
-  await expect(
-    page.getByRole("button", { name: "等待 Runner 保存" }),
-  ).toBeDisabled();
+  await expect(page.getByTestId("hub-save-checkpoint")).toBeDisabled();
 });
 
 test("检查点状态来自派生证据：已验证快照、落后、部分与归档", async ({
@@ -1143,7 +1163,9 @@ test("缺少服务端派生证据时，原始标签和可恢复标志不能显�
   await expect(
     page.locator(".checkpoint-badge").filter({ hasText: "已验证快照" }),
   ).toHaveCount(0);
-  await expect(page.locator(".checkpoint-current").filter({ hasText: "当前已验证快照" })).toHaveCount(0);
+  await expect(
+    page.locator(".checkpoint-current").filter({ hasText: "当前已验证快照" }),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("region", { name: "原生检查点" }),
   ).not.toContainText("可恢复");
@@ -1188,18 +1210,14 @@ test("观察租约手动保存原生检查点，失败后显示原因并可立�
   page,
 }) => {
   const f = await mount(page);
-  await page.getByRole("button", { name: "保存原生检查点" }).click();
+  await page.getByTestId("hub-save-checkpoint").click();
   f.failCheckpoint();
   await signal(page, "executions");
-  const region = page.getByRole("region", { name: "原生检查点" });
-  await expect(region.getByRole("status")).toContainText(
-    "等待 Agent 回合结束及子进程静止",
-  );
-  await expect(region.getByRole("status")).not.toContainText("上传");
-  await region.getByRole("button", { name: "重试保存" }).click();
-  await expect(
-    region.getByRole("button", { name: "等待 Runner 保存" }),
-  ).toBeDisabled();
+  const status = page.getByTestId("hub-checkpoint-status");
+  await expect(status).toContainText("等待 Agent 回合结束及子进程静止");
+  await expect(status).not.toContainText("上传");
+  await page.getByTestId("hub-save-checkpoint").click();
+  await expect(page.getByTestId("hub-save-checkpoint")).toBeDisabled();
   expect(f.commands.filter((c) => c.action === "checkpoint")).toHaveLength(2);
 });
 

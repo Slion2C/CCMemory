@@ -183,7 +183,7 @@ Runner 配对、自启与停止按 [Runner 安装](runner-installation.md) 使�
 
 运行账号必须拥有正确的用户 home、工作区权限和本机 Agent 登录状态。必要时通过 `--codex-bin` / `--claude-bin` 指定实际入口。令牌保存在 Runner 数据目录中，目录不得共享给其他用户。
 
-个人模式在电脑上分别手工启动 Hub 和 Runner，二者**必须使用不同数据目录**；Runner 可连 `http://127.0.0.1:7433`，手机仍经 Serve 的 HTTPS 入口。不能用默认 `local` 代替 Hub 暴露。一键启动/自动配对由 [#67](https://github.com/Slion2C/CCMemory/issues/67)后续实现。
+个人模式在电脑上分别启动 Hub 和 Runner，二者**必须使用不同数据目录**；Runner 可连 `http://127.0.0.1:7433`，手机仍经 Serve 的 HTTPS 入口。不能用默认 `local` 代替 Hub 暴露。Local 页面顶栏的「启动 Hub」可以一键启动同机 Hub（独立端口/数据目录、需输入管理员口令），但它只负责启动 Hub 与打开登录页，不会自动启动 Runner 或完成配对；自动配对仍由 [#67](https://github.com/Slion2C/CCMemory/issues/67) 后续实现。
 
 各平台自启、停止与升级见 [Runner 安装](runner-installation.md)。Linux 受管执行还需要 user/PID namespace；AppArmor 的 per-binary 放行方案由后续任务审查，本文不自动执行全局 sysctl 或禁用 AppArmor。macOS 不具备现有可证明的受管进程树监督时，只承诺观察上传边界，不承诺网页受管执行。正常停止 Runner 见 [runner-stop](<design/runner-stop.md>)。
 

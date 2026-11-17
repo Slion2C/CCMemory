@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-10-31T16:02:23Z",
-  "title": "Design System: AgentRepo",
+  "title": "Design System: AgentRepo Obsidian",
   "extensions": {
     "colorMeta": {
       "primary": {
         "role": "primary",
-        "displayName": "深绿操作色",
+        "displayName": "紫罗兰操作色",
         "tonalRamp": [
           "oklch(0.1500 0.06584 168.76)",
           "oklch(0.2643 0.06584 168.76)",
@@ -20,7 +20,7 @@
       },
       "primary-hover": {
         "role": "primary",
-        "displayName": "深绿悬停色",
+        "displayName": "紫罗兰悬停色",
         "tonalRamp": [
           "oklch(0.1500 0.05512 165.53)",
           "oklch(0.2643 0.05512 165.53)",

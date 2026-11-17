@@ -71,7 +71,10 @@ function writeClaudeTranscript(id: string, cwd: string, prompt: string) {
       cwd,
       isSidechain: false,
       timestamp: "2026-10-31T10:01:00Z",
-      message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Done." }],
+      },
     },
   ];
   writeJSONL(path.join(dir, id + ".jsonl"), records);
@@ -90,7 +93,13 @@ test.beforeAll(async () => {
     mkdirSync(dir, { recursive: true });
   }
 
-  const sessionDir = path.join(workspace.codexHome, "sessions", "2026", "10", "31");
+  const sessionDir = path.join(
+    workspace.codexHome,
+    "sessions",
+    "2026",
+    "10",
+    "31",
+  );
   writeCodexTranscript(
     path.join(sessionDir, `rollout-${ids.alpha.slice(0, 8)}.jsonl`),
     codexRecords(ids.alpha, alphaCWD, "修复登录按钮"),
@@ -106,9 +115,9 @@ test.beforeAll(async () => {
 
   // Hide one session through the public API so the search-scope rule can be
   // asserted against a real hidden session instead of a mocked flag.
-  const listed = (await (
-    await fetch(url + "/api/sessions")
-  ).json()) as { sessions: Array<{ key: string; id: string }> };
+  const listed = (await (await fetch(url + "/api/sessions")).json()) as {
+    sessions: Array<{ key: string; id: string }>;
+  };
   const hidden = listed.sessions.find((session) => session.id === ids.hidden);
   if (!hidden) throw new Error("hidden fixture session was not discovered");
   const patched = await fetch(url + "/api/sessions/" + hidden.key, {
@@ -143,7 +152,9 @@ test("搜索按标题、工作路径与原生 ID 命中，忽略大小写与首�
   // Latin title, different case and surrounding spaces.
   await input.fill("  FIX login  ");
   await expect(page.getByTestId("session-card")).toHaveCount(1);
-  await expect(page.getByTestId("session-title")).toHaveText("Fix Login Button");
+  await expect(page.getByTestId("session-title")).toHaveText(
+    "Fix Login Button",
+  );
 
   // Native working path substring, upper case.
   await input.fill("ALPHA");
@@ -220,7 +231,12 @@ test("同名目录按完整工作路径分成两个项目，不会合并", async
   }
 
   // Selecting one project never shows the other session.
-  await page.getByRole("combobox", { name: "筛选项目" }).selectOption({ label: betaCWD });
+  await page.getByRole("button", { name: "筛选项目" }).click();
+  const betaLabel = `${path.basename(betaCWD)} · ${path.basename(path.dirname(betaCWD))}`;
+  await page
+    .locator('.project-filter-popover [role="option"]')
+    .filter({ hasText: betaLabel })
+    .click();
   await expect(page.getByTestId("project-path")).toHaveText([betaCWD]);
   await expect(page.getByTestId("session-cwd")).toHaveText(betaCWD);
 

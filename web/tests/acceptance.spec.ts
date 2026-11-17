@@ -403,7 +403,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     page,
   }) => {
     await page.goto(url);
-    await expect(page.getByRole("heading", { name: "继续你的工作" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "选择一个会话" })).toBeVisible();
     await expect(page.getByTestId("session-card")).toHaveCount(3);
 
     // Three projects, all named "app" on disk: only the complete native path is

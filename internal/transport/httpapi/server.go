@@ -19,6 +19,8 @@ import (
 	"agentrepo/internal/access"
 	"agentrepo/internal/agentstate"
 	auth "agentrepo/internal/auth"
+	"agentrepo/internal/devices"
+	"agentrepo/internal/promptattachments"
 	sessions "agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	terminal "agentrepo/internal/terminal"
@@ -33,17 +35,18 @@ import (
 // Auth and Devices are nil in local mode. Hub mode sets both, and every API
 // route except login, status and pairing redemption then requires a session.
 type Server struct {
-	bindingMu       sync.Mutex
-	lastBindingScan time.Time
-	relayMu         sync.Mutex
-	relays          map[string]*remoteRun
-	relaySessions   map[string]*remoteRun
-	remoteSockets   map[*websocket.Conn]bool
-	Executions      *sessions.Executions
-	Approvals       ApprovalService
-	Protocol        *lineage.Service
-	Recovery        *lineage.RecoveryService
-	StateEngine     *agentstate.Engine
+	bindingMu         sync.Mutex
+	lastBindingScan   time.Time
+	relayMu           sync.Mutex
+	relays            map[string]*remoteRun
+	relaySessions     map[string]*remoteRun
+	remoteSockets     map[*websocket.Conn]bool
+	Executions        *sessions.Executions
+	Approvals         ApprovalService
+	PromptAttachments *promptattachments.Store
+	Protocol          *lineage.Service
+	Recovery          *lineage.RecoveryService
+	StateEngine       *agentstate.Engine
 	// NativeStateCapabilities names optional native-state behavior this process
 	// implements. app sets it from the engine it actually built; a v1 engine
 	// leaves it empty so an unsupported manifest is rejected explicitly.
@@ -53,6 +56,15 @@ type Server struct {
 	Blobs                   ContentService
 	Terminal                TerminalService
 	Activity                ActivityReader
+	// DirectoryPicker opens the host's native folder chooser. Local mode sets
+	// it; hub and runner modes leave it nil so the routes stay unavailable.
+	DirectoryPicker func(context.Context) (string, error)
+	pickerMu        sync.Mutex
+	pickerJobs      map[string]*pickerJob
+	pickerActive    bool
+	// HubLauncher starts a Hub child process from Local mode. Hub and runner
+	// modes leave it nil so the launch routes stay unavailable.
+	HubLauncher HubLauncher
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
 	Handoffs HandoffService
@@ -78,6 +90,9 @@ type Server struct {
 	// does not track hijacked connections, and their request context is not
 	// cancelled.
 	runners                 sync.WaitGroup
+	promptCommandMu         sync.Mutex
+	promptCommands          map[string]chan devices.Presence
+	promptWaiters           map[string]chan devices.PromptAttachment
 	executionMu             sync.Mutex
 	nextExecutionConnection uint64
 	executionConnections    map[string]uint64
@@ -265,6 +280,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/launches/{id}/acknowledge", s.acknowledge)
 	mux.HandleFunc("POST /api/launches/{id}/input", s.terminalInput)
 	mux.HandleFunc("POST /api/new", s.newSession)
+	mux.HandleFunc("POST /api/pick-directory", s.pickDirectoryStart)
+	mux.HandleFunc("GET /api/pick-directory/{id}", s.pickDirectoryStatus)
+	mux.HandleFunc("GET /api/hub-launcher", s.hubLauncherStatus)
+	mux.HandleFunc("POST /api/hub-launcher/start", s.hubLauncherStart)
+	mux.HandleFunc("POST /api/hub-launcher/stop", s.hubLauncherStop)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -278,6 +298,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub/devices", s.listDevices)
 	mux.HandleFunc("POST /api/hub/devices/{id}/revoke", s.revokeDevice)
 	mux.HandleFunc("GET /api/hub/runner/ws", s.runnerSocket)
+	mux.HandleFunc("POST /api/hub/sessions/{id}/attachments", s.promptAttachmentUpload)
+	mux.HandleFunc("GET /api/hub/sessions/{id}/attachments/{sha}", s.promptAttachmentDownload)
+	mux.HandleFunc("POST /api/hub/sessions/{id}/attachments/{sha}/materialize", s.promptAttachmentMaterialize)
 	mux.HandleFunc("POST /api/hub/blob-uploads", s.blobUploadInit)
 	mux.HandleFunc("GET /api/hub/blob-uploads/{id}", s.blobUploadStatus)
 	mux.HandleFunc("PUT /api/hub/blob-uploads/{id}/parts/{n}", s.blobUploadPart)
@@ -299,6 +322,20 @@ func (s *Server) Handler() http.Handler {
 	return s.trackRequests(s.guard(s.authenticate(mux)))
 }
 
+// isPageNavigation reports a browser top-level document navigation outside the
+// API surface. Such a request only loads the app shell; API reads and writes
+// still require the same-origin rules above.
+func isPageNavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	return r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+		r.Header.Get("Sec-Fetch-Dest") == "document"
+}
+
 // guard enforces the local-only security boundary before any route runs.
 func (s *Server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +345,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		// xterm requires per-terminal inline styles; scripts stay same-origin.
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
-				"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "+
+				"img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; "+
 				"base-uri 'none'; form-action 'self'")
 		w.Header().Set("Cache-Control", "no-store")
 
@@ -318,11 +355,17 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		}
 		// Reject anything a browser marks as cross-site or same-site. Only
 		// same-origin calls (and non-browser clients without the header) pass.
+		// Top-level document navigations are the exception: an ordinary link
+		// from Local (same-site, different port) must be able to open the Hub
+		// UI. API paths stay guarded, because a URL like /api/client-policy
+		// changes state even on GET.
 		switch r.Header.Get("Sec-Fetch-Site") {
 		case "", "same-origin", "none":
 		default:
-			fail(w, http.StatusForbidden, "不接受跨站请求")
-			return
+			if !isPageNavigation(r) {
+				fail(w, http.StatusForbidden, "不接受跨站请求")
+				return
+			}
 		}
 		if len(r.Header.Values("Origin")) > 1 {
 			fail(w, http.StatusForbidden, "请求来源不匹配")
@@ -336,7 +379,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusForbidden, "HTTPS 代理来源未获信任")
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !isBlobPartUpload(r) &&
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !isBlobPartUpload(r) && !isPromptAttachmentUpload(r) &&
 			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
 			fail(w, http.StatusUnsupportedMediaType, "请使用 JSON 请求")
 			return

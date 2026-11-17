@@ -7,6 +7,8 @@ import {
   RefreshCw,
   Play,
   Square,
+  Maximize2,
+  Minimize2,
   MessageSquare,
   Monitor,
   Save,
@@ -24,8 +26,14 @@ import HubSessionHistory from "./HubSessionHistory";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
+import HubConversation from "./HubConversation";
 import HubLiveView from "./HubLiveView";
-import LiveTerminal from "./LiveTerminal";
+import LiveTerminal, {
+  type TerminalInputApi,
+  type TerminalInputState,
+} from "./LiveTerminal";
+import HubStartPanel from "./HubStartPanel";
+import RecoveryDialog from "./RecoveryDialog";
 import LiveSyncStatus from "./LiveSyncStatus";
 import {
   checkpointStatus,
@@ -241,8 +249,9 @@ function repositoryGroups(views: View[]) {
     if (!key.startsWith("local:")) continue;
     // Prefer the source session's directory name over a restored fork's path.
     const source =
-      group.items.find((v) => !isForkParent(v.state.parent) && v.workspace?.cwd) ??
-      group.items.find((v) => v.workspace?.cwd);
+      group.items.find(
+        (v) => !isForkParent(v.state.parent) && v.workspace?.cwd,
+      ) ?? group.items.find((v) => v.workspace?.cwd);
     group.label =
       source?.workspace?.repoName ||
       source?.workspace?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ||
@@ -286,7 +295,9 @@ export default function HubWorkspace({
       workspaces: {},
     }),
     [projectId, setProjectId] = useState("");
-  const [entry, setEntry] = useState<"hub" | "local">("hub"),
+  const [section, setSection] = useState<
+      "sessions" | "candidates" | "projects"
+    >("sessions"),
     [selected, setSelected] = useState(""),
     [device, setDevice] = useState(""),
     [target, setTarget] = useState(""),
@@ -302,10 +313,29 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
-    [tab, setTab] = useState<"terminal" | "history" | "live">("terminal"),
+    [tab, setTab] = useState<"conversation" | "terminal" | "history">(
+      "conversation",
+    ),
+    [historyView, setHistoryView] = useState<"canonical" | "projection">(
+      "canonical",
+    ),
+    [fullscreen, setFullscreen] = useState(false),
+    [opsOpen, setOpsOpen] = useState(false),
+    [recoveryOpen, setRecoveryOpen] = useState(false),
     [confirm, setConfirm] = useState(false),
     [removeArmed, setRemoveArmed] = useState(false),
     [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const startRef = useRef<HTMLElement | null>(null);
+  const [terminalInputApi, setTerminalInputApi] =
+    useState<TerminalInputApi | null>(null);
+  const [terminalInputState, setTerminalInputState] =
+    useState<TerminalInputState>({
+      connection: "connecting",
+      writable: false,
+      writer: false,
+      reason: "",
+      modePending: false,
+    });
   const [scanNotice, setScanNotice] = useState("");
   const scanNoticeTimer = useRef<number | undefined>(undefined);
   useEffect(
@@ -370,8 +400,19 @@ export default function HubWorkspace({
     setTarget("");
     setConfirm(false);
     setRemoveArmed(false);
-    setTab("terminal");
+    setTab("conversation");
+    setHistoryView("canonical");
+    setFullscreen(false);
+    setRecoveryOpen(false);
   }, [selected]);
+  useEffect(() => {
+    if (!fullscreen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [fullscreen]);
   useEffect(() => {
     setWorkspaceMode("default");
     setWorkspacePath("");
@@ -384,9 +425,89 @@ export default function HubWorkspace({
   const projectDefault = catalog.workspaces[project?.defaults[target] ?? ""];
   const boundWorkspace =
     catalog.workspaces[v?.state.workspaceBindings?.[target] ?? ""];
-  const knownPath =
-    boundWorkspace?.path || projectDefault?.path || savedPath || nativePath;
+  const recordedPath = boundWorkspace?.path || savedPath || nativePath;
+  const knownPath = recordedPath || projectDefault?.path;
   const manualWorkspace = workspaceMode === "manual";
+  const workspaceValue =
+    workspaceMode === "default" && !recordedPath
+      ? projectDefault
+        ? "project-default"
+        : "auto"
+      : workspaceMode;
+  type WorkspaceChoice = {
+    value: string;
+    label: string;
+    detail: string;
+    group: "continue" | "other";
+    recommended?: boolean;
+    path?: string;
+  };
+  const workspaceChoices: WorkspaceChoice[] = [];
+  const seenPaths = new Set<string>();
+  const addPathChoice = (choice: WorkspaceChoice) => {
+    const key = (choice.path ?? "").replace(/[\\/]+/g, "\\").toLowerCase();
+    if (key && seenPaths.has(key)) return;
+    if (key) seenPaths.add(key);
+    workspaceChoices.push(choice);
+  };
+  if (target) {
+    if (recordedPath)
+      addPathChoice({
+        value: "default",
+        label: "原会话目录",
+        detail: recordedPath,
+        group: "continue",
+        recommended: true,
+        path: recordedPath,
+      });
+    if (project && projectDefault)
+      addPathChoice({
+        value: "project-default",
+        label: "项目默认目录",
+        detail: projectDefault.path,
+        group: "continue",
+        path: projectDefault.path,
+      });
+    if (project) {
+      for (const w of Object.values(catalog.workspaces)) {
+        if (w.projectId === project.id && w.deviceId === target)
+          addPathChoice({
+            value: `workspace:${w.id}`,
+            label: "已有工作区",
+            detail: w.path,
+            group: "other",
+            path: w.path,
+          });
+      }
+    }
+    if (
+      project &&
+      v?.state.checkpoints?.[v.state.restorableCheckpoint ?? ""]?.workspace
+    )
+      workspaceChoices.push({
+        value: "worktree",
+        label: "创建独立 worktree",
+        detail: "新工作树不携带原目录的未提交修改",
+        group: "other",
+      });
+    workspaceChoices.push({
+      value: "auto",
+      label: "自动新建工作区",
+      detail: "Runner 在自己的数据目录中准备",
+      group: "other",
+    });
+    workspaceChoices.push({
+      value: "manual",
+      label: "指定本地仓库",
+      detail: "填写该 Runner 上已有仓库的绝对路径",
+      group: "other",
+    });
+  }
+  useEffect(() => {
+    if (workspaceMode === "default" && !recordedPath) {
+      setWorkspaceMode(projectDefault ? "project-default" : "auto");
+    }
+  }, [workspaceMode, recordedPath, projectDefault]);
   const missingPath = manualWorkspace && !workspacePath.trim();
   const createID = useRef(`hub-${crypto.randomUUID()}`);
   const act = async (
@@ -395,58 +516,67 @@ export default function HubWorkspace({
     checkpointId?: string,
     runId?: string,
     extra: Record<string, unknown> = {},
-  ) => {
-    if (!v) return;
+  ): Promise<boolean> => {
+    if (!v) return false;
     setBusy(true);
     setError("");
     try {
       const result = await sendHubSessionCommand(v.id, {
-          action,
-          deviceId: target,
-          requestId:
-            action === "fork"
-              ? `hub-${crypto.randomUUID()}`
-              : crypto.randomUUID(),
-          recoveryConfirmed: recovery,
-          ...(action === "start" && manualWorkspace
-            ? { workspacePath: workspacePath.trim() }
-            : {}),
-          ...(action === "start" &&
-          !manualWorkspace &&
-          (workspaceMode === "auto" || !knownPath)
-            ? { createWorkspace: true }
-            : {}),
-          checkpointId,
-          runId,
-          ...(action === "start" && project
-            ? {
-                workspaceMode:
-                  workspaceMode === "worktree"
-                    ? "worktree"
-                    : workspaceMode === "project-default"
-                      ? "default"
-                      : workspaceMode.startsWith("workspace:")
-                        ? "existing"
-                        : "bound",
-                ...(workspaceMode.startsWith("workspace:")
-                  ? {
-                      workspaceId: workspaceMode.slice(10),
-                      createWorkspace: false,
-                    }
-                  : {}),
-                ...(workspaceMode === "project-default"
-                  ? { createWorkspace: !projectDefault }
-                  : {}),
-              }
-            : {}),
-          ...extra,
-        },
-      );
+        action,
+        deviceId: target,
+        requestId:
+          action === "fork"
+            ? `hub-${crypto.randomUUID()}`
+            : crypto.randomUUID(),
+        recoveryConfirmed: recovery,
+        ...(action === "start" && manualWorkspace
+          ? { workspacePath: workspacePath.trim() }
+          : {}),
+        ...(action === "start" &&
+        !manualWorkspace &&
+        (workspaceMode === "auto" || !knownPath)
+          ? { createWorkspace: true }
+          : {}),
+        checkpointId,
+        runId,
+        ...(action === "start" && project
+          ? {
+              workspaceMode:
+                workspaceMode === "worktree"
+                  ? "worktree"
+                  : workspaceMode === "project-default"
+                    ? "default"
+                    : workspaceMode.startsWith("workspace:")
+                      ? "existing"
+                      : "bound",
+              ...(workspaceMode.startsWith("workspace:")
+                ? {
+                    workspaceId: workspaceMode.slice(10),
+                    createWorkspace: false,
+                  }
+                : {}),
+              ...(workspaceMode === "project-default"
+                ? { createWorkspace: !projectDefault }
+                : {}),
+            }
+          : {}),
+        ...extra,
+      });
       if ((action === "fork" || action === "branch_promote") && result.id)
         setSelected(result.id);
       await reload(() => true);
+      return true;
     } catch (e) {
-      setError(failure(e));
+      const message = failure(e);
+      setError(message);
+      // Older stop_unknown runs still require the explicit recovery decision,
+      // even when the current run is stopped. Open the one-shot dialog instead
+      // of leaving a permanent warning on screen.
+      if (message.includes("recovery_confirmation_required")) {
+        setConfirm(false);
+        setRecoveryOpen(true);
+      }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -474,7 +604,7 @@ export default function HubWorkspace({
       const id = createID.current;
       await api("/hub/sessions", "POST", { id, title, agent });
       setSelected(id);
-      setEntry("hub");
+      setSection("sessions");
       setCreating(false);
       setTitle("");
       createID.current = `hub-${crypto.randomUUID()}`;
@@ -507,7 +637,7 @@ export default function HubWorkspace({
     try {
       if (admin) {
         await api("/hub/scan", "POST", {
-          deviceId: entry === "local" ? device : "",
+          deviceId: section === "candidates" ? device : "",
         });
         // The Runner scans asynchronously; give it a moment so the reload sees
         // the new candidates instead of the previous snapshot.
@@ -529,9 +659,15 @@ export default function HubWorkspace({
       setBusy(false);
     }
   };
-  const unknown = Object.values(v?.state.runs ?? {}).some(
-    (r) => r.state === "stop_unknown",
-  );
+  const currentRunView = v?.state.runs[v?.state.currentRun ?? ""];
+  const currentRunActive =
+    !!currentRunView &&
+    ["running", "starting", "initializing", "pending", "stopping"].includes(
+      currentRunView.state,
+    );
+  // A historical stop_unknown run remains in state after a confirmed recovery.
+  // It must not keep warning while the current run is already active.
+  const unknown = currentRunView?.state === "stop_unknown";
   const checkpointRequest = v?.state.checkpointRequest;
   const checkpointFailed = checkpointRequest?.stage === "FAILED";
   const stoppedOnSource =
@@ -584,6 +720,13 @@ export default function HubWorkspace({
     run &&
     ["running", "starting", "initializing", "stopping"].includes(run.state);
   const pending = run?.state === "pending";
+  useEffect(() => {
+    // Only a brand-new session with no transcript opens its tools by default.
+    // Existing stopped/live sessions start with the conversation visible.
+    setOpsOpen(
+      !live && !pending && (v?.state.historyHead.recordCount ?? 0) === 0,
+    );
+  }, [selected, live, pending, run?.id, v?.state.historyHead.recordCount]);
   // A persisted failure may refer to the former native-proof requirement or an older head.
   const startFailure =
     run?.failure?.message?.includes("checkpoint_lag") && v?.state.restorable
@@ -639,39 +782,172 @@ export default function HubWorkspace({
     );
     if (group.items.length === 0) viewGroups.delete(key);
   }
+  const onlineDevices = devices.filter((item) => item.online).length;
+  const pendingCandidates = candidates.filter((item) => !item.selected).length;
+  const terminalLive = !!run && ["running", "initializing"].includes(run.state);
+  const terminalIdle = tab === "terminal" && !terminalLive;
+  useEffect(() => {
+    if (terminalLive) return;
+    setTerminalInputApi(null);
+    setTerminalInputState({
+      connection: "connecting",
+      writable: false,
+      writer: false,
+      reason: "",
+      modePending: false,
+    });
+  }, [terminalLive]);
   return (
     <div className="hub-app">
-      <aside className="hub-sidebar">
-        <h1>
-          <FolderGit2 size={21} />
-          AgentRepo
-        </h1>
-        <nav aria-label="会话来源">
+      <header className="hub-topbar">
+        <div className="brand">
+          <FolderGit2 size={18} aria-hidden />
+          <strong>AgentRepo</strong>
+        </div>
+        <span className="mode-pill">
+          Hub <strong>{onlineDevices} 在线</strong>
+        </span>
+        <div className="topbar-actions">
+          <button onClick={onLogout}>退出</button>
           <button
-            className={entry === "hub" ? "selected" : ""}
-            onClick={() => setEntry("hub")}
+            type="button"
+            aria-label="刷新会话并扫描 Runner 新会话"
+            title="刷新会话，并让 Runner 扫描本地新会话"
+            disabled={busy}
+            onClick={() => void refresh()}
           >
-            <MessageSquare size={17} />
-            会话 <span>{views.length}</span>
+            <RefreshCw
+              size={16}
+              className={busy ? "refreshing" : ""}
+              aria-hidden
+            />
+            {busy ? "扫描中…" : "刷新/扫描"}
           </button>
-          {admin && (
+        </div>
+      </header>
+      <aside className="hub-sidebar">
+        <nav aria-label="Hub 导航">
+          <div className="hub-nav-group">
+            <p className="hub-nav-label">会话</p>
             <button
-              className={entry === "local" ? "selected" : ""}
-              onClick={() => setEntry("local")}
+              className={section === "sessions" ? "selected" : ""}
+              aria-current={section === "sessions" ? "page" : undefined}
+              aria-label="全部会话"
+              onClick={() => {
+                setSection("sessions");
+                setSelected("");
+                setProjectId("");
+                setCreating(false);
+              }}
             >
-              <Monitor size={17} />
-              Runner 本地会话
+              <MessageSquare size={17} />
+              <span className="hub-nav-text">全部会话</span>
+              <span className="hub-nav-badge" aria-hidden="true">
+                {views.length}
+              </span>
             </button>
+            {admin && (
+              <button
+                className={section === "candidates" ? "selected" : ""}
+                aria-current={section === "candidates" ? "page" : undefined}
+                aria-label="Runner 本地会话"
+                onClick={() => {
+                  setSection("candidates");
+                  setSelected("");
+                  setProjectId("");
+                  setCreating(false);
+                }}
+              >
+                <Monitor size={17} />
+                <span className="hub-nav-text">Runner 本地会话</span>
+                <span className="hub-nav-badge" aria-hidden="true">
+                  {pendingCandidates}
+                </span>
+              </button>
+            )}
+          </div>
+          <div className="hub-nav-group">
+            <p className="hub-nav-label">项目</p>
+            <button
+              className={section === "projects" ? "selected" : ""}
+              aria-current={section === "projects" ? "page" : undefined}
+              aria-label="项目与工作区"
+              onClick={() => {
+                setSection("projects");
+                setProjectId("");
+                setSelected("");
+                setCreating(false);
+              }}
+            >
+              <FolderGit2 size={17} />
+              <span className="hub-nav-text">项目与工作区</span>
+            </button>
+          </div>
+          {admin && (
+            <div className="hub-nav-group">
+              <p className="hub-nav-label">管理</p>
+              <button
+                aria-label="设备"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setTokensOpen(false);
+                  setDrawer(true);
+                }}
+              >
+                <span className="hub-nav-text">设备</span>
+                <span className="hub-nav-badge" aria-hidden="true">
+                  {onlineDevices}/{devices.length}
+                </span>
+              </button>
+              <button
+                aria-label="访问令牌"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setDrawer(false);
+                  setTokensOpen(true);
+                }}
+              >
+                <span className="hub-nav-text">访问令牌</span>
+              </button>
+            </div>
           )}
         </nav>
-        {entry === "hub" && (
+        {section === "sessions" && (
           <>
-            <button onClick={() => setCreating(true)} disabled={!admin}>
-              <Plus size={16} />
-              新建会话
-            </button>
+            <div className="hub-status-strip" aria-label="Hub 状态">
+              <button
+                type="button"
+                onClick={() => {
+                  setTokensOpen(false);
+                  setDrawer(true);
+                }}
+                disabled={!admin}
+              >
+                在线 Runner <strong>{onlineDevices}</strong>
+              </button>
+              {admin && (
+                <button type="button" onClick={() => setSection("candidates")}>
+                  待导入 <strong>{pendingCandidates}</strong>
+                </button>
+              )}
+              <span>
+                Hub 会话 <strong>{views.length}</strong>
+              </span>
+            </div>
+            <div className="hub-list-head">
+              <button
+                className="primary"
+                onClick={() => setCreating(true)}
+                disabled={!admin}
+                title={admin ? undefined : "需要管理员权限"}
+              >
+                <Plus size={16} />
+                新建会话
+              </button>
+            </div>
             <input
               aria-label="搜索会话"
+              data-testid="hub-session-search"
               placeholder="搜索标题或会话 ID"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -722,7 +998,9 @@ export default function HubWorkspace({
                       <button
                         className="hub-project-overview-link"
                         onClick={() => {
+                          setSection("projects");
                           setProjectId(key);
+                          setSelected("");
                           setCreating(false);
                         }}
                       >
@@ -737,6 +1015,7 @@ export default function HubWorkspace({
                           data-lease-mode={leaseMode(v.state.lease)}
                           key={v.id}
                           onClick={() => {
+                            setSection("sessions");
                             setSelected(v.id);
                             setProjectId("");
                             setCreating(false);
@@ -802,27 +1081,7 @@ export default function HubWorkspace({
         </p>
       </aside>
       <main className="hub-main">
-        <header className="hub-toolbar">
-          <span>Hub</span>
-          {admin && <button onClick={() => { setTokensOpen(false); setDrawer(true); }}>设备</button>}
-          {admin && <button onClick={() => { setDrawer(false); setTokensOpen(true); }}>访问令牌</button>}
-          <button onClick={onLogout}>退出</button>
-          <button
-            type="button"
-            aria-label="刷新会话并扫描 Runner 新会话"
-            title="刷新会话，并让 Runner 扫描本地新会话"
-            disabled={busy}
-            onClick={() => void refresh()}
-          >
-            <RefreshCw
-              size={16}
-              className={busy ? "refreshing" : ""}
-              aria-hidden
-            />
-            {busy ? "扫描中…" : "刷新/扫描"}
-          </button>
-        </header>
-        <div className="hub-content">
+        <div className={`hub-content${fullscreen ? " fullscreen" : ""}`}>
           {scanNotice && (
             <p className="panel-hint hub-scan-notice" role="status">
               {scanNotice}
@@ -833,7 +1092,7 @@ export default function HubWorkspace({
               {error}
             </p>
           )}
-          {entry === "local" ? (
+          {section === "candidates" ? (
             <>
               <h2>Runner 本地会话</h2>
               <p className="panel-hint">
@@ -890,8 +1149,10 @@ export default function HubWorkspace({
                     {c.lineageId && (
                       <button
                         onClick={() => {
+                          setSection("sessions");
                           setSelected(c.lineageId!);
-                          setEntry("hub");
+                          setProjectId("");
+                          setCreating(false);
                         }}
                       >
                         查看会话
@@ -948,7 +1209,9 @@ export default function HubWorkspace({
                 取消
               </button>
             </form>
-          ) : projectId && catalog.projects[projectId] ? (
+          ) : section === "projects" &&
+            projectId &&
+            catalog.projects[projectId] ? (
             <ProjectWorkspaces
               key={projectId}
               project={catalog.projects[projectId]}
@@ -957,11 +1220,39 @@ export default function HubWorkspace({
               sessions={views.filter((s) => s.state.projectId === projectId)}
               admin={admin}
               onSession={(id) => {
+                setSection("sessions");
                 setSelected(id);
                 setProjectId("");
               }}
               onChanged={() => reload(() => true)}
             />
+          ) : section === "projects" ? (
+            <section className="project-board" aria-label="项目与工作区">
+              <h2>项目与工作区</h2>
+              <p className="panel-hint">
+                按项目查看各 Runner 上的工作区。这里不改写会话身份或授权范围。
+              </p>
+              {Object.values(catalog.projects).length === 0 && (
+                <p className="panel-hint">还没有可查看的项目。</p>
+              )}
+              {Object.values(catalog.projects).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setProjectId(item.id)}
+                >
+                  <span>{item.name}</span>
+                  <small>
+                    {
+                      Object.values(catalog.workspaces).filter(
+                        (workspace) => workspace.projectId === item.id,
+                      ).length
+                    }{" "}
+                    个工作区
+                  </small>
+                </button>
+              ))}
+            </section>
           ) : v ? (
             <>
               <div className="hub-title">
@@ -989,7 +1280,187 @@ export default function HubWorkspace({
                   )}
                 </p>
               )}
+              {admin && !live && !pending && (
+                <details
+                  className="hub-ops"
+                  open={opsOpen}
+                  onToggle={(event) => setOpsOpen(event.currentTarget.open)}
+                >
+                  <summary>
+                    <strong>会话操作</strong>
+                    <span>
+                      {live || pending
+                        ? "交接与会话工具"
+                        : "启动、恢复、交接与会话工具"}
+                    </span>
+                  </summary>
+                  <div className="hub-ops-body">
+                    {!live && !pending && (
+                      <section className="hub-run hub-run-top" ref={startRef}>
+                        <HubStartPanel
+                          devices={devices}
+                          target={target}
+                          onTarget={setTarget}
+                          busy={busy}
+                          unknown={unknown}
+                          missingPath={missingPath}
+                          onStart={() => void act("start")}
+                          workspaceValue={workspaceValue}
+                          workspaceChoices={workspaceChoices}
+                          workspacePath={workspacePath}
+                          manualWorkspace={manualWorkspace}
+                          onWorkspaceMode={setWorkspaceMode}
+                          onWorkspacePath={setWorkspacePath}
+                          deviceName={deviceName}
+                          candidates={candidates}
+                          project={project}
+                        />
+                      </section>
+                    )}
+                    {(tab === "conversation" || tab === "terminal") && (
+                      <HandoffPanel
+                        key={v.id}
+                        admin={admin}
+                        sessionId={v.id}
+                        sourceAgent={v.agent}
+                        projectId={v.state.projectId ?? ""}
+                        devices={devices}
+                        candidates={candidates}
+                        workspaces={catalog.workspaces}
+                        workspaceDefaults={
+                          v.state.projectId
+                            ? catalog.projects[v.state.projectId]?.defaults
+                            : undefined
+                        }
+                        onOpenSession={(id) => {
+                          setSelected(id);
+                          setCreating(false);
+                        }}
+                      />
+                    )}
+                  </div>
+                </details>
+              )}
+              <div className="hub-session-status" aria-label="运行状态">
+                <span
+                  className={`hub-run-state state-${run?.state ?? "stopped"}`}
+                >
+                  {run
+                    ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
+                    : "尚未启动"}
+                </span>
+                <div className="hub-session-status-actions">
+                  {admin && (
+                    <button
+                      type="button"
+                      data-testid="hub-save-checkpoint"
+                      disabled={
+                        busy ||
+                        (!!checkpointRequest && !checkpointFailed) ||
+                        (!v.copies.length &&
+                          v.state.historyHead.recordCount === 0)
+                      }
+                      title={
+                        checkpointFailed
+                          ? checkpointRequest?.detail ||
+                            "上次检查点保存失败，可重试"
+                          : undefined
+                      }
+                      onClick={() => void act("checkpoint")}
+                    >
+                      <Save size={14} aria-hidden />
+                      {checkpointFailed
+                        ? "重试检查点"
+                        : checkpointRequest
+                          ? "保存中…"
+                          : "保存检查点"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="hub-fullscreen-toggle"
+                    data-testid="hub-fullscreen-toggle"
+                    aria-pressed={fullscreen}
+                    onClick={() => setFullscreen((value) => !value)}
+                  >
+                    {fullscreen ? (
+                      <Minimize2 size={14} aria-hidden />
+                    ) : (
+                      <Maximize2 size={14} aria-hidden />
+                    )}
+                    {fullscreen ? "退出全屏" : "全屏"}
+                  </button>
+                  {admin && (live || pending) ? (
+                    <button
+                      disabled={busy || run?.state === "stopping"}
+                      onClick={() => void act("stop")}
+                    >
+                      <Square size={14} aria-hidden />
+                      {pending ? "取消启动" : "停止运行"}
+                    </button>
+                  ) : (
+                    !run &&
+                    admin && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          startRef.current?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          })
+                        }
+                      >
+                        启动会话
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+              {checkpointRequest && (
+                <p
+                  className={checkpointFailed ? "banner error" : "panel-hint"}
+                  role={checkpointFailed ? "alert" : "status"}
+                  data-testid="hub-checkpoint-status"
+                >
+                  {checkpointFailed
+                    ? `检查点保存失败：${checkpointRequest.detail ?? "未知原因"}`
+                    : checkpointRequest.stage === "UPLOADING"
+                      ? "正在上传检查点。"
+                      : `已请求保存，等待 ${
+                          checkpointRequest.deviceId
+                            ? deviceName(checkpointRequest.deviceId)
+                            : "在线 Runner"
+                        } 上传。`}
+                </p>
+              )}
+              {unknown && admin && (
+                <div className="hub-recovery-banner" role="status">
+                  <div>
+                    <strong>停止状态未知，不能直接再次启动</strong>
+                    <p>
+                      观察租约只表示 Runner 仍在监听，不能证明旧 Agent
+                      已停止。请先确认异常恢复，或回到原机确认进程已结束。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirm(false);
+                      setError("");
+                      setRecoveryOpen(true);
+                    }}
+                  >
+                    去确认异常恢复
+                  </button>
+                </div>
+              )}
               <div className="panel-tabs">
+                <button
+                  aria-pressed={tab === "conversation"}
+                  onClick={() => setTab("conversation")}
+                >
+                  对话
+                </button>
                 <button
                   aria-pressed={tab === "terminal"}
                   onClick={() => setTab("terminal")}
@@ -1002,19 +1473,87 @@ export default function HubWorkspace({
                 >
                   历史
                 </button>
-                <button
-                  aria-pressed={tab === "live"}
-                  onClick={() => setTab("live")}
-                >
-                  投影
-                </button>
+              </div>
+              <div className={`hub-tab-panel${terminalIdle ? " compact" : ""}`}>
+                {terminalLive && run && (
+                  <div
+                    className={
+                      tab === "terminal"
+                        ? "hub-terminal-live"
+                        : "hub-terminal-background"
+                    }
+                    aria-hidden={tab !== "terminal"}
+                  >
+                    <LiveTerminal
+                      key={`${run.id}:${run.state}`}
+                      launchId={run.id}
+                      remotePath={`/api/hub/executions/${encodeURIComponent(v.id)}/terminal`}
+                      hidden={tab !== "terminal"}
+                      onInputApi={setTerminalInputApi}
+                      onInputState={setTerminalInputState}
+                    />
+                  </div>
+                )}
+                {tab === "conversation" ? (
+                  <HubConversation
+                    id={v.id}
+                    count={v.state.historyHead.recordCount}
+                    running={!!live || !!pending}
+                    runId={run?.id}
+                    agentLabel={agentName(v.agent)}
+                    inputState={terminalInputState}
+                    inputApi={terminalInputApi}
+                    onOpenTerminal={() => setTab("terminal")}
+                  />
+                ) : tab === "history" ? (
+                  <section className="hub-history-panel" aria-label="历史">
+                    <div
+                      className="history-subtabs"
+                      role="group"
+                      aria-label="历史视图"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={historyView === "canonical"}
+                        data-testid="history-subtab-canonical"
+                        onClick={() => setHistoryView("canonical")}
+                      >
+                        规范历史 <span>权威</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={historyView === "projection"}
+                        data-testid="history-subtab-projection"
+                        onClick={() => setHistoryView("projection")}
+                      >
+                        实时投影 <span>预览</span>
+                      </button>
+                    </div>
+                    <p className="history-subhint">
+                      {historyView === "canonical"
+                        ? "Hub 已同步的权威记录；恢复与接力以它为准。"
+                        : "Runner 上传的脱敏预览，只用于查看与搜索，不构成恢复证明。"}
+                    </p>
+                    {historyView === "canonical" ? (
+                      <HubSessionHistory
+                        id={v.id}
+                        count={v.state.historyHead.recordCount}
+                      />
+                    ) : (
+                      <HubLiveView lineageId={v.state.lineageId} />
+                    )}
+                  </section>
+                ) : !terminalLive ? (
+                  <div className="hub-terminal-empty">
+                    <strong>终端尚未启动</strong>
+                    <p>
+                      选择上方 Runner 与工作区后启动；对话和规范历史无需 Runner
+                      在线。
+                    </p>
+                  </div>
+                ) : null}
               </div>
               <section className="hub-run">
-                <strong>
-                  {run
-                    ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
-                    : "尚未启动"}
-                </strong>
                 {run?.worktree && run.worktree.status !== "removed" && (
                   <p className="panel-hint">
                     会话工作区：<code>{run.worktree.path}</code>
@@ -1100,198 +1639,13 @@ export default function HubWorkspace({
                       )}
                     </div>
                   )}
-                {admin && (live || pending) ? (
-                  <button
-                    disabled={busy || run.state === "stopping"}
-                    onClick={() => void act("stop")}
-                  >
-                    <Square size={14} />
-                    {pending ? "取消启动" : "停止运行"}
-                  </button>
-                ) : (
-                  admin && (
-                    <div className="hub-start">
-                      <label>
-                        执行 Runner
-                        <select
-                          aria-label="执行 Runner"
-                          value={target}
-                          onChange={(e) => setTarget(e.target.value)}
-                          disabled={busy}
-                        >
-                          <option value="">选择执行位置</option>
-                          {devices.map((d) => (
-                            <option
-                              key={d.id}
-                              value={d.id}
-                              disabled={
-                                !d.online ||
-                                d.status === "revoked" ||
-                                (d.os !== "windows" && d.os !== "linux")
-                              }
-                            >
-                              {d.name || d.id}
-                              {!d.online
-                                ? " · 离线"
-                                : d.os !== "windows" && d.os !== "linux"
-                                  ? " · 暂不支持受管执行"
-                                  : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      {target && (
-                        <>
-                          <label>
-                            会话工作区
-                            <select
-                              value={
-                                workspaceMode === "default" && !knownPath
-                                  ? "auto"
-                                  : workspaceMode
-                              }
-                              onChange={(e) => setWorkspaceMode(e.target.value)}
-                              disabled={busy}
-                            >
-                              {knownPath && (
-                                <option value="default">
-                                  使用已记录的目录 · {knownPath}
-                                </option>
-                              )}
-                              {project && (
-                                <option value="project-default">
-                                  沿用项目默认
-                                  {projectDefault
-                                    ? ` · ${projectDefault.path}`
-                                    : " · 首次自动创建"}
-                                </option>
-                              )}
-                              {Object.values(catalog.workspaces)
-                                .filter(
-                                  (w) =>
-                                    w.projectId === project?.id &&
-                                    w.deviceId === target,
-                                )
-                                .map((w) => (
-                                  <option
-                                    key={w.id}
-                                    value={`workspace:${w.id}`}
-                                  >
-                                    已有工作区 · {w.path}
-                                  </option>
-                                ))}
-                              {project &&
-                                v.state.checkpoints?.[
-                                  v.state.restorableCheckpoint ?? ""
-                                ]?.workspace && (
-                                  <option value="worktree">
-                                    创建独立 worktree
-                                  </option>
-                                )}
-                              <option value="auto">自动创建工作区</option>
-                              <option value="manual">选择已有本地仓库</option>
-                            </select>
-                          </label>
-                          {manualWorkspace && (
-                            <label>
-                              {deviceName(target)} 上的仓库绝对路径
-                              <input
-                                value={workspacePath}
-                                onChange={(e) =>
-                                  setWorkspacePath(e.target.value)
-                                }
-                                list="runner-workspace-paths"
-                                disabled={busy}
-                              />
-                              <datalist id="runner-workspace-paths">
-                                {[
-                                  ...new Set(
-                                    candidates
-                                      .filter(
-                                        (c) =>
-                                          c.deviceId === target &&
-                                          c.present &&
-                                          c.cwd,
-                                      )
-                                      .map((c) => c.cwd),
-                                  ),
-                                ].map((path) => (
-                                  <option key={path} value={path} />
-                                ))}
-                              </datalist>
-                            </label>
-                          )}
-                        </>
-                      )}
-                      <button
-                        className="primary"
-                        disabled={busy || !target || unknown || missingPath}
-                        onClick={() => void act("start")}
-                      >
-                        <Play size={15} />
-                        在所选 Runner 启动
-                      </button>
-                      {project && (
-                        <p className="panel-hint">
-                          默认值仅适用于此项目与
-                          Runner。允许共享目录，但不推荐多个会话同时使用，建议独立
-                          worktree。
-                        </p>
-                      )}
-                    </div>
-                  )
-                )}
                 {run?.state === "stopped" && (
                   <p className="panel-hint">
                     运行已停止。可以选择另一台 Runner
                     继续同一个会话，原副本与历史保留。
                   </p>
                 )}
-                {unknown && admin && (
-                  <details>
-                    <summary>异常恢复</summary>
-                    <p>
-                      旧 Runner
-                      可能仍在执行。恢复不会证明旧进程已停止；检查点仍必须覆盖
-                      Hub 历史头。
-                    </p>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={confirm}
-                        onChange={(e) => setConfirm(e.target.checked)}
-                      />
-                      我确认接受旧执行者可能仍存在及外部副作用重复的风险
-                    </label>
-                    <button
-                      disabled={busy || !confirm || !target || missingPath}
-                      onClick={() => void act("start", true)}
-                    >
-                      确认恢复到所选 Runner
-                    </button>
-                  </details>
-                )}
               </section>
-              {admin && (
-                <HandoffPanel
-                  admin={admin}
-                  sessionId={v.id}
-                  sourceAgent={v.agent}
-                  projectId={v.state.projectId ?? ""}
-                  devices={devices}
-                  candidates={candidates}
-                  workspaces={catalog.workspaces}
-                  workspaceDefaults={
-                    v.state.projectId
-                      ? catalog.projects[v.state.projectId]?.defaults
-                      : undefined
-                  }
-                  onOpenSession={(id) => {
-                    setSelected(id);
-                    setCreating(false);
-                  }}
-                />
-              )}
               {admin &&
                 startFailure?.includes("checkpoint_lag") &&
                 !restorableId &&
@@ -1303,47 +1657,6 @@ export default function HubWorkspace({
                     </button>
                   </p>
                 )}
-              <section className="session-lease" aria-label="会话租约">
-                <strong>会话租约</strong>
-                <p>
-                  <LeaseBadge
-                    lease={lease}
-                    holder={deviceName(lease?.runtime.deviceId)}
-                  />
-                </p>
-                {lease && (
-                  <dl>
-                    <div>
-                      <dt>租约轮次</dt>
-                      <dd>{lease.epoch}</dd>
-                    </div>
-                    <div>
-                      <dt>到期时间（上次同步）</dt>
-                      <dd>
-                        {new Date(lease.expiresAt).toLocaleString("zh-CN")}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>租约 ID</dt>
-                      <dd>{lease.leaseId}</dd>
-                    </div>
-                  </dl>
-                )}
-                <p>
-                  监听中的 Runner
-                  持有观察租约，负责推送更新；受管启动成功后升级为执行租约。租约过期不代表进程已经停止。
-                </p>
-                <p>
-                  跨 Runner 恢复：
-                  {v.state.historyHead.recordCount === 0 &&
-                  v.copies.length === 0
-                    ? "首次执行无需恢复包"
-                    : readyCheckpoint
-                      ? "有覆盖当前历史头的已验证快照；启动或交接仍由服务端按目标 Runner 授权"
-                      : "恢复材料未齐备；不能用旧包强行续写"}
-                </p>
-                {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
-              </section>
               <CheckpointBranches
                 branches={(v.branches ?? []).map((branch) => ({
                   id: branch.id,
@@ -1352,7 +1665,12 @@ export default function HubWorkspace({
                   records: branch.head.recordCount,
                   baseRecords: branch.base.recordCount,
                   checkpointLabel: branch.checkpoint
-                    ? checkpointStatus(branch.checkpoint, "", undefined, branch.head).label
+                    ? checkpointStatus(
+                        branch.checkpoint,
+                        "",
+                        undefined,
+                        branch.head,
+                      ).label
                     : "恢复检查点尚未保存",
                   savedRecords: branch.checkpoint?.coversThrough.recordCount,
                   hasCode: !!branch.checkpoint?.workspace,
@@ -1362,54 +1680,27 @@ export default function HubWorkspace({
                 }))}
                 admin={admin}
                 busy={busy}
-                onAction={(action, branchId) =>
-                  act(action, false, undefined, undefined, { branchId })
-                }
+                onAction={async (action, branchId) => {
+                  await act(action, false, undefined, undefined, { branchId });
+                }}
               />
-              <LiveSyncStatus lineageId={v.state.lineageId} />
+              <details
+                className="session-diagnostics"
+                data-testid="session-diagnostics"
+              >
+                <summary>同步诊断</summary>
+                <p className="panel-hint">
+                  仅在实时投影缺失、上传卡住或需要排查 Runner
+                  自报位置时查看；它不构成原生恢复证明。
+                </p>
+                <LiveSyncStatus lineageId={v.state.lineageId} />
+                {v.state.historyGap && <p>此分支带有历史缺口标记。</p>}
+              </details>
               {(admin || checkpointList.length > 0) && (
                 <section className="session-checkpoint" aria-label="原生检查点">
                   <strong>
                     {workspaceCheckpoint ? "代码与会话检查点" : "原生检查点"}
                   </strong>
-                  {admin && (
-                    <>
-                      <p>
-                        {observedNative
-                          ? "Runner 正在监听这个会话。手动保存会采集原生会话文件和对应历史；保存 Git 工作区需要由 Runner 受管运行。"
-                          : workspaceCheckpoint
-                            ? "Runner 在受管回合结束、写入静止后保存代码和会话。跟踪文件与未被 Git 忽略的新文件会推送到该仓库的检查点引用。"
-                            : "Runner 会保存原生会话文件和对应历史。写入期间会等待可用的采集边界。"}
-                      </p>
-                      <button
-                        disabled={
-                          busy ||
-                          (!!checkpointRequest && !checkpointFailed) ||
-                          (!v.copies.length &&
-                            v.state.historyHead.recordCount === 0)
-                        }
-                        onClick={() => void act("checkpoint")}
-                      >
-                        <Save size={14} />
-                        {checkpointFailed
-                          ? "重试保存"
-                          : checkpointRequest
-                            ? "等待 Runner 保存"
-                            : workspaceCheckpoint
-                              ? "保存代码与会话检查点"
-                              : "保存原生检查点"}
-                      </button>
-                      {checkpointRequest && (
-                        <p role="status">
-                          {checkpointFailed
-                            ? `本次保存未完成。${checkpointRequest.detail ?? ""}`
-                            : checkpointRequest.stage === "UPLOADING"
-                              ? "正在上传检查点。"
-                              : `已请求保存，等待 ${checkpointRequest.deviceId ? deviceName(checkpointRequest.deviceId) : "在线 Runner"} 上传。`}
-                        </p>
-                      )}
-                    </>
-                  )}
                   <p className="checkpoint-summary">
                     {restorableId && latestCheckpoint
                       ? `可尝试恢复的检查点覆盖第 ${latestCheckpoint.coversThrough.recordCount} 条记录（${
@@ -1504,7 +1795,9 @@ export default function HubWorkspace({
                                   </p>
                                   <p>
                                     {cp.savedAt &&
-                                      new Date(cp.savedAt).toLocaleString()}{" "}
+                                      new Date(
+                                        cp.savedAt,
+                                      ).toLocaleString()}{" "}
                                     ·{" "}
                                     {cp.id === restorableId
                                       ? "当前恢复点受保护"
@@ -1518,42 +1811,6 @@ export default function HubWorkspace({
                                     Git 忽略：
                                     {cp.workspace.excluded?.join("、") || "无"}
                                   </p>
-                                  {admin &&
-                                    !cp.archived &&
-                                    (cp.recoverability === "verified" ||
-                                      cp.recoverability === "partial") && (
-                                      <button
-                                        disabled={busy || !!unknown}
-                                        onClick={() =>
-                                          void act("fork", false, cp.id)
-                                        }
-                                      >
-                                        从此版本创建会话
-                                      </button>
-                                    )}
-                                  {admin &&
-                                    (cp.recoverability === "verified" ||
-                                      cp.recoverability === "partial") &&
-                                    cp.id !== restorableId &&
-                                    cp.id !== v.state.recoverableCheckpoint && (
-                                      <button
-                                        disabled={busy}
-                                        onClick={() => {
-                                          if (
-                                            window.confirm(
-                                              "删除这个检查点及其 Git 引用？",
-                                            )
-                                          )
-                                            void act(
-                                              "discard_checkpoint",
-                                              false,
-                                              cp.id,
-                                            );
-                                        }}
-                                      >
-                                        清理此版本
-                                      </button>
-                                    )}
                                 </details>
                               )}
                               {cp.id === restorableId && (
@@ -1572,24 +1829,6 @@ export default function HubWorkspace({
                     </details>
                   )}
                 </section>
-              )}
-              {tab === "history" ? (
-                <HubSessionHistory
-                  id={v.id}
-                  count={v.state.historyHead.recordCount}
-                />
-              ) : tab === "live" ? (
-                <HubLiveView lineageId={v.state.lineageId} />
-              ) : run && ["running", "initializing"].includes(run.state) ? (
-                <LiveTerminal
-                  key={`${run.id}:${run.state}`}
-                  launchId={run.id}
-                  remotePath={`/api/hub/executions/${encodeURIComponent(v.id)}/terminal`}
-                />
-              ) : (
-                <p className="panel-hint">
-                  选择 Runner 启动后可使用终端。查看历史无需来源 Runner 在线。
-                </p>
               )}
               {Object.values(v.state.runs)
                 .filter(
@@ -1740,8 +1979,39 @@ export default function HubWorkspace({
           )}
         </div>
       </main>
+      {recoveryOpen && v && (
+        <RecoveryDialog
+          open
+          devices={devices}
+          target={target}
+          onTarget={setTarget}
+          workspacePath={
+            run?.worktree?.path ?? v.state.deviceWorkspaces?.[target] ?? ""
+          }
+          confirm={confirm}
+          onConfirmChange={setConfirm}
+          busy={busy}
+          error={error}
+          onCancel={() => {
+            if (!busy) {
+              setRecoveryOpen(false);
+              setConfirm(false);
+            }
+          }}
+          onConfirm={() => {
+            void act("start", true).then((ok) => {
+              if (ok) {
+                setRecoveryOpen(false);
+                setConfirm(false);
+              }
+            });
+          }}
+        />
+      )}
       {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
-      {admin && tokensOpen && <TokenDrawer onClose={() => setTokensOpen(false)} />}
+      {admin && tokensOpen && (
+        <TokenDrawer onClose={() => setTokensOpen(false)} />
+      )}
     </div>
   );
 }
