@@ -71,6 +71,10 @@ func (l *LiveSync) dependencyMetadata(ctx context.Context, item sessions.Session
 	if !ok {
 		return "", fmt.Errorf("missing %s dependency adapter", item.Agent)
 	}
+	// A session with no native files has no dependency closure to inventory.
+	if _, opaque := adapter.(agentstate.OpaquePackageAdapter); opaque {
+		return "", nil
+	}
 	layout, err := adapter.Layout(item)
 	if err != nil {
 		return "", err

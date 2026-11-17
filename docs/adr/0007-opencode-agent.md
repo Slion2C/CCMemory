@@ -56,7 +56,10 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
 
 ### 7. 终端启动与 `--standalone` 监督
 
-- OpenCode 支持 `opencode [directory] --session <id>` 在 ID 不存在时直接以该 ID 创建会话（`packages/cli/src/commands/handlers/default.ts`）。决定：**本地终端新建会话不预分配 ID**，由 OpenCode 自行生成；**跨 Agent 交接目标创建时预分配 ID**，保证重试幂等。
+- OpenCode 支持 `opencode [directory] --session <id>` 在 ID 不存在时直接以该 ID 创建会话（`packages/cli/src/commands/handlers/default.ts`，v2.3.0 实测：用预分配 ID 执行 `run --session` 后会话即以此 ID 存在）。决定：
+  - **网页本地终端新建会话不预分配 ID**，由 OpenCode 自行生成；
+  - **受管运行（Hub 初始化）与跨 Agent 交接目标预分配 ID**。共享 home 里存在多份会话，Runner 无法靠"目录里只有一个会话"来断定新建的是哪一个；预分配后按 ID 精确绑定，避免误绑用户已有会话。
+- **实时同步**：OpenCode 没有按会话的原生文件闭包，Runner 的文件级依赖与 delta 采集对不透明状态包直接跳过，不产生周期性错误。
 - 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。Windows 上 npm 全局安装经 `opencode.cmd` 找到真实入口 `node_modules/@opencode/cli/bin/opencode.exe`；受管启动参数实测为 `--standalone --session <id>`，新建会话为 `--standalone`。决策：所有由 AgentRepo 启动的 OpenCode 进程（受管终端与 CLI 只读发现）均使用 `--standalone`，因为若 TUI 附着到用户共享后台服务，回合会在 AgentRepo 监督的进程树之外继续运行，导致停止证据失真；在已有外部共享服务运行的用户默认 home 上另起私有服务器并发访问同一数据库是否安全标为`待探针`。
 - 隐藏的权限绕过参数（`--yolo`、`--dangerously-skip-permissions`）AgentRepo **绝不**传递。
 

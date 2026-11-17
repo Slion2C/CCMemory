@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 )
 
@@ -80,6 +81,38 @@ func TestCheckWorkspaceRepoRequiresGitOnlyForGitSessions(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// A launch that names its new session is bound by that ID even when the shared
+// home already holds other sessions; the lone-session rule stays for the rest.
+func TestDiscoverNewSession(t *testing.T) {
+	other := sessions.Session{Key: "native-a", Agent: "opencode", ID: "ses_other"}
+	created := sessions.Session{Key: "native-b", Agent: "opencode", ID: "ses_created"}
+	cases := []struct {
+		name        string
+		items       []sessions.Session
+		preassigned string
+		wantID      string
+		wantFound   bool
+		wantErr     bool
+	}{
+		{"preassigned among many", []sessions.Session{other, created}, "ses_created", "ses_created", true, false},
+		{"preassigned not created yet", []sessions.Session{other}, "ses_created", "", false, false},
+		{"no preassignment single session", []sessions.Session{created}, "", "ses_created", true, false},
+		{"no preassignment ambiguous", []sessions.Session{other, created}, "", "", false, true},
+		{"no preassignment empty", nil, "", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item, found, err := discoverNewSession(tc.items, tc.preassigned)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if found != tc.wantFound || item.ID != tc.wantID {
+				t.Fatalf("found=%v id=%q, want found=%v id=%q", found, item.ID, tc.wantFound, tc.wantID)
 			}
 		})
 	}

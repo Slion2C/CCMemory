@@ -3,6 +3,8 @@ package opencode
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +55,25 @@ var (
 // ValidSessionID reports whether id matches OpenCode's session identifier shape.
 func ValidSessionID(id string) bool {
 	return sessionIDPattern.MatchString(id)
+}
+
+// NewSessionID mints an unused session identity for a new managed launch.
+func (Transcript) NewSessionID() (string, bool) {
+	id, err := NewSessionID()
+	return id, err == nil
+}
+
+// NewSessionID returns a fresh OpenCode session ID.
+func NewSessionID() (string, error) {
+	var raw [10]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("无法生成 OpenCode 会话 ID：%w", err)
+	}
+	id := "ses_" + hex.EncodeToString(raw[:])
+	if !ValidSessionID(id) {
+		return "", fmt.Errorf("生成的 OpenCode 会话 ID 无效：%q", id)
+	}
+	return id, nil
 }
 
 // TurnEnded reports whether raw is a derived message line whose type is "idle".

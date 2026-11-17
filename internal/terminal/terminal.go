@@ -144,12 +144,15 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		return Launch{}, err
 	}
 	spec.Key = key
-	if id == "" {
-		// A new session has no native session ID yet, so its stable identity
-		// for this launch's lifetime is (agent, normalized cwd). Deriving it
-		// here keeps every new-session caller on the same key, including a
-		// retry with a trailing separator or another path spelling.
+	if key == "" {
+		// A new session has no catalog identity yet, so its stable identity for
+		// this launch's lifetime is (agent, normalized cwd). Deriving it here
+		// keeps every new-session caller on the same key, including a retry
+		// with a trailing separator or another path spelling, and also covers a
+		// managed launch that minted its native ID before starting.
 		spec.Key = newSessionKey(agent, spec.CWD)
+	}
+	if id == "" {
 		if m.SnapshotNative != nil {
 			known, err := m.SnapshotNative()
 			if err != nil {
@@ -163,7 +166,9 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 			}
 		}
 	}
-	if id != "" && m.preflight != nil {
+	// Only a resumed session has a native copy to probe; a managed new session
+	// with a pre-assigned ID has no session yet.
+	if id != "" && key != "" && m.preflight != nil {
 		if err := m.preflight(spec); err != nil {
 			return Launch{}, err
 		}

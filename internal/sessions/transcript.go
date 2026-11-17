@@ -72,6 +72,15 @@ func safeSessionID(id string) bool {
 	return true
 }
 
+// NewSessionIDGenerator is implemented by a TranscriptAdapter whose CLI accepts
+// a caller-chosen identity for a new session. A managed launch mints one ID so
+// the Hub can bind the native copy without guessing which session the Agent
+// created; the same ID is what the CLI receives.
+type NewSessionIDGenerator interface {
+	// NewSessionID returns a fresh native session ID for a new launch.
+	NewSessionID() (string, bool)
+}
+
 // TranscriptMaterializer is implemented by a TranscriptAdapter whose native
 // store is not an append-only JSONL log. The adapter keeps one derived,
 // append-only JSONL per native session under dir; discovery, history, live

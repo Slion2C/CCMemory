@@ -3,8 +3,6 @@ package handoffadapter
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -429,15 +427,7 @@ func encodeOpenCodeTranscript(exported opencode.ExportData) (bytes.Buffer, error
 }
 
 func newOpenCodeSessionID() (string, error) {
-	var raw [10]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("无法生成 OpenCode 会话 ID：%w", err)
-	}
-	id := "ses_" + hex.EncodeToString(raw[:])
-	if !opencode.ValidSessionID(id) {
-		return "", fmt.Errorf("生成的 OpenCode 会话 ID 无效：%q", id)
-	}
-	return id, nil
+	return opencode.NewSessionID()
 }
 
 type openCodeStreamResult struct {

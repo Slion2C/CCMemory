@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -20,6 +21,16 @@ import (
 	"agentrepo/internal/terminal"
 	"agentrepo/internal/transport/hubclient"
 )
+
+// agentTranscript returns one Agent's transcript adapter from the catalogue.
+func agentTranscript(cfg Config, agent string) sessions.TranscriptAdapter {
+	for _, adapter := range cfg.agentCatalog().Transcripts() {
+		if adapter.Name() == agent {
+			return adapter
+		}
+	}
+	return nil
+}
 
 func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, workerExecutable string) (*runner.Executor, error) {
 	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
@@ -75,6 +86,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				item, err = find(ctx, r)
 			}
 			if err != nil {
+				log.Printf("Runner 受管启动未创建进程：%v", err)
 				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
@@ -92,6 +104,16 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				job, err = processjob.Start(self, []string{"__terminal", path}, append(env, "AGENTREPO_WORKER_STDIO=1"))
 				creationErr = err
 				return err
+			}
+			// A managed launch of a new session gets a caller-chosen identity when
+			// the Agent accepts one, so a shared native store (OpenCode) can still
+			// bind the new copy without guessing which session it created.
+			if item.ID == "" {
+				if generator, ok := agentTranscript(cfg, item.Agent).(sessions.NewSessionIDGenerator); ok {
+					if id, ok := generator.NewSessionID(); ok {
+						item.ID = id
+					}
+				}
 			}
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
 			if err != nil {

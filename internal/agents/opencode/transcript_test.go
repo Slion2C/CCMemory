@@ -596,3 +596,30 @@ func readFile(t *testing.T, path string) string {
 	}
 	return string(raw)
 }
+
+// A managed launch mints the new session identity before the CLI runs, so the
+// ID must satisfy the CLI's accepted shape and never repeat.
+func TestNewSessionIDShape(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 32; i++ {
+		id, err := NewSessionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ValidSessionID(id) || !strings.HasPrefix(id, "ses_") {
+			t.Fatalf("id = %q, want a valid ses_ identifier", id)
+		}
+		if seen[id] {
+			t.Fatalf("duplicate id %q", id)
+		}
+		seen[id] = true
+	}
+	var adapter sessions.TranscriptAdapter = Transcript{}
+	generator, ok := adapter.(sessions.NewSessionIDGenerator)
+	if !ok {
+		t.Fatal("opencode transcript does not offer a new-session ID")
+	}
+	if id, ok := generator.NewSessionID(); !ok || !ValidSessionID(id) {
+		t.Fatalf("generator = %q, %v", id, ok)
+	}
+}

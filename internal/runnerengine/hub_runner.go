@@ -98,14 +98,16 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 		cat := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...)
 		cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
 		items, _ := cat.Refresh()
-		if len(items) > 1 {
-			return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
+		preassigned := ""
+		if process, ok := r.CaptureProcess.(*Process); ok {
+			preassigned = process.SessionID()
 		}
-		if len(items) == 0 {
-			return sessions.Session{}, false, nil
+		item, found, err := discoverNewSession(items, preassigned)
+		if err != nil || !found {
+			return sessions.Session{}, found, err
 		}
-		source.Remember(items[0])
-		return items[0], true, nil
+		source.Remember(item)
+		return item, true, nil
 	}
 	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
 		rt := p.Runtime()
@@ -593,6 +595,29 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	state = fresh
 	return p.Reserve(ctx, state, c, run.ID, run.RecoveryConfirmed)
+}
+
+// discoverNewSession picks the session a just-started launch created. A
+// caller-chosen ID names it exactly, which is the only safe rule when the
+// native home holds other sessions (a shared store such as OpenCode). Without
+// one, the launch must have produced exactly one new session in its home.
+func discoverNewSession(items []sessions.Session, preassigned string) (sessions.Session, bool, error) {
+	if preassigned != "" {
+		for _, item := range items {
+			if item.ID == preassigned {
+				return item, true, nil
+			}
+		}
+		// The Agent has not created the session yet; a later step retries.
+		return sessions.Session{}, false, nil
+	}
+	if len(items) > 1 {
+		return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
+	}
+	if len(items) == 0 {
+		return sessions.Session{}, false, nil
+	}
+	return items[0], true, nil
 }
 
 // checkWorkspaceRepo validates one explicitly chosen workspace directory

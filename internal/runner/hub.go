@@ -127,6 +127,7 @@ func (p *ProtocolRunner) Initialize(ctx context.Context, id, run, agent, home, c
 		return fmt.Errorf("invalid initialization process")
 	}
 	p.processes[run] = a.Process
+	r.CaptureProcess = a.Process
 	r.Run.ProcessHandle = a.Handle
 	r.Phase = "initializing"
 	if err = p.save(r); err != nil {
