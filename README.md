@@ -51,7 +51,7 @@ make build                     # 构建前端与 bin/agentrepo.exe
 make check                     # go vet + go test + Playwright（默认使用本机 Chrome）
 ```
 
-Local 页面顶栏提供「启动 Hub」：在本机启动一个使用独立数据目录和端口的 Hub 子进程（默认使用 Local 端口之后的空闲端口和相邻目录），输入管理员口令后即可打开 Hub 登录页。启动器会记住上次成功使用的端口与数据目录（只记录位置，不保存口令），之后通常只需输入管理员口令；需要换位置时点「更改」。该 Hub 与 Local 同生命周期，Local 正常退出时会停止；手机/Tailscale 访问仍需按[部署说明](docs/deployment.md)配置。它只启动 Hub，不会自动启动 Runner 或完成配对。
+Local 页面顶栏提供「启动 Hub」：在本机启动一个使用独立数据目录和端口的 Hub 子进程（默认使用 Local 端口之后的空闲端口和相邻目录），输入管理员口令后即可打开 Hub 登录页。启动器会记住上次成功使用的端口与数据目录（只记录位置，不保存口令），之后通常只需输入管理员口令；需要换位置时点「更改」。该 Hub 与 Local 同生命周期，Local 正常退出时会停止；本机访问不需要 TLS，手机/远程访问按[部署说明](docs/deployment.md)配置原生 HTTPS、同机反代或 Tailscale。它只启动 Hub，不会自动启动 Runner 或完成配对。
 
 [CI](.github/workflows/ci.yml) 在 PR、推送到 `main` / `integration/cross-agent-handoff`、合并队列及手动触发时运行：Linux 静态检查（Go 格式、vet、架构依赖、测试入口文件）、前端逻辑单测与构建、Linux / Windows 全量 Go 测试，以及 Linux race 检查。Go / Node 版本共用 `scripts/release/toolchain.json`；前端在 `web/` 下运行 `npm ci`、`npm test` 和 `npm run build`。此工作流不包含 Playwright、真实 Agent 验收或发布。
 
@@ -67,9 +67,9 @@ Local 页面顶栏提供「启动 Hub」：在本机启动一个使用独立数�
 
 `local` 模式没有登录认证，**不得通过反向代理或任何方式暴露到网络**。PATH 中的 `codex` / `claude` 是 npm 包装器时，用 `--codex-bin` / `--claude-bin` 指定可执行入口；完整参数见 `agentrepo --help`。
 
-多设备或手机访问请使用 [Tailscale 部署说明](docs/deployment.md)：支持云服务器共享 Hub，或电脑同机 Hub + Runner（不需要每位用户拥有云服务器或公网 IP）。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。
+多设备或手机访问见[部署说明](docs/deployment.md)：Hub 在服务器上可使用原生 HTTPS（`--listen-host` + `--tls-cert/--tls-key` + `--public-origin`），也可用同机 Caddy/nginx/Tailscale Serve 反代；Hub 在自己电脑时需通过局域网 HTTPS、SSH 隧道或 Tailscale 等私有入口。配套 Linux 服务和一致性备份流程尚待真实主机验收；不得暴露 `local` 模式，部署完成不等于跨设备原生恢复已验证。
 
-认证升级、同机 Serve 信任、访问令牌撤销与显式仓库授权见 [Hub 认证安全](docs/authentication-security.md)。升级会作废旧网页登录与旧访问令牌，需重新登录和签发；设备令牌不受影响。当前安全改动及管理界面仍待构建和实际回归，不代表已完成安全验收。
+认证升级、同机反代信任（`AGENTREPO_TRUST_SAME_HOST_PROXY`，旧 Tailscale 参数兼容）、访问令牌撤销与显式仓库授权见 [Hub 认证安全](docs/authentication-security.md)。升级会作废旧网页登录与旧访问令牌，需重新登录和签发；设备令牌不受影响。当前安全改动及管理界面仍待构建和实际回归，不代表已完成安全验收。
 
 ## 计划历程
 
@@ -99,7 +99,7 @@ docs/
 ├── module-architecture.md     目标模块架构：能力模块与读写分离
 ├── directory-structure.md     目录结构：Go 包职责与运行时数据目录
 ├── technology-stack.md        技术栈选择与运行方式
-├── deployment.md              Tailscale 部署、Linux Hub 与一致性备份恢复
+├── deployment.md              Hub 传输（原生 TLS/反代/Tailscale）、Linux 与备份恢复
 ├── runner-installation.md     Runner 用户级安装、自启、安全停止与卸载
 ├── authentication-security.md Hub 认证、令牌撤销、仓库授权与升级迁移
 ├── releasing.md               六平台发布、版本信息与校验和

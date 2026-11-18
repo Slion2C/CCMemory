@@ -96,6 +96,17 @@ for (const width of [1440, 390]) {
     await page.goto(server.url);
     if (width === 390) await page.getByTestId("sidebar-toggle").click();
     await expect(page.getByTestId("project-group")).toHaveCount(2);
+    if (width === 1440) {
+      const projectSwitch = page.getByRole("button", { name: "切换项目" });
+      await expect(projectSwitch).toBeVisible();
+      await projectSwitch.click();
+      await page.locator(`[data-project-value="${remoteKey}"]`).click();
+      await expect(page.getByTestId("project-group")).toHaveCount(1);
+      await expect(page.getByTestId("session-card")).toHaveCount(2);
+      await projectSwitch.click();
+      await page.locator('[data-project-value="all"]').click();
+      await expect(page.getByTestId("project-group")).toHaveCount(2);
+    }
     const remote = page
       .getByTestId("project-group")
       .filter({ hasText: "设备 A" });

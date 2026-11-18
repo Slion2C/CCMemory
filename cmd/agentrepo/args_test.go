@@ -116,6 +116,48 @@ func TestHubPublicOriginFlagAndEnv(t *testing.T) {
 	}
 }
 
+func TestHubTransportFlagsAndEnvironment(t *testing.T) {
+	t.Setenv("AGENTREPO_LISTEN_HOST", "0.0.0.0")
+	t.Setenv("AGENTREPO_TLS_CERT", "/env/cert.pem")
+	t.Setenv("AGENTREPO_TLS_KEY", "/env/key.pem")
+	t.Setenv("AGENTREPO_TRUST_SAME_HOST_PROXY", "true")
+	t.Setenv("AGENTREPO_ADMIN_PASSWORD", "")
+
+	fromEnv, err := parseArgsOutput([]string{"hub", "--data-dir", t.TempDir()}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromEnv.ListenHost != "0.0.0.0" || fromEnv.TLSCert != "/env/cert.pem" ||
+		fromEnv.TLSKey != "/env/key.pem" || !fromEnv.TrustSameHostProxy {
+		t.Fatalf("env transport = %+v", fromEnv)
+	}
+
+	fromFlag, err := parseArgsOutput([]string{
+		"hub", "--data-dir", t.TempDir(),
+		"--listen-host", "127.0.0.1",
+		"--tls-cert", "/flag/cert.pem",
+		"--tls-key", "/flag/key.pem",
+		"--trust-same-host-proxy=false",
+	}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromFlag.ListenHost != "127.0.0.1" || fromFlag.TLSCert != "/flag/cert.pem" ||
+		fromFlag.TLSKey != "/flag/key.pem" || fromFlag.TrustSameHostProxy {
+		t.Fatalf("flag transport = %+v", fromFlag)
+	}
+
+	legacy, err := parseArgsOutput([]string{
+		"hub", "--data-dir", t.TempDir(), "--trust-tailscale-serve",
+	}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.TrustSameHostProxy || !legacy.TrustTailscaleServe {
+		t.Fatalf("legacy trust alias = %+v", legacy)
+	}
+}
+
 func TestVerifyCommand(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := parseArgsOutput([]string{"verify", "--data-dir", dir}, discard())

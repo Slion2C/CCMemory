@@ -633,24 +633,15 @@ export default function App() {
       />
     );
 
-  const workspaceLabel = panelSession
-    ? projectName(panelSession.project || panelSession.cwd)
-    : panelLaunch
-      ? projectName(panelLaunch.cwd)
-      : "工作区";
-
-  const repoLabel =
-    workspaceLabel === "工作区" && projects.length > 0
-      ? projectName(projects[0][0])
-      : workspaceLabel;
-
   return (
     <div
       className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
     >
       <div className="app-frame" inert={newOpen}>
         <WorkbenchTopbar
-          repoLabel={repoLabel}
+          projectValue={activeProject}
+          projectOptions={projectFilterOptions}
+          onProjectChange={setProject}
           host={window.location.host || "127.0.0.1"}
           busy={busy}
           navExpanded={isMobile ? mobileOpen : !sidebarCollapsed}
