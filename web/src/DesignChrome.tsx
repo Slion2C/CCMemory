@@ -1,5 +1,6 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
+  ChevronDown,
   FolderOpen,
   Laptop,
   Plus,
@@ -28,6 +29,92 @@ type TopbarProps = {
   hubState: "stopped" | "starting" | "running" | "stopping" | "failed";
   onOpenHubLauncher: () => void;
 };
+
+function ProjectSwitch({
+  value,
+  options,
+  onChange,
+}: {
+  value: string;
+  options: TopbarProject[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const all =
+    options.find((option) => option.value === "all") ??
+    ({
+      value: "all",
+      label: "全部项目",
+      count: options.reduce((sum, option) => sum + option.count, 0),
+    } satisfies TopbarProject);
+  const choices = [all, ...options.filter((option) => option.value !== "all")];
+  const selected = choices.find((option) => option.value === value) ?? all;
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (
+        event.target instanceof Node &&
+        ref.current &&
+        !ref.current.contains(event.target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return (
+    <div className="topbar-project" ref={ref}>
+      <button
+        type="button"
+        className="repo-chip repo-switch"
+        aria-label="切换项目"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        data-testid="topbar-project-switch"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <FolderOpen size={14} aria-hidden />
+        <span>{selected.label}</span>
+        <ChevronDown size={13} aria-hidden />
+      </button>
+      {open && (
+        <div
+          className="topbar-project-popover"
+          role="listbox"
+          aria-label="项目"
+        >
+          {choices.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="option"
+              aria-selected={option.value === value}
+              data-project-value={option.value}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+              }}
+            >
+              <span>{option.label}</span>
+              <small>{option.count}</small>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function hubStateLabel(state: TopbarProps["hubState"]): string {
   switch (state) {
@@ -92,21 +179,11 @@ export function WorkbenchTopbar({
           {hubStateLabel(hubState)}
         </button>
       </div>
-      <label className="repo-chip repo-switch">
-        <FolderOpen size={14} aria-hidden />
-        <select
-          aria-label="切换项目"
-          value={projectValue}
-          onChange={(event) => onProjectChange(event.target.value)}
-        >
-          <option value="all">全部项目</option>
-          {projectOptions.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label} ({option.count})
-            </option>
-          ))}
-        </select>
-      </label>
+      <ProjectSwitch
+        value={projectValue}
+        options={projectOptions}
+        onChange={onProjectChange}
+      />
       <div className="topbar-cluster runner-chip">
         <span className="live-dot" />
         <span>本机守护进程</span>

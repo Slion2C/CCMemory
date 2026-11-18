@@ -662,6 +662,10 @@ func hubEnvironment(password string) []string {
 	blocked := map[string]bool{
 		"AGENTREPO_ADMIN_PASSWORD":        true,
 		"AGENTREPO_PUBLIC_ORIGIN":         true,
+		"AGENTREPO_LISTEN_HOST":           true,
+		"AGENTREPO_TLS_CERT":              true,
+		"AGENTREPO_TLS_KEY":               true,
+		"AGENTREPO_TRUST_SAME_HOST_PROXY": true,
 		"AGENTREPO_TRUST_TAILSCALE_SERVE": true,
 		"AGENTREPO_WORKER_STDIO":          true,
 	}

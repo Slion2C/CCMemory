@@ -1,7 +1,7 @@
 [Unit]
-Description=AgentRepo Hub (loopback; publish with Tailscale Serve)
+Description=AgentRepo Hub (loopback by default; native TLS or same-host proxy optional)
 Wants=network-online.target
-After=network-online.target tailscaled.service
+After=network-online.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
 

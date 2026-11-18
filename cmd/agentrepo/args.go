@@ -66,7 +66,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	var cfg app.Config
 	cfg.Kind = kind
 	var publicOrigins originList
-	fs.IntVar(&cfg.Port, "port", 7433, "本地 HTTP 端口（仅监听 127.0.0.1；0 表示随机端口）")
+	fs.IntVar(&cfg.Port, "port", 7433, "HTTP(S) 端口（默认仅回环；0 表示随机端口）")
 	fs.StringVar(&cfg.DataDir, "data-dir", filepath.Join(home, ".agentrepo"), "管理数据目录")
 	fs.StringVar(&cfg.CodexHome, "codex-home", defaultHome("CODEX_HOME", ".codex"), "Codex 原生会话目录")
 	fs.StringVar(&cfg.ClaudeHome, "claude-home", defaultHome("CLAUDE_CONFIG_DIR", ".claude"), "Claude 原生会话目录")
@@ -81,8 +81,12 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs.BoolVar(&hidden, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
 	if kind == app.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
+		fs.StringVar(&cfg.ListenHost, "listen-host", "127.0.0.1", "Hub 监听地址；默认仅回环，非回环必须配置 TLS")
+		fs.StringVar(&cfg.TLSCert, "tls-cert", "", "原生 HTTPS/WSS 证书 PEM 路径（与 --tls-key 同时使用）")
+		fs.StringVar(&cfg.TLSKey, "tls-key", "", "原生 HTTPS/WSS 私钥 PEM 路径（与 --tls-cert 同时使用）")
 		fs.Var(&publicOrigins, "public-origin", "Hub 可信的外部 Origin，可重复或用逗号分隔（也可用环境变量 AGENTREPO_PUBLIC_ORIGIN）")
-		fs.BoolVar(&cfg.TrustTailscaleServe, "trust-tailscale-serve", false, "显式信任同机 Tailscale Serve HTTPS 入口（也可用 AGENTREPO_TRUST_TAILSCALE_SERVE）")
+		fs.BoolVar(&cfg.TrustSameHostProxy, "trust-same-host-proxy", false, "显式信任同机 HTTPS 反向代理（也可用 AGENTREPO_TRUST_SAME_HOST_PROXY）")
+		fs.BoolVar(&cfg.TrustTailscaleServe, "trust-tailscale-serve", false, "已弃用：等价于 --trust-same-host-proxy")
 		fs.BoolVar(&cfg.RecoveryVerificationEnabled, "recovery-verification-enabled", false, "允许 Hub 为恢复包签发验证挑战（默认关闭；管理员仍可注册信任密钥与配置）")
 	}
 	if kind == app.Runner {
@@ -158,20 +162,40 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
 	if kind == app.Hub {
-		trustFlagSet := false
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "trust-tailscale-serve" {
-				trustFlagSet = true
+		flagSet := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { flagSet[f.Name] = true })
+		if !flagSet["listen-host"] {
+			if raw := strings.TrimSpace(os.Getenv("AGENTREPO_LISTEN_HOST")); raw != "" {
+				cfg.ListenHost = raw
 			}
-		})
+		}
+		if !flagSet["tls-cert"] {
+			cfg.TLSCert = strings.TrimSpace(os.Getenv("AGENTREPO_TLS_CERT"))
+		}
+		if !flagSet["tls-key"] {
+			cfg.TLSKey = strings.TrimSpace(os.Getenv("AGENTREPO_TLS_KEY"))
+		}
+		trustFlagSet := flagSet["trust-same-host-proxy"] || flagSet["trust-tailscale-serve"]
 		if !trustFlagSet {
-			if raw := os.Getenv("AGENTREPO_TRUST_TAILSCALE_SERVE"); raw != "" {
+			raw := strings.TrimSpace(os.Getenv("AGENTREPO_TRUST_SAME_HOST_PROXY"))
+			if raw != "" {
+				value, err := strconv.ParseBool(raw)
+				if err != nil {
+					return app.Config{}, fmt.Errorf("AGENTREPO_TRUST_SAME_HOST_PROXY 必须为布尔值")
+				}
+				cfg.TrustSameHostProxy = value
+			} else if raw := strings.TrimSpace(os.Getenv("AGENTREPO_TRUST_TAILSCALE_SERVE")); raw != "" {
 				value, err := strconv.ParseBool(raw)
 				if err != nil {
 					return app.Config{}, fmt.Errorf("AGENTREPO_TRUST_TAILSCALE_SERVE 必须为布尔值")
 				}
+				cfg.TrustSameHostProxy = value
+				// Preserve the old field for callers and tests that read it.
 				cfg.TrustTailscaleServe = value
 			}
+		}
+		if cfg.TrustTailscaleServe {
+			cfg.TrustSameHostProxy = true
 		}
 		if len(publicOrigins) == 0 {
 			cfg.PublicOrigins = splitOrigins(os.Getenv("AGENTREPO_PUBLIC_ORIGIN"))

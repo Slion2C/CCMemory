@@ -4,6 +4,7 @@ import (
 	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agentstate"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -101,10 +103,22 @@ type HubConfig struct {
 	// AdminPassword is the hub administrator password. Empty disables password
 	// login; AGENTREPO_ADMIN_PASSWORD is read by the command line parser.
 	AdminPassword string
+	// ListenHost is the Hub bind address. The default remains loopback; a
+	// non-loopback address requires TLS and an explicit public origin.
+	ListenHost string
+	// TLSCert and TLSKey enable native HTTPS/WSS termination at Hub. Both must
+	// be set together; an empty pair keeps the loopback HTTP default.
+	TLSCert string
+	TLSKey  string
 	// PublicOrigins are trusted browser origins for hub mode behind a TLS
-	// proxy, for example https://hub.example.com. Local mode ignores them.
+	// proxy or a native TLS endpoint, for example https://hub.example.com.
+	// Local mode ignores them.
 	PublicOrigins []string
-	// TrustTailscaleServe opts into the explicitly configured same-host HTTPS proxy.
+	// TrustSameHostProxy opts into an explicitly configured same-host HTTPS
+	// reverse proxy. TrustTailscaleServe is the deprecated compatibility flag.
+	TrustSameHostProxy bool
+	// TrustTailscaleServe is kept for existing callers; it is ORed with
+	// TrustSameHostProxy by the command line parser and Hub startup.
 	TrustTailscaleServe bool
 	// RecoveryVerificationEnabled lets hub mode issue recovery verification
 	// challenges. It is false by default and only hub mode reads it. Admin key
@@ -420,8 +434,16 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 }
 
 func runHub(ctx context.Context, cfg Config) (runErr error) {
-	// ValidateServeTrust also checks the origins, and it must run before the database opens.
-	if err := httpapi.ValidateServeTrust(cfg.PublicOrigins, cfg.TrustTailscaleServe); err != nil {
+	// Transport validation also checks TLS and origins, and it must run before
+	// the database opens. The old Tailscale flag is a compatibility alias for
+	// the generic same-host proxy trust.
+	if err := httpapi.ValidateTransportConfig(
+		cfg.ListenHost,
+		cfg.TLSCert,
+		cfg.TLSKey,
+		cfg.TrustSameHostProxy || cfg.TrustTailscaleServe,
+		cfg.PublicOrigins,
+	); err != nil {
 		return err
 	}
 	// Same server.lock as local mode, taken before the database is opened.
@@ -717,9 +739,13 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.Port))
+	listenHost := "127.0.0.1"
+	if cfg.Kind == Hub && strings.TrimSpace(cfg.ListenHost) != "" {
+		listenHost = strings.TrimSpace(cfg.ListenHost)
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(listenHost, strconv.Itoa(cfg.Port)))
 	if err != nil {
-		return fmt.Errorf("无法监听回环端口：%w", err)
+		return fmt.Errorf("无法监听端口 %s:%d：%w", listenHost, cfg.Port, err)
 	}
 	_, port, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
@@ -786,7 +812,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			app.AllowedHosts[host] = true
 		}
 		app.PublicOrigins = origins
-		app.TrustTailscaleServe = cfg.TrustTailscaleServe
+		app.TrustTailscaleServe = cfg.TrustSameHostProxy || cfg.TrustTailscaleServe
 		app.Auth = auth.NewAuthenticator(svc.db, cfg.AdminPassword)
 		app.Devices = svc.devices
 		app.Executions = sessions.NewExecutions(svc.db)
@@ -848,6 +874,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	httpServer.BaseContext = func(net.Listener) context.Context { return baseCtx }
 	var once sync.Once
@@ -883,15 +910,22 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 	}()
 
 	addr := listener.Addr().String()
+	certFile, keyFile := strings.TrimSpace(cfg.TLSCert), strings.TrimSpace(cfg.TLSKey)
+	scheme := "http"
+	serve := func() error { return httpServer.Serve(listener) }
+	if cfg.Kind == Hub && certFile != "" && keyFile != "" {
+		scheme = "https"
+		serve = func() error { return httpServer.ServeTLS(listener, certFile, keyFile) }
+	}
 	if cfg.Kind == Local {
 		log.Printf("AgentRepo: http://%s（Ctrl+C 停止服务；已打开的终端独立运行）", addr)
 	} else {
-		log.Printf("AgentRepo %s: http://%s", cfg.Kind, addr)
+		log.Printf("AgentRepo %s: %s://%s", cfg.Kind, scheme, addr)
 	}
 	if cfg.Ready != nil {
 		cfg.Ready(Info{Kind: cfg.Kind, Addr: addr})
 	}
-	err = httpServer.Serve(listener)
+	err = serve()
 	// Join Shutdown and the runner wait before returning. runLocal and runHub
 	// close SQLite as soon as serve returns.
 	shutdown()
