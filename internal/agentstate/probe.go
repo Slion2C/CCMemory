@@ -52,7 +52,8 @@ func (e *Engine) ProbeTargetFor(ctx context.Context, agent, bin, home string) (T
 	if err != nil {
 		return target, fmt.Errorf("%w：%v", ErrCLIUnavailable, err)
 	}
-	versionText, err := runProbe(ctx, executable, resolvedHome, adapter.ProbeEnv, adapter.VersionArgs()...)
+	versionTimeout, authTimeout := probeTimeouts(adapter)
+	versionText, err := runProbe(ctx, versionTimeout, executable, resolvedHome, adapter.ProbeEnv, adapter.VersionArgs()...)
 	if err != nil {
 		return target, fmt.Errorf("%w：%v", ErrProbeFailed, err)
 	}
@@ -68,7 +69,7 @@ func (e *Engine) ProbeTargetFor(ctx context.Context, agent, bin, home string) (T
 		return target, nil
 	}
 
-	authText, err := runProbe(ctx, executable, resolvedHome, adapter.ProbeEnv, adapter.AuthArgs()...)
+	authText, err := runProbe(ctx, authTimeout, executable, resolvedHome, adapter.ProbeEnv, adapter.AuthArgs()...)
 	if err != nil {
 		target.AuthDetail = fmt.Sprintf("无法读取登录状态：%v", err)
 		return target, nil
@@ -87,12 +88,29 @@ func (e *Engine) ProbeTargetFor(ctx context.Context, agent, bin, home string) (T
 // runProbe executes one readiness command. Both stdout and stderr share a
 // bounded cap so a noisy wrapper cannot fill a pipe or the report. Auth JSON
 // may contain long native home paths and must not be silently truncated.
-func runProbe(ctx context.Context, executable, home string, probeEnv func([]string, string) []string, args ...string) (string, error) {
+// probeTimeouts returns the readiness deadlines for one adapter, falling back
+// to the default bound when it declares none.
+func probeTimeouts(adapter Adapter) (version, auth time.Duration) {
+	version, auth = probeTimeout, probeTimeout
+	if custom, ok := adapter.(VersionProbeTimer); ok {
+		if d := custom.VersionProbeTimeout(); d > 0 {
+			version = d
+		}
+	}
+	if custom, ok := adapter.(AuthProbeTimer); ok {
+		if d := custom.AuthProbeTimeout(); d > 0 {
+			auth = d
+		}
+	}
+	return version, auth
+}
+
+func runProbe(ctx context.Context, timeout time.Duration, executable, home string, probeEnv func([]string, string) []string, args ...string) (string, error) {
 	bin, argv, err := command.Program(executable, args...)
 	if err != nil {
 		return "", err
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, bin, argv...)
 	cmd.Stdin = nil

@@ -133,6 +133,15 @@ type PackageRestorer interface {
 	PrepareRestore(m Manifest, staged Staged, target Target) (RestorePreparation, error)
 }
 
+// VersionProbeTimer optionally overrides the readiness-probe deadline for the
+// version command. An Agent whose CLI pays a large cold start (OpenCode starts
+// a bundled runtime) keeps the probe bounded but larger than the default.
+type VersionProbeTimer interface{ VersionProbeTimeout() time.Duration }
+
+// AuthProbeTimer optionally overrides the readiness-probe deadline for the auth
+// command. Each probe is timed independently.
+type AuthProbeTimer interface{ AuthProbeTimeout() time.Duration }
+
 // OpaquePackageAdapter is implemented by an Adapter whose native session
 // state is one opaque payload instead of transcript files. The engine stores
 // and stages that payload; the adapter captures it from and applies it to

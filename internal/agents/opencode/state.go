@@ -451,6 +451,12 @@ func (State) ProbeEnv(base []string, home string) []string {
 
 func (State) VersionArgs() []string { return []string{"--version"} }
 
+// VersionProbeTimeout and AuthProbeTimeout keep the probes bounded but large
+// enough for OpenCode's bundled runtime cold start (measured 6.5s once, then
+// under a second). They remain read-only commands.
+func (State) VersionProbeTimeout() time.Duration { return 10 * time.Second }
+func (State) AuthProbeTimeout() time.Duration    { return 15 * time.Second }
+
 func (State) AuthArgs() []string { return []string{"auth", "list", "--format", "json"} }
 
 func (State) ParseVersion(text string) (agentstate.Version, bool) {
