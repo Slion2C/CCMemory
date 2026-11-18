@@ -216,6 +216,56 @@ sudo tailscale serve status
 - 访问令牌与设备配对必须显式选择稳定仓库范围，全部仓库需要额外确认。管理员访问令牌页面可以签发、列出元数据和撤销；明文只显示一次。撤销访问令牌同时使派生网页登录失效，不自动撤销独立设备令牌。迁移与代理边界详见 [认证安全与升级](<authentication-security.md>)，仍须完成 #65 的实际验收，不能据此向不信任团队授予全局权限。
 - 不自动信任请求中的 Tailscale 身份头以绕过登录；可信代理身份映射需要单独设计和验证。
 
+### 5.3 代理与 tailnet 分流
+
+Tailscale 控制面和 tailnet 数据必须分开处理：
+
+- **控制面**可以经本机 HTTP(S) 代理，例如 `http://127.0.0.1:7899`；
+- **tailnet 数据**必须直连，不能交给普通代理。
+
+服务代理环境示例：
+
+```text
+HTTP_PROXY=http://127.0.0.1:7899
+HTTPS_PROXY=http://127.0.0.1:7899
+NO_PROXY=100.64.0.0/10,fd7a:115c:a1e0::/48,localhost,127.0.0.1,::1
+```
+
+控制面代理应只监听回环地址，并限制目标为 Tailscale 域名；不要把普通互联网流量交给它。代理进程应随用户登录自动启动并守护重启，否则 Hub 所在电脑重启后 Tailscale 控制面可能离线，表现为 `fetch control key ... context deadline exceeded`。
+
+另一台电脑的 Clash/FlClash 规则必须把 tailnet 放到直连之前，例如：
+
+```yaml
+rules:
+  - DOMAIN-SUFFIX,ts.net,DIRECT
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve
+  - PROCESS-NAME,Tailscale.exe,DIRECT
+```
+
+同时把 `.ts.net` 从 fake-IP 中排除：
+
+```yaml
+dns:
+  fake-ip-filter:
+    - "+.ts.net"
+```
+
+如果启用了 TUN，需把 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 加入路由排除；否则浏览器即使能 `tailscale ping`，仍可能被代理接管而打不开 `*.ts.net`。不要用 hub 的 Tailscale IP 直接访问，必须使用精确的 MagicDNS HTTPS Origin。
+
+诊断脚本：
+
+```powershell
+pwsh -File scripts/deployment/check-tailscale-serve.ps1 -Origin https://<机器名>.<tailnet>.ts.net
+```
+
+脚本只读检查 Tailscale、Serve、MagicDNS、控制面代理端口、Hub loopback 和 HTTPS 入口，不修改系统。手工用 PowerShell/curl 验证时必须绕过系统代理，否则会走代理并误报失败：
+
+```powershell
+Invoke-WebRequest https://<origin>/api/auth/status -NoProxy
+curl.exe --noproxy "*" https://<origin>/api/auth/status
+```
+
 ## 6. Runner、个人电脑与手机
 
 Runner 配对、自启与停止按 [Runner 安装](runner-installation.md) 使用 `runnerctl pair` / `install`；不要在命令行输入配对码，以免进入 shell 历史。
