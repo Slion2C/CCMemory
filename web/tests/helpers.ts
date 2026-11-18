@@ -37,6 +37,8 @@ export type Workspace = {
   root: string;
   codexHome: string;
   claudeHome: string;
+  /** Isolated OpenCode native home; keeps the real user store out of specs. */
+  opencodeHome: string;
   data: string;
 };
 
@@ -80,9 +82,10 @@ export function createWorkspace(
     root,
     codexHome: path.join(root, "codex"),
     claudeHome: path.join(root, "claude"),
+    opencodeHome: path.join(root, "opencode"),
     data: path.join(root, "data"),
   };
-  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.data, ...directories]) {
+  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.opencodeHome, workspace.data, ...directories]) {
     mkdirSync(dir, { recursive: true });
   }
   return workspace;
@@ -126,6 +129,10 @@ export async function startServer(
       workspace.codexHome,
       "--claude-home",
       workspace.claudeHome,
+      // Every catalogue Agent gets a default home; keep the real OpenCode
+      // store (and its CLI cost) out of specs by naming an empty one.
+      "--agent-home",
+      `opencode=${workspace.opencodeHome}`,
       ...args,
     ],
     {

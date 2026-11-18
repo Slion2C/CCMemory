@@ -67,7 +67,56 @@ test.afterAll(async () => {
   removeWorkspace(workspace);
 });
 
-test("新建会话在临时目录启动假 Agent 并进入运行中", async ({ page, request }) => {
+test("工作目录可通过本机系统目录选择器填写", async ({ page }) => {
+  await page.route("**/api/pick-directory", async (route) => {
+    if (route.request().method() === "POST") {
+      await route.fulfill({ json: { id: "pick-ok", status: "pending" } });
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/pick-directory/pick-ok", (route) =>
+    route.fulfill({ json: { status: "selected", path: cwd } }),
+  );
+
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  await expect(page.getByTestId("new-session-dialog")).toBeVisible();
+  await page.getByTestId("new-session-browse").click();
+  await expect(page.getByTestId("new-session-cwd")).toHaveValue(cwd);
+  await expect(page.getByTestId("new-session-browse")).toBeEnabled();
+});
+
+test("取消或失败时保留手填路径并提示原因", async ({ page }) => {
+  let status = "canceled";
+  await page.route("**/api/pick-directory", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ json: { id: "pick-cancel", status: "pending" } })
+      : route.fallback(),
+  );
+  await page.route("**/api/pick-directory/pick-cancel", (route) =>
+    route.fulfill({ json: { status } }),
+  );
+
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  await page.getByTestId("new-session-cwd").fill(cwd);
+  await page.getByTestId("new-session-browse").click();
+  await expect(page.getByTestId("new-session-cwd")).toHaveValue(cwd);
+  await expect(page.getByTestId("new-session-error")).toHaveCount(0);
+
+  status = "failed";
+  await page.getByTestId("new-session-browse").click();
+  await expect(page.getByTestId("new-session-error")).toContainText(
+    "无法打开目录选择器",
+  );
+  await expect(page.getByTestId("new-session-cwd")).toHaveValue(cwd);
+});
+
+test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
+  page,
+  request,
+}) => {
   await page.goto(url);
   await page.getByTestId("new-session-open").click();
 
@@ -91,7 +140,9 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({ p
   await expect(page.getByTestId("catalog-pending")).toContainText(
     "暂时不会出现在目录中",
   );
-  await expect(page.getByTestId("login-hint")).toContainText("不会检测登录状态");
+  await expect(page.getByTestId("login-hint")).toContainText(
+    "不会检测登录状态",
+  );
 
   const statusResponse = await request.get(url + "/api/status");
   expect(statusResponse.status()).toBe(200);
@@ -151,9 +202,12 @@ test("新建会话的网页终端立即可达，并能操作同一个 PTY", asyn
   await page.getByTestId("new-session-open").click();
   await page.getByTestId("new-session-cwd").fill(terminalCWD);
   await page.getByTestId("new-session-submit").click();
-  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
-    timeout: 20000,
-  });
+  await expect(page.getByTestId("new-session-status")).toHaveText(
+    "终端运行中",
+    {
+      timeout: 20000,
+    },
+  );
 
   // The dialog offers the live browser terminal as soon as the launch exists;
   // it opens in the right-hand panel, not in a modal overlay.
@@ -192,9 +246,12 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   await page.getByTestId("new-session-open").click();
   await page.getByTestId("new-session-cwd").fill(listCWD);
   await page.getByTestId("new-session-submit").click();
-  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
-    timeout: 20000,
-  });
+  await expect(page.getByTestId("new-session-status")).toHaveText(
+    "终端运行中",
+    {
+      timeout: 20000,
+    },
+  );
 
   await page
     .getByTestId("new-session-dialog")
@@ -205,7 +262,10 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   // The new session has no catalog row yet, so /api/status is what keeps its
   // live terminal reachable after the dialog is gone.
   const item = page.getByTestId("launch-item").filter({
-    has: page.getByRole("button", { name: `在面板中查看终端：${listCWD}`, exact: true }),
+    has: page.getByRole("button", {
+      name: `在面板中查看终端：${listCWD}`,
+      exact: true,
+    }),
   });
   await expect(item).toBeVisible({ timeout: 10000 });
   await expect(item.getByTestId("launch-item-status")).toContainText("运行中");

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { FolderGit2, Play, SquareTerminal, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FolderGit2, FolderOpen, Play, SquareTerminal, X } from "lucide-react";
 import {
   api,
   resolveAgentOptions,
@@ -8,6 +8,8 @@ import {
   type Launch,
 } from "./api";
 import { isActiveLaunch, launchStatusLabels, useLaunchPoll } from "./launches";
+import { usePrivateDialog } from "./privateRequests";
+import { pickDirectory } from "./directoryPicker";
 
 type Props = {
   /** Existing native project directories, offered as input suggestions. */
@@ -51,16 +53,30 @@ export default function NewSessionDialog({
   }, [agentOptions]);
   const [cwd, setCwd] = useState("");
   const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [error, setError] = useState("");
   const [launch, setLaunch] = useState<Launch>();
+  const dialog = usePrivateDialog(onClose);
+  const pickAbort = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => pickAbort.current?.abort(), []);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const chooseDirectory = async () => {
+    if (picking || busy) return;
+    const controller = new AbortController();
+    pickAbort.current = controller;
+    setPicking(true);
+    setError("");
+    try {
+      const path = await pickDirectory(controller.signal);
+      if (path) setCwd(path);
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === "AbortError") return;
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (pickAbort.current === controller) pickAbort.current = undefined;
+      setPicking(false);
+    }
+  };
 
   const launchID = launch?.id ?? "";
   const active = launch ? isActiveLaunch(launch) : false;
@@ -108,13 +124,15 @@ export default function NewSessionDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-session-title"
+        ref={dialog}
+        tabIndex={-1}
       >
         <header className="new-session-head">
           <div>
             <h2 id="new-session-title">新建会话</h2>
             <p>
-              选择一个 Agent 和一个已存在的工作目录。新建与继续会话使用同一条
-              终端路径，终端在右侧网页面板中运行，不会弹出原生窗口。
+              选择一个 Agent
+              和一个已经存在的工作目录。这里不会创建分支、工作树或安全拦截。
             </p>
           </div>
           <button className="icon" onClick={onClose} aria-label="关闭新建会话">
@@ -178,7 +196,25 @@ export default function NewSessionDialog({
               void submit();
             }}
           >
-            <label>
+            <div className="agent-choices" role="group" aria-label="选择 Agent">
+              <button
+                type="button"
+                aria-pressed={agent === "claude"}
+                onClick={() => setAgent("claude")}
+              >
+                Claude Code
+                <small>本机 Claude Code</small>
+              </button>
+              <button
+                type="button"
+                aria-pressed={agent === "codex"}
+                onClick={() => setAgent("codex")}
+              >
+                Codex
+                <small>本机 Codex</small>
+              </button>
+            </div>
+            <label className="sr-only">
               Agent
               <select
                 data-testid="new-session-agent"
@@ -192,27 +228,42 @@ export default function NewSessionDialog({
                 ))}
               </select>
             </label>
-            <label>
-              工作目录（绝对路径）
-              <input
-                autoFocus
-                required
-                data-testid="new-session-cwd"
-                aria-label="工作目录"
-                value={cwd}
-                onChange={(event) => setCwd(event.target.value)}
-                placeholder="例如 D:\project\my-app"
-                list="new-session-projects"
-              />
+            <div className="path-field">
+              <label htmlFor="new-session-cwd-input">
+                工作目录（绝对路径，必须已存在）
+              </label>
+              <div className="path-input-row">
+                <input
+                  id="new-session-cwd-input"
+                  required
+                  data-testid="new-session-cwd"
+                  aria-label="工作目录"
+                  value={cwd}
+                  onChange={(event) => setCwd(event.target.value)}
+                  placeholder="例如 D:\project\my-app"
+                  list="new-session-projects"
+                />
+                <button
+                  type="button"
+                  className="path-browse"
+                  data-testid="new-session-browse"
+                  aria-label="浏览本机目录"
+                  disabled={picking || busy}
+                  onClick={() => void chooseDirectory()}
+                >
+                  <FolderOpen size={14} aria-hidden />
+                  {picking ? "选择中…" : "浏览…"}
+                </button>
+              </div>
               <datalist id="new-session-projects">
                 {projects.map((path) => (
                   <option value={path} key={path} />
                 ))}
               </datalist>
-            </label>
+            </div>
             <p className="new-session-note">
-              目录必须已存在，且不会被自动创建。浏览器不会暴露原生目录选择器的绝对
-              路径，因此这里只提供已发现项目的路径建议，也可以直接粘贴完整路径。
+              目录必须已存在，且不会被自动创建。可以点击“浏览…”在本机打开系统目录选择器；
+              浏览器无法自行获取绝对路径，也可以直接粘贴完整路径。
             </p>
             <p className="new-session-note" data-testid="login-hint">
               如果 Agent 尚未登录，请在右侧网页终端中完成登录或审批；AgentRepo

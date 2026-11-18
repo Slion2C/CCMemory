@@ -257,6 +257,11 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 				case refreshCh <- struct{}{}:
 				default:
 				}
+			case "attachment.put":
+				if frame.PromptAttachment != nil {
+					result := c.handlePromptAttachment(readCtx, id.Token, *frame.PromptAttachment)
+					_ = conn.Send(readCtx, devices.Presence{Type: "attachment.result", PromptAttachment: &result})
+				}
 			}
 		}
 	}()

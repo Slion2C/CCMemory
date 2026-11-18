@@ -15,7 +15,24 @@ import {
   type ControlFrame,
 } from "./protocol";
 
-type Connection = "connecting" | "connected" | "closed" | "failed";
+export type Connection = "connecting" | "connected" | "closed" | "failed";
+
+export type TerminalInputState = {
+  connection: Connection;
+  writable: boolean;
+  writer: boolean;
+  reason: string;
+  modePending: boolean;
+};
+
+export type TerminalInputApi = {
+  /** Acquire the worker's writer lease and wait for its authoritative mode frame. */
+  acquire: () => Promise<boolean>;
+  release: () => void;
+  /** Write text into the shared PTY; acquires the lease first when needed. */
+  send: (text: string) => Promise<{ ok: boolean; error?: string }>;
+  retry: () => void;
+};
 
 const connectionLabels: Record<Connection, string> = {
   connecting: "正在连接实时终端…",
@@ -34,15 +51,30 @@ type Size = { cols: number; rows: number };
 export default function LiveTerminal({
   launchId,
   remotePath,
+  hidden = false,
+  onInputApi,
+  onInputState,
 }: {
   launchId: string;
   remotePath?: string;
+  /** Keep the connection and xterm mounted while another tab is visible. */
+  hidden?: boolean;
+  onInputApi?: (api: TerminalInputApi | null) => void;
+  onInputState?: (state: TerminalInputState) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const allowedRef = useRef(false);
+  const connectionRef = useRef<Connection>("connecting");
+  const writableRef = useRef(false);
+  const writerRef = useRef(false);
+  const reasonRef = useRef("");
+  const hiddenRef = useRef(hidden);
+  const modePendingRef = useRef(false);
+  const modeWaiters = useRef<Array<(ok: boolean) => void>>([]);
+  const modeTimer = useRef<number | undefined>(undefined);
   const pendingTimer = useRef<number | undefined>(undefined);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [writable, setWritable] = useState(false);
@@ -53,14 +85,36 @@ export default function LiveTerminal({
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    hiddenRef.current = hidden;
+  }, [hidden]);
+
+  const settleMode = useCallback((ok: boolean) => {
+    window.clearTimeout(modeTimer.current);
+    modePendingRef.current = false;
+    setModePending(false);
+    const waiters = modeWaiters.current;
+    modeWaiters.current = [];
+    for (const resolve of waiters) resolve(ok);
+  }, []);
+
+  const updateConnection = useCallback((next: Connection) => {
+    connectionRef.current = next;
+    setConnection(next);
+  }, []);
+
+  useEffect(() => {
     const container = host.current;
     if (!container) return;
     let disposed = false;
     const epoch = sessionEpoch();
     const authSignal = sessionSignal();
-    const current = () => !disposed && sessionCurrent(epoch) && !authSignal.aborted;
+    const current = () =>
+      !disposed && sessionCurrent(epoch) && !authSignal.aborted;
 
-    setConnection("connecting");
+    updateConnection("connecting");
+    writableRef.current = false;
+    writerRef.current = false;
+    reasonRef.current = "";
     setWritable(false);
     setWriter(false);
     setReason("");
@@ -77,10 +131,10 @@ export default function LiveTerminal({
       // Input stays disabled until the worker confirms this browser may write.
       disableStdin: true,
       theme: {
-        background: "#17201e",
-        foreground: "#e4ebe3",
-        cursor: "#d2e9a7",
-        selectionBackground: "#39514a",
+        background: "#09090b",
+        foreground: "#e4e4e7",
+        cursor: "#a78bfa",
+        selectionBackground: "#3f3f46",
       },
     });
     const fitAddon = new FitAddon();
@@ -105,13 +159,17 @@ export default function LiveTerminal({
     // Chunks are at most 16 KiB, so a large paste never trips the worker's
     // 64 KiB WebSocket read limit.
     term.onData((data) => {
-      if (!current() || !allowedRef.current || ws.readyState !== WebSocket.OPEN) return;
+      if (!current() || !allowedRef.current || ws.readyState !== WebSocket.OPEN)
+        return;
       for (const chunk of chunkTerminalInput(data)) ws.send(chunk);
     });
 
     ws.onopen = () => {
-      if (!current()) { ws.close(); return; }
-      setConnection("connected");
+      if (!current()) {
+        ws.close();
+        return;
+      }
+      updateConnection("connected");
       try {
         // Local layout only: the shared PTY is not touched on connect. The
         // worker's first "size" frame reports the PTY's current size and the
@@ -132,13 +190,24 @@ export default function LiveTerminal({
       switch (message.type) {
         case FRAME_MODE: {
           const nextInteractive = message.writable && message.writer;
-          // Focus the terminal when this window just gained the input lease, so
-          // the user can type right after enabling without an extra click.
-          if (nextInteractive && !allowedRef.current) term.focus();
+          writableRef.current = message.writable;
+          writerRef.current = message.writer;
+          allowedRef.current = nextInteractive;
+          if (termRef.current) {
+            termRef.current.options.disableStdin = !nextInteractive;
+          }
+          reasonRef.current =
+            typeof message.reason === "string" ? message.reason : "";
+          // Focus the terminal only when it is the visible surface; a hidden
+          // terminal must not steal focus from the conversation composer.
+          if (nextInteractive && !allowedRef.current && !hiddenRef.current) {
+            term.focus();
+          }
           setWritable(message.writable);
           setWriter(message.writer);
-          setReason(typeof message.reason === "string" ? message.reason : "");
+          setReason(reasonRef.current);
           setModePending(false);
+          settleMode(nextInteractive);
           break;
         }
         case FRAME_SIZE: {
@@ -155,25 +224,45 @@ export default function LiveTerminal({
       }
     };
     const probeAuthentication = () => {
-      if (current()) void checkStreamAuthentication().catch(() => { /* network loss is not an auth verdict */ });
+      if (current())
+        void checkStreamAuthentication().catch(() => {
+          /* network loss is not an auth verdict */
+        });
     };
     ws.onclose = () => {
       if (!current()) return;
-      setConnection((value) => value === "failed" ? value : "closed");
+      allowedRef.current = false;
+      updateConnection(
+        connectionRef.current === "failed" ? "failed" : "closed",
+      );
+      settleMode(false);
       probeAuthentication();
     };
     ws.onerror = () => {
       if (!current()) return;
-      setConnection("failed");
+      allowedRef.current = false;
+      updateConnection("failed");
+      settleMode(false);
       probeAuthentication();
     };
-    const abortStream = () => { allowedRef.current = false; ws.close(); };
+    const abortStream = () => {
+      allowedRef.current = false;
+      ws.close();
+    };
     authSignal.addEventListener("abort", abortStream, { once: true });
 
     return () => {
       disposed = true;
       authSignal.removeEventListener("abort", abortStream);
       allowedRef.current = false;
+      writableRef.current = false;
+      writerRef.current = false;
+      connectionRef.current = "closed";
+      modePendingRef.current = false;
+      window.clearTimeout(modeTimer.current);
+      const waiters = modeWaiters.current;
+      modeWaiters.current = [];
+      for (const resolve of waiters) resolve(false);
       wsRef.current = null;
       if (pendingTimer.current !== undefined) {
         window.clearTimeout(pendingTimer.current);
@@ -183,7 +272,7 @@ export default function LiveTerminal({
       termRef.current = null;
       fit.current = null;
     };
-  }, [launchId, remotePath, attempt]);
+  }, [attempt, launchId, remotePath, settleMode, updateConnection]);
 
   // The worker's mode frame is the only source of truth for interactivity; the
   // UI mirrors it instead of deciding locally.
@@ -217,14 +306,65 @@ export default function LiveTerminal({
   }, []);
 
   const toggleInput = useCallback(() => {
-    if (modePending) return;
-    if (!sendControl(modeRequest(remotePath ? !writer : !writable))) return;
+    if (modePendingRef.current) return;
+    const next = remotePath ? !writerRef.current : !writableRef.current;
+    if (!sendControl(modeRequest(next))) return;
+    modePendingRef.current = true;
     setModePending(true);
     // The authoritative mode frame clears this; the timer only avoids a stuck
     // button if the worker connection dies mid-request.
-    window.clearTimeout(pendingTimer.current);
-    pendingTimer.current = window.setTimeout(() => setModePending(false), 3000);
-  }, [writable, writer, remotePath, modePending, sendControl]);
+    window.clearTimeout(modeTimer.current);
+    modeTimer.current = window.setTimeout(() => settleMode(false), 3000);
+  }, [remotePath, sendControl, settleMode]);
+
+  const acquireInput = useCallback(async (): Promise<boolean> => {
+    if (writableRef.current && writerRef.current) return true;
+    if (connectionRef.current !== "connected") return false;
+    if (!modePendingRef.current) {
+      const sent = sendControl(modeRequest(true));
+      if (!sent) return false;
+      modePendingRef.current = true;
+      setModePending(true);
+      window.clearTimeout(modeTimer.current);
+      modeTimer.current = window.setTimeout(() => settleMode(false), 3000);
+    }
+    return new Promise<boolean>((resolve) => {
+      modeWaiters.current.push(resolve);
+    });
+  }, [sendControl, settleMode]);
+
+  const releaseInput = useCallback(() => {
+    if (!writerRef.current) return;
+    sendControl(modeRequest(false));
+  }, [sendControl]);
+
+  const sendInput = useCallback(
+    async (text: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!text) return { ok: false, error: "输入为空" };
+      if (connectionRef.current !== "connected") {
+        return { ok: false, error: "终端未连接" };
+      }
+      if (!(writableRef.current && writerRef.current)) {
+        const acquired = await acquireInput();
+        if (!acquired) {
+          return {
+            ok: false,
+            error:
+              reasonRef.current ||
+              "无法获取输入锁，请检查是否有其他窗口正在输入",
+          };
+        }
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || !allowedRef.current) {
+        return { ok: false, error: "终端连接已断开" };
+      }
+      const payload = text.endsWith("\r") ? text : `${text}\r`;
+      for (const chunk of chunkTerminalInput(payload)) ws.send(chunk);
+      return { ok: true };
+    },
+    [acquireInput],
+  );
 
   const sendCtrlC = useCallback(() => {
     const ws = wsRef.current;
@@ -249,6 +389,21 @@ export default function LiveTerminal({
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const interactive = connection === "connected" && writable && writer;
+
+  useEffect(() => {
+    onInputState?.({ connection, writable, writer, reason, modePending });
+  }, [connection, writable, writer, reason, modePending, onInputState]);
+
+  useEffect(() => {
+    if (!onInputApi) return;
+    onInputApi({
+      acquire: acquireInput,
+      release: releaseInput,
+      send: sendInput,
+      retry: reconnect,
+    });
+    return () => onInputApi(null);
+  }, [acquireInput, onInputApi, reconnect, releaseInput, sendInput]);
 
   return (
     <div className="live-terminal">

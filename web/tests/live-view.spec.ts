@@ -243,8 +243,9 @@ async function mount(page: Page, mock: Mock) {
 
 async function openProjection(page: Page, title: RegExp) {
   await page.getByRole("button", { name: title }).click();
-  await page.getByRole("button", { name: "投影", exact: true }).click();
-  return page.getByRole("region", { name: "历史投影" });
+  await page.getByRole("button", { name: "历史", exact: true }).click();
+  await page.getByTestId("history-subtab-projection").click();
+  return page.getByRole("region", { name: "实时投影" });
 }
 
 test("投影按最早优先分页，并标注仅历史与免责声明", async ({ page }) => {
@@ -258,7 +259,7 @@ test("投影按最早优先分页，并标注仅历史与免责声明", async ({
   });
   const panel = await openProjection(page, /Projection fixture/);
 
-  await expect(panel).toContainText("仅历史投影");
+  await expect(panel).toContainText("仅实时投影");
   await expect(panel).toContainText("不构成原生恢复证明");
   await expect(panel.getByTestId("live-message")).toHaveCount(2);
   await expect(panel).toContainText("第一条消息");
@@ -322,14 +323,15 @@ test("切换会话时丢弃上一个 lineage 的迟到响应", async ({ page }) 
 
   // Select beta and open its projection before alpha's delayed reply arrives.
   await page.getByRole("button", { name: /Beta fixture/ }).click();
-  // Selecting a session resets the tab to the terminal; wait for that reset so
-  // the next click is not undone by it.
+  // Selecting a session resets the tab to the conversation; wait for that reset
+  // so the next click is not undone by it.
   await expect(
-    page.getByRole("button", { name: "终端", exact: true }),
+    page.getByRole("button", { name: "对话", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "投影", exact: true }).click();
+  await page.getByRole("button", { name: "历史", exact: true }).click();
+  await page.getByTestId("history-subtab-projection").click();
 
-  const betaPanel = page.getByRole("region", { name: "历史投影" });
+  const betaPanel = page.getByRole("region", { name: "实时投影" });
   await expect(betaPanel).toContainText("BETA-ONLY");
   await page.waitForTimeout(1200);
   await expect(betaPanel).toContainText("BETA-ONLY");
@@ -346,6 +348,40 @@ test("超长记录显示占位文本而不是静默跳过", async ({ page }) => 
   await expect(panel.getByTestId("live-omitted")).toContainText(
     "记录过长，仅保留位置与哈希",
   );
+});
+
+test("长投影批次默认折叠，展开后显示全部消息", async ({ page }) => {
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 ? "user" : "assistant",
+    text: `折叠消息 ${index + 1}`,
+  }));
+  await mount(page, {
+    sessions: [sessionView("fold", "Fold fixture")],
+    projection: () => livePage([item(1, "", { messages })], false),
+  });
+  const panel = await openProjection(page, /Fold fixture/);
+  const batch = panel.getByTestId("live-batch");
+  await expect(batch).toBeVisible();
+  await expect(batch).not.toHaveAttribute("open", "");
+  await expect(batch).toContainText("展开 6 条消息");
+  await expect(panel.getByText("折叠消息 6")).not.toBeVisible();
+
+  await batch.locator("summary").click();
+  await expect(panel.getByText("折叠消息 6")).toBeVisible();
+});
+
+test("无正文投影默认隐藏并说明记录类型", async ({ page }) => {
+  await mount(page, {
+    sessions: [sessionView("empty", "Empty fixture")],
+    projection: () =>
+      livePage([item(1, "", { messages: [] }), item(2, "有正文记录")], false),
+  });
+  const panel = await openProjection(page, /Empty fixture/);
+  await expect(panel.getByTestId("live-message")).toHaveCount(1);
+  await expect(panel).toContainText("1 条有正文，1 条无正文");
+  await panel.getByTestId("live-empty-toggle").click();
+  await expect(panel.getByTestId("live-message")).toHaveCount(2);
+  await expect(panel).toContainText("会话元数据、上下文切换或工具结构");
 });
 
 test("读取失败给出错误状态", async ({ page }) => {
@@ -389,7 +425,7 @@ test("投影搜索编码查询、限制命中，且不改变顺序分页游标",
   await panel.getByRole("button", { name: "搜索", exact: true }).click();
   const results = panel.getByRole("region", { name: "投影搜索结果" });
   await expect(results.getByTestId("live-search-hit")).toHaveCount(1);
-  await expect(results).toContainText("仅历史投影");
+  await expect(results).toContainText("仅实时投影");
   await expect(results).toContainText("最多返回 32 条");
   await expect(results).toContainText("不表示全会话已搜完");
   await expect(results).toContainText("独立搜索命中");
@@ -540,10 +576,11 @@ test("切换 lineage 后丢弃旧会话的迟到搜索响应", async ({ page }) 
   ).toContainText("正在搜索历史投影");
   await page.getByRole("button", { name: /Search Beta fixture/ }).click();
   await expect(
-    page.getByRole("button", { name: "终端", exact: true }),
+    page.getByRole("button", { name: "对话", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "投影", exact: true }).click();
-  const beta = page.getByRole("region", { name: "历史投影" });
+  await page.getByRole("button", { name: "历史", exact: true }).click();
+  await page.getByTestId("history-subtab-projection").click();
+  const beta = page.getByRole("region", { name: "实时投影" });
   await expect(beta).toContainText("beta顺序内容");
   await expect(
     beta.getByRole("searchbox", { name: "搜索投影正文" }),

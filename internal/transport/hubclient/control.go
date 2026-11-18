@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"agentrepo/internal/devices"
@@ -116,6 +117,7 @@ func wsURL(raw string) (string, error) {
 type control struct {
 	conn *websocket.Conn
 	stop func() bool
+	mu   sync.Mutex
 }
 
 func (c *control) Send(ctx context.Context, p devices.Presence) error {
@@ -123,6 +125,10 @@ func (c *control) Send(ctx context.Context, p devices.Presence) error {
 	if err != nil {
 		return err
 	}
+	// Step feedback and attachment results can originate on different
+	// goroutines; coder/websocket permits only one concurrent writer.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.conn.Write(ctx, websocket.MessageText, raw)
 }
 func (c *control) Receive(ctx context.Context) (devices.Presence, error) {

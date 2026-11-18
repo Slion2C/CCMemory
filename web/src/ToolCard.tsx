@@ -18,11 +18,35 @@ type Props = {
   pending?: boolean;
 };
 
-function countLabel(additions?: number, deletions?: number): string {
-  const parts: string[] = [];
-  if (additions) parts.push(`+${additions}`);
-  if (deletions) parts.push(`-${deletions}`);
-  return parts.join(" ");
+function DiffCount({ additions, deletions }: { additions?: number; deletions?: number }) {
+  if (!additions && !deletions) return null;
+  return (
+    <span className="chat-diff-count">
+      {!!additions && <span className="chat-diff-add">+{additions}</span>}
+      {!!additions && !!deletions && " "}
+      {!!deletions && <span className="chat-diff-del">-{deletions}</span>}
+    </span>
+  );
+}
+
+function DiffPreview({ text }: { text: string }) {
+  return (
+    <pre className="chat-diff-body">
+      {text.split("\n").map((line, index) => {
+        const kind = line.startsWith("+") && !line.startsWith("+++")
+          ? "diff-add"
+          : line.startsWith("-") && !line.startsWith("---")
+            ? "diff-del"
+            : "";
+        return (
+          <span className={kind || undefined} key={`${index}-${line}`}>
+            {line}
+            {"\n"}
+          </span>
+        );
+      })}
+    </pre>
+  );
 }
 
 function planIcon(status: string) {
@@ -132,9 +156,9 @@ export default function ToolCard({ meta, text, pending = false }: Props) {
               <div className="chat-diff-head">
                 <FileDiff size={14} aria-hidden />
                 <code>{file.path}</code>
-                <span className="chat-diff-count">{countLabel(file.additions, file.deletions)}</span>
+                <DiffCount additions={file.additions} deletions={file.deletions} />
               </div>
-              {file.preview && <pre className="chat-diff-body">{file.preview}</pre>}
+              {file.preview && <DiffPreview text={file.preview} />}
             </div>
           ))}
           {body && <pre className="chat-card-text">{body}</pre>}

@@ -51,6 +51,8 @@ make build                     # 构建前端与 bin/agentrepo.exe
 make check                     # go vet + go test + Playwright（默认使用本机 Chrome）
 ```
 
+Local 页面顶栏提供「启动 Hub」：在本机启动一个使用独立数据目录和端口的 Hub 子进程（默认使用 Local 端口之后的空闲端口和相邻目录），输入管理员口令后即可打开 Hub 登录页。启动器会记住上次成功使用的端口与数据目录（只记录位置，不保存口令），之后通常只需输入管理员口令；需要换位置时点「更改」。该 Hub 与 Local 同生命周期，Local 正常退出时会停止；手机/Tailscale 访问仍需按[部署说明](docs/deployment.md)配置。它只启动 Hub，不会自动启动 Runner 或完成配对。
+
 [CI](.github/workflows/ci.yml) 在 PR、推送到 `main` / `integration/cross-agent-handoff`、合并队列及手动触发时运行：Linux 静态检查（Go 格式、vet、架构依赖、测试入口文件）、前端逻辑单测与构建、Linux / Windows 全量 Go 测试，以及 Linux race 检查。Go / Node 版本共用 `scripts/release/toolchain.json`；前端在 `web/` 下运行 `npm ci`、`npm test` 和 `npm run build`。此工作流不包含 Playwright、真实 Agent 验收或发布。
 
 双 Runner 集成测试独立运行 `make test-runner-integration`，也可直接运行 `go test -tags=runnerintegration -count=1 -timeout=15m -v ./internal/app -run '^TestRunnerIntegration$'`。CI 的 `runner-integration (Windows)` 检查执行这套测试并保存 JSON 测试日志。需要 Git 和 Go，无须安装或登录 Codex/Claude；Linux 还需要允许创建 user/PID namespace，缺失能力会失败而不是跳过。

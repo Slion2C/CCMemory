@@ -158,7 +158,7 @@ test.afterAll(async () => {
 test("按项目列出 Codex 会话，路径与原生 ID 原样显示", async ({ page, request }) => {
   await page.goto(url);
 
-  await expect(page.getByRole("heading", { name: "继续你的工作" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "选择一个会话" })).toBeVisible();
   await page.getByTestId("session-options").click();
   await expect(page.getByTestId("project-path")).toHaveText(cwd);
   await expect(page.getByTestId("session-title")).toHaveText("原生标题（端到端）");

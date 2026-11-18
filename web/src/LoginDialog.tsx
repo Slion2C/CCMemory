@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { KeyRound, Shield } from "lucide-react";
 import { ApiError, api, securityError, type AuthStatus } from "./api";
 import { usePrivateRequest, useRetryCooldown } from "./privateRequests";
 
@@ -40,12 +41,23 @@ export default function LoginDialog({ onLoggedIn }: Props) {
   };
   return (
     <div className="new-session-dialog login-dialog" role="dialog" aria-modal="true" aria-labelledby="login-title">
+      <div className="login-mark" aria-hidden>
+        <Shield size={22} />
+      </div>
       <div className="new-session-head"><div>
         <h2 id="login-title">登录 Hub</h2>
         <p>管理员口令拥有全部管理权限。访问令牌仅拥有签发时限定的仓库范围；不根据输入前缀自动选择登录方式。</p>
       </div></div>
       <form className="new-session-form" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <label>登录方式
+        <div className="login-modes">
+          <button type="button" aria-label="切换到管理员口令" aria-pressed={kind === "password"} disabled={busy} onClick={() => { setKind("password"); setValue(""); setError(""); }}>
+            <Shield size={15} aria-hidden /> 管理员口令
+          </button>
+          <button type="button" aria-label="切换到访问令牌" aria-pressed={kind === "token"} disabled={busy} onClick={() => { setKind("token"); setValue(""); setError(""); }}>
+            <KeyRound size={15} aria-hidden /> 访问令牌
+          </button>
+        </div>
+        <label className="sr-only">登录方式
           <select value={kind} disabled={busy} onChange={(event) => { setKind(event.target.value as "password" | "token"); setValue(""); setError(""); }}>
             <option value="password">管理员口令</option><option value="token">访问令牌</option>
           </select>

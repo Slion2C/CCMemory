@@ -1,16 +1,21 @@
 import HubWorkspace from "./HubWorkspace";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronDown,
   EyeOff,
-  FolderGit2,
-  Plus,
-  RefreshCw,
+  GitBranch,
+  List,
   SquareTerminal,
   PanelLeft,
   Star,
   MessagesSquare,
-  SquarePen,
 } from "lucide-react";
+import { ScmGraph } from "./WorktreeGraph";
+import { WorkbenchTopbar } from "./DesignChrome";
+import HubLauncherDialog, {
+  emptyHubStatus,
+  type HubLaunchStatus,
+} from "./HubLauncherDialog";
 import {
   agentName,
   api,
@@ -31,7 +36,6 @@ import {
   sessionEpoch,
   sessionSignal,
 } from "./authView";
-import DeviceDrawer from "./DeviceDrawer";
 import LoginDialog from "./LoginDialog";
 import {
   isActiveLaunch,
@@ -75,6 +79,9 @@ export default function App() {
   const [newOpen, setNewOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [lane, setLane] = useState<"graph" | "sessions">("sessions");
+  const [hubStatus, setHubStatus] = useState<HubLaunchStatus>(emptyHubStatus);
+  const [hubLauncherOpen, setHubLauncherOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(
     () => window.matchMedia("(max-width: 760px)").matches,
   );
@@ -90,7 +97,6 @@ export default function App() {
   // the manual refresh both keep it so a search survives a rescan.
   const [appliedQuery, setAppliedQuery] = useState("");
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [devicesOpen, setDevicesOpen] = useState(false);
   const queryRef = useRef("");
   // Only the newest request may update the list: a slow response from an
   // earlier query must not overwrite a newer search result.
@@ -114,7 +120,6 @@ export default function App() {
     setAppliedQuery(cleared.appliedQuery);
     queryRef.current = "";
     setProject("all");
-    setDevicesOpen(false);
     setNewOpen(false);
     setMobileOpen(false);
     setMetadataError("");
@@ -144,7 +149,9 @@ export default function App() {
     try {
       if (scan) {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
-        if (stale()) return;
+        // Warnings describe the completed scan, not the list read below. A
+        // newer list request superseding this one must not hide them.
+        if (!sessionCurrent(epoch)) return;
         setWarnings(result.warnings);
       }
       const result = await api<SessionResponse>(sessionsPath(queryRef.current));
@@ -208,6 +215,28 @@ export default function App() {
   const sessionReady =
     auth !== null && (auth.mode === "local" || auth.authenticated);
 
+  // The Hub launcher only exists in Local mode; poll lightly so a crash or an
+  // external stop updates the topbar without a second status channel.
+  useEffect(() => {
+    if (!sessionReady || auth?.mode !== "local") return;
+    let cancelled = false;
+    const load = () => {
+      void api<HubLaunchStatus>("/hub-launcher")
+        .then((status) => {
+          if (!cancelled) setHubStatus(status);
+        })
+        .catch(() => {
+          /* The dialog reports failures; the topbar keeps its last state. */
+        });
+    };
+    load();
+    const timer = window.setInterval(load, 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionReady, auth?.mode]);
+
   const reloadDirectory = useCallback(() => load(false), [load]);
   useLiveRefresh(
     reloadDirectory,
@@ -245,24 +274,42 @@ export default function App() {
       const stream = new EventSource("/api/events");
       events = stream;
       const active = () => current() && events === stream;
-      stream.addEventListener("open", () => { if (active()) notifyResource("all"); });
-      stream.addEventListener("history", () => { if (active()) notifyResource("history"); });
+      stream.addEventListener("open", () => {
+        if (active()) notifyResource("all");
+      });
+      stream.addEventListener("history", () => {
+        if (active()) notifyResource("history");
+      });
       stream.addEventListener("change", (event) => {
         if (!active()) return;
         try {
-          const resource = (JSON.parse((event as MessageEvent<string>).data) as { resource: Resource }).resource;
-          if (["directory", "devices", "executions", "launches"].includes(resource)) notifyResource(resource);
-        } catch { /* malformed hints carry no authority */ }
+          const resource = (
+            JSON.parse((event as MessageEvent<string>).data) as {
+              resource: Resource;
+            }
+          ).resource;
+          if (
+            ["directory", "devices", "executions", "launches"].includes(
+              resource,
+            )
+          )
+            notifyResource(resource);
+        } catch {
+          /* malformed hints carry no authority */
+        }
       });
       stream.onerror = () => {
         if (!active()) return;
         disconnect();
-        void checkStreamAuthentication().then((valid) => {
-          if (valid && current() && !events) retry = window.setTimeout(connect, 1500);
-        }).catch(() => {
-          // A network failure is not a logout, but native blind retry stays off.
-          if (current() && !events) retry = window.setTimeout(connect, 3000);
-        });
+        void checkStreamAuthentication()
+          .then((valid) => {
+            if (valid && current() && !events)
+              retry = window.setTimeout(connect, 1500);
+          })
+          .catch(() => {
+            // A network failure is not a logout, but native blind retry stays off.
+            if (current() && !events) retry = window.setTimeout(connect, 3000);
+          });
       };
     };
     signal.addEventListener("abort", disconnect, { once: true });
@@ -347,7 +394,11 @@ export default function App() {
       setLoading(false);
       // Logout invalidated the old stream epoch before the POST. If logout was
       // rejected, resume only the still-held identity in a fresh stream effect.
-      setAuth((previous) => previous && (previous.mode === "local" || previous.authenticated) ? { ...previous } : previous);
+      setAuth((previous) =>
+        previous && (previous.mode === "local" || previous.authenticated)
+          ? { ...previous }
+          : previous,
+      );
       setError(cause instanceof Error ? cause.message : "无法退出登录");
       return;
     }
@@ -365,6 +416,51 @@ export default function App() {
     project === "all" || projects.some(([path]) => path === project)
       ? project
       : "all";
+
+  // Friendly project labels: repository or directory basename, with the parent
+  // segment appended only when two projects would otherwise read the same.
+  const projectFilterOptions = useMemo(() => {
+    const entries = projects.map(([path, count]) => {
+      const repository = repositories.find((repo) => repo.repoKey === path);
+      const sample = sessions.find(
+        (session) => (session.repoKey || session.project) === path,
+      );
+      const cwd = sample?.cwd || sample?.project || "";
+      const source = path.startsWith("git:") ? path.slice(4) : cwd || path;
+      const segments = source.split(/[\\/]/).filter(Boolean);
+      const label =
+        repository?.name?.trim() ||
+        segments.at(-1) ||
+        projectName(path) ||
+        path;
+      return {
+        value: path,
+        label,
+        hint: cwd || path,
+        count,
+        parent: segments.at(-2) ?? "",
+      };
+    });
+    const labelCounts = new Map<string, number>();
+    for (const entry of entries)
+      labelCounts.set(entry.label, (labelCounts.get(entry.label) ?? 0) + 1);
+    const options = entries.map(({ parent, ...entry }) => ({
+      ...entry,
+      label:
+        (labelCounts.get(entry.label) ?? 0) > 1 && parent
+          ? `${entry.label} · ${parent}`
+          : entry.label,
+    }));
+    return [
+      {
+        value: "all",
+        label: "全部项目",
+        hint: "显示所有项目",
+        count: sessions.length - hiddenCount,
+      },
+      ...options,
+    ];
+  }, [projects, repositories, sessions, hiddenCount]);
 
   const visible = useMemo(
     () =>
@@ -465,6 +561,14 @@ export default function App() {
     first?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // Let nested sidebar disclosures close before dismissing the drawer.
+        if (
+          event.target instanceof HTMLElement &&
+          event.target.closest(
+            ".project-details, .project-menu[open], .project-filter-menu[open], .sidebar-help[open]",
+          )
+        )
+          return;
         event.preventDefault();
         event.stopImmediatePropagation();
         restoreNavFocusRef.current = true;
@@ -473,7 +577,7 @@ export default function App() {
       if (event.key === "Tab") {
         const focusable = [
           ...(sidebarRef.current?.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input, select, [tabindex="0"]',
+            'button:not(:disabled), input, select, summary, [tabindex="0"]',
           ) ?? []),
         ].filter((el) => el.getClientRects().length > 0);
         const first = focusable[0],
@@ -533,313 +637,283 @@ export default function App() {
       />
     );
 
+  const workspaceLabel = panelSession
+    ? projectName(panelSession.project || panelSession.cwd)
+    : panelLaunch
+      ? projectName(panelLaunch.cwd)
+      : "工作区";
+
+  const repoLabel =
+    workspaceLabel === "工作区" && projects.length > 0
+      ? projectName(projects[0][0])
+      : workspaceLabel;
+
   return (
     <div
       className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
     >
-      {mobileOpen && (
-        <button
-          className="sidebar-backdrop"
-          aria-label="关闭会话导航"
-          onClick={() => {
-            restoreNavFocusRef.current = true;
-            setMobileOpen(false);
-          }}
+      <div className="app-frame" inert={newOpen}>
+        <WorkbenchTopbar
+          repoLabel={repoLabel}
+          host={window.location.host || "127.0.0.1"}
+          busy={busy}
+          navExpanded={isMobile ? mobileOpen : !sidebarCollapsed}
+          navToggleRef={navToggleRef}
+          onToggleNav={toggleSidebar}
+          onRefresh={() => void refresh()}
+          onNew={showNew}
+          hubState={hubStatus.state}
+          onOpenHubLauncher={() => setHubLauncherOpen(true)}
         />
-      )}
-      <aside className="sidebar" aria-label="会话导航" ref={sidebarRef}>
-        <header className="sidebar-head">
-          <div className="brand">
-            <FolderGit2 size={21} aria-hidden />
-            <strong>AgentRepo</strong>
-          </div>
+        {mobileOpen && (
           <button
-            type="button"
-            className="icon-button"
-            aria-label="收起会话导航"
+            className="sidebar-backdrop"
+            aria-label="关闭会话导航"
             onClick={() => {
-              restoreNavFocusRef.current = isMobile;
+              restoreNavFocusRef.current = true;
               setMobileOpen(false);
-              if (!isMobile) setSidebarCollapsed(true);
-              if (!isMobile) navToggleRef.current?.focus();
             }}
-          >
-            <PanelLeft size={17} aria-hidden />
-          </button>
-        </header>
-        <button
-          className="new-conversation"
-          onClick={showNew}
-          aria-label="新建会话"
-          data-testid="new-session-open"
-        >
-          <SquarePen size={17} aria-hidden />
-          新建会话
-          <Plus size={15} className="new-conversation-plus" aria-hidden />
-        </button>
-        <SearchBox onSearch={setAppliedQuery} />
-        <nav className="view-nav" aria-label="会话范围">
-          <button
-            type="button"
-            aria-label="全部会话"
-            aria-pressed={view === "visible"}
-            className={view === "visible" ? "selected" : ""}
-            onClick={() => selectView("visible")}
-          >
-            <MessagesSquare size={15} aria-hidden />
-            <span>全部会话</span>
-            <small>{sessions.length - hiddenCount}</small>
-          </button>
-          <button
-            type="button"
-            aria-label="收藏会话列表"
-            aria-pressed={view === "favorites"}
-            className={view === "favorites" ? "selected" : ""}
-            onClick={() => selectView("favorites")}
-          >
-            <Star size={15} aria-hidden />
-            <span>收藏</span>
-            <small>
-              {sessions.filter((s) => s.favorite && !s.hidden).length}
-            </small>
-          </button>
-          <button
-            type="button"
-            aria-pressed={view === "hidden"}
-            className={view === "hidden" ? "selected" : ""}
-            data-testid="hidden-nav"
-            onClick={() => selectView("hidden")}
-          >
-            <EyeOff size={15} aria-hidden />
-            <span>已隐藏</span>
-            <small>{hiddenCount}</small>
-          </button>
-        </nav>
-        <div className="sidebar-list-head">
-          <span>
-            {view === "hidden"
-              ? "已隐藏的会话"
-              : view === "favorites"
-                ? "收藏的会话"
-                : "项目与会话"}
-          </span>
-          <select
-            className="project-filter"
-            aria-label="筛选项目"
-            value={activeProject}
-            onChange={(e) => setProject(e.target.value)}
-          >
-            <option value="all">全部项目</option>
-            {projects.map(([path]) => (
-              <option value={path} key={path}>
-                {repositories.find((repo) => repo.repoKey === path)?.localOnly
-                  ? sessions.find((session) => session.repoKey === path)
-                      ?.project || path
-                  : path.replace(/^git:/, "")}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="sidebar-scroll">
-          {loading || !sessionReady ? (
-            <p className="loading">
-              {auth === null ? "正在确认登录状态…" : "正在读取本机会话…"}
-            </p>
-          ) : (
-            <SessionList
-              sessions={visible}
-              repositories={repositories}
-              query={appliedQuery}
-              hiddenMatches={hiddenMatches}
-              selectedKey={selectedKey}
-              onSelect={selectSession}
-              launches={launches}
-              onViewTerminal={selectSession}
-              hiddenView={view === "hidden"}
-              favoritesView={view === "favorites"}
-              onShowHidden={() => selectView("hidden")}
-              onSaved={handleSaved}
-              onError={setError}
-            />
-          )}
-          <section
-            className="recent-launches"
-            aria-label="最近的终端启动"
-            data-testid="recent-launches"
-          >
-            {recentLaunches.length > 0 && (
-              <>
-                <h2 className="recent-heading">终端记录</h2>
-                {recentLaunches.map((launch) => (
-                  <div
-                    className="launch-item"
-                    data-testid="launch-item"
-                    key={launch.id}
-                  >
-                    <SquareTerminal size={15} aria-hidden />
-                    <button
-                      type="button"
-                      className="launch-terminal-link"
-                      data-testid="launch-terminal"
-                      aria-label={`在面板中查看终端：${launch.cwd}`}
-                      title={launch.cwd}
-                      onClick={() => viewLaunchTerminal(launch)}
-                    >
-                      <span>{projectName(launch.cwd)}</span>
-                      <small>{agentName(launch.agent)}</small>
-                    </button>
-                    <span
-                      className={`launch-status ${launch.status}`}
-                      data-testid="launch-item-status"
-                    >
-                      {launchStatusLabels[launch.status]}
-                    </span>
-                  </div>
-                ))}
-              </>
-            )}
-          </section>
-        </div>
-        <footer className="sidebar-foot">
-          <span className="local-indicator" />
-          <span>本地工作区</span>
-          <span className="sidebar-readonly">原生记录只读</span>
-        </footer>
-      </aside>
-      <main className="main" inert={mobileOpen}>
-        <header className="workspace-bar">
-          <div className="workspace-breadcrumb">
+          />
+        )}
+        <aside className="sidebar" aria-label="会话导航" ref={sidebarRef}>
+          <header className="lane-head">
             <button
               type="button"
-              className="icon-button"
-              ref={navToggleRef}
-              aria-label="切换会话导航"
-              aria-expanded={isMobile ? mobileOpen : !sidebarCollapsed}
-              data-testid="sidebar-toggle"
-              onClick={toggleSidebar}
+              className="icon-button lane-collapse"
+              aria-label="收起会话导航"
+              onClick={() => {
+                restoreNavFocusRef.current = isMobile;
+                setMobileOpen(false);
+                if (!isMobile) setSidebarCollapsed(true);
+                if (!isMobile) navToggleRef.current?.focus();
+              }}
             >
-              <PanelLeft size={18} aria-hidden />
+              <PanelLeft size={16} aria-hidden />
             </button>
-            <span className="workspace-divider" />
-            <FolderGit2 size={15} aria-hidden />
-            <span title={panelSession?.cwd || panelLaunch?.cwd}>
-              {panelSession
-                ? projectName(panelSession.project || panelSession.cwd)
-                : panelLaunch
-                  ? projectName(panelLaunch.cwd)
-                  : "工作区"}
-            </span>
-          </div>
-          <div className="workspace-tools">
-            <span className="workspace-local">
-              {auth?.mode === "hub" ? "Hub" : "本机"}
-            </span>
-            {auth?.mode === "hub" && auth.admin && (
+            <div className="lane-switch" role="group" aria-label="左侧视图">
               <button
                 type="button"
-                className="text-button"
-                onClick={() => setDevicesOpen(true)}
+                aria-pressed={lane === "graph"}
+                className={lane === "graph" ? "selected" : ""}
+                onClick={() => setLane("graph")}
               >
-                设备
+                <GitBranch size={14} aria-hidden />
+                示例拓扑
               </button>
-            )}
-            {auth?.mode === "hub" && (
               <button
                 type="button"
-                className="text-button"
-                onClick={() => void logout()}
+                aria-pressed={lane === "sessions"}
+                className={lane === "sessions" ? "selected" : ""}
+                onClick={() => setLane("sessions")}
               >
-                退出
+                <List size={14} aria-hidden />
+                会话列表
               </button>
-            )}
-            <button
-              type="button"
-              className="icon-button"
-              disabled={busy}
-              onClick={() => void refresh()}
-              aria-label="刷新会话"
-              title="刷新会话"
-            >
-              <RefreshCw
-                size={16}
-                className={busy ? "refreshing" : ""}
-                aria-hidden
+            </div>
+          </header>
+          <div className="lane-catalog" hidden={lane !== "sessions"}>
+            <SearchBox onSearch={setAppliedQuery} />
+            <nav className="view-nav" aria-label="会话范围">
+              <button
+                type="button"
+                aria-label="全部会话"
+                aria-pressed={view === "visible"}
+                className={view === "visible" ? "selected" : ""}
+                onClick={() => selectView("visible")}
+              >
+                <MessagesSquare size={15} aria-hidden />
+                <span>全部会话</span>
+                <small>{sessions.length - hiddenCount}</small>
+              </button>
+              <button
+                type="button"
+                aria-label="收藏会话列表"
+                aria-pressed={view === "favorites"}
+                className={view === "favorites" ? "selected" : ""}
+                onClick={() => selectView("favorites")}
+              >
+                <Star size={15} aria-hidden />
+                <span>收藏</span>
+                <small>
+                  {sessions.filter((s) => s.favorite && !s.hidden).length}
+                </small>
+              </button>
+              <button
+                type="button"
+                aria-pressed={view === "hidden"}
+                className={view === "hidden" ? "selected" : ""}
+                data-testid="hidden-nav"
+                onClick={() => selectView("hidden")}
+              >
+                <EyeOff size={15} aria-hidden />
+                <span>已隐藏</span>
+                <small>{hiddenCount}</small>
+              </button>
+            </nav>
+            <div className="sidebar-list-head">
+              <span>
+                {view === "hidden"
+                  ? "已隐藏的会话"
+                  : view === "favorites"
+                    ? "收藏的会话"
+                    : "项目与会话"}
+              </span>
+              <ProjectFilter
+                options={projectFilterOptions}
+                value={activeProject}
+                onChange={setProject}
               />
-            </button>
-          </div>
-        </header>
-        <MetadataBanner message={metadataError} />
-        {error && (
-          <div className="banner error" role="alert">
-            {error}
-          </div>
-        )}
-        {warnings.length > 0 && warnings.join("\n") !== dismissedWarnings && (
-          <Warnings
-            warnings={warnings}
-            onDismiss={() => setDismissedWarnings(warnings.join("\n"))}
-          />
-        )}
-        {panelOpen ? (
-          <SessionPanel
-            remote={auth?.mode === "hub"}
-            admin={auth?.admin ?? false}
-            session={panelSession}
-            launch={panelLaunch}
-            launches={launches}
-            onClose={closePanel}
-          />
-        ) : (
-          <section className="workspace-welcome" aria-label="工作区入口">
-            <div className="welcome-symbol">
-              <FolderGit2 size={34} strokeWidth={1.4} aria-hidden />
             </div>
-            <h1>继续你的工作</h1>
-            <p>
-              从左侧选择一个会话，
-              <br />
-              或在工作目录中开始新的会话。
-            </p>
-            <button className="primary" onClick={showNew}>
-              <Plus size={16} aria-hidden />
-              新建会话
-            </button>
-            <div className="welcome-agents">
-              <span>Codex</span>
-              <span className="welcome-separator" />
-              <span>Claude Code</span>
-            </div>
-          </section>
-        )}
-        <footer className="main-foot">
-          <details className="workspace-info">
-            <summary>本地会话与终端说明</summary>
-            <div>
-              <p data-testid="grouping-note">
-                仓库按规范化 Git
-                远程身份归并，各设备保留自己的本机原生工作路径，
-                不代表跨设备共享路径。无远程或非 Git 目录标为“仅限本机”。每 5
-                秒刷新，搜索覆盖标题、工作路径与原生 ID。
-              </p>
-              <p data-testid="terminal-scope-note">
-                仅管理由 AgentRepo 启动的终端；在 AgentRepo
-                之外启动的终端不在互斥保护范围内。终端默认在网页中运行，不会弹出原生窗口。
-              </p>
-              {auth?.mode === "hub" ? (
-                <p>
-                  Hub
-                  需要登录。未授权的仓库会得到同样的拒绝，不会说明该仓库是否存在。
+            <div className="sidebar-scroll">
+              {loading || !sessionReady ? (
+                <p className="loading">
+                  {auth === null ? "正在确认登录状态…" : "正在读取本机会话…"}
                 </p>
               ) : (
+                <SessionList
+                  sessions={visible}
+                  repositories={repositories}
+                  query={appliedQuery}
+                  hiddenMatches={hiddenMatches}
+                  selectedKey={selectedKey}
+                  onSelect={selectSession}
+                  launches={launches}
+                  onViewTerminal={selectSession}
+                  hiddenView={view === "hidden"}
+                  favoritesView={view === "favorites"}
+                  onShowHidden={() => selectView("hidden")}
+                  onSaved={handleSaved}
+                  onError={setError}
+                />
+              )}
+              <section
+                className="recent-launches"
+                aria-label="最近的终端启动"
+                data-testid="recent-launches"
+              >
+                {recentLaunches.length > 0 && (
+                  <>
+                    <h2 className="recent-heading">终端记录</h2>
+                    {recentLaunches.map((launch) => (
+                      <div
+                        className="launch-item"
+                        data-testid="launch-item"
+                        key={launch.id}
+                      >
+                        <SquareTerminal size={15} aria-hidden />
+                        <button
+                          type="button"
+                          className="launch-terminal-link"
+                          data-testid="launch-terminal"
+                          aria-label={`在面板中查看终端：${launch.cwd}`}
+                          title={launch.cwd}
+                          onClick={() => viewLaunchTerminal(launch)}
+                        >
+                          <span>{projectName(launch.cwd)}</span>
+                          <small>{agentName(launch.agent)}</small>
+                        </button>
+                        <span
+                          className={`launch-status ${launch.status}`}
+                          data-testid="launch-item-status"
+                        >
+                          {launchStatusLabels[launch.status]}
+                        </span>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </section>
+            </div>
+          </div>
+          {lane === "graph" && <ScmGraph onCreate={showNew} />}
+          <footer className="sidebar-foot" hidden={lane === "graph"}>
+            <div className="sidebar-status">
+              <span className="local-indicator" aria-hidden />
+              <span>本机服务</span>
+              <span className="sidebar-readonly">原生记录只读</span>
+            </div>
+            <details
+              className="sidebar-help"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  event.currentTarget.open = false;
+                  event.currentTarget.querySelector("summary")?.focus();
+                }
+              }}
+            >
+              <summary>使用与安全说明</summary>
+              <div className="sidebar-help-body">
+                <strong>使用与安全说明</strong>
+                <p data-testid="grouping-note">
+                  仓库按规范化 Git
+                  远程身份归并，各设备保留自己的本机原生工作路径，
+                  不代表跨设备共享路径。无远程或非 Git
+                  目录标为“仅限本机”。目录在变更事件后更新，页面可见时最多约 60
+                  秒再读一次。手动刷新会重新扫描本机目录，和这次自动更新不是同一步。搜索覆盖标题、工作路径与原生
+                  ID。
+                </p>
+                <p data-testid="terminal-scope-note">
+                  仅管理由 AgentRepo 启动的终端；在 AgentRepo
+                  之外启动的终端不在互斥保护范围内。终端默认在网页中运行，不会弹出原生窗口。
+                </p>
                 <p data-testid="loopback-note">
                   服务只监听本机回环地址（127.0.0.1），无认证、单用户；请勿通过反向代理或其他方式暴露到网络。
                 </p>
-              )}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={(event) => {
+                    const help = event.currentTarget.closest("details");
+                    if (help) {
+                      help.open = false;
+                      help.querySelector("summary")?.focus();
+                    }
+                  }}
+                >
+                  收起说明
+                </button>
+              </div>
+            </details>
+          </footer>
+        </aside>
+        <main className="main" inert={mobileOpen}>
+          <MetadataBanner message={metadataError} />
+          {error && (
+            <div className="banner error" role="alert">
+              {error}
             </div>
-          </details>
-          <span>Codex / Claude Code</span>
-        </footer>
-      </main>
+          )}
+          {warnings.length > 0 && warnings.join("\n") !== dismissedWarnings && (
+            <Warnings
+              warnings={warnings}
+              onDismiss={() => setDismissedWarnings(warnings.join("\n"))}
+            />
+          )}
+          {panelOpen ? (
+            <SessionPanel
+              remote={auth?.mode === "hub"}
+              admin={auth?.admin ?? false}
+              session={panelSession}
+              launch={panelLaunch}
+              launches={launches}
+              onClose={closePanel}
+            />
+          ) : (
+            <section className="workspace-welcome" aria-label="工作区入口">
+              <h1>选择一个会话</h1>
+              <p>
+                从左侧会话列表打开已有会话，或新建一个会话。
+                终端在网页中运行，关闭面板不会结束终端进程。
+              </p>
+              <button className="primary" type="button" onClick={showNew}>
+                新建会话
+              </button>
+            </section>
+          )}
+        </main>
+      </div>
       {newOpen && (
         <NewSessionDialog
           projects={projectPaths}
@@ -851,7 +925,124 @@ export default function App() {
           }}
         />
       )}
-      {devicesOpen && <DeviceDrawer onClose={() => setDevicesOpen(false)} />}
+      {hubLauncherOpen && (
+        <HubLauncherDialog
+          status={hubStatus}
+          onChanged={setHubStatus}
+          onClose={() => setHubLauncherOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+type ProjectFilterOption = {
+  value: string;
+  label: string;
+  hint: string;
+  count: number;
+};
+
+/** Dark, keyboard-operable project filter: native select popups follow the OS
+ * theme on Windows, so the list is rendered in-page instead. */
+function ProjectFilter({
+  options,
+  value,
+  onChange,
+}: {
+  options: ProjectFilterOption[];
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const selected = options.find((option) => option.value === value);
+  const close = (restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: MouseEvent) => {
+      if (!ref.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", closeOutside);
+    return () => document.removeEventListener("mousedown", closeOutside);
+  }, [open]);
+  const choose = (next: string) => {
+    onChange(next);
+    close(true);
+  };
+  const moveFocus = (step: number) => {
+    const elements = [
+      ...(ref.current?.querySelectorAll<HTMLButtonElement>(
+        '.project-filter-popover [role="option"]',
+      ) ?? []),
+    ];
+    if (elements.length === 0) return;
+    const current = elements.indexOf(
+      document.activeElement as HTMLButtonElement,
+    );
+    const next = elements[(current + step + elements.length) % elements.length];
+    next?.focus();
+  };
+  return (
+    <div
+      className="project-filter-menu"
+      ref={ref}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close(true);
+          return;
+        }
+        if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+          event.preventDefault();
+          moveFocus(event.key === "ArrowDown" ? 1 : -1);
+        }
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        className="project-filter"
+        ref={triggerRef}
+        aria-label="筛选项目"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={selected?.hint}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span>{selected?.label ?? "全部项目"}</span>
+        <ChevronDown size={13} aria-hidden />
+      </button>
+      {open && (
+        <div
+          className="project-filter-popover"
+          role="listbox"
+          aria-label="项目筛选"
+        >
+          {options.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="option"
+              aria-selected={option.value === value}
+              title={option.hint}
+              onClick={() => choose(option.value)}
+            >
+              <span>{option.label}</span>
+              <small>{option.count}</small>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

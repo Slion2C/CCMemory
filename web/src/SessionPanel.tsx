@@ -47,6 +47,7 @@ export default function SessionPanel({
   // The chat pane is mounted on first use and then kept alive, so a panel that
   // never opens it costs no transcript stream and no duplicate DOM.
   const [chatMounted, setChatMounted] = useState(false);
+  const [historyMounted, setHistoryMounted] = useState(false);
   const [local, setLocal] = useState<Launch>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -82,6 +83,7 @@ export default function SessionPanel({
   useEffect(() => {
     setTab("terminal");
     setChatMounted(false);
+    setHistoryMounted(false);
     setLocal(undefined);
     setError("");
   }, [target]);
@@ -159,6 +161,14 @@ export default function SessionPanel({
             <h2 data-testid="panel-title" title={title}>
               {title}
             </h2>
+            {launch && (
+              <span
+                className={`launch-status ${launch.status}`}
+                data-testid="panel-head-status"
+              >
+                {launchStatusLabels[launch.status]}
+              </span>
+            )}
           </div>
           <p title={session ? `${cwd} · ${session.id}` : cwd}>
             <code data-testid="panel-cwd">{cwd || "—"}</code>
@@ -190,9 +200,10 @@ export default function SessionPanel({
           aria-selected={tab === "terminal"}
           aria-controls="panel-terminal"
           data-testid="panel-tab-terminal"
+          aria-label="终端"
           onClick={() => setTab("terminal")}
         >
-          终端
+          终端直连视图 (PTY)
         </button>
         {session && !remote && (
           <button
@@ -202,12 +213,13 @@ export default function SessionPanel({
             aria-selected={tab === "chat"}
             aria-controls="panel-chat"
             data-testid="panel-tab-chat"
+            aria-label="对话"
             onClick={() => {
               setChatMounted(true);
               setTab("chat");
             }}
           >
-            对话
+            会话推理视图
           </button>
         )}
         {session && (
@@ -218,7 +230,11 @@ export default function SessionPanel({
             aria-selected={tab === "history"}
             aria-controls="panel-history"
             data-testid="panel-tab-history"
-            onClick={() => setTab("history")}
+            aria-label="历史"
+            onClick={() => {
+              setHistoryMounted(true);
+              setTab("history");
+            }}
           >
             历史
           </button>
@@ -243,25 +259,26 @@ export default function SessionPanel({
         </div>
       )}
 
-      {tab === "history" && session ? (
+      {session && historyMounted && (
         <div
-          className="panel-history"
+          className={tab === "history" ? "panel-history" : "panel-history hidden"}
           id="panel-history"
           role="tabpanel"
           aria-labelledby="panel-tab-history"
+          hidden={tab !== "history"}
         >
           <HistoryView session={session} />
         </div>
-      ) : (
-        // The terminal pane stays mounted while another tab is shown, so
-        // switching to 对话 never drops the PTY socket or the replay buffer.
-        <div
-          className={tab === "terminal" ? "panel-terminal" : "panel-terminal hidden"}
-          id="panel-terminal"
-          role="tabpanel"
-          aria-labelledby="panel-tab-terminal"
-          data-testid="panel-terminal"
-        >
+      )}
+      {/* The terminal stays mounted on 对话 and 历史, so neither tab drops the PTY. */}
+      <div
+        className={tab === "terminal" ? "panel-terminal" : "panel-terminal hidden"}
+        id="panel-terminal"
+        role="tabpanel"
+        aria-labelledby="panel-tab-terminal"
+        data-testid="panel-terminal"
+        hidden={tab !== "terminal"}
+      >
           {remote && session ? (
             <RemoteSession key={session.key} session={session} admin={admin} />
           ) : launch && active ? (
@@ -337,7 +354,6 @@ export default function SessionPanel({
             </div>
           )}
         </div>
-      )}
     </aside>
   );
 }

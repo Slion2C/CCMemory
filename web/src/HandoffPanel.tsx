@@ -115,10 +115,24 @@ export default function HandoffPanel({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [workspaceNotice, setWorkspaceNotice] = useState("");
   const requestRef = useRef<string | null>(null);
+  const epochRef = useRef(0);
+  const sessionRef = useRef(sessionId);
+  const workspaceTouch = useRef(false);
+  const deviceInit = useRef(deviceId);
+  sessionRef.current = sessionId;
+  const sameSession = (epoch: number, source: string) =>
+    epochRef.current === epoch && sessionRef.current === source;
+  const remember = (epoch: number, source: string, next: Handoff) => {
+    if (!sameSession(epoch, source) || next.sourceLineageId !== source) return;
+    setCurrent(next);
+  };
   const cwdListId = useId();
 
   useEffect(() => {
+    const epoch = ++epochRef.current;
+    const source = sessionId;
     let cancelled = false;
     setCurrent(null);
     setSummary(null);
@@ -127,19 +141,19 @@ export default function HandoffPanel({
     setCwd("");
     setCwdMode("custom");
     setWorkspaceId("");
+    setWorkspaceNotice("");
     setError("");
     requestRef.current = null;
-    listHandoffs(sessionId)
+    listHandoffs(source)
       .then((records) => {
-        if (cancelled) return;
-        setCurrent(
-          records.find((item) => item.active) ??
-            records[0] ??
-            null,
-        );
+        if (cancelled || !sameSession(epoch, source)) return;
+        const next =
+          records.find((item) => item.active) ?? records[0] ?? null;
+        if (next && next.sourceLineageId !== source) return;
+        setCurrent(next);
       })
       .catch((cause) => {
-        if (!cancelled) setError(describe(cause));
+        if (!cancelled && sameSession(epoch, source)) setError(describe(cause));
       });
     return () => {
       cancelled = true;
@@ -152,14 +166,16 @@ export default function HandoffPanel({
   useEffect(() => {
     if (!current || !current.active) return;
     const id = current.id;
+    const epoch = epochRef.current;
+    const source = sessionRef.current;
     let cancelled = false;
     const timer = window.setInterval(() => {
       fetchHandoff(id)
         .then((next) => {
-          if (!cancelled) setCurrent(next);
+          if (!cancelled) remember(epoch, source, next);
         })
         .catch((cause) => {
-          if (!cancelled) setError(describe(cause));
+          if (!cancelled && sameSession(epoch, source)) setError(describe(cause));
         });
     }, 2000);
     return () => {
@@ -174,13 +190,15 @@ export default function HandoffPanel({
       return;
     }
     const id = current.id;
+    const epoch = epochRef.current;
+    const source = sessionRef.current;
     let cancelled = false;
     fetchHandoffSummary(id)
       .then((next) => {
-        if (!cancelled) setSummary(next);
+        if (!cancelled && sameSession(epoch, source)) setSummary(next);
       })
       .catch((cause) => {
-        if (!cancelled) setError(describe(cause));
+        if (!cancelled && sameSession(epoch, source)) setError(describe(cause));
       });
     return () => {
       cancelled = true;
@@ -205,24 +223,45 @@ export default function HandoffPanel({
   );
 
   useEffect(() => {
-    if (!deviceId) {
-      setCwdMode("custom");
+    const mark = `${sessionId}:${deviceId}`;
+    const changed = deviceInit.current !== mark;
+    if (changed) {
+      deviceInit.current = mark;
+      workspaceTouch.current = false;
+      setWorkspaceNotice("");
+      setCwd("");
       setWorkspaceId("");
+      setCwdMode(deviceId ? "workspace" : "custom");
+    }
+    if (!deviceId) return;
+    // A catalog refresh validates the current choice. A new default is applied
+    // only when the device or source session changed, or when that change had
+    // no workspace to select yet.
+    const settled = !changed && (workspaceTouch.current || workspaceId !== "");
+    if (settled) {
+      if (cwdMode === "workspace" && workspaceId) {
+        const still = workspaceOptions.find((item) => item.id === workspaceId);
+        if (!still) {
+          workspaceTouch.current = true;
+          setWorkspaceId("");
+          setCwd("");
+          setCwdMode("custom");
+          setWorkspaceNotice("所选工作区已不在当前目录中，请重新选择。");
+        } else if (still.path !== cwd) {
+          setCwd(still.path);
+        }
+      }
       return;
     }
     const preferred =
       workspaceOptions.find(
         (workspace) => workspace.id === workspaceDefaults?.[deviceId],
       ) ?? workspaceOptions[0];
-    if (preferred) {
-      setCwdMode("workspace");
-      setWorkspaceId(preferred.id);
-      setCwd(preferred.path);
-      return;
-    }
-    setCwdMode("custom");
-    setWorkspaceId("");
-  }, [deviceId, workspaceOptions, workspaceDefaults]);
+    if (!preferred) return;
+    setCwdMode("workspace");
+    setWorkspaceId(preferred.id);
+    setCwd(preferred.path);
+  }, [sessionId, deviceId, workspaceOptions, workspaceDefaults, cwdMode, workspaceId, cwd]);
 
   if (!admin) return null;
 
@@ -237,6 +276,8 @@ export default function HandoffPanel({
       setError("请填写目标设备上的绝对工作目录。");
       return;
     }
+    const epoch = epochRef.current;
+    const source = sessionId;
     setBusy(true);
     setError("");
     // Reuse one idempotency key until the request succeeds, so a retry after a
@@ -244,95 +285,75 @@ export default function HandoffPanel({
     requestRef.current ??= `handoff-${crypto.randomUUID()}`;
     try {
       const created = await createHandoff({
-        sourceLineageId: sessionId,
+        sourceLineageId: source,
         targetDeviceId: deviceId,
         targetCwd: cwd.trim(),
         targetAgent: agent,
         requestId: requestRef.current,
       });
+      if (!sameSession(epoch, source) || created.sourceLineageId !== source) return;
       setCurrent(created);
       setFormOpen(false);
       requestRef.current = null;
     } catch (cause) {
-      setError(describe(cause));
+      if (sameSession(epoch, source)) setError(describe(cause));
     } finally {
-      setBusy(false);
+      if (sameSession(epoch, source)) setBusy(false);
+    }
+  };
+
+  const settle = async (
+    id: string,
+    run: () => Promise<Handoff>,
+    onApplied?: () => void,
+  ) => {
+    const epoch = epochRef.current;
+    const source = sessionRef.current;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await run();
+      if (!sameSession(epoch, source)) return;
+      remember(epoch, source, next);
+      onApplied?.();
+    } catch (cause) {
+      if (!sameSession(epoch, source)) return;
+      setError(describe(cause));
+      if (cause instanceof ApiError && cause.status === 409) {
+        try {
+          const latest = await fetchHandoff(id);
+          if (sameSession(epoch, source)) remember(epoch, source, latest);
+        } catch {
+          /* keep the conflict message */
+        }
+      }
+    } finally {
+      if (sameSession(epoch, source)) setBusy(false);
     }
   };
 
   const cancel = async () => {
     if (!current || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      setCurrent(await cancelHandoff(current.id));
-    } catch (cause) {
-      setError(describe(cause));
-      if (cause instanceof ApiError && cause.status === 409) {
-        // The handoff advanced while this view was open; show the latest state.
-        try {
-          setCurrent(await fetchHandoff(current.id));
-        } catch {
-          /* keep the conflict message */
-        }
-      }
-    } finally {
-      setBusy(false);
-    }
+    const id = current.id;
+    await settle(id, () => cancelHandoff(id));
   };
 
   const confirm = async () => {
     if (!current || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      setCurrent(await confirmHandoff(current.id));
-    } catch (cause) {
-      setError(describe(cause));
-      if (cause instanceof ApiError && cause.status === 409) {
-        try {
-          setCurrent(await fetchHandoff(current.id));
-        } catch {
-          /* keep the conflict message */
-        }
-      }
-    } finally {
-      setBusy(false);
-    }
+    const id = current.id;
+    await settle(id, () => confirmHandoff(id));
   };
 
   const retry = async () => {
     if (!current || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      setCurrent(await retryHandoff(current.id));
-    } catch (cause) {
-      setError(describe(cause));
-    } finally {
-      setBusy(false);
-    }
+    const id = current.id;
+    await settle(id, () => retryHandoff(id));
   };
 
   const regenerate = async () => {
     if (!current || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      setCurrent(await regenerateHandoff(current.id));
-      setSummary(null);
-    } catch (cause) {
-      setError(describe(cause));
-      if (cause instanceof ApiError && cause.status === 409) {
-        try {
-          setCurrent(await fetchHandoff(current.id));
-        } catch {
-          /* keep the conflict message */
-        }
-      }
-    } finally {
-      setBusy(false);
-    }
+    const id = current.id;
+    await settle(id, () => regenerateHandoff(id), () => setSummary(null));
   };
 
   const deviceName = (id: string) =>
@@ -612,6 +633,8 @@ export default function HandoffPanel({
                 value={cwdMode === "workspace" ? workspaceId : "__custom__"}
                 onChange={(event) => {
                   requestRef.current = null;
+                  workspaceTouch.current = true;
+                  setWorkspaceNotice("");
                   const value = event.target.value;
                   if (value === "__custom__") {
                     setCwdMode("custom");
@@ -643,6 +666,11 @@ export default function HandoffPanel({
                 该 Runner 还没有登记的项目工作区。
               </span>
             )}
+            {workspaceNotice && (
+              <p className="panel-hint" role="status" data-testid="handoff-workspace-notice">
+                {workspaceNotice}
+              </p>
+            )}
           </label>
           {cwdMode === "custom" && (
             <label>
@@ -652,6 +680,8 @@ export default function HandoffPanel({
                 value={cwd}
                 onChange={(event) => {
                   requestRef.current = null;
+                  workspaceTouch.current = true;
+                  setWorkspaceNotice("");
                   setCwd(event.target.value);
                 }}
                 list={cwdListId}

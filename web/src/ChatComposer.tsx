@@ -16,7 +16,10 @@ type Props = {
 };
 
 function newID(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -43,11 +46,19 @@ function activityLabel(activity?: TurnState): string {
  * text as one bracketed paste and the TUI submits it. A launch that is not
  * running is read-only and points at the terminal instead.
  */
-export default function ChatComposer({ launch, sessionKey, activity, onSwitchToTerminal }: Props) {
+export default function ChatComposer({
+  launch,
+  sessionKey,
+  activity,
+  onSwitchToTerminal,
+}: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const running = launch?.status === "running" && Boolean(sessionKey) && launch.key === sessionKey;
+  const running =
+    launch?.status === "running" &&
+    Boolean(sessionKey) &&
+    launch.key === sessionKey;
   const blocked = activity === "awaiting_approval";
   // Keep the receipt across network/ambiguous failures. Retrying the same
   // action must not create a second delivery when the first response was lost.
@@ -72,7 +83,12 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: delivery.id, kind: "prompt", text: value, sessionKey });
+      await sendTerminalInput(launch.id, {
+        id: delivery.id,
+        kind: "prompt",
+        text: value,
+        sessionKey,
+      });
       pending.current.delete(delivery.key);
       setText("");
     } catch (cause) {
@@ -90,7 +106,11 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
     setBusy(true);
     setError("");
     try {
-      await sendTerminalInput(launch.id, { id: delivery.id, kind: "interrupt", sessionKey });
+      await sendTerminalInput(launch.id, {
+        id: delivery.id,
+        kind: "interrupt",
+        sessionKey,
+      });
       pending.current.delete(delivery.key);
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "中断失败，请重试");
@@ -102,11 +122,21 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
 
   if (!running) {
     return (
-      <div className="chat-composer readonly" data-testid="chat-composer-readonly">
+      <div
+        className="chat-composer readonly"
+        data-testid="chat-composer-readonly"
+      >
         <p>
+          <span className="chat-prompt" aria-hidden>
+            ›
+          </span>
           这个会话还没有由 AgentRepo 启动的终端，因此不能在这里输入。
         </p>
-        <button type="button" onClick={onSwitchToTerminal} data-testid="chat-open-terminal">
+        <button
+          type="button"
+          onClick={onSwitchToTerminal}
+          data-testid="chat-open-terminal"
+        >
           <Terminal size={15} aria-hidden />
           切到终端查看
         </button>
@@ -117,7 +147,10 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
   return (
     <div className="chat-composer" data-testid="chat-composer">
       <div className="chat-composer-status">
-        <span className={`chat-activity ${activity ?? "idle"}`} data-testid="chat-activity">
+        <span
+          className={`chat-activity ${activity ?? "idle"}`}
+          data-testid="chat-activity"
+        >
           {activityLabel(activity)}
         </span>
         {(activity === "running_tool" || activity === "thinking") && (
@@ -139,15 +172,26 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
         </p>
       )}
       <div className="chat-input-row">
+        <span className="chat-prompt" aria-hidden>
+          ›
+        </span>
         <textarea
           data-testid="chat-input"
           value={text}
-          rows={3}
-          placeholder={blocked ? "等待终端确认，暂不能发送" : "输入指令，Enter 发送，Shift+Enter 换行"}
+          rows={2}
+          placeholder={
+            blocked
+              ? "等待终端确认，暂不能发送"
+              : "询问 Agent，Enter 发送，Shift+Enter 换行"
+          }
           disabled={busy || blocked}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            if (
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return;
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
               void send();
@@ -165,6 +209,9 @@ export default function ChatComposer({ launch, sessionKey, activity, onSwitchToT
           发送
         </button>
       </div>
+      <p className="chat-composer-hint">
+        Enter 发送 · Shift+Enter 换行 · 输入写入同一个终端会话
+      </p>
       {error && (
         <p className="banner error" role="alert" data-testid="chat-error">
           {error}
