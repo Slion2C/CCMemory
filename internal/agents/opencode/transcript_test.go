@@ -623,3 +623,51 @@ func TestNewSessionIDShape(t *testing.T) {
 		t.Fatalf("generator = %q, %v", id, ok)
 	}
 }
+
+// A frozen checkpoint package must render the same record stream the adapter
+// writes for discovery, so history uploaded from a checkpoint matches history
+// readers and the package content.
+func TestRenderPackageMatchesDerivedTranscript(t *testing.T) {
+	payload := mustReadFixture(t, "main_session.json")
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	inner := envelope.Data
+	lines, err := (Transcript{}).RenderPackage(inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) < 2 {
+		t.Fatalf("rendered %d lines, want meta plus messages", len(lines))
+	}
+	var meta struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	}
+	if err := json.Unmarshal(lines[0], &meta); err != nil || meta.Kind != "meta" || meta.ID == "" {
+		t.Fatalf("first line = %s (%v)", lines[0], err)
+	}
+	for i, line := range lines[1:] {
+		if _, warns := (Transcript{}).Decode(line); len(warns) > 0 {
+			t.Fatalf("line %d produced warnings %v: %s", i+1, warns, line)
+		}
+	}
+	dir := t.TempDir()
+	path, err := sessions.RenderPackageFile(dir, Transcript{}, inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Count(string(raw), "\n"), len(lines); got != want {
+		t.Fatalf("rendered file has %d lines, want %d", got, want)
+	}
+	if _, err := (Transcript{}).RenderPackage([]byte(`{}`)); err == nil {
+		t.Fatal("payload without info.id accepted")
+	}
+}

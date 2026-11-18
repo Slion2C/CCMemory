@@ -60,6 +60,7 @@ AgentRepo 已在 ADR-0001、ADR-0002 与 ADR-0006 中接入 Claude Code 与 Code
   - **网页本地终端新建会话不预分配 ID**，由 OpenCode 自行生成；
   - **受管运行（Hub 初始化）与跨 Agent 交接目标预分配 ID**。共享 home 里存在多份会话，Runner 无法靠"目录里只有一个会话"来断定新建的是哪一个；预分配后按 ID 精确绑定，避免误绑用户已有会话。
 - **副本身份用会话键，不用文件身份**：派生 transcript 是缓存，OpenCode 改写历史（消息补丁、压缩）会让 `WriteDerived` 整份替换它，NTFS 文件身份随之改变。若把副本身份绑在文件上，Runner 下次扫描就认不出同一个会话，必须要求检查点（`checkpoint_lag`）。因此 `sessions.Session.Derived` 标记物化会话，`runner.CopyInstanceID` 对其返回会话键，Hub 绑定与 Runner 扫描共用这一规则；文件型 Agent 仍用文件身份。v2.3.0 实测：删除派生缓存并重启 Runner（文件身份改变）后，会话仍以同一副本续跑。
+- **原生检查点**：不透明状态包没有可解析的原生文件，检查点采集、Runner 上传与 Hub 校验都改用适配器把冻结包渲染成派生记录流（`PackageTranscriptRenderer`），再按该字节流计算 cut/head；三处使用同一渲染结果，边界一致。没有真实 resume 证据时检查点标记为 `partial`，不冒充 `verified`。v2.3.0 实测：停止状态下手动保存检查点成功。
 - **实时同步**：OpenCode 没有按会话的原生文件闭包，Runner 的文件级依赖与 delta 采集对不透明状态包直接跳过，不产生周期性错误。
 - 恢复既有会话使用 `--session <id>`；受管启动的守护进程退出（daemon opt-out）参数为 `--standalone`。Windows 上 npm 全局安装经 `opencode.cmd` 找到真实入口 `node_modules/@opencode/cli/bin/opencode.exe`；受管启动参数实测为 `--standalone --session <id>`，新建会话为 `--standalone`。决策：所有由 AgentRepo 启动的 OpenCode 进程（受管终端与 CLI 只读发现）均使用 `--standalone`，因为若 TUI 附着到用户共享后台服务，回合会在 AgentRepo 监督的进程树之外继续运行，导致停止证据失真；在已有外部共享服务运行的用户默认 home 上另起私有服务器并发访问同一数据库是否安全标为`待探针`。
 - 隐藏的权限绕过参数（`--yolo`、`--dangerously-skip-permissions`）AgentRepo **绝不**传递。

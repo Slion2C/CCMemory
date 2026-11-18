@@ -710,9 +710,20 @@ func writeMetaDerived(derivedPath string, info SessionInfo) error {
 }
 
 func writeExportedDerived(derivedPath string, info SessionInfo, exported ExportData) error {
-	metaBytes, err := metaJSON(info)
+	lines, err := derivedLines(info, exported)
 	if err != nil {
 		return err
+	}
+	_, err = transcript.WriteDerived(derivedPath, lines)
+	return err
+}
+
+// derivedLines renders one export as this adapter's derived JSONL: the stable
+// meta line followed by settled messages.
+func derivedLines(info SessionInfo, exported ExportData) ([][]byte, error) {
+	metaBytes, err := metaJSON(info)
+	if err != nil {
+		return nil, err
 	}
 	lines := make([][]byte, 0, 1+len(exported.Messages))
 	lines = append(lines, metaBytes)
@@ -724,19 +735,32 @@ func writeExportedDerived(derivedPath string, info SessionInfo, exported ExportD
 		}
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, rawMsg); err != nil {
-			return fmt.Errorf("压缩导出消息失败：%w", err)
+			return nil, fmt.Errorf("压缩导出消息失败：%w", err)
 		}
 		line, err := json.Marshal(messageLine{
 			Kind:    "message",
 			Message: json.RawMessage(compact.Bytes()),
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		lines = append(lines, line)
 	}
-	_, err = transcript.WriteDerived(derivedPath, lines)
-	return err
+	return lines, nil
+}
+
+// RenderPackage renders a frozen opaque package (the inner export object) as
+// the derived transcript. Checkpoint capture and history upload use it so a
+// package with no native file still yields an exact record stream.
+func (Transcript) RenderPackage(payload []byte) ([][]byte, error) {
+	var exported ExportData
+	if err := json.Unmarshal(payload, &exported); err != nil {
+		return nil, fmt.Errorf("解析 OpenCode 状态包失败：%w", err)
+	}
+	if exported.Info.ID == "" {
+		return nil, fmt.Errorf("OpenCode 状态包缺少 info.id")
+	}
+	return derivedLines(exported.Info, exported)
 }
 
 func isSettledMessage(index, total int, raw json.RawMessage) bool {

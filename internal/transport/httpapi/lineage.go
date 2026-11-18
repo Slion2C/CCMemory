@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -78,6 +79,7 @@ func (s *Server) protocolAction(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.Protocol.Apply(r.Context(), caller, q)
 	if err != nil {
+		log.Printf("协议动作 %s 失败：%v（lineage=%s run=%s）", q.Action, err, q.LineageID, q.RunID)
 		protocolError(w, err)
 		return
 	}

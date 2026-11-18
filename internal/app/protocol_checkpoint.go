@@ -105,7 +105,11 @@ func verifyCheckpointEvidence(ctx context.Context, dataDir string, engine *agent
 		if err != nil {
 			return err
 		}
-		err = verifyNativeObject(ctx, obj, file.Kind == adapter.MainKind(), transcript, cp)
+		if file.Kind == agentstate.KindOpaque {
+			err = verifyOpaqueObject(ctx, obj, transcript, cp)
+		} else {
+			err = verifyNativeObject(ctx, obj, file.Kind == adapter.MainKind(), transcript, cp)
+		}
 		obj.close()
 		if err != nil {
 			return err
@@ -113,6 +117,44 @@ func verifyCheckpointEvidence(ctx context.Context, dataDir string, engine *agent
 	}
 	if len(expected) != len(closure) {
 		return lineage.ErrConflict
+	}
+	return nil
+}
+
+// verifyOpaqueObject renders an opaque package into the adapter's record stream and
+// checks the resulting cut and head. The package is one structured document, so
+// parsing it as JSONL would report an incomplete stream instead of a genuine
+// mismatch.
+func verifyOpaqueObject(ctx context.Context, obj *casObject, transcript sessions.TranscriptAdapter, cp lineage.Checkpoint) error {
+	renderer, ok := transcript.(sessions.PackageTranscriptRenderer)
+	if !ok {
+		return lineage.ErrUnsupported
+	}
+	var payload bytes.Buffer
+	if err := obj.stream(ctx, func(r io.Reader) error {
+		_, copyErr := io.Copy(&payload, io.LimitReader(r, content.MaxObjectSize+1))
+		return copyErr
+	}); err != nil {
+		return err
+	}
+	if int64(payload.Len()) > content.MaxObjectSize {
+		return lineage.ErrConflict
+	}
+	lines, err := renderer.RenderPackage(payload.Bytes())
+	if err != nil {
+		return err
+	}
+	var rendered bytes.Buffer
+	for _, line := range lines {
+		rendered.Write(line)
+		rendered.WriteByte(10)
+	}
+	stats, err := lineage.ReadTranscriptStats(ctx, &rendered, transcript)
+	if err != nil {
+		return err
+	}
+	if !stats.Complete || stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
+		return lineage.ErrCheckpointLag
 	}
 	return nil
 }

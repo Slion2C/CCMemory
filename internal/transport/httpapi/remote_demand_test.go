@@ -363,3 +363,71 @@ func TestRemoteRelayKeepsStreamingForLegacyRunner(t *testing.T) {
 		t.Fatalf("legacy replay = %q", out)
 	}
 }
+
+// A sync session keeps its bounded replay window across a viewer refresh: an
+// idle TUI emits nothing in the gap, so a dropped buffer would leave the new
+// page with a blank terminal.
+func TestRemoteRelaySyncSessionKeepsReplayAcrossRefresh(t *testing.T) {
+	srv, st, cleanup := newHistoryServer(t, t.TempDir())
+	defer cleanup()
+	srv.Executions = sessions.NewExecutions(st)
+	token := pairBlobDevice(t, srv, "dev_sync01", []string{"*"})
+	control := dialRunner(t, srv, token)
+	defer control.CloseNow()
+	admin := loginAdmin(t, srv)
+	r := sessions.RunView{ID: "sync-run", DeviceID: "dev_sync01", RuntimeID: "rt-dev_sync01", NativeKey: "claude:sync"}
+	e, err := srv.Executions.Apply(context.Background(), "sync", sessions.ExecutionRequest{Action: "start", Run: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := e.Runs[r.ID].Claim(e.Key)
+	if _, err = srv.Executions.Apply(context.Background(), e.Key, sessions.ExecutionRequest{Action: "running", Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(srv.Handler())
+	defer server.Close()
+	srv.AllowedHosts[strings.TrimPrefix(server.URL, "http://")] = true
+	dial := func(path string, header http.Header) *websocket.Conn {
+		t.Helper()
+		c, res, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http")+path, &websocket.DialOptions{HTTPHeader: header})
+		if err != nil {
+			t.Fatalf("dial %s: %v (%v)", path, err, res)
+		}
+		return c
+	}
+	up := dial("/api/hub/executions/sync/relay", http.Header{"Authorization": []string{"Bearer " + token}})
+	defer up.CloseNow()
+	raw, _ := json.Marshal(claim)
+	if err = up.Write(context.Background(), websocket.MessageText, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, readyBytes := readRelayFrame(t, up, 3*time.Second); len(readyBytes) == 0 {
+		t.Fatal("missing ready frame")
+	}
+
+	first := dial("/api/hub/executions/sync/terminal", headerCookie(admin))
+	if err = up.Write(context.Background(), websocket.MessageBinary, []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	readBrowserFrame(t, first)
+	readBrowserFrame(t, first)
+	readBrowserFrame(t, first)
+	if _, out := readBrowserFrame(t, first); string(out) != "one" {
+		t.Fatalf("first viewer output = %q", out)
+	}
+	// Refresh: the viewer detaches, then a new one attaches with no new output.
+	_ = first.CloseNow()
+	time.Sleep(100 * time.Millisecond)
+	second := dial("/api/hub/executions/sync/terminal", headerCookie(admin))
+	defer second.CloseNow()
+	readBrowserFrame(t, second)
+	readBrowserFrame(t, second)
+	_, replay := readBrowserFrame(t, second)
+	var marker wire.ReplayFrame
+	if json.Unmarshal(replay, &marker) != nil || marker.Bytes != len("one") {
+		t.Fatalf("replay after refresh = %s", replay)
+	}
+	if _, out := readBrowserFrame(t, second); string(out) != "one" {
+		t.Fatalf("second viewer replay = %q", out)
+	}
+}

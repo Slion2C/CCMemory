@@ -2,6 +2,8 @@ package sessions
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 )
 
@@ -72,6 +74,14 @@ func safeSessionID(id string) bool {
 	return true
 }
 
+// PackageTranscriptRenderer is implemented by a TranscriptAdapter whose native
+// state is an opaque package payload. It renders that payload as the same
+// derived JSONL the adapter writes for normal discovery, so history uploaded
+// from a frozen checkpoint package is exactly the transcript the package holds.
+type PackageTranscriptRenderer interface {
+	RenderPackage(payload []byte) ([][]byte, error)
+}
+
 // NewSessionIDGenerator is implemented by a TranscriptAdapter whose CLI accepts
 // a caller-chosen identity for a new session. A managed launch mints one ID so
 // the Hub can bind the native copy without guessing which session the Agent
@@ -79,6 +89,39 @@ func safeSessionID(id string) bool {
 type NewSessionIDGenerator interface {
 	// NewSessionID returns a fresh native session ID for a new launch.
 	NewSessionID() (string, bool)
+}
+
+// RenderPackageFile writes adapter.RenderPackage(payload) as a JSONL file under
+// dir and returns its path. The caller owns the file and must remove it.
+func RenderPackageFile(dir string, adapter TranscriptAdapter, payload []byte) (string, error) {
+	renderer, ok := adapter.(PackageTranscriptRenderer)
+	if !ok {
+		return "", fmt.Errorf("Agent %s 不支持从状态包渲染会话记录", adapter.Name())
+	}
+	lines, err := renderer.RenderPackage(payload)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, "rendered-transcript-*")
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	for _, line := range lines {
+		if _, err := file.Write(append(line, 10)); err != nil {
+			_ = file.Close()
+			_ = os.Remove(path)
+			return "", err
+		}
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 // TranscriptMaterializer is implemented by a TranscriptAdapter whose native
