@@ -53,9 +53,8 @@ Use the standard Conventional Commits shape: `<type>(<scope>): <summary>`.
 - `type` is one of `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `chore`, `ci`, `revert`.
 - `scope` is optional and names the affected package or area (`runner`, `httpapi`, `terminal`, `agentcatalog`, `web`, …).
 - `summary` is an English imperative phrase, no trailing period, at most 72 characters. Start it with a lowercase word after the type.
-- A body is optional and may be written in Chinese. Leave one blank line after the summary, wrap at 72 columns, and explain why the change was made plus anything reviewers must know.
+- A body is optional. Leave one blank line after the summary, wrap at 72 columns, and explain why the change was made plus anything reviewers must know.
 - Mark a breaking change with `!` after the type or scope and describe it in a `BREAKING CHANGE:` footer.
-- Do not add tool or assistant attribution lines (`Co-Authored-By`, "Generated with …").
 - Commit only what the task covers; split unrelated changes into separate commits.
 
 ## Agent skills
