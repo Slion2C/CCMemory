@@ -46,6 +46,18 @@ Target module boundaries (capability modules + read models) are recorded in `doc
 
 `web/src`: React 19 + TypeScript + xterm.js + Lucide. `api.ts` is the HTTP client, `protocol.ts` mirrors `internal/protocol/terminal`, `LiveTerminal.tsx` owns the WebSocket PTY view (read-only until input is enabled). Follow `DESIGN.md` for UI.
 
+## Commit messages
+
+Use the standard Conventional Commits shape: `<type>(<scope>): <summary>`.
+
+- `type` is one of `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `chore`, `ci`, `revert`.
+- `scope` is optional and names the affected package or area (`runner`, `httpapi`, `terminal`, `agentcatalog`, `web`, …).
+- `summary` is an English imperative phrase, no trailing period, at most 72 characters. Start it with a lowercase word after the type.
+- A body is optional and may be written in Chinese. Leave one blank line after the summary, wrap at 72 columns, and explain why the change was made plus anything reviewers must know.
+- Mark a breaking change with `!` after the type or scope and describe it in a `BREAKING CHANGE:` footer.
+- Do not add tool or assistant attribution lines (`Co-Authored-By`, "Generated with …").
+- Commit only what the task covers; split unrelated changes into separate commits.
+
 ## Agent skills
 
 ### Issue tracker
