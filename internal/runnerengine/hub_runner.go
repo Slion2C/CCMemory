@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -561,7 +560,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		return fmt.Errorf("恢复后未找到目标原生会话")
 	}
 	source.Remember(item)
-	instance, err := fileidentity.ID(item.File)
+	instance, err := runner.CopyInstanceID(item)
 	if err != nil {
 		return err
 	}

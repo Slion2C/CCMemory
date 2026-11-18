@@ -16,7 +16,6 @@ import (
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/platform/agenttext"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -355,17 +354,15 @@ func (n *opencodeTargetNative) ReadSession(ctx context.Context, req ReadRequest)
 	// OpenCode has no native file. The derived transcript is the only file this
 	// device has for the session, and the Runner's own scans compute the copy
 	// identity from it, so the binding must report the same file identity.
-	// The derived transcript is the only file this device has for the session,
-	// and the Runner's scans compute the copy identity from it. Build it from
-	// the export above instead of issuing a second export.
+	// The derived transcript is materialized from the export above so history
+	// readers see the session, but it is a rebuildable cache: its OS file
+	// identity changes whenever OpenCode rewrites history. The binding therefore
+	// reports the stable session key, exactly as the Runner's scans do.
 	nativePath, err := opencode.WriteDerivedFromExport(n.cfg.DataDir, req.Home, exported)
 	if err != nil {
 		return handoffengine.TargetCreation{}, fmt.Errorf("无法记录目标会话派生记录：%w", err)
 	}
-	instance, err := fileidentity.ID(nativePath)
-	if err != nil || instance == "" {
-		return handoffengine.TargetCreation{}, fmt.Errorf("无法读取目标会话派生记录的身份：%v", err)
-	}
+	instance := sessions.Key(opencode.Agent, req.ThreadID)
 
 	return handoffengine.TargetCreation{
 		TargetIdentity: handoff.TargetIdentity{

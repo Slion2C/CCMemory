@@ -19,7 +19,6 @@ import (
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -984,7 +983,7 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 		}
 		p.homeLocks[home] = func() { _ = lock.Unlock(); _ = lock.Close() }
 	}
-	instance, err := fileidentity.ID(item.File)
+	instance, err := CopyInstanceID(item)
 	if err != nil {
 		return err
 	}

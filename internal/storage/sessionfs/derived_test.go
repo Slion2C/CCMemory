@@ -429,6 +429,12 @@ func TestDerivedMaterializeFailureAndTimeout(t *testing.T) {
 
 	items, warnings = catalog.Refresh()
 	if len(items) != 1 || items[0].ID != id {
+		t.Fatalf("expected the derived session, got %+v", items)
+	}
+	if !items[0].Derived {
+		t.Fatal("materialized session must be marked Derived so its copy identity is the session key")
+	}
+	if false {
 		t.Fatalf("expected previous session to remain listed, got %+v", items)
 	}
 	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "同步派生会话失败") {

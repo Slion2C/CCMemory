@@ -19,7 +19,6 @@ import (
 	"agentrepo/internal/handoffadapter"
 	"agentrepo/internal/handoffengine"
 	"agentrepo/internal/handoffhub"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/redact"
 )
@@ -613,18 +612,12 @@ func TestOpenCodeTargetCreatesWithPreassignedIDAndReadsRedactedHistory(t *testin
 		if !slices.Contains(calls[0].Args, "--session") || !slices.Contains(calls[0].Args, creation.ThreadID) {
 			t.Fatalf("run did not pass pre-assigned session id: %v", calls[0].Args)
 		}
-		// The binding must report the same file identity the Runner computes when
-		// it scans the derived transcript; otherwise the Hub would create a
-		// second copy for the same session.
-		if creation.TargetIdentity.NativePath == "" {
-			t.Fatal("target identity has no native path")
-		}
-		wantInstance, idErr := fileidentity.ID(creation.TargetIdentity.NativePath)
-		if idErr != nil {
-			t.Fatalf("fileidentity.ID(%q): %v", creation.TargetIdentity.NativePath, idErr)
-		}
+		// The binding must report the same copy identity the Runner computes when
+		// it scans a materialized session: the stable session key, because the
+		// derived file's OS identity changes on every native rewrite.
+		wantInstance := sessions.Key(opencode.Agent, creation.ThreadID)
 		if creation.TargetIdentity.FileInstanceID != wantInstance {
-			t.Fatalf("FileInstanceID = %q, want derived file identity %q", creation.TargetIdentity.FileInstanceID, wantInstance)
+			t.Fatalf("FileInstanceID = %q, want stable session key %q", creation.TargetIdentity.FileInstanceID, wantInstance)
 		}
 		if !strings.Contains(creation.TargetIdentity.NativePath, filepath.Join("derived", "opencode")) {
 			t.Fatalf("NativePath = %q, want a derived transcript path", creation.TargetIdentity.NativePath)

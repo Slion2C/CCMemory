@@ -13,6 +13,19 @@ import (
 	"path/filepath"
 )
 
+// CopyInstanceID returns the physical-copy identity of one discovered session.
+// A derived transcript is a rebuildable cache whose OS file identity changes on
+// every native rewrite, so a materialized session uses its stable key instead.
+func CopyInstanceID(item sessions.Session) (string, error) {
+	if item.Derived {
+		if item.Key == "" {
+			return "", errors.New("derived session has no key")
+		}
+		return item.Key, nil
+	}
+	return fileidentity.ID(item.File)
+}
+
 func CandidateID(device string, item sessions.Session) (string, error) {
 	home, err := filepath.EvalSymlinks(item.Home)
 	if err != nil {
@@ -22,7 +35,7 @@ func CandidateID(device string, item sessions.Session) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	instance, err := fileidentity.ID(item.File)
+	instance, err := CopyInstanceID(item)
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +167,7 @@ func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) 
 	if err != nil {
 		return err
 	}
-	instance, err := fileidentity.ID(item.File)
+	instance, err := CopyInstanceID(item)
 	if err != nil {
 		return err
 	}

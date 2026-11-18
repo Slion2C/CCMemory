@@ -175,7 +175,8 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 	}
 
 	scanHome := root.Home
-	if _, isMaterializer := adapter.(sessions.TranscriptMaterializer); isMaterializer {
+	_, isMaterializer := adapter.(sessions.TranscriptMaterializer)
+	if isMaterializer {
 		if c.DerivedDir == "" {
 			return []string{fmt.Sprintf("%s: 未配置派生会话目录，已跳过", adapter.Name())}, details
 		}
@@ -288,6 +289,7 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 			}
 			cached = cachedSession{
 				session: sessions.Session{
+					Derived: isMaterializer,
 					Key:     sessions.Key(adapter.Name(), info.ID),
 					ID:      info.ID,
 					Agent:   adapter.Name(),

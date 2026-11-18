@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
@@ -127,7 +126,7 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 						if e != nil {
 							return report, e
 						}
-						instance, e := fileidentity.ID(item.File)
+						instance, e := runner.CopyInstanceID(item)
 						if e != nil {
 							return report, e
 						}
