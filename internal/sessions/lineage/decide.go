@@ -272,6 +272,15 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 		}
 		claim := next.Lease.Claim
 		p.Observed = &claim
+		// An observed lease only proves the owner's native copy is still being
+		// watched. A start on a different device/copy cannot resume that copy and
+		// therefore needs the same checkpoint coverage as a normal new owner;
+		// otherwise a lagging start could acquire execution from a stale snapshot.
+		if claim.Runtime.DeviceID != q.Runtime.DeviceID || claim.CopyID != copyID {
+			if err := CheckRestoreCheckpoint(&next, q.CheckpointID); err != nil {
+				return Decision{}, true, err
+			}
+		}
 	} else if state.HistoryHead != EmptyHead() && !localNativeCopy(state, q.Runtime, copyID) {
 		// A start on the Runner that already owns the bound native copy can
 		// resume it directly. Every other start needs a checkpoint covering

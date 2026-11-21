@@ -404,54 +404,73 @@ func (f *runnerIntegration) terminalInput(id, text string, durable bool) {
 	before := f.view(id).State.HistoryHead
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var conn *websocket.Conn
-	var err error
 	// Running confirmation and the outbound terminal bridge are separate
-	// messages. Wait for bridge readiness; never retry an input after sending it.
+	// messages. A relay that closes before the mode frame carried no input, so it
+	// is safe to reconnect and retry; once the text has been written, never retry.
 	for {
+		var conn *websocket.Conn
 		var response *http.Response
-		conn, response, err = websocket.Dial(ctx, "ws://"+f.hub.addr+"/api/hub/executions/"+id+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{"agentrepo_session=" + f.hub.cookie}}})
-		if err == nil {
-			break
-		}
-		var detail []byte
-		if response != nil && response.Body != nil {
-			detail, _ = io.ReadAll(io.LimitReader(response.Body, 4096))
-			response.Body.Close()
-		}
-		if ctx.Err() != nil || response == nil || response.StatusCode != http.StatusConflict {
-			f.t.Fatalf("terminal readiness: %v %s", err, detail)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	defer conn.CloseNow()
-	if err = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"mode","writable":true}`)); err != nil {
-		f.t.Fatal(err)
-	}
-	sent := false
-	var output strings.Builder
-	for {
-		kind, raw, e := conn.Read(ctx)
-		if e != nil {
-			f.t.Fatalf("terminal %s: %v; output=%s", text, e, output.String())
-		}
-		if kind == websocket.MessageText {
-			var m struct {
-				Type     string
-				Writable bool
+		var err error
+		for {
+			conn, response, err = websocket.Dial(ctx, "ws://"+f.hub.addr+"/api/hub/executions/"+id+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{"agentrepo_session=" + f.hub.cookie}}})
+			if err == nil {
+				break
 			}
-			_ = json.Unmarshal(raw, &m)
-			if m.Type == "mode" && m.Writable && !sent {
-				if e = conn.Write(ctx, websocket.MessageBinary, []byte(text+"\r")); e != nil {
-					f.t.Fatal(e)
+			var detail []byte
+			if response != nil && response.Body != nil {
+				detail, _ = io.ReadAll(io.LimitReader(response.Body, 4096))
+				response.Body.Close()
+			}
+			if ctx.Err() != nil || response == nil || response.StatusCode != http.StatusConflict {
+				f.t.Fatalf("terminal readiness: %v %s", err, detail)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"mode","writable":true}`)); err != nil {
+			conn.CloseNow()
+			f.t.Fatal(err)
+		}
+		sent := false
+		retry := false
+		acked := false
+		var output strings.Builder
+		for {
+			kind, raw, e := conn.Read(ctx)
+			if e != nil {
+				conn.CloseNow()
+				if !sent && ctx.Err() == nil {
+					retry = true
+					break
 				}
-				sent = true
+				f.t.Fatalf("terminal %s: %v; output=%s", text, e, output.String())
 			}
-		} else {
-			output.Write(raw)
+			if kind == websocket.MessageText {
+				var m struct {
+					Type     string
+					Writable bool
+				}
+				_ = json.Unmarshal(raw, &m)
+				if m.Type == "mode" && m.Writable && !sent {
+					if e = conn.Write(ctx, websocket.MessageBinary, []byte(text+"\r")); e != nil {
+						f.t.Fatal(e)
+					}
+					sent = true
+				}
+			} else {
+				output.Write(raw)
+			}
+			if strings.Contains(output.String(), "FAKE_ACK:"+text) {
+				acked = true
+				break
+			}
 		}
-		if strings.Contains(output.String(), "FAKE_ACK:"+text) {
+		conn.CloseNow()
+		if acked {
 			break
+		}
+		if retry {
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
 	}
 	if durable {
