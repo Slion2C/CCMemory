@@ -60,6 +60,8 @@ Hub 侧中转缓冲上限为 `RemoteReplayLimit`（256 KiB），与本地终端�
 
 **一次性开启**：在手机浏览器访问 `GET /api/client-policy?remoteOnly=1`（需已登录）。该浏览器从此带上 `agentrepo_remote_only=1` 的 Cookie，终端 WebSocket 握手会自动携带，因此**无需界面改动**。关闭用 `remoteOnly=0`。也可以用 `POST /api/client-policy {"remoteOnly":true}`。
 
+**读取当前选择**：无参数的 `GET /api/client-policy`（同源或地址栏导航）返回 `{"remoteOnly":true|false}` 且不修改 Cookie，供界面在刷新后渲染开关；设置和读取都要求已登录，跨站链接不能翻转该偏好。`--trust-same-host-proxy` 下 Cookie 按 HTTPS 语义加 `Secure`。
+
 **生效范围**：该浏览器**附着某个会话的终端时**，Hub 拒绝这个会话的全部内容上传（历史、投影、增量、检查点、fork），返回 `remote_control_active`；控制类动作（心跳、租约、启停证据、审批）照常。
 
 **边界**：

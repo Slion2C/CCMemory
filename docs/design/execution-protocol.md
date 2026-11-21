@@ -7,6 +7,7 @@
 - **上传线性化**：同一 lineage 同时只有一个活跃写租约；只有 lease holder 能上传。新持有者必须使用更大的 epoch，`epoch` 单调递增，不因过期、重启或切换持有者回退。Hub 在同一事务里校验 `leaseId/epoch/holder/runtime/copy`、有效期、授权和预期 head；旧 epoch 一律拒绝。
 - **维护归属与写租约分开**：首次导入建立 lineage 的维护设备，此后只有成功提交 `lease.activate` / `lease.upgrade` 才转移；启动意图、准备失败、租约过期、断线和 Hub 重启都不转移。其他设备不能因历史一致或原设备离线而自动取得 observed lease。
 - **本地唯一写者由 Agent 保证**：同一原生会话文件同一时刻只有一个 Agent 进程。Runner 的受管启动遇到占用必须失败，不得杀掉用户进程来抢占。
+- **同一原生目录只允许一个 AgentRepo 实例驱动会话**：Local 与同机 Runner 数据目录不同，但共用原生 home，因此二者共用一份跨实例会话锁（默认在用户缓存目录）。该锁按 (Agent, 原生会话 ID, 规范化 home) 对齐，只认被真实持有的 OS 锁，启动前检查，失败不留启动预留。拒绝时记录持有方模式并在文案里说明是「本机 Local」还是「Runner」，不杀进程、不影响 observed 观察租约。详见[部署 §6.5](../deployment.md)。
 - **占用错误可识别**：Agent 因占用拒绝启动时，Runner 必须给出可区分的 `native_busy`；无法确认时走 `unknown` 保守路径，不能猜成 `native_busy`，也不能猜成可重试失败。
 - **观察常驻**：Runner 运行期间持续监控本地会话文件，无论会话受管还是用户自启。维护设备上已选监听的会话即使没有新增，也持续维护 observed lease；其他设备只读监听，不取得上传权。停止监听释放观察租约，Runner 重启后恢复监听选择。
 - **lineage、copy、lease 分离**：同一 lineage 可以有多份 copy；Adopt 只让某份 copy 取得该 lineage 的写租约，不会把 X1 改名成 X0。同一份本地 copy 同一时刻只能绑定一条 lineage 用于上传。
