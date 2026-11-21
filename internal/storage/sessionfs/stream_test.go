@@ -269,6 +269,13 @@ func TestStreamRewindPreservingHeadResets(t *testing.T) {
 	if err := os.WriteFile(path, []byte(head+claudeTurn("after!")), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// "before" and "after!" have the same length. A rewrite that preserves the
+	// size must still look like a new generation; some Windows CI filesystems
+	// report the old timestamp for an immediate second write.
+	stamp := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	frame := nextFrame(t, source)
 	if frame.Event != "reset" || frame.Messages[len(frame.Messages)-1].Text != "after!" {
 		t.Fatalf("rewind = %+v", frame)

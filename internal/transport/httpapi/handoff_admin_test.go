@@ -344,10 +344,17 @@ func TestHandoffCancelIsIdempotentAndAudited(t *testing.T) {
 	if err != nil || len(events) != 2 {
 		t.Fatalf("events = %+v, %v", events, err)
 	}
-	last := events[1]
-	if last.Action != handoff.EventCancelled || last.FromStatus != handoff.StatusRequested ||
-		last.ToStatus != handoff.StatusCancelled || last.ActorID == "" {
-		t.Fatalf("cancel event = %+v", last)
+	// Events created in the same clock tick have no stable relative order; find
+	// the cancel event by action instead of assuming an index.
+	var cancelled *handoff.Event
+	for i := range events {
+		if events[i].Action == handoff.EventCancelled {
+			cancelled = &events[i]
+		}
+	}
+	if cancelled == nil || cancelled.FromStatus != handoff.StatusRequested ||
+		cancelled.ToStatus != handoff.StatusCancelled || cancelled.ActorID == "" {
+		t.Fatalf("cancel event = %+v", events)
 	}
 }
 
