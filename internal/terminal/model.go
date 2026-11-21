@@ -30,13 +30,22 @@ type Spec struct {
 	Key string `json:"key"`
 	// LockKey identifies the physical native copy. Key remains the catalog key.
 	// Empty in older records, whose workers still lock Key.
-	LockKey         string   `json:"lockKey,omitempty"`
-	Agent           string   `json:"agent"`
-	SessionID       string   `json:"sessionId"`
-	CWD             string   `json:"cwd"`
-	Home            string   `json:"home"`
-	Executable      string   `json:"executable"`
-	Args            []string `json:"args"`
+	LockKey    string   `json:"lockKey,omitempty"`
+	Agent      string   `json:"agent"`
+	SessionID  string   `json:"sessionId"`
+	CWD        string   `json:"cwd"`
+	Home       string   `json:"home"`
+	Executable string   `json:"executable"`
+	Args       []string `json:"args"`
+	// Env is the launch-scoped environment for the Agent process only. It is
+	// applied over the worker's own environment, so an Agent can be given a
+	// proxy without depending on whoever started the Runner. It never contains
+	// credentials: proxy URLs with userinfo are rejected before a spec is written.
+	Env []string `json:"env,omitempty"`
+	// SharedLockDir and OwnerMode let a worker fence its native copy across
+	// AgentRepo instances on one machine (Local mode versus a Hub Runner).
+	SharedLockDir   string   `json:"sharedLockDir,omitempty"`
+	OwnerMode       string   `json:"ownerMode,omitempty"`
 	DiscoveryReady  bool     `json:"discoveryReady,omitempty"`
 	KnownSessionIDs []string `json:"knownSessionIds,omitempty"`
 	// Writable is the protocol-level browser-input switch. It is false unless a

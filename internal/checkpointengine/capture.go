@@ -139,6 +139,19 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 			break
 		}
 	}
+	if originalMain == "" {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+	}
+	// Read the pre-redaction frozen copy first. It is the reference the source
+	// concurrency guard compares against, and it proves that redaction preserved
+	// the canonical head the Hub derives from the original native bytes.
+	originalScan, err := transcriptStatsFromFile(ctx, originalMain, transcript)
+	if err != nil {
+		return lineage.Checkpoint{}, err
+	}
+	if !originalScan.Head.Valid() || !originalScan.Complete {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+	}
 	if workspace != nil {
 		after, err := ws.Capture(ctx, item.CWD)
 		if err != nil {
@@ -179,17 +192,9 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	for _, file := range result.Manifest.Files {
 		objects[file.SHA256] = true
 		if file.Kind == stateAdapter.MainKind() {
-			frozen, err := os.Open(e.objectPath(file.SHA256))
+			scan, err = transcriptStatsFromFile(ctx, e.objectPath(file.SHA256), transcript)
 			if err != nil {
 				return lineage.Checkpoint{}, err
-			}
-			scan, err = lineage.ReadTranscriptStats(ctx, frozen, transcript)
-			closeErr := frozen.Close()
-			if err != nil {
-				return lineage.Checkpoint{}, err
-			}
-			if closeErr != nil {
-				return lineage.Checkpoint{}, closeErr
 			}
 		}
 	}
@@ -197,20 +202,28 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 	}
 	if workspace != nil {
-		// Check the captured native boundary again after both code reads.
-		file, err := os.Open(item.File)
+		// Redaction preserves record byte widths, so the redacted frozen copy
+		// must decode to the same canonical head and the same native offsets as
+		// the original freeze. The Hub canonical history comes from the original
+		// native bytes, so a differing head would mean the package no longer
+		// describes the history it claims to cover.
+		if scan.Cut.Offset != originalScan.Cut.Offset || scan.Head != originalScan.Head {
+			return lineage.Checkpoint{}, fmt.Errorf("脱敏后的原生记录与冻结切点不一致")
+		}
+		// Check the captured native boundary again after both code reads. Both
+		// sides compare original bytes, so a masking difference can never look
+		// like a concurrent source rewrite.
+		sourceScan, err := transcriptStatsFromFile(ctx, item.File, transcript)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		sourceScan, err := lineage.ReadTranscriptStats(ctx, file, transcript)
-		file.Close()
-		if err != nil {
-			return lineage.Checkpoint{}, err
-		}
-		if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Head != scan.Head {
+		if !sourceScan.Complete || sourceScan.Cut != originalScan.Cut || sourceScan.Head != originalScan.Head {
 			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
 		}
 	}
+	// NativeCut names the uploaded (possibly redacted) bytes the Hub verifier
+	// re-reads; CoversThrough is the canonical platform head that must equal the
+	// history head derived from the original native file.
 	cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Head, CaptureMode: req.Mode, Claim: r.Claim}
 	for hash := range objects {
 		cp.Objects = append(cp.Objects, hash)
@@ -273,6 +286,25 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 
 func (e *Engine) objectPath(digest string) string {
 	return filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects", digest)
+}
+
+// transcriptStatsFromFile opens one native transcript file and returns its
+// chain stats without keeping the file open. The caller chooses whether the
+// path is the original source or a pre-redaction frozen copy.
+func transcriptStatsFromFile(ctx context.Context, path string, adapter sessions.TranscriptAdapter) (lineage.TranscriptStats, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return lineage.TranscriptStats{}, err
+	}
+	stats, readErr := lineage.ReadTranscriptStats(ctx, file, adapter)
+	closeErr := file.Close()
+	if readErr != nil {
+		return lineage.TranscriptStats{}, readErr
+	}
+	if closeErr != nil {
+		return lineage.TranscriptStats{}, closeErr
+	}
+	return stats, nil
 }
 
 // checkpointRecoverability maps a recovery report to the values the Hub accepts.

@@ -82,6 +82,18 @@ func runWorker(ctx context.Context, specPath string, streams func() (io.Reader, 
 		return err
 	}
 	defer records.ReleaseSessionLock(lock)
+	// Local mode and a Hub Runner keep separate data directories but share the
+	// native home. The shared fence is what stops the other instance from
+	// driving the same conversation; it is held for the Agent's whole lifetime.
+	sharedLock, sharedErr := terminal.HoldSharedLock(spec.SharedLockDir, spec.SessionLockKey(), terminal.SharedOwner{
+		Mode: spec.OwnerMode, Agent: spec.Agent, SessionID: spec.SessionID,
+		CWD: spec.CWD, Home: spec.Home, LaunchID: spec.ID, PID: os.Getpid(), Created: spec.Created,
+	})
+	if sharedErr != nil {
+		report.set(terminal.StatusFailed, sharedErr.Error())
+		return sharedErr
+	}
+	defer terminal.ReleaseSharedLock(sharedLock, spec.SharedLockDir, spec.SessionLockKey())
 	report.set(terminal.StatusOpening, "")
 
 	in, out, cleanup, err := streams()
@@ -95,6 +107,7 @@ func runWorker(ctx context.Context, specPath string, streams func() (io.Reader, 
 	// stale "still running" verdict while the console handles are closed. The
 	// deferred release below stays as a guard for the early-error paths.
 	records.ReleaseSessionLock(lock)
+	terminal.ReleaseSharedLock(sharedLock, spec.SharedLockDir, spec.SessionLockKey())
 	log.printf("Worker 收尾：会话锁已释放")
 	cleanup()
 	log.printf("Worker 收尾完成")
@@ -259,7 +272,7 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	// The worker owns the loopback channel. The endpoint file only exists while
 	// this worker is alive, so the service can tell "not ready" from "running".
 	bridge := newBridge(terminalPTY, cols, rows, spec.Writable)
-	channel, endpoint, err := listenWorkerChannel(bridge, specPath, report.applyHook)
+	channel, endpoint, hookToken, err := listenWorkerChannel(bridge, specPath, report.applyHook)
 	if err != nil {
 		return false, err
 	}
@@ -267,9 +280,11 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	defer bridge.Close()
 
 	// Launch-scoped hook injection happens after the channel exists because the
-	// Agent must be told where to report. Claude takes the whole configuration
-	// as a command-line JSON string, so nothing global is edited.
-	hookArgs, hookEnv := hookInjection(spec.Agent, endpoint)
+	// Agent must be told where to report. Only the least-privilege hook token is
+	// injected; the control token stays in the endpoint metadata. Claude takes
+	// the whole configuration as a command-line JSON string, so nothing global
+	// is edited.
+	hookArgs, hookEnv := hookInjection(spec.Agent, endpoint.Address, hookToken)
 	cmd.Args = append(cmd.Args, hookArgs...)
 	cmd.Env = append(cmd.Env, hookEnv...)
 	if len(hookArgs) > 0 {

@@ -80,11 +80,14 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	protocolSource := cfg.Source.ProtocolView()
 	client.Protocol = NewProtocolRunner(Options{
 		DataDir:            cfg.DataDir,
+		SharedLockDir:      cfg.SharedLockDir,
 		Agents:             cfg.Agents,
 		State:              cfg.State,
 		SessionAcquisition: cfg.SessionAcquisition,
 		Checkpoints:        cfg.Checkpoints,
 		Quiescence:         cfg.Quiescence,
+		SessionPolicy:      cfg.SessionPolicy,
+		DeltaInterval:      cfg.DeltaInterval,
 	}, protocolSource, cfg.Transport, cfg.Executor, cfg.Adapters)
 	client.Protocol.CheckpointInterval = cfg.CheckpointInterval
 	client.ScanReport = func(ctx context.Context, token, deviceID, runtimeID string) error {
@@ -99,6 +102,8 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		defer cfg.Handoff.unbind()
 	}
 	schedule, closeJobs := ConfigureCheckpointJobs(ctx, client.Protocol)
+	// Fallback only: BeforeClose below runs inside client.Run's defer, before
+	// Protocol.Close releases the runtime, and already converges these jobs.
 	defer closeJobs()
 	ConfigureHubRunner(Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
@@ -115,7 +120,8 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		live = NewLiveSync(Options{
 			DataDir: cfg.DataDir, HubURL: cfg.HubURL, Agents: cfg.Agents, State: cfg.State,
 			DeltaInterval: cfg.DeltaInterval, DeltaBytesPerHour: cfg.DeltaBytesPerHour,
-			LiveBootstrap: cfg.LiveBootstrap,
+			LiveBootstrap: cfg.LiveBootstrap, CanonicalInterval: cfg.CanonicalInterval,
+			LiveProjection: cfg.LiveProjection,
 		}, client.Protocol, protocolSource, cfg.Transport, cfg.Adapters)
 		client.Protocol.Live = live.Offer
 		go live.Run(liveCtx)
@@ -123,6 +129,11 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 	var joinOnce sync.Once
 	var joinErr error
 	client.BeforeClose = func() error {
+		// Maintenance passes and checkpoint transfers are application workers too.
+		// Converge them here, strictly before client.Run's Protocol.Close writes the
+		// final evidence and releases the runtime: a deferred closeJobs used to run
+		// after the runtime was already gone and could cancel the final upload.
+		closeJobs()
 		joinOnce.Do(func() {
 			cancelLive()
 			if live != nil {

@@ -219,5 +219,78 @@ func TestRedeemCopiesAllowedRepos(t *testing.T) {
 	}
 }
 
+// TestPruneUnreferencedKeepsProtocolPins pins P0-11: protocol_live_pins and
+// protocol_recovery_pins are ON DELETE RESTRICT foreign keys. PruneUnreferenced
+// must treat both as GC barriers, deleting only the truly unreferenced object
+// instead of failing the whole transaction with a foreign-key error.
+func TestPruneUnreferencedKeepsProtocolPins(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const (
+		liveSHA     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		recoverySHA = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		orphanSHA   = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.write.Exec(query, args...); err != nil {
+			t.Fatalf("seed %q: %v", query, err)
+		}
+	}
+	exec(`INSERT INTO blob_objects(sha256,size,created_at) VALUES(?,0,'2026-01-01T00:00:00Z')`, liveSHA)
+	exec(`INSERT INTO blob_objects(sha256,size,created_at) VALUES(?,0,'2026-01-01T00:00:00Z')`, recoverySHA)
+	exec(`INSERT INTO blob_objects(sha256,size,created_at) VALUES(?,0,'2026-01-01T00:00:00Z')`, orphanSHA)
+	// A live batch pin needs only a lineage row.
+	exec(`INSERT INTO protocol_lineages(lineage_id,state_json) VALUES('lin-pins','{}')`)
+	exec(`INSERT INTO protocol_live_pins(lineage_id,kind,batch_id,sha256) VALUES('lin-pins','projection','batch-pins',?)`, liveSHA)
+	// A recovery pin needs its acceptance chain: trust key, profile, task, acceptance.
+	exec(`INSERT INTO protocol_recovery_trust_keys(key_id,verifier_id,public_key,state_json) VALUES('key-pins','verifier-pins',?,'{}')`, make([]byte, 32))
+	exec(`INSERT INTO protocol_recovery_profiles(profile_id,profile_version,state_json) VALUES('prof-pins','v1','{}')`)
+	exec(`INSERT INTO protocol_recovery_challenges(task_id,lineage_id,checkpoint_id,target_device_id,key_id,profile_id,profile_version,nonce_sha256,state,state_json) VALUES('task-pins','lin-pins','cp-pins','dev-pins','key-pins','prof-pins','v1','nonce-pins','accepted','{}')`)
+	exec(`INSERT INTO protocol_recovery_acceptances(acceptance_id,task_id,lineage_id,checkpoint_id,target_device_id,state_json) VALUES('acc-pins','task-pins','lin-pins','cp-pins','dev-pins','{}')`)
+	exec(`INSERT INTO protocol_recovery_pins(acceptance_id,lineage_id,sha256) VALUES('acc-pins','lin-pins',?)`, recoverySHA)
+
+	var removed []string
+	remove := func(hash string) error { removed = append(removed, hash); return nil }
+	for pass := 0; pass < 2; pass++ {
+		if err := s.PruneUnreferenced(ctx, remove); err != nil {
+			t.Fatalf("pass %d pruned pinned objects: %v", pass, err)
+		}
+	}
+	if len(removed) != 1 || removed[0] != orphanSHA {
+		t.Fatalf("removed = %v, want only the unreferenced object", removed)
+	}
+	objects, err := s.ListBlobObjects(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := map[string]bool{}
+	for _, object := range objects {
+		kept[object.SHA256] = true
+	}
+	if !kept[liveSHA] || !kept[recoverySHA] || kept[orphanSHA] {
+		t.Fatalf("objects after prune = %v", kept)
+	}
+	// The queue must be drained for the pinned objects: a retried pass must not
+	// attempt their removal again.
+	rows, err := s.read.QueryContext(ctx, `SELECT sha256 FROM checkpoint_gc_queue`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			t.Fatal(err)
+		}
+		if hash != orphanSHA {
+			t.Fatalf("pinned hash %s stayed in the GC queue", hash)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // UploadTTLForTest mirrors the service TTL without importing it here.
 const UploadTTLForTest = 24 * time.Hour
