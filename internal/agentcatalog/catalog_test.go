@@ -41,8 +41,8 @@ func TestConfigControlsRootsAndExecutables(t *testing.T) {
 	if catalog.Executable("codex") != "/codex-bin" || catalog.Executable("claude") != "" {
 		t.Fatal("executables drifted")
 	}
-	if len(catalog.Transcripts()) != 3 {
-		t.Fatalf("transcripts = %d, want 3", len(catalog.Transcripts()))
+	if len(catalog.Transcripts()) != len(agentcatalog.DefaultAgents()) {
+		t.Fatalf("transcripts = %d, want %d", len(catalog.Transcripts()), len(agentcatalog.DefaultAgents()))
 	}
 	if catalog.StateEngine() == nil {
 		t.Fatal("state engine missing")
@@ -110,19 +110,19 @@ func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {
 			return handoff.SummaryContent{}, nil
 		},
 	})
-	if !registry.Supported("claude") || !registry.Supported("codex") || !registry.Supported("opencode") {
+	if !registry.Supported("claude") || !registry.Supported("codex") || !registry.Supported("opencode") || !registry.Supported("pi") {
 		t.Fatal("handoff registry lost an Agent")
 	}
-	if registry.Display("claude") != "Claude" || registry.Display("opencode") != "OpenCode" {
+	if registry.Display("claude") != "Claude" || registry.Display("opencode") != "OpenCode" || registry.Display("pi") != "Pi" {
 		t.Fatal("handoff display drifted")
 	}
 	hubAgents := catalog.HandoffAgents()
-	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || !hubAgents.Supported("opencode") {
-		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v",
-			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"))
+	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || !hubAgents.Supported("opencode") || !hubAgents.Supported("pi") {
+		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v pi=%v",
+			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"), hubAgents.Supported("pi"))
 	}
-	if hubAgents.Display("opencode") != "OpenCode" {
-		t.Fatalf("HandoffAgents display = %q, want OpenCode", hubAgents.Display("opencode"))
+	if hubAgents.Display("opencode") != "OpenCode" || hubAgents.Display("pi") != "Pi" {
+		t.Fatalf("HandoffAgents display = %q / %q, want OpenCode / Pi", hubAgents.Display("opencode"), hubAgents.Display("pi"))
 	}
 
 	// An Agent descriptor returning nil for both handoff roles remains excluded.
