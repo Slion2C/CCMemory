@@ -21,25 +21,25 @@ func localSessionPreflight(probe func(string) (bool, error)) func(terminal.Spec)
 			return nil
 		}
 		if spec.Home == "" {
-			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: "Native session occupancy is unknown: missing Codex home"}
+			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: "无法判断会话占用状态：缺少 Codex 原生目录"}
 		}
 		home, err := filepath.EvalSymlinks(spec.Home)
 		if err == nil {
 			var info os.FileInfo
 			info, err = os.Stat(home)
 			if err == nil && !info.IsDir() {
-				err = fmt.Errorf("Codex home is not a directory")
+				err = fmt.Errorf("Codex 原生目录不是目录")
 			}
 		}
 		if err != nil {
-			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: fmt.Sprintf("Native session home check failed; launch was not started: %v", err)}
+			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: fmt.Sprintf("无法检查 Codex 原生目录，启动已取消：%v", err)}
 		}
 		held, err := probe(codex.WriterLockPath(home, spec.SessionID))
 		if err != nil {
-			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: fmt.Sprintf("Native session occupancy check failed; launch was not started: %v", err)}
+			return &terminal.LaunchError{Reason: "native_probe_unknown", Message: fmt.Sprintf("无法检查会话占用状态，启动已取消：%v", err)}
 		}
 		if held {
-			return &terminal.LaunchError{Reason: "native_busy", Message: "Native session is open in another Codex client; close that client before retrying"}
+			return &terminal.LaunchError{Reason: "native_busy", Message: "会话已在另一个 Codex 客户端打开，请先关闭那个窗口再重试"}
 		}
 		return nil
 	}
