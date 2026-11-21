@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	command "agentrepo/internal/agents/command"
 	sessions "agentrepo/internal/sessions"
 )
 
@@ -59,6 +60,10 @@ type AuthStatus struct {
 	Detail string
 }
 
+// SessionIDValidator is an optional interface implemented by an Adapter whose
+// native session IDs use a safe non-UUID format.
+type SessionIDValidator = sessions.SessionIDValidator
+
 // Adapter owns every native-format detail. The engine owns the manifest, CAS
 // transport, two-phase planning and atomic writes, so adding an Agent means
 // implementing this interface, not branching in the engine.
@@ -108,6 +113,8 @@ type Adapter interface {
 	// Rewrite streams one transformable file to dst.
 	Rewrite(ctx context.Context, dst io.Writer, src io.Reader, opts RewriteOptions) (RewriteStats, error)
 
+	// CLI is the executable descriptor the readiness probes resolve.
+	CLI() command.CLI
 	// ResolveHome returns the Agent's config home, applying an explicit override.
 	ResolveHome(explicit string) (string, error)
 	// ProbeEnv returns base with the Agent's config-home variable set.
@@ -124,6 +131,31 @@ type Adapter interface {
 // all staged objects have been verified. Simple adapters need not implement it.
 type PackageRestorer interface {
 	PrepareRestore(m Manifest, staged Staged, target Target) (RestorePreparation, error)
+}
+
+// VersionProbeTimer optionally overrides the readiness-probe deadline for the
+// version command. An Agent whose CLI pays a large cold start (OpenCode starts
+// a bundled runtime) keeps the probe bounded but larger than the default.
+type VersionProbeTimer interface{ VersionProbeTimeout() time.Duration }
+
+// AuthProbeTimer optionally overrides the readiness-probe deadline for the auth
+// command. Each probe is timed independently.
+type AuthProbeTimer interface{ AuthProbeTimeout() time.Duration }
+
+// OpaquePackageAdapter is implemented by an Adapter whose native session
+// state is one opaque payload instead of transcript files. The engine stores
+// and stages that payload; the adapter captures it from and applies it to
+// the native store.
+type OpaquePackageAdapter interface {
+	// ExportPackage serializes the session and uploads every object it
+	// needs, returning the manifest the engine publishes. It must not modify
+	// the native store. The manifest must satisfy ValidateManifest.
+	ExportPackage(ctx context.Context, session sessions.Session, upload UploadFunc) (ExportResult, error)
+	// RestorePackage applies the staged payload to target. The engine has
+	// already validated the manifest, target OS, CLI version, auth and cwd;
+	// the adapter must still verify every staged object hash it reads and
+	// must not write outside target.Home.
+	RestorePackage(ctx context.Context, staged Staged, target Target) error
 }
 
 // AttachmentDiscoverer is optional. An adapter implements it to recognise the

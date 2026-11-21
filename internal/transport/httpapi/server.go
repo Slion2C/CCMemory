@@ -26,6 +26,15 @@ import (
 	terminal "agentrepo/internal/terminal"
 )
 
+// AgentInfo describes one supported Agent returned by /api/status.
+type AgentInfo struct {
+	Name    string `json:"name"`
+	Display string `json:"display"`
+	// Handoff reports whether the Agent can take part in a cross-Agent
+	// handoff, so the UI offers only targets the Hub accepts.
+	Handoff bool `json:"handoff"`
+}
+
 // Server wires the session directory to the local HTTP surface.
 //
 // Sessions is the directory, attribute and history implementation used by local and
@@ -51,11 +60,13 @@ type Server struct {
 	// implements. app sets it from the engine it actually built; a v1 engine
 	// leaves it empty so an unsupported manifest is rejected explicitly.
 	NativeStateCapabilities []string
-	Sessions                SessionDirectory
-	Streams                 sessions.StreamOpener
-	Blobs                   ContentService
-	Terminal                TerminalService
-	Activity                ActivityReader
+	// Agents lists catalogue Agents in UI presentation order.
+	Agents   []AgentInfo
+	Sessions SessionDirectory
+	Streams  sessions.StreamOpener
+	Blobs    ContentService
+	Terminal TerminalService
+	Activity ActivityReader
 	// DirectoryPicker opens the host's native folder chooser. Local mode sets
 	// it; hub and runner modes leave it nil so the routes stay unavailable.
 	DirectoryPicker func(context.Context) (string, error)
@@ -726,8 +737,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		}
 		launches = visible
 	}
+	agents := s.Agents
+	if agents == nil {
+		agents = []AgentInfo{}
+	}
 	response(w, map[string]any{
 		"roots":         roots,
+		"agents":        agents,
 		"launches":      launches,
 		"time":          time.Now().UTC(),
 		"terminalScope": terminalScope,

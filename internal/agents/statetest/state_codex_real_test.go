@@ -230,7 +230,7 @@ func codexNativeRPC(t *testing.T, parent context.Context, bin, home string) func
 	t.Helper()
 	ctx, cancel := context.WithCancel(parent)
 	a := codex.State{}
-	program, err := command.Resolve(codex.CodexAgent, bin)
+	program, err := command.Resolve(codex.CLI, bin)
 	if err != nil {
 		t.Fatal(err)
 	}

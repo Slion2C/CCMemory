@@ -40,6 +40,7 @@ import LoginDialog from "./LoginDialog";
 import {
   isActiveLaunch,
   launchStatusLabels,
+  useAgents,
   useStatusLaunches,
 } from "./launches";
 import MetadataBanner from "./MetadataBanner";
@@ -148,7 +149,9 @@ export default function App() {
     try {
       if (scan) {
         const result = await api<{ warnings: string[] }>("/refresh", "POST");
-        if (stale()) return;
+        // Warnings describe the completed scan, not the list read below. A
+        // newer list request superseding this one must not hide them.
+        if (!sessionCurrent(epoch)) return;
         setWarnings(result.warnings);
       }
       const result = await api<SessionResponse>(sessionsPath(queryRef.current));
@@ -370,6 +373,7 @@ export default function App() {
   // The single /api/status poll loop: session cards resolve their launch by key,
   // the panel also matches new-session launches, and a bare launch polls by ID.
   const launches = useStatusLaunches(sessionReady && auth?.mode === "local");
+  const agents = useAgents(false);
 
   const logout = async () => {
     // Drop in-flight catalog reads before the POST, so a slow search cannot
@@ -904,6 +908,7 @@ export default function App() {
       {newOpen && (
         <NewSessionDialog
           projects={projectPaths}
+          agents={agents}
           onClose={() => setNewOpen(false)}
           onViewTerminal={(launch) => {
             setNewOpen(false);

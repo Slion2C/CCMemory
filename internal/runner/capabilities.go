@@ -27,11 +27,11 @@ type Snapshot struct {
 	Capabilities devices.DeviceCapabilities
 }
 
-// AgentBin is one Agent name and its configured executable. app builds this
-// list from the Agent catalogue.
+// AgentBin is one Agent's executable descriptor and configured executable.
+// app builds this list from the Agent catalogue.
 type AgentBin struct {
-	Name string
-	Bin  string
+	CLI command.CLI
+	Bin string
 }
 
 // Probe reports the OS and the configured Agent executables. A missing Agent
@@ -43,7 +43,7 @@ func Probe(agents []AgentBin) Snapshot {
 	}
 	capabilities := make([]devices.AgentCapability, 0, len(agents))
 	for _, agent := range agents {
-		capabilities = append(capabilities, probeAgent(agent.Name, agent.Bin))
+		capabilities = append(capabilities, probeAgent(agent.CLI, agent.Bin))
 	}
 	return Snapshot{
 		OS:       runtime.GOOS,
@@ -57,9 +57,9 @@ func Probe(agents []AgentBin) Snapshot {
 	}
 }
 
-func probeAgent(name, bin string) devices.AgentCapability {
-	cap := devices.AgentCapability{Name: name}
-	path, err := command.Resolve(name, bin)
+func probeAgent(cli command.CLI, bin string) devices.AgentCapability {
+	cap := devices.AgentCapability{Name: cli.Name}
+	path, err := command.Resolve(cli, bin)
 	if err != nil {
 		return cap
 	}

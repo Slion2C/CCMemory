@@ -1,6 +1,7 @@
 package worker
 
 import (
+	claude "agentrepo/internal/agents/claude"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -77,9 +78,9 @@ func TestBuildValidatesIdentityAndWorkingDirectory(t *testing.T) {
 		wantErr string
 	}{
 		{name: "unsupported agent", agent: "cursor", id: testSessionID, cwd: cwd, wantErr: "不支持"},
-		{name: "non uuid", agent: "codex", id: "not-a-uuid", cwd: cwd, wantErr: "UUID"},
-		{name: "flag injection", agent: "codex", id: "--last", cwd: cwd, wantErr: "UUID"},
-		{name: "traversal", agent: "codex", id: "../../auth.json", cwd: cwd, wantErr: "UUID"},
+		{name: "non uuid", agent: "codex", id: "not-a-uuid", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
+		{name: "flag injection", agent: "codex", id: "--last", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
+		{name: "traversal", agent: "codex", id: "../../auth.json", cwd: cwd, wantErr: "原生会话 ID 格式无效"},
 		{name: "missing cwd", agent: "codex", id: testSessionID, cwd: filepath.Join(cwd, "missing"), wantErr: "工作目录"},
 		{name: "relative cwd", agent: "codex", id: testSessionID, cwd: "relative", wantErr: "绝对路径"},
 		{name: "empty cwd", agent: "codex", id: testSessionID, cwd: "", wantErr: "工作目录"},
@@ -140,12 +141,24 @@ func TestCommandPointsAtNativeCWDAndHome(t *testing.T) {
 	}
 }
 
+func TestCommandRejectsLaunchWithoutMatchingDescriptor(t *testing.T) {
+	exe := selfExecutable(t)
+	for name, spec := range map[string]terminal.Spec{
+		"missing":  {Agent: "codex", CWD: t.TempDir(), Executable: exe},
+		"mismatch": {Agent: "codex", CLI: claude.CLI, CWD: t.TempDir(), Executable: exe},
+	} {
+		if _, err := Command(spec); err == nil {
+			t.Fatalf("%s descriptor accepted", name)
+		}
+	}
+}
+
 func TestCommandRejectsShellWrappers(t *testing.T) {
 	cwd := t.TempDir()
 	for _, name := range []string{"codex.cmd", "codex.ps1", "codex.bat"} {
 		exe := filepath.Join(t.TempDir(), name)
 		WriteTestFile(t, exe, "")
-		spec := terminal.Spec{Agent: "codex", CWD: cwd, Executable: exe}
+		spec := withCLI(terminal.Spec{Agent: "codex", CWD: cwd, Executable: exe})
 		if _, err := Command(spec); err == nil {
 			t.Fatalf("%s accepted for PTY execution", name)
 		}

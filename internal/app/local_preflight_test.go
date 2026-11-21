@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/terminal"
@@ -48,7 +49,7 @@ func TestLocalPreflightErrorsFailClosedWithoutClaimingBusy(t *testing.T) {
 			m, cwd, home := localPreflightManager(t)
 			opened := false
 			m.Open = func(string, string) error { opened = true; return nil }
-			m.SetPreflight(localSessionPreflight(func(path string) (bool, error) {
+			m.SetPreflight(localSessionPreflight(agentcatalog.Default(), func(path string) (bool, error) {
 				if path != codex.WriterLockPath(home, preflightSessionID) {
 					t.Fatalf("probe path = %q", path)
 				}
@@ -66,7 +67,7 @@ func TestLocalPreflightErrorsFailClosedWithoutClaimingBusy(t *testing.T) {
 func TestLocalPreflightNewSessionBypassesExistingThreadProbe(t *testing.T) {
 	m, cwd, home := localPreflightManager(t)
 	probed, opened := false, false
-	m.SetPreflight(localSessionPreflight(func(string) (bool, error) {
+	m.SetPreflight(localSessionPreflight(agentcatalog.Default(), func(string) (bool, error) {
 		probed = true
 		return true, os.ErrPermission
 	}))
@@ -80,7 +81,7 @@ func TestLocalPreflightNewSessionBypassesExistingThreadProbe(t *testing.T) {
 // Claude has no native writer-lock adapter here. Preserve its existing launch
 // behavior without presenting an occupancy or ownership claim.
 func TestLocalPreflightClaudeHasNoNativeProbe(t *testing.T) {
-	check := localSessionPreflight(func(string) (bool, error) {
+	check := localSessionPreflight(agentcatalog.Default(), func(string) (bool, error) {
 		t.Fatal("Claude must not use the Codex probe")
 		return false, nil
 	})
@@ -99,7 +100,7 @@ func TestLocalPreflightInvalidHomeIsUnknown(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m.SetPreflight(localSessionPreflight(func(string) (bool, error) {
+			m.SetPreflight(localSessionPreflight(agentcatalog.Default(), func(string) (bool, error) {
 				t.Fatal("invalid home must not reach native probe")
 				return false, nil
 			}))
@@ -115,7 +116,7 @@ func TestLocalPreflightInvalidHomeIsUnknown(t *testing.T) {
 
 func TestLocalPreflightMissingHomeIsUnknown(t *testing.T) {
 	m, cwd, _ := localPreflightManager(t)
-	m.SetPreflight(localSessionPreflight(func(string) (bool, error) {
+	m.SetPreflight(localSessionPreflight(agentcatalog.Default(), func(string) (bool, error) {
 		t.Fatal("probe must not guess a missing native home")
 		return false, nil
 	}))

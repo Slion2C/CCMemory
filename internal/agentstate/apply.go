@@ -40,6 +40,46 @@ func (e *Engine) ApplyRestore(ctx context.Context, plan Plan) error {
 	if err := adapter.ValidateTarget(plan.Manifest, plan.Target); err != nil {
 		return err
 	}
+	if opaque, isOpaque := adapter.(OpaquePackageAdapter); isOpaque {
+		staged := Staged{
+			Root:  plan.stagedRoot,
+			Files: make(map[string]string, len(plan.Files)),
+		}
+		manifestFiles := make(map[string]string, len(plan.Manifest.Files))
+		for _, mf := range plan.Manifest.Files {
+			manifestFiles[mf.Path] = mf.SHA256
+		}
+		for _, file := range plan.Files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if plan.stagedRoot != "" && !safefs.WithinOrEqual(plan.stagedRoot, file.Source) {
+				return fmt.Errorf("%w：暂存文件越界：%s", ErrUnsafePath, file.Source)
+			}
+			info, err := os.Lstat(file.Source)
+			if err != nil {
+				return fmt.Errorf("无法读取暂存文件 %s：%w", file.Logical, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("%w：暂存文件不是普通文件：%s", ErrUnsafePath, file.Logical)
+			}
+			digest, err := HashFile(file.Source)
+			if err != nil {
+				return fmt.Errorf("无法校验暂存文件 %s：%w", file.Logical, err)
+			}
+			if digest != file.SourceSHA {
+				return fmt.Errorf("%w：%s 的源内容已变化", ErrPlanChanged, file.Logical)
+			}
+			if wantSHA, ok := manifestFiles[file.Logical]; !ok || digest != wantSHA {
+				return fmt.Errorf("%w：%s", ErrDigestMismatch, file.Logical)
+			}
+			staged.Files[file.Logical] = file.Source
+		}
+		if len(staged.Files) != len(plan.Manifest.Files) {
+			return fmt.Errorf("%w：计划文件与清单不一致", ErrInvalidManifest)
+		}
+		return opaque.RestorePackage(ctx, staged, plan.Target)
+	}
 	for _, dir := range plan.CreateDirs {
 		if !safefs.WithinOrEqual(plan.Target.Home, dir) {
 			return fmt.Errorf("%w：目录越界：%s", ErrUnsafePath, dir)

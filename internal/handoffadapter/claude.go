@@ -117,7 +117,7 @@ type claudeSourceNative struct {
 func (n *claudeSourceNative) SeedHome(context.Context, string) error { return nil }
 
 func (n *claudeSourceNative) RunSummaryTurn(ctx context.Context, turn SummaryTurn) (string, error) {
-	executable, err := command.Resolve(claude.Agent, n.cfg.Bin)
+	executable, err := command.Resolve(claude.CLI, n.cfg.Bin)
 	if err != nil {
 		return "", err
 	}
@@ -149,7 +149,7 @@ func (n *claudeSourceNative) RunSummaryTurn(ctx context.Context, turn SummaryTur
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, argv...)
 	cmd.Dir = turn.CWD
-	cmd.Env = command.Environment(claude.Agent, turn.Home, n.environment())
+	cmd.Env = command.Environment(claude.CLI, turn.Home, n.environment())
 	cmd.Stdin = nil
 	cmd.WaitDelay = 5 * time.Second
 	configureAgentCommand(cmd)
@@ -190,7 +190,7 @@ type claudeTargetNative struct {
 }
 
 func (n *claudeTargetNative) CreateSession(ctx context.Context, req CreateRequest) (CreatedSession, error) {
-	executable, err := command.Resolve(claude.Agent, n.cfg.Bin)
+	executable, err := command.Resolve(claude.CLI, n.cfg.Bin)
 	if err != nil {
 		return CreatedSession{}, nativeError(NativeUnavailable, err)
 	}
@@ -211,7 +211,7 @@ func (n *claudeTargetNative) CreateSession(ctx context.Context, req CreateReques
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, argv...)
 	cmd.Dir = req.CWD
-	cmd.Env = command.Environment(claude.Agent, req.Home, n.environment())
+	cmd.Env = command.Environment(claude.CLI, req.Home, n.environment())
 	cmd.Stdin = strings.NewReader(req.Message)
 	cmd.WaitDelay = 5 * time.Second
 	configureAgentCommand(cmd)

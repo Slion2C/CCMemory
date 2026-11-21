@@ -33,6 +33,10 @@ type Session struct {
 	// are deliberately not serialized.
 	File string `json:"-"`
 	Home string `json:"-"`
+	// Derived marks a transcript materialized from a store that has no native
+	// file. Its file is a rebuildable cache, so the physical-copy identity must
+	// come from the session key, never from the file's OS identity.
+	Derived bool `json:"-"`
 }
 
 // Root is one native Agent home directory to scan.

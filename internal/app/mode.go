@@ -374,7 +374,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, cfg.agentCatalog().Roots(), true, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, cfg.agentCatalog().Roots(), cfg.agentCatalog().Transcripts(), true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -402,7 +402,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	if err != nil {
 		return err
 	}
-	terminals.SetPreflight(localSessionPreflight(nil))
+	terminals.SetPreflight(localSessionPreflight(cfg.agentCatalog(), nil))
 	cfg.configureTerminal(terminals)
 	if cfg.NativeTerminal {
 		terminals.Open = terminal.OpenNative
@@ -456,7 +456,7 @@ func runHub(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, nil, false, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, nil, cfg.agentCatalog().Transcripts(), false, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -618,7 +618,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	for _, adapter := range catalog.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir}
+	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir, NativeHome: catalog.NativeHome}
 	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
 	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
@@ -653,8 +653,6 @@ func runRunner(ctx context.Context, cfg Config) error {
 	engine := runnerengine.New(runnerengine.Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
 		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
-		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
-		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
 		Agents:             catalog,
@@ -752,15 +750,28 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		_ = listener.Close()
 		return err
 	}
+	derivedDir := sessionfs.DerivedBase(cfg.DataDir)
+	catalog := cfg.agentCatalog()
+	transcripts := catalog.Transcripts()
+	handoffAgents := catalog.HandoffAgents()
+	agents := make([]httpapi.AgentInfo, 0, len(catalog.Agents()))
+	for _, agent := range catalog.Agents() {
+		agents = append(agents, httpapi.AgentInfo{
+			Name:    agent.Name(),
+			Display: agent.Display(),
+			Handoff: handoffAgents.Supported(agent.Name()),
+		})
+	}
 	boundPort, err := strconv.Atoi(port)
 	if err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("无法解析监听端口：%w", err)
 	}
 	app := &httpapi.Server{
+		Agents:       agents,
 		Sessions:     svc.Service,
-		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
-		Activity:     sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
+		Streams:      sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
+		Activity:     sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
@@ -837,7 +848,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},
 			Redactor:  handoffRedactor{},
-			Agents:    agentCatalog,
+			Agents:    agentCatalog.HandoffAgents(),
 		})
 		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
 			Summaries: summaries,
@@ -853,7 +864,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// separate switch that lets it issue or submit.
 		app.Recovery = lineage.NewRecoveryService(svc.db, lineage.RecoveryOptions{
 			Enabled:       cfg.RecoveryVerificationEnabled,
-			VerifyPackage: recoveryPackageVerifier(cfg.DataDir),
+			VerifyPackage: recoveryPackageVerifier(cfg.DataDir, agentCatalog),
 		})
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

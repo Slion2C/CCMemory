@@ -14,8 +14,8 @@ import (
 // home, resume arguments only. It adds no flag that could bypass login,
 // approval or sandbox.
 func Command(spec terminal.Spec) (*exec.Cmd, error) {
-	if spec.Agent != "codex" && spec.Agent != "claude" {
-		return nil, terminal.Launchf("不支持的 Agent：%s", spec.Agent)
+	if spec.Agent == "" || spec.CLI.Name != spec.Agent {
+		return nil, terminal.Launchf("不支持的 Agent：%s（启动登记缺少匹配的 Agent 描述）", spec.Agent)
 	}
 	cwd, err := terminal.PrepareCWD(spec.CWD)
 	if err != nil {
@@ -40,6 +40,6 @@ func Command(spec terminal.Spec) (*exec.Cmd, error) {
 	}
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = spec.CWD
-	cmd.Env = command.Environment(spec.Agent, spec.Home, os.Environ())
+	cmd.Env = command.Environment(spec.CLI, spec.Home, os.Environ())
 	return cmd, nil
 }

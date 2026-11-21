@@ -6,13 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
-
 	"strings"
 	"time"
 
-	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/runnerengine"
@@ -23,6 +22,16 @@ import (
 	"agentrepo/internal/transport/hubclient"
 )
 
+// agentTranscript returns one Agent's transcript adapter from the catalogue.
+func agentTranscript(cfg Config, agent string) sessions.TranscriptAdapter {
+	for _, adapter := range cfg.agentCatalog().Transcripts() {
+		if adapter.Name() == agent {
+			return adapter
+		}
+	}
+	return nil
+}
+
 func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, workerExecutable string) (*runner.Executor, error) {
 	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
@@ -31,15 +40,21 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 	if workerExecutable != "" {
 		manager.Self = workerExecutable
 	}
-	manager.Executables["codex"] = cfg.CodexBin
-	manager.Executables["claude"] = cfg.ClaudeBin
+	cfg.configureTerminal(manager)
 	find := func(ctx context.Context, r sessions.RunView) (sessions.Session, error) {
 		if r.Home != "" {
-			roots := []sessions.Root{{Agent: "claude", Home: r.Home}, {Agent: "codex", Home: r.Home}}
+			catalog := cfg.agentCatalog()
+			var roots []sessions.Root
 			if r.Agent != "" {
 				roots = []sessions.Root{{Agent: r.Agent, Home: r.Home}}
+			} else {
+				for _, name := range catalog.Names() {
+					roots = append(roots, sessions.Root{Agent: name, Home: r.Home})
+				}
 			}
-			items, _ := sessionfs.New(roots, agentcatalog.Default().Transcripts()...).Refresh()
+			cat := sessionfs.New(roots, catalog.Transcripts()...)
+			cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+			items, _ := cat.Refresh()
 			for _, item := range items {
 				if item.Key == r.NativeKey {
 					return item, nil
@@ -71,6 +86,7 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				item, err = find(ctx, r)
 			}
 			if err != nil {
+				log.Printf("Runner 受管启动未创建进程：%v", err)
 				return nil, &runner.SafeStartError{Err: err, NotCreated: true}
 			}
 			var job *processjob.Job
@@ -88,6 +104,26 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				job, err = processjob.Start(self, []string{"__terminal", path}, append(env, "AGENTREPO_WORKER_STDIO=1"))
 				creationErr = err
 				return err
+			}
+			// A managed launch of a new session gets a caller-chosen identity when
+			// the Agent accepts one, so a shared native store (OpenCode) can still
+			// bind the new copy without guessing which session it created. For
+			// shared-home Agents without pre-assigned IDs (Antigravity), capture
+			// the pre-launch native session IDs so DiscoverNew can isolate the
+			// newly created session.
+			if item.ID == "" {
+				if generator, ok := agentTranscript(cfg, item.Agent).(sessions.NewSessionIDGenerator); ok {
+					if id, ok := generator.NewSessionID(); ok {
+						item.ID = id
+					}
+				} else if item.Home != "" {
+					manager.SnapshotNative = func() ([]sessions.Session, error) {
+						cat := sessionfs.New([]sessions.Root{{Agent: item.Agent, Home: item.Home}}, cfg.agentCatalog().Transcripts()...)
+						cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+						items, _ := cat.Refresh()
+						return items, nil
+					}
+				}
 			}
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
 			if err != nil {

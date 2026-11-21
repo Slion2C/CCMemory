@@ -884,6 +884,11 @@ func (l *LiveSync) closureChangesContext(ctx context.Context, item sessions.Sess
 	if !ok {
 		return nil, nil, fmt.Errorf("缺少 %s 适配器", item.Agent)
 	}
+	// An opaque package has no per-session file closure; there is nothing to
+	// diff or upload as a native delta.
+	if _, opaque := adapter.(agentstate.OpaquePackageAdapter); opaque {
+		return nil, nil, nil
+	}
 	layout, err := adapter.Layout(item)
 	if err != nil {
 		return nil, nil, err

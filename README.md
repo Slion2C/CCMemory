@@ -105,7 +105,7 @@ docs/
 ├── releasing.md               六平台发布、版本信息与校验和
 ├── pr72-offline-migration.md  PR #72 候选库离线迁移
 ├── design/                    核心设计：各功能的现行规则（索引见 design/README.md）
-├── adr/                       架构决策记录 0001–0006
+├── adr/                       架构决策记录 0001–0007
 ├── agents/                    供 AI Agent 使用的协作约定
 └── archive/                   已完成或被取代的过程文档，仅供追溯
 ```

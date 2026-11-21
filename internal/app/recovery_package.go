@@ -10,8 +10,6 @@ import (
 	"io"
 
 	"agentrepo/internal/agentcatalog"
-	"agentrepo/internal/agents/claude"
-	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/sessions/lineage"
 )
@@ -107,9 +105,12 @@ var recoveryPlainContentTypes = map[string]bool{
 // lineage package builds; the stored checkpoint and its real label are never
 // changed here. Every fact it reports is derived from the server-side package:
 // the manifest in CAS and the stored checkpoint, never from a client request.
-func recoveryPackageVerifier(dataDir string) func(context.Context, lineage.State, lineage.Copy, lineage.Checkpoint) (lineage.RecoveryPackage, error) {
+func recoveryPackageVerifier(dataDir string, catalog *agentcatalog.Catalog) func(context.Context, lineage.State, lineage.Copy, lineage.Checkpoint) (lineage.RecoveryPackage, error) {
+	if catalog == nil {
+		catalog = agentcatalog.Default()
+	}
 	return func(ctx context.Context, state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) (lineage.RecoveryPackage, error) {
-		return verifyTextOnlyRecoveryPackage(ctx, dataDir, state, copy, cp)
+		return verifyTextOnlyRecoveryPackage(ctx, dataDir, catalog, state, copy, cp)
 	}
 }
 
@@ -125,17 +126,20 @@ func recoveryPackageVerifier(dataDir string) func(context.Context, lineage.State
 //  6. Stream the same bytes through the Agent's native rewrite into io.Discard
 //     with SourceCWD == TargetCWD, so the Agent's own identity, version, data
 //     and attachment gates run without relocating anything.
-func verifyTextOnlyRecoveryPackage(ctx context.Context, dataDir string, state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) (lineage.RecoveryPackage, error) {
+func verifyTextOnlyRecoveryPackage(ctx context.Context, dataDir string, catalog *agentcatalog.Catalog, state lineage.State, copy lineage.Copy, cp lineage.Checkpoint) (lineage.RecoveryPackage, error) {
 	var pkg lineage.RecoveryPackage
 	if err := ctx.Err(); err != nil {
 		return pkg, err
+	}
+	if catalog == nil {
+		catalog = agentcatalog.Default()
 	}
 
 	rawManifest, err := casReadBounded(ctx, dataDir, cp.Manifest, maxCheckpointMetadataBytes)
 	if err != nil {
 		return pkg, err
 	}
-	engine := agentcatalog.Default().StateEngine()
+	engine := catalog.StateEngine()
 	manifest, err := engine.ReadManifest(rawManifest)
 	if err != nil {
 		// An unknown format, an unknown Agent or a malformed manifest is outside
@@ -170,17 +174,18 @@ func verifyTextOnlyRecoveryPackage(ctx context.Context, dataDir string, state li
 
 	main := manifest.Files[0]
 	if err := streamRecoveryCAS(ctx, dataDir, main.SHA256, func(r io.Reader) error {
-		return auditTextOnlyTranscript(ctx, r, manifest.Agent)
+		return auditTextOnlyTranscript(ctx, r, manifest.Agent, catalog)
 	}); err != nil {
 		return pkg, err
 	}
 
-	// Claude needs no adapter data. Codex stores its dependency package in
-	// manifest.AgentData, but the rewrite gate expects the package's expected
-	// base and declared cwds, so translate the main node instead of passing the
-	// package envelope through.
-	expectedData, err := recoveryExpectedRewriteData(manifest)
+	// Each Agent descriptor derives the expected rewrite parameters from the
+	// server package and rejects packages outside the narrow scope.
+	expectedData, err := catalog.RecoveryRewriteData(manifest)
 	if err != nil {
+		if errors.Is(err, agentstate.ErrUnsupported) {
+			return pkg, recoveryScopeError(err.Error())
+		}
 		return pkg, err
 	}
 
@@ -227,41 +232,19 @@ func textOnlyAdapter(engine *agentstate.Engine, manifest agentstate.Manifest) (a
 	if !ok {
 		return nil, recoveryScopeError("native state agent is not supported")
 	}
+	if _, isOpaque := adapter.(agentstate.OpaquePackageAdapter); isOpaque {
+		return nil, recoveryScopeError("opaque package verification is not supported")
+	}
 	if len(manifest.Files) != 1 {
 		return nil, recoveryScopeError("native package must contain exactly one file")
+	}
+	if manifest.Files[0].Kind == agentstate.KindOpaque {
+		return nil, recoveryScopeError("opaque package verification is not supported")
 	}
 	if manifest.Files[0].Kind != adapter.MainKind() {
 		return nil, recoveryScopeError("native package file is not the main transcript")
 	}
 	return adapter, nil
-}
-
-// recoveryExpectedRewriteData returns the adapter-owned rewrite parameters
-// derived from the server package. Claude validates that AgentData is empty.
-// Codex stores a dependency package in AgentData; its single main node supplies
-// the declared cwds and expected base that processCodexRollout checks. A
-// multi-node chain or a non-nil base is outside the one-main-file scope.
-func recoveryExpectedRewriteData(manifest agentstate.Manifest) (json.RawMessage, error) {
-	if manifest.Agent != codex.CodexAgent {
-		return manifest.AgentData, nil
-	}
-	if len(manifest.AgentData) == 0 {
-		return nil, nil
-	}
-	pkg, err := codex.DecodeCodexPackage(manifest.AgentData)
-	if err != nil {
-		return nil, recoveryScopeError("codex package data is not supported")
-	}
-	if len(pkg.Nodes) != 1 || pkg.Main != pkg.Nodes[0].Path || pkg.Nodes[0].Base != nil {
-		return nil, recoveryScopeError("codex dependency chain is outside the text-only scope")
-	}
-	data, err := json.Marshal(struct {
-		CWDs []string `json:"recordedCwds,omitempty"`
-	}{CWDs: pkg.Nodes[0].CWDs})
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
 }
 
 // streamRecoveryCAS opens one private CAS object, streams it through fn, and
@@ -318,10 +301,12 @@ func streamRecoveryRewrite(ctx context.Context, dataDir, digest string, adapter 
 // that carries structured content or a typed dependency reference. It keeps at
 // most one bounded record in memory, checks the context between records, and
 // never inspects a path-looking string: only typed objects and typed member
-// names are considered. For Claude, a record type outside the adapter's known
-// set is an unknown shape and fails closed; the Agent's own rewrite gate covers
-// unknown Codex record types.
-func auditTextOnlyTranscript(ctx context.Context, src io.Reader, agent string) error {
+// names are considered. Record types outside the Agent's allowed set fail
+// closed.
+func auditTextOnlyTranscript(ctx context.Context, src io.Reader, agent string, catalog *agentcatalog.Catalog) error {
+	if catalog == nil {
+		catalog = agentcatalog.Default()
+	}
 	reader := bufio.NewReaderSize(src, recoveryAuditBufferBytes)
 	line := 0
 	for {
@@ -346,16 +331,19 @@ func auditTextOnlyTranscript(ctx context.Context, src io.Reader, agent string) e
 		if len(bytes.TrimSpace(payload)) == 0 {
 			continue
 		}
-		if err := auditTextOnlyRecord(payload, agent); err != nil {
+		if err := auditTextOnlyRecord(payload, agent, catalog); err != nil {
 			return err
 		}
 	}
 }
 
 // auditTextOnlyRecord validates one record. Malformed JSON, trailing data, a
-// non-object record, a missing or non-string record type, an unknown Claude
-// record type and every unknown content shape fail closed with ErrUnsupported.
-func auditTextOnlyRecord(payload []byte, agent string) error {
+// non-object record, a missing or non-string record type, an unsupported record
+// type and every unknown content shape fail closed with ErrUnsupported.
+func auditTextOnlyRecord(payload []byte, agent string, catalog *agentcatalog.Catalog) error {
+	if catalog == nil {
+		catalog = agentcatalog.Default()
+	}
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.UseNumber()
 	var value any
@@ -374,7 +362,7 @@ func auditTextOnlyRecord(payload []byte, agent string) error {
 	if !ok {
 		return recoveryScopeError("native record has no string type")
 	}
-	if agent == claude.Agent && !claude.ClaudeRecordTypes[typ] {
+	if !catalog.TextOnlyRecordType(agent, typ) {
 		return recoveryScopeError("native record type is not supported")
 	}
 	return auditTextOnlyValue(record)

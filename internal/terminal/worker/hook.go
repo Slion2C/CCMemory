@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	command "agentrepo/internal/agents/command"
 	"agentrepo/internal/protocol/hook"
 	terminal "agentrepo/internal/terminal"
 )
@@ -114,37 +115,37 @@ func hookHandler(token string, onHook func(hook.Payload)) http.HandlerFunc {
 // hookInjection returns the argv and environment additions that make the Agent
 // report its hook events to this worker.
 //
-// Claude accepts a JSON settings string on the command line, so the whole
-// configuration is process-scoped. Codex reads hooks from its config directory
-// and has no per-process equivalent, so it is left uninjected rather than
-// editing a user's global configuration; transcript-derived activity still
-// applies there.
-func hookInjection(agent string, endpoint terminal.WorkerEndpoint) (args, env []string) {
+// The CLI descriptor names the injection style. Claude accepts a JSON settings
+// string on the command line, so the whole configuration is process-scoped.
+// An Agent without a process-scoped style (Codex reads hooks only from its
+// config directory) is left uninjected rather than editing a user's global
+// configuration; transcript-derived activity still applies there.
+func hookInjection(cli command.CLI, endpoint terminal.WorkerEndpoint) (args, env []string) {
 	env = []string{
 		hookEnvAddress + "=" + endpoint.Address,
 		hookEnvToken + "=" + endpoint.Token,
 	}
-	if agent != "claude" {
+	if cli.Hooks != command.HookSettingsJSON {
 		return nil, env
 	}
 	self, err := os.Executable()
 	if err != nil {
 		return nil, env
 	}
-	settings, err := claudeHookSettings(quoteCommand(self))
+	settings, err := settingsHookJSON(quoteCommand(self), cli.Name)
 	if err != nil {
 		return nil, env
 	}
 	return []string{"--settings", settings}, env
 }
 
-// claudeHookSettings builds the minimal settings object that wires the six
-// events the chat view needs. Every hook is a short-lived reporter command.
-func claudeHookSettings(command string) (string, error) {
+// settingsHookJSON builds the minimal settings object that wires the six events
+// the chat view needs. Every hook is a short-lived reporter command.
+func settingsHookJSON(command, agent string) (string, error) {
 	entry := func() []map[string]any {
 		return []map[string]any{{"hooks": []map[string]any{{
 			"type":    "command",
-			"command": command + " __hook claude",
+			"command": command + " __hook " + agent,
 			"timeout": 5,
 		}}}}
 	}

@@ -16,12 +16,14 @@ import {
 import {
   api,
   agentName,
+  resolveAgentOptions,
   type Agent,
   type DeviceInfo,
   type RepoWorkspace,
 } from "./api";
 import { sendHubSessionCommand } from "./hubCommands";
 import { failure } from "./hubFailure";
+import { useAgents } from "./launches";
 import HubSessionHistory from "./HubSessionHistory";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
@@ -313,6 +315,8 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
+    agents = useAgents(true),
+    agentOptions = resolveAgentOptions(agents, ["claude", "codex"]),
     [tab, setTab] = useState<"conversation" | "terminal" | "history">(
       "conversation",
     ),
@@ -338,6 +342,14 @@ export default function HubWorkspace({
     });
   const [scanNotice, setScanNotice] = useState("");
   const scanNoticeTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    setAgent((current) => {
+      if (agentOptions.some((item) => item.name === current)) return current;
+      return agentOptions.some((item) => item.name === "claude")
+        ? "claude"
+        : (agentOptions[0]?.name ?? "claude");
+    });
+  }, [agents]);
   useEffect(
     () => () => {
       if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
@@ -1195,8 +1207,11 @@ export default function HubWorkspace({
                   value={agent}
                   onChange={(e) => setAgent(e.target.value as Agent)}
                 >
-                  <option value="claude">Claude Code</option>
-                  <option value="codex">Codex</option>
+                  {agentOptions.map((item) => (
+                    <option key={item.name} value={item.name}>
+                      {item.display}
+                    </option>
+                  ))}
                 </select>
               </label>
               <p className="panel-hint">
@@ -1323,6 +1338,7 @@ export default function HubWorkspace({
                         admin={admin}
                         sessionId={v.id}
                         sourceAgent={v.agent}
+                        agents={agents}
                         projectId={v.state.projectId ?? ""}
                         devices={devices}
                         candidates={candidates}

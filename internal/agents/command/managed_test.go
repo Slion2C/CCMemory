@@ -36,10 +36,10 @@ func TestManagedCodexUsesForegroundOnlyWhenSupported(t *testing.T) {
 				if tc.supported {
 					want = append([]string{"--no-daemon"}, want...)
 				}
-				if got := ManagedArgs("codex", exe, args); !reflect.DeepEqual(got, want) {
+				if got := ManagedArgs(codexCLI, exe, args); !reflect.DeepEqual(got, want) {
 					t.Fatalf("got %v want %v", got, want)
 				}
-				if got := ManagedArgs("claude", exe, args); !reflect.DeepEqual(got, args) {
+				if got := ManagedArgs(claudeCLI, exe, args); !reflect.DeepEqual(got, args) {
 					t.Fatalf("changed Claude arguments: %v", got)
 				}
 			}

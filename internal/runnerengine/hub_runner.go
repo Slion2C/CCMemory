@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"agentrepo/internal/platform/atomicfile"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -95,15 +94,22 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 	auditAfter := map[string]time.Time{}
 	var workspaceReportAfter time.Time
 	p.DiscoverNew = func(ctx context.Context, r runner.ProtocolReceipt) (sessions.Session, bool, error) {
-		items, _ := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...).Refresh()
-		if len(items) > 1 {
-			return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
+		cat := sessionfs.New([]sessions.Root{{Agent: r.Agent, Home: r.Copy.HomeID}}, cfg.Agents.Transcripts()...)
+		cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+		items, _ := cat.Refresh()
+		preassigned := ""
+		discoveryReady := false
+		var knownIDs []string
+		if process, ok := r.CaptureProcess.(*Process); ok {
+			preassigned = process.SessionID()
+			discoveryReady, knownIDs = process.KnownSessionIDs()
 		}
-		if len(items) == 0 {
-			return sessions.Session{}, false, nil
+		item, found, err := discoverNewSessionWithSnapshot(items, preassigned, discoveryReady, knownIDs)
+		if err != nil || !found {
+			return sessions.Session{}, found, err
 		}
-		source.Remember(items[0])
-		return items[0], true, nil
+		source.Remember(item)
+		return item, true, nil
 	}
 	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
 		rt := p.Runtime()
@@ -325,6 +331,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	cwd := filepath.Join(cfg.DataDir, "runner", "workspaces", ManagedDirectoryKey(state.ID))
 	home := filepath.Join(cfg.DataDir, "runner", "homes", ManagedDirectoryKey(state.ID), agent)
+	if cfg.Agents != nil {
+		home = cfg.Agents.NativeHome(agent, home)
+	}
 	for _, c := range snap.Copies {
 		if c.ID == state.DeviceCopies[run.Runtime.DeviceID] && c.DeviceID == run.Runtime.DeviceID && c.LineageID == state.ID && c.HomeID != "" {
 			home = c.HomeID
@@ -436,11 +445,8 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("目标 Runner 上的工作区目录不存在，请重新选择")
 		}
-		if run.WorkspacePath != "" || strings.HasPrefix(state.RepoKey, "git:") {
-			w := gitmeta.ProbeDirectory(ctx, run.Runtime.DeviceID, path)
-			if !w.IsGit || (strings.HasPrefix(state.RepoKey, "git:") && w.RepoKey != state.RepoKey) {
-				return fmt.Errorf("请选择与会话匹配的本地 Git 仓库")
-			}
+		if err := checkWorkspaceRepo(ctx, run.Runtime.DeviceID, state.RepoKey, path); err != nil {
+			return err
 		}
 		cwd = filepath.Clean(path)
 	}
@@ -543,7 +549,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			}
 		}
 	}
-	restored, _ := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...).Refresh()
+	cat := sessionfs.New([]sessions.Root{{Agent: agent, Home: home}}, cfg.Agents.Transcripts()...)
+	cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+	restored, _ := cat.Refresh()
 	var item sessions.Session
 	for _, v := range restored {
 		if v.ID == manifest.NativeSessionID && pathidentity.SameExisting(v.CWD, target.CWD) {
@@ -555,7 +563,7 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		return fmt.Errorf("恢复后未找到目标原生会话")
 	}
 	source.Remember(item)
-	instance, err := fileidentity.ID(item.File)
+	instance, err := runner.CopyInstanceID(item)
 	if err != nil {
 		return err
 	}
@@ -589,6 +597,66 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	state = fresh
 	return p.Reserve(ctx, state, c, run.ID, run.RecoveryConfirmed)
+}
+
+// discoverNewSession picks the session a just-started launch created. A
+// caller-chosen ID names it exactly, which is the only safe rule when the
+// native home holds other sessions (a shared store such as OpenCode). Without
+// one, the launch must have produced exactly one new session in its home.
+func discoverNewSession(items []sessions.Session, preassigned string) (sessions.Session, bool, error) {
+	return discoverNewSessionWithSnapshot(items, preassigned, false, nil)
+}
+
+func discoverNewSessionWithSnapshot(items []sessions.Session, preassigned string, discoveryReady bool, knownIDs []string) (sessions.Session, bool, error) {
+	if preassigned != "" {
+		for _, item := range items {
+			if item.ID == preassigned {
+				return item, true, nil
+			}
+		}
+		// The Agent has not created the session yet; a later step retries.
+		return sessions.Session{}, false, nil
+	}
+	candidates := items
+	if discoveryReady {
+		known := make(map[string]struct{}, len(knownIDs))
+		for _, id := range knownIDs {
+			if id != "" {
+				known[id] = struct{}{}
+			}
+		}
+		filtered := make([]sessions.Session, 0, len(items))
+		for _, item := range items {
+			if _, ok := known[item.ID]; !ok {
+				filtered = append(filtered, item)
+			}
+		}
+		candidates = filtered
+	}
+	if len(candidates) > 1 {
+		return sessions.Session{}, false, fmt.Errorf("初始化目录出现多份原生会话，拒绝猜测身份")
+	}
+	if len(candidates) == 0 {
+		return sessions.Session{}, false, nil
+	}
+	return candidates[0], true, nil
+}
+
+// checkWorkspaceRepo validates one explicitly chosen workspace directory
+// against the session's repository identity. Only a Git session requires a
+// Git directory: its workspace must be the same repository (a subdirectory is
+// accepted through the worktree root). A session without a Git repository
+// (for example one created on the Hub) may use any existing plain directory,
+// which is what the workspace design allows.
+func checkWorkspaceRepo(ctx context.Context, device, repoKey, path string) error {
+	if !strings.HasPrefix(repoKey, "git:") {
+		return nil
+	}
+	w := gitmeta.ProbeDirectory(ctx, device, path)
+	if !w.IsGit || w.RepoKey != repoKey {
+		return fmt.Errorf("请选择与会话匹配的本地 Git 仓库")
+	}
+	return nil
 }
 
 func CheckpointRepository(ctx context.Context, dataDir, lineageID, device, path string, cp sessions.WorkspaceCheckpoint) (string, error) {

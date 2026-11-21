@@ -173,6 +173,7 @@ e2e 测试使用合成的原生记录和 PTY 回显程序，不调用真实 Agen
 ├── handoff-cuts/<handoffId>-<attempt>/   源设备本地原生快照：cut.json、manifest.json 与 objects/；不上传 Hub
 ├── handoff-summary/home-*/               隔离摘要运行的临时 Agent home（Claude/Codex），每次运行结束删除
 ├── handoff-targets/<handoffId>-<attempt>.json  目标创建不可逆操作的本地回执，防止上报丢失后重复创建原生会话
+├── derived/<agent>/<home-hash>/            非 JSONL 原生存储（如共享数据库）的派生只读 JSONL 日志缓存，可由原生存储重建
 ├── launches/
 │   ├── <id>.json           启动登记与 Worker 启动参数
 │   ├── <id>.state          Worker 写入的运行状态

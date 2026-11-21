@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"agentrepo/internal/agentcatalog"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
@@ -79,13 +77,11 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 		if manifest.SessionKey != t.Target.NativeKey {
 			return report, fmt.Errorf("快照会话身份不匹配")
 		}
-		bin, home := cfg.ClaudeBin, cfg.ClaudeHome
-		if manifest.Agent == "codex" {
-			bin, home = cfg.CodexBin, cfg.CodexHome
-		}
+		catalog := cfg.agentCatalog()
+		bin, home := catalog.Executable(manifest.Agent), catalog.Home(manifest.Agent)
 		if t.Target.RuntimeGeneration > 0 {
 			sum := sha256.Sum256([]byte(t.Target.ID))
-			home = filepath.Join(cfg.DataDir, "runner", "homes", hex.EncodeToString(sum[:]), manifest.Agent)
+			home = catalog.NativeHome(manifest.Agent, filepath.Join(cfg.DataDir, "runner", "homes", hex.EncodeToString(sum[:]), manifest.Agent))
 			if err := os.MkdirAll(home, 0700); err != nil {
 				return report, err
 			}
@@ -114,7 +110,9 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 			}
 			err = engine.ApplyRestore(ctx, plan)
 			if err == nil && t.Target.RuntimeGeneration > 0 {
-				items, _ := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, agentcatalog.Default().Transcripts()...).Refresh()
+				cat := sessionfs.New([]sessions.Root{{Agent: manifest.Agent, Home: home}}, catalog.Transcripts()...)
+				cat.DerivedDir = sessionfs.DerivedBase(cfg.DataDir)
+				items, _ := cat.Refresh()
 				for _, item := range items {
 					if item.Key == t.Target.NativeKey {
 						if known, ok := source.(interface{ Remember(sessions.Session) }); ok {
@@ -128,7 +126,7 @@ func transferPreparation(cfg Config, source runner.WorkspaceSource, snapshot fun
 						if e != nil {
 							return report, e
 						}
-						instance, e := fileidentity.ID(item.File)
+						instance, e := runner.CopyInstanceID(item)
 						if e != nil {
 							return report, e
 						}

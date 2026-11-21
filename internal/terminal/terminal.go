@@ -70,10 +70,12 @@ func conflictFor(launch Launch, message string) error {
 	return &LaunchError{Message: message, LaunchID: launch.ID, Status: launch.Status}
 }
 
-// CommandAdapter supplies Agent-specific resume arguments.
+// CommandAdapter supplies Agent-specific resume arguments and the executable
+// descriptor (home variable, npm entries, hook style).
 type CommandAdapter interface {
 	Name() string
 	ResumeArgs(string) []string
+	CLI() command.CLI
 }
 
 // Manager owns the launch registry under one data directory.
@@ -142,12 +144,15 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 		return Launch{}, err
 	}
 	spec.Key = key
-	if id == "" {
-		// A new session has no native session ID yet, so its stable identity
-		// for this launch's lifetime is (agent, normalized cwd). Deriving it
-		// here keeps every new-session caller on the same key, including a
-		// retry with a trailing separator or another path spelling.
+	if key == "" {
+		// A new session has no catalog identity yet, so its stable identity for
+		// this launch's lifetime is (agent, normalized cwd). Deriving it here
+		// keeps every new-session caller on the same key, including a retry
+		// with a trailing separator or another path spelling, and also covers a
+		// managed launch that minted its native ID before starting.
 		spec.Key = newSessionKey(agent, spec.CWD)
+	}
+	if id == "" {
 		if m.SnapshotNative != nil {
 			known, err := m.SnapshotNative()
 			if err != nil {
@@ -161,7 +166,9 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 			}
 		}
 	}
-	if id != "" && m.preflight != nil {
+	// Only a resumed session has a native copy to probe; a managed new session
+	// with a pre-assigned ID has no session yet.
+	if id != "" && key != "" && m.preflight != nil {
 		if err := m.preflight(spec); err != nil {
 			return Launch{}, err
 		}
@@ -292,16 +299,21 @@ func Build(agent, id, cwd, home, executable string, adapters ...CommandAdapter) 
 		return spec, Launchf("%s", err)
 	}
 	spec.CWD = cwd
-	if id != "" && !sessions.ValidSessionID(id) {
-		return spec, Launchf("原生会话 ID 不是有效的 UUID，无法恢复：%s", id)
+	if id != "" && !sessions.ValidSessionIDFor(adapter, id) {
+		return spec, Launchf("原生会话 ID 格式无效，无法恢复：%s", id)
 	}
-	resolved, err := command.Resolve(agent, executable)
+	cli := adapter.CLI()
+	if cli.Name == "" {
+		cli.Name = agent
+	}
+	resolved, err := command.Resolve(cli, executable)
 	if err != nil {
 		return spec, Launchf("%s", err)
 	}
 	spec.Executable = resolved
+	spec.CLI = cli
 	spec.Args = append([]string{}, adapter.ResumeArgs(id)...)
-	spec.Args = command.ManagedArgs(agent, resolved, spec.Args)
+	spec.Args = command.ManagedArgs(cli, resolved, spec.Args)
 	return spec, nil
 }
 

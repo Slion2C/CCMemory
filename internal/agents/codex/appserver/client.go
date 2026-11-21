@@ -84,7 +84,7 @@ func resolveHome(cfg Config) (string, error) {
 }
 
 func (c *Client) defaultLaunch(ctx context.Context, args ...string) (*exec.Cmd, error) {
-	program, err := command.Resolve(codex.CodexAgent, c.cfg.Binary)
+	program, err := command.Resolve(codex.CLI, c.cfg.Binary)
 	if err != nil {
 		return nil, err
 	}

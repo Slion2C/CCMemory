@@ -158,6 +158,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		entry.Bin = path
 		cfg.AgentCatalog.Set(name, entry.Home, entry.Bin)
 	}
+	applyCatalogDefaults(&cfg, agentcatalog.DefaultAgents(), agentcatalog.DefaultConfig(home), agentHomes)
 	if kind == app.Hub && cfg.AdminPassword == "" {
 		cfg.AdminPassword = os.Getenv("AGENTREPO_ADMIN_PASSWORD")
 	}
@@ -285,6 +286,25 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
 	return cfg, nil
+}
+
+func applyCatalogDefaults(cfg *app.Config, agents []agentcatalog.Agent, defaults agentcatalog.Config, explicitHomes map[string]string) {
+	for _, agent := range agents {
+		if agent.LegacyHomeFlag() != "" {
+			continue
+		}
+		name := agent.Name()
+		if _, explicit := explicitHomes[name]; explicit {
+			continue
+		}
+		def := defaults.Get(name)
+		if def.Home == "" {
+			continue
+		}
+		entry := cfg.AgentCatalog.Get(name)
+		entry.Home = def.Home
+		cfg.AgentCatalog.Set(name, entry.Home, entry.Bin)
+	}
 }
 
 // agentPaths accepts repeated name=path values for generic Agent homes or bins.

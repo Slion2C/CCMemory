@@ -117,7 +117,7 @@ func (l *LiveSync) reportDiagnostic(ctx context.Context, now time.Time, token st
 			out.Pending = nil
 			_ = save()
 		}
-		log.Printf("live diagnostic report retry pending (%s)", s.ID)
+		log.Printf("live diagnostic report retry pending (%s): %v", s.ID, err)
 		return
 	}
 	if result.Diagnostic == nil || result.Diagnostic.LineageID != s.ID || result.Diagnostic.Claim != out.Claim || !reflect.DeepEqual(result.Diagnostic.Report, *out.Pending.Diagnostic) {

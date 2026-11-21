@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentrepo/internal/agentcatalog"
 	app "agentrepo/internal/app"
 	"agentrepo/internal/live"
 )
@@ -190,6 +191,53 @@ func TestUnknownCommandAndFlag(t *testing.T) {
 	}
 	if _, err := parseArgsOutput([]string{"--not-a-flag"}, discard()); err == nil {
 		t.Fatal("unknown flag must fail")
+	}
+}
+
+type fakeCatalogAgent struct {
+	agentcatalog.Agent
+	name       string
+	legacyFlag string
+}
+
+func (f fakeCatalogAgent) Name() string           { return f.name }
+func (f fakeCatalogAgent) LegacyHomeFlag() string { return f.legacyFlag }
+
+func TestApplyCatalogDefaultsFillsNonLegacyAgentsWithoutOverridingExplicit(t *testing.T) {
+	cfg := app.Config{AgentCatalog: agentcatalog.NewConfig()}
+	cfg.AgentCatalog.Set("explicit", "/explicit-home", "/explicit-bin")
+	cfg.AgentCatalog.Set("extra-with-bin", "", "/extra-bin")
+
+	defaults := agentcatalog.NewConfig()
+	defaults.Set("legacy", "/default-legacy", "")
+	defaults.Set("explicit", "/default-explicit", "")
+	defaults.Set("extra", "/default-extra", "")
+	defaults.Set("extra-with-bin", "/default-extra-bin", "")
+
+	agents := []agentcatalog.Agent{
+		fakeCatalogAgent{name: "legacy", legacyFlag: "legacy-home"},
+		fakeCatalogAgent{name: "explicit"},
+		fakeCatalogAgent{name: "extra"},
+		fakeCatalogAgent{name: "extra-with-bin"},
+		fakeCatalogAgent{name: "unconfigured"},
+	}
+
+	applyCatalogDefaults(&cfg, agents, defaults, map[string]string{"explicit": "/explicit-home"})
+
+	if got := cfg.AgentCatalog.Get("legacy").Home; got != "" {
+		t.Fatalf("legacy agent should not be populated in generic config: got %q", got)
+	}
+	if got := cfg.AgentCatalog.Get("explicit"); got.Home != "/explicit-home" || got.Bin != "/explicit-bin" {
+		t.Fatalf("explicit agent overwritten: %+v", got)
+	}
+	if got := cfg.AgentCatalog.Get("extra").Home; got != "/default-extra" {
+		t.Fatalf("extra agent home = %q, want /default-extra", got)
+	}
+	if got := cfg.AgentCatalog.Get("extra-with-bin"); got.Home != "/default-extra-bin" || got.Bin != "/extra-bin" {
+		t.Fatalf("extra-with-bin = %+v", got)
+	}
+	if got := cfg.AgentCatalog.Get("unconfigured").Home; got != "" {
+		t.Fatalf("unconfigured agent home = %q, want empty", got)
 	}
 }
 
