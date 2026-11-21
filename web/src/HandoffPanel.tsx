@@ -169,18 +169,31 @@ export default function HandoffPanel({
     const epoch = epochRef.current;
     const source = sessionRef.current;
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    // One request at a time, and no background polling while the tab is hidden.
+    let running = false;
+    const poll = () => {
+      if (cancelled || running || document.hidden) return;
+      running = true;
       fetchHandoff(id)
         .then((next) => {
           if (!cancelled) remember(epoch, source, next);
         })
         .catch((cause) => {
           if (!cancelled && sameSession(epoch, source)) setError(describe(cause));
+        })
+        .finally(() => {
+          running = false;
         });
-    }, 2000);
+    };
+    const onVisible = () => {
+      if (!document.hidden) poll();
+    };
+    const timer = window.setInterval(poll, 2000);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [current?.id, current?.status]);
 
@@ -401,11 +414,6 @@ export default function HandoffPanel({
           交接给其他 Agent
         </button>
       </div>
-      <p className="panel-hint">
-        在目标设备上创建一个属于其他 Agent
-        的新会话。摘要生成后可在此预览全文、重新生成；确认后目标设备会创建目标
-        Agent 会话并回填历史。
-      </p>
 
       {current && (
         <div className="session-handoff-progress" data-testid="handoff-progress">
@@ -532,7 +540,7 @@ export default function HandoffPanel({
               >
                 {busy
                   ? "正在创建目标会话…"
-                  : `确认并创建 ${agentName(agent)} 会话`}
+                  : `确认并创建 ${agentName(current.targetAgent)} 会话`}
               </button>
             </div>
           )}

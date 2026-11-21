@@ -1,3 +1,5 @@
+import { authorizedFetch } from "./api";
+
 export type PromptAttachment = {
   sha256: string;
   name: string;
@@ -15,7 +17,9 @@ async function attachmentRequest<T>(
   path: string,
   init: RequestInit,
 ): Promise<T> {
-  const response = await fetch("/api" + path, init);
+  // Same session gate as every other API call: logout/epoch changes abort the
+  // request (including a 10 MiB upload) and a 401 reaches the app handler.
+  const response = await authorizedFetch(path, init);
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as {
       error?: string;
