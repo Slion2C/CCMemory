@@ -3,6 +3,7 @@ import { ExternalLink, FolderOpen, Play, Square, X } from "lucide-react";
 import { api } from "./api";
 import { pickDirectory } from "./directoryPicker";
 import { usePrivateDialog } from "./privateRequests";
+import TailscaleProxyPanel from "./TailscaleProxyPanel";
 
 export type HubLaunchState =
   "stopped" | "starting" | "running" | "stopping" | "failed";
@@ -72,12 +73,24 @@ export default function HubLauncherDialog({
   const [externalConfirm, setExternalConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(status.error);
+  // `defaultDataDir` arrives asynchronously from the Local status poll. Fill it
+  // in only while the operator has not edited the field, so a late response can
+  // never overwrite something they typed (or a directory they picked).
+  const dataDirEdited = useRef(false);
   const pickAbort = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => pickAbort.current?.abort(), []);
+  useEffect(() => {
+    const fallback = status.defaultDataDir.trim();
+    if (!fallback) return;
+    setDataDir((current) =>
+      dataDirEdited.current || current.trim() ? current : fallback,
+    );
+  }, [status.defaultDataDir]);
 
   const chooseDirectory = async () => {
     if (picking || busy) return;
     const controller = new AbortController();
+    dataDirEdited.current = true;
     pickAbort.current = controller;
     setPicking(true);
     setError("");
@@ -166,10 +179,6 @@ export default function HubLauncherDialog({
         <header className="new-session-head">
           <div>
             <h2 id="hub-launcher-title">启动 Hub</h2>
-            <p>
-              Hub 是独立进程与独立数据源，需要单独登录；启动后 Local
-              会继续运行，两边数据互不替代。
-            </p>
           </div>
           <button
             type="button"
@@ -191,8 +200,8 @@ export default function HubLauncherDialog({
             </p>
             <p className="new-session-note">
               {status.external
-                ? "检测到已有 Hub 在运行，它不由当前 Local 进程启动。请使用它原有的管理员口令登录；可以在下方确认关闭本机的外部 Hub。"
-                : "请用刚才输入的管理员口令在 Hub 登录页登录。口令不会保存，关闭窗口后不再显示。"}
+                ? "此 Hub 不由当前 Local 进程启动。"
+                : "口令不会保存。"}
             </p>
             <div className="new-session-actions">
               <a
@@ -309,7 +318,10 @@ export default function HubLauncherDialog({
                     <input
                       data-testid="hub-launcher-dir"
                       value={dataDir}
-                      onChange={(event) => setDataDir(event.target.value)}
+                      onChange={(event) => {
+                        dataDirEdited.current = true;
+                        setDataDir(event.target.value);
+                      }}
                       placeholder="例如 D:\agentrepo\hub"
                     />
                     <button
@@ -338,11 +350,6 @@ export default function HubLauncherDialog({
                 placeholder="用于登录 Hub"
               />
             </label>
-            <p className="new-session-note">
-              已记住上次成功启动的位置，通常只需输入管理员口令。Hub 与 Local
-              使用不同数据目录，避免锁冲突；远程手机访问仍需按部署文档配置
-              Tailscale。
-            </p>
             {status.state === "failed" && status.error && !error && (
               <p className="banner error" role="alert">
                 {status.error}
@@ -373,6 +380,9 @@ export default function HubLauncherDialog({
             </div>
           </form>
         )}
+        {/* Remote access is not usable until the local proxy lets *.ts.net
+            through, so the split sits here whether the Hub runs or not. */}
+        <TailscaleProxyPanel enabled />
       </section>
     </>
   );

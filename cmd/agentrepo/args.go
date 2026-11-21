@@ -79,6 +79,14 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	fs.BoolVar(&cfg.NativeTerminal, "native-terminal", false, "为每次启动打开可见的原生控制台窗口；默认不打开，只使用网页终端")
 	var hidden bool
 	fs.BoolVar(&hidden, "hidden-terminal", false, "已弃用：隐藏终端现为默认行为，该参数不再有任何作用")
+	// Only modes that start Agent processes read these. hub never launches one.
+	if kind == app.Local || kind == app.Runner {
+		fs.StringVar(&cfg.AgentProxy, "agent-proxy", "", "Agent 子进程使用的代理，例如 http://127.0.0.1:7890；系统代理对 Agent 不可见")
+		fs.StringVar(&cfg.AgentNoProxy, "agent-no-proxy", "", "额外的不走代理主机，逗号分隔；回环地址始终直连")
+		// Local and Runner share native homes on one machine; one fence directory
+		// lets either side see the other instance's running session.
+		fs.StringVar(&cfg.SharedLockDir, "shared-lock-dir", "", "本机 Local 与 Runner 共用的会话锁目录；默认位于用户缓存目录")
+	}
 	if kind == app.Hub {
 		fs.StringVar(&cfg.AdminPassword, "admin-password", "", "Hub 管理员口令（也可用环境变量 AGENTREPO_ADMIN_PASSWORD）")
 		fs.StringVar(&cfg.ListenHost, "listen-host", "127.0.0.1", "Hub 监听地址；默认仅回环，非回环必须配置 TLS")
@@ -88,16 +96,22 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.BoolVar(&cfg.TrustSameHostProxy, "trust-same-host-proxy", false, "显式信任同机 HTTPS 反向代理（也可用 AGENTREPO_TRUST_SAME_HOST_PROXY）")
 		fs.BoolVar(&cfg.TrustTailscaleServe, "trust-tailscale-serve", false, "已弃用：等价于 --trust-same-host-proxy")
 		fs.BoolVar(&cfg.RecoveryVerificationEnabled, "recovery-verification-enabled", false, "允许 Hub 为恢复包签发验证挑战（默认关闭；管理员仍可注册信任密钥与配置）")
+		fs.BoolVar(&cfg.Tailnet, "tailnet", false, "内置 Tailscale 节点，在 tailnet 内直接提供 HTTPS 入口（与 --tls-cert、--trust-same-host-proxy 互斥）")
+		fs.StringVar(&cfg.TailnetHostname, "tailnet-hostname", "", "内置节点在 tailnet 中的名称；默认使用可执行文件名")
 	}
 	if kind == app.Runner {
+		fs.BoolVar(&cfg.Tailnet, "tailnet", false, "内置 Tailscale 节点，经它连接 Hub；无需安装系统 Tailscale 客户端")
+		fs.StringVar(&cfg.TailnetHostname, "tailnet-hostname", "", "内置节点在 tailnet 中的名称；默认使用可执行文件名")
 		fs.StringVar(&cfg.HubURL, "hub", "", "Hub 地址")
 		fs.StringVar(&cfg.HubURL, "hub-url", "", "Hub 地址")
 		fs.StringVar(&cfg.PairToken, "pair-token", "", "一次性设备配对码")
 		fs.StringVar(&cfg.DeviceName, "device-name", "", "设备名称")
 		fs.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 0, "定时保存完整原生检查点的间隔（完整上传，默认关闭）；0 表示关闭（Hub 手动保存不受影响）")
-		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "实时投影与事件增量的防抖间隔；0 表示关闭")
-		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（投影、增量、依赖、重试）")
+		fs.DurationVar(&cfg.DeltaInterval, "delta-interval", livesync.DefaultDeltaInterval, "事件增量的静默防抖间隔（默认 60s）；0 表示关闭整个实时同步工作协程，canonical 历史正文与投影也随之停止")
+		fs.DurationVar(&cfg.CanonicalInterval, "canonical-interval", 0, "规范历史正文的静默防抖间隔；留空使用引擎默认（约 5s，且跟随更小的 --delta-interval）；显式 0 或负数会报错（Hub 对话页直接展示规范历史）")
+		fs.Int64Var(&cfg.DeltaBytesPerHour, "delta-bytes-per-hour", 256<<20, "每小时实时上传的全部自动字节上限（规范历史、增量、依赖、重试，以及启用时的投影）")
 		fs.BoolVar(&cfg.LiveBootstrap, "live-bootstrap", false, "允许实时上传自动建立完整基线（会整包上传原生会话，默认关闭）")
+		fs.BoolVar(&cfg.LiveProjection, "live-projection", false, "启用历史投影通道（默认关闭；Hub 对话页已直接展示规范历史，仅在需要 live/projection 或投影搜索时开启）")
 		fs.StringVar(&cfg.SessionPolicy, "session-policy", "sync", "新会话的传输策略：sync 正常同步；connect-only 只允许手机遥控，禁止上传历史、投影、增量与检查点")
 	}
 	if kind == app.CodeReclaim {
@@ -107,6 +121,7 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	}
 	if kind == app.Verify {
 		fs.BoolVar(&cfg.PruneObjects, "prune-unreferenced", false, "在停止的 Hub 中清理没有引用、pin 或上传任务的 CAS 对象")
+		fs.BoolVar(&cfg.CompactDB, "compact", false, "在停止的 Hub 中裁剪过期的瞬态心跳回执并执行 SQLite VACUUM，回收数据库文件空间")
 	}
 	if kind == app.Backup {
 		fs.StringVar(&cfg.BackupPath, "out", "", "备份输出文件")
@@ -213,6 +228,31 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		default:
 			return app.Config{}, fmt.Errorf("未知会话传输策略 %q（可用：sync、connect-only）", cfg.SessionPolicy)
 		}
+		// Zero is a documented "off" value for both intervals, so it stays valid;
+		// a negative duration would schedule timers with a nonsensical delay.
+		if cfg.DeltaInterval < 0 {
+			return app.Config{}, fmt.Errorf("--delta-interval 不能为负数（0 表示关闭实时同步）")
+		}
+		if cfg.CheckpointInterval < 0 {
+			return app.Config{}, fmt.Errorf("--checkpoint-interval 不能为负数（0 表示关闭定时检查点）")
+		}
+		// The byte budget bounds every automatic upload. Zero or a negative value
+		// would reject every transfer instead of meaning "unlimited".
+		if cfg.DeltaBytesPerHour <= 0 {
+			return app.Config{}, fmt.Errorf("--delta-bytes-per-hour 必须大于 0")
+		}
+		// Leaving the flag unset selects the engine default. An explicit zero is a
+		// mistake: it must not read as "disable", because the live worker is
+		// switched off with --delta-interval 0.
+		canonicalSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "canonical-interval" {
+				canonicalSet = true
+			}
+		})
+		if cfg.CanonicalInterval < 0 || (canonicalSet && cfg.CanonicalInterval == 0) {
+			return app.Config{}, fmt.Errorf("--canonical-interval 必须大于 0（留空使用默认值；关闭实时同步请用 --delta-interval 0）")
+		}
 	}
 	if uploadMode {
 		if err := policy.Validate(); err != nil {
@@ -284,6 +324,11 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	}
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
+	// Local and Runner share native homes on one machine. The default fence lives
+	// here rather than in app.Run so a Config built by a test stays isolated.
+	if (kind == app.Local || kind == app.Runner) && cfg.SharedLockDir == "" {
+		cfg.SharedLockDir = app.DefaultSharedLockDir()
+	}
 	return cfg, nil
 }
 

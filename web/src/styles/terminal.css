@@ -1,0 +1,119 @@
+/* terminal.css — the shared xterm/LiveTerminal surface used by both modes. */
+
+.terminal-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--green);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.live-terminal {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.terminal-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 18px;
+  border-bottom: 1px solid #27272a;
+  background: #0c0c0f;
+  font-size: 12px;
+}
+
+.terminal-status {
+  color: #a1a1aa;
+}
+
+.terminal-status.closed,
+.terminal-status.failed {
+  color: #fbbf24;
+}
+
+.terminal-tools button {
+  border-color: #3f3f46;
+  background: #18181b;
+  color: #e4e4e7;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.terminal-tools button:hover {
+  background: #1c1c21;
+}
+
+.terminal-tools button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.terminal-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* The scroll viewport shows the whole authoritative PTY: when the shared size is
+   larger than the panel, the xterm host keeps its intrinsic cols x rows size and
+   this container pans it instead of clipping the right/bottom edge. */
+
+.terminal-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 14px 14px;
+  background: #09090b;
+}
+
+.terminal-host {
+  min-width: 100%;
+  min-height: 100%;
+  width: fit-content;
+}
+
+.terminal-host .xterm-viewport {
+  background: transparent !important;
+}
+
+.terminal-pty-size {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46ch;
+  overflow: hidden;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-tools button.needs-fit {
+  border-color: #a78bfa;
+  color: #ddd6fe;
+  box-shadow: 0 0 0 1px rgb(167 139 250 / 35%);
+}
+
+@media (max-width: 760px) {
+.terminal-tools {
+    gap: 8px;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+  }
+.terminal-scroll {
+    padding: 8px;
+  }
+}

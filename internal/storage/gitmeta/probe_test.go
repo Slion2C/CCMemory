@@ -180,6 +180,9 @@ func TestLocalOnlyHubKeyUsesRunnerPathNormalization(t *testing.T) {
 func TestProbeDirectoryBoundsSymlinkResolution(t *testing.T) {
 	original := evalSymlinks
 	t.Cleanup(func() { evalSymlinks = original })
+	originalTimeout := probeTimeout
+	probeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = originalTimeout })
 	started := make(chan struct{})
 	release := make(chan struct{})
 	evalSymlinks = func(string) (string, error) {

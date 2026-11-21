@@ -1,4 +1,9 @@
 import type { Message, StructuredMeta } from "./api";
+import {
+  findToolCall,
+  indexToolCall,
+  mergePairedToolResult,
+} from "./conversationModel.ts";
 
 export type ToolCall = {
   callId?: string;
@@ -41,7 +46,7 @@ export function buildConversationItems(
 
   const pushTool = (call: ToolCall) => {
     items.push({ kind: "tool", call });
-    if (call.callId) callIndex.set(call.callId, items.length - 1);
+    indexToolCall(callIndex, call.callId, items.length - 1);
   };
 
   for (const message of messages) {
@@ -60,24 +65,23 @@ export function buildConversationItems(
       continue;
     }
     if (meta?.kind === "tool_result") {
-      const index = meta.callId ? callIndex.get(meta.callId) : undefined;
+      const index = findToolCall(callIndex, meta);
       const current = index === undefined ? undefined : items[index];
       if (current?.kind === "tool") {
         const call = current.call;
+        const paired = mergePairedToolResult(call, {
+          text: message.text ?? "",
+          meta,
+        });
         items[index!] = {
           kind: "tool",
           call: {
             ...call,
-            text: [call.text, message.text].filter(Boolean).join("\n"),
+            text: paired.text,
             pending: false,
-            error: call.error || Boolean(meta.isError),
-            omitted: call.omitted || Boolean(meta.bodyOmitted),
-            meta: {
-              ...call.meta,
-              isError: call.error || Boolean(meta.isError),
-              bodyOmitted: call.omitted || Boolean(meta.bodyOmitted),
-              files: call.meta.files?.length ? call.meta.files : meta.files,
-            },
+            error: paired.isError,
+            omitted: paired.bodyOmitted,
+            meta: paired.meta,
           },
         };
         continue;

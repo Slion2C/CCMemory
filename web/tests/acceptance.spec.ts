@@ -433,7 +433,11 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
 
     // These non-Git fixtures remain separate, device-scoped local repositories.
     for (const group of await groups.all()) {
-      await expect(group.getByText("仅限本机", { exact: true })).toBeVisible();
+      // The project heading itself carries the local-only badge; the details
+      // panel repeats it, so assert the visible one rather than a strict count.
+      await expect(group.locator(".repo-local-only:visible")).toHaveText(
+        "仅限本机",
+      );
     }
     await expect(page.getByTestId("grouping-note")).toContainText("Git 远程身份");
     await expect(page.getByTestId("grouping-note")).toContainText("仅限本机");

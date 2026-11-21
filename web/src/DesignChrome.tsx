@@ -188,7 +188,6 @@ export function WorkbenchTopbar({
         <span className="live-dot" />
         <span>本机守护进程</span>
         <strong>{host}</strong>
-        <em>免登录单用户</em>
       </div>
       <div className="topbar-actions">
         <button

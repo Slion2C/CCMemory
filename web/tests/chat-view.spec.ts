@@ -273,7 +273,7 @@ test("新建会话自动绑定，旧会话不会取得新 PTY 的输入权", asy
   await expect(page.locator(".xterm-rows")).toContainText("ECHO:new-bound-prompt");
 });
 
-test("重连 backlog 替换窗口，append 保留历史提示，reset 清理旧消息并检查登录", async ({ page }) => {
+test("重连 backlog 替换窗口，append 追加消息，reset 清理旧消息并检查登录", async ({ page }) => {
   await page.addInitScript(() => {
     const Native = window.EventSource;
     class Source extends EventTarget {
@@ -303,13 +303,11 @@ test("重连 backlog 替换窗口，append 保留历史提示，reset 清理旧�
   await emit("backlog", ["first"], { hasOlder: true });
   await emit("append", ["second"]);
   await expect(page.getByTestId("chat-message")).toHaveCount(2);
-  await expect(page.locator(".chat-hint")).toBeVisible();
   await emit("backlog", ["first", "second"], { hasOlder: true });
   await expect(page.getByTestId("chat-message")).toHaveCount(2);
   await emit("reset", ["rewound"], { hasOlder: false, reason: "rewind reset" });
   await expect(page.getByTestId("chat-message")).toHaveCount(1);
   await expect(page.getByTestId("chat-message")).toContainText("rewound");
-  await expect(page.locator(".chat-hint")).toHaveCount(0);
   let probes = 0;
   await page.route("**/api/auth/status", async (route) => {
     probes++;

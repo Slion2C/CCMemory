@@ -37,9 +37,6 @@ export default function Warnings({ warnings, onDismiss }: Props) {
           <li key={index}>{warning}</li>
         ))}
       </ul>
-      <p className="warnings-hint">
-        以上内容已跳过，不影响其他会话的浏览、刷新与管理；原生文件保持只读。
-      </p>
     </section>
   );
 }

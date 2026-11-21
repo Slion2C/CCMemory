@@ -48,12 +48,11 @@ func (x *Executor) Orchestrate(ctx context.Context, token string, p *ProtocolRun
 // MaintainManaged serves the existing terminal/input UI from the canonical Run.
 func (x *Executor) MaintainManaged(ctx context.Context, token string, r ProtocolReceipt, process ManagedProcess) error {
 	claim := sessions.RunClaim{SessionKey: r.LineageID, RunID: r.Run.ID, DeviceID: r.Run.Runtime.DeviceID, RuntimeID: r.Run.Runtime.ID, OwnerVersion: r.Run.Epoch}
-	if x.Stream != nil && x.streams[r.Run.ID] == nil {
-		streamCtx, cancel := context.WithCancel(context.Background())
-		x.streams[r.Run.ID] = cancel
-		x.streamWG.Add(1)
-		go func() { defer x.streamWG.Done(); _ = x.Stream(streamCtx, token, claim, process) }()
-	}
+	// The stream table is shared with Step's start/stop/fence paths and with
+	// ResetStream; it must never be read or written outside x.mu.
+	x.mu.Lock()
+	x.startStreamLocked(r.Run.ID, context.Background(), token, claim, process)
+	x.mu.Unlock()
 	all, err := x.Transport.Executions(ctx, token)
 	if err != nil {
 		return err
