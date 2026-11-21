@@ -234,6 +234,13 @@ func (p *ProtocolRunner) CanResumeLocal(ctx context.Context, item sessions.Sessi
 		return false, err
 	}
 	if len(win.Transcript.Lines) == 0 && !win.More {
+		// An empty window at a non-empty Hub head is only a valid local resume when
+		// the native file actually reaches that head. A shorter local copy (for
+		// example a fresh handoff target that has not restored yet) must not be
+		// treated as current merely because the window contains no lines.
+		if s.HistoryHead.Records > 0 && win.ObservedSize < s.HistoryHead.Offset {
+			return false, nil
+		}
 		return true, nil
 	}
 	return s.Lease == nil || (s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID), nil

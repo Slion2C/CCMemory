@@ -62,12 +62,15 @@ func ConfigureCheckpointJobs(parent context.Context, p *runner.ProtocolRunner) (
 	}
 	// terminal reports whether this publication must finish before a shutdown or a
 	// handoff stop may proceed. A closed job set also counts: no background request
-	// may start after the maintenance workers converged.
+	// may start after the maintenance workers converged. Evidence alone is not a
+	// terminal signal: a stop report may be sent while the final checkpoint is
+	// still blocked on the network, and waiting there would delay the stop proof
+	// without making the checkpoint cover the tail.
 	terminal := func(r runner.ProtocolReceipt) bool {
 		mu.Lock()
 		closed := stopped
 		mu.Unlock()
-		return closed || r.Evidence != nil || r.Run.State == runStateStopped || p.BlockingPublish()
+		return closed || r.Run.State == runStateStopped || p.BlockingPublish()
 	}
 
 	schedule := func(work func(context.Context)) {

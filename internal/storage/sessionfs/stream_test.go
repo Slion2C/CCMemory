@@ -246,6 +246,13 @@ func TestStreamEmptyInitialFileStillDetectsRewrite(t *testing.T) {
 	if err := os.WriteFile(path, []byte(claudeTurn("other")), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// "first" and "other" have the same length. Make the rewrite's mtime strictly
+	// newer so the idle-poll short-circuit cannot legitimately see the same
+	// metadata generation on filesystems with coarse timestamp resolution.
+	stamp := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	if frame := nextFrame(t, source); frame.Event != "reset" || frame.Messages[0].Text != "other" {
 		t.Fatalf("rewrite = %+v", frame)
 	}

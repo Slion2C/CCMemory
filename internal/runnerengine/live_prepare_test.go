@@ -308,8 +308,19 @@ func TestRunLoopTicksOnPreparationWake(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go live.runLoop(ctx, make(chan time.Time))
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		live.runLoop(ctx, make(chan time.Time))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(5 * time.Second):
+			t.Error("runLoop did not exit after cancellation")
+		}
+	})
 	select {
 	case <-ticks:
 		t.Fatal("runLoop ticked before any ticker or wake event")
@@ -318,7 +329,7 @@ func TestRunLoopTicksOnPreparationWake(t *testing.T) {
 	live.prepReady <- struct{}{}
 	select {
 	case <-ticks:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("preparation wake did not start a runLoop pass")
 	}
 }

@@ -22,12 +22,7 @@ func workspaceReceipt(id string) runner.ProtocolReceipt {
 	}
 }
 
-func terminalEvidence() *lineage.Evidence {
-	return &lineage.Evidence{ID: "stop-run-jobs", RunID: "run-jobs", Supervisor: "fixture"}
-}
-
-// A terminal report must upload synchronously: its stop.evidence names the final
-// checkpoint, so returning ErrCheckpointUploading would report a stop without it.
+// A terminal run state must upload synchronously: close/handoff depends on the\r\n// final checkpoint landing before the runtime is released, so returning\r\n// ErrCheckpointUploading here would lose it.
 func TestCheckpointJobsTerminalPublicationWaitsForUpload(t *testing.T) {
 	p := &runner.ProtocolRunner{}
 	release := make(chan struct{})
@@ -43,7 +38,7 @@ func TestCheckpointJobsTerminalPublicationWaitsForUpload(t *testing.T) {
 	t.Cleanup(closeJobs)
 
 	receipt := workspaceReceipt("cp-terminal")
-	receipt.Evidence = terminalEvidence()
+	receipt.Run.State = runStateStopped
 	done := make(chan error, 1)
 	go func() { done <- p.Publish(context.Background(), "tok", receipt) }()
 	select {
@@ -132,7 +127,7 @@ func TestCheckpointJobsTerminalPublicationReusesActiveUpload(t *testing.T) {
 		t.Fatal("the background publication never started")
 	}
 	terminal := workspaceReceipt("cp-shared")
-	terminal.Evidence = terminalEvidence()
+	terminal.Run.State = runStateStopped
 	done := make(chan error, 1)
 	go func() { done <- p.Publish(context.Background(), "tok", terminal) }()
 	select {

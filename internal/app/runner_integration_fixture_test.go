@@ -438,6 +438,13 @@ func (f *runnerIntegration) terminalInput(id, text string, durable bool) {
 			kind, raw, e := conn.Read(ctx)
 			if e != nil {
 				conn.CloseNow()
+				if sent && text == "FAKE_EXIT" && ctx.Err() == nil {
+					// The fake Agent exits on this line; the relay may close before
+					// its echo frame is delivered. The durable history check below
+					// proves the input was accepted, so the missing echo is benign.
+					acked = true
+					break
+				}
 				if !sent && ctx.Err() == nil {
 					retry = true
 					break
