@@ -56,6 +56,10 @@ func TestDeltaTaskCacheMatchesDiskSaveAndRemove(t *testing.T) {
 	if err := ts.Save(task); err != nil {
 		t.Fatal(err)
 	}
+	// Directory mtime has a finite (and on some Windows CI filesystems coarse)
+	// resolution. Make each external mutation a distinct generation explicitly;
+	// that is the metadata contract this cache documents.
+	touchTaskDir(t, dir)
 	if !live.pendingDeltaTasks("lin-a") {
 		t.Fatal("a saved task did not become visible through the cache")
 	}
@@ -68,8 +72,19 @@ func TestDeltaTaskCacheMatchesDiskSaveAndRemove(t *testing.T) {
 	if err := ts.Remove(task); err != nil {
 		t.Fatal(err)
 	}
+	touchTaskDir(t, dir)
 	if live.pendingDeltaTasks("lin-a") || live.legacyLiveOutbox("lin-a") {
 		t.Fatal("a removed task stayed visible through the cache")
+	}
+}
+
+// touchTaskDir gives the deltas directory a clearly newer mtime so a filesystem
+// with coarse timestamp resolution still exposes a new generation to the cache.
+func touchTaskDir(t *testing.T, dir string) {
+	t.Helper()
+	stamp := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(dir, stamp, stamp); err != nil {
+		t.Fatal(err)
 	}
 }
 
