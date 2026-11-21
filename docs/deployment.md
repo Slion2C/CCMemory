@@ -1,4 +1,4 @@
-# 部署：Tailscale 接入的共享 Hub 与个人自托管
+# 部署：自托管 Hub（原生 HTTPS、同机反代或 Tailscale）
 
 本说明对应 [#62](https://github.com/Slion2C/CCMemory/issues/62)，属于 [#61 部署方案](https://github.com/Slion2C/CCMemory/issues/61)。提供 Ubuntu 24.04/systemd Hub 配置、维护窗口备份与恢复流程；不是已经完成的生产验收报告。
 
@@ -27,6 +27,14 @@ B：手机浏览器 ── Tailscale HTTPS ── 电脑 Serve ── 127.0.0.1:
 
 手机不运行 Runner 或 Agent CLI。网页终端操作的是支持受管执行的电脑上的 Agent，不是在手机恢复或执行会话。
 
+第三种拓扑是 **C：Hub 原生 HTTPS**：
+
+```text
+浏览器 / Runner ── HTTPS/WSS ── 服务器 Hub:443（原生 TLS）
+```
+
+它不需要 Tailscale、SSH 隧道或额外反向代理，但必须显式配置证书、监听地址和精确的 `public-origin`。默认仍是回环 HTTP，不能把未加密的 Hub 直接暴露到网络。
+
 ### 为什么不需要电脑有公网 IP
 
 Tailscale 设备主动联系协调服务，交换连接信息，尝试 NAT 穿透后的 WireGuard 直连；不能直连时由中继转发端到端加密流量。电脑和手机均无公网 IP 也可能连接，**但不能保证每种防火墙/NAT 环境都能直连或达到指定延迟**。排查时人工使用 `tailscale status`、`tailscale ping <设备名>`、`tailscale netcheck`，区分直连与中继；手机流量网络也要实测。
@@ -37,9 +45,10 @@ Tailscale 设备主动联系协调服务，交换连接信息，尝试 NAT 穿�
 
 ## 2. 安全边界与工作范围
 
-- 只把 **`hub` 模式**交给 Tailscale Serve；`local` 无登录认证，禁止通过 Serve、Funnel、端口转发或反向代理暴露。
-- Hub 保持 `127.0.0.1` 监听；使用精确的 `AGENTREPO_PUBLIC_ORIGIN=https://<机器名>.<tailnet>.ts.net`。外部 Origin 不含路径、查询或通配符。
-- 不启用 Funnel，不建立公网网站，不开放 7433 公网入站。Tailscale 网络认证不能代替 Hub 登录和仓库授权。
+- 只暴露 **`hub` 模式**；`local` 无登录认证，禁止通过 Serve、Funnel、端口转发或反向代理暴露。
+- Hub 默认只监听 `127.0.0.1`。使用 Tailscale Serve/同机反代时，配置精确的 `AGENTREPO_PUBLIC_ORIGIN=https://<域名>` 并显式启用 `AGENTREPO_TRUST_SAME_HOST_PROXY=true`（旧名 `AGENTREPO_TRUST_TAILSCALE_SERVE` 仍兼容）；外部 Origin 不含路径、查询或通配符。
+- 使用原生 HTTPS 时，非回环监听必须同时提供 `--tls-cert`、`--tls-key` 和精确的 HTTPS `public-origin`；禁止明文公网监听。
+- 不启用 Funnel；Tailscale 网络认证或反向代理都不能代替 Hub 登录、设备令牌和仓库授权。
 - 不把管理员口令、配对码、访问令牌、设备令牌或 Agent 登录凭据提交到仓库或写进日志。Hub 数据和备份包含敏感历史及认证状态，应限制访问并加密异地副本。
 - Tailscale 登录、共享、ACL、HTTPS、密钥过期设置均由管理员手动处理；不自动关闭密钥过期，不自动改系统休眠、AppArmor 或现有 tailnet 策略。
 - [#65](https://github.com/Slion2C/CCMemory/issues/65)负责 Cookie/限流/令牌管理等加固；[#66](https://github.com/Slion2C/CCMemory/issues/66)负责协议兼容门禁。未完成前按受控试用处理，不能据此开放公网或宣称多团队隔离已经完成。
@@ -107,8 +116,13 @@ sudo install -o root -g root -m 0644 deploy/linux/agentrepo-hub.service \
 
 ```sh
 AGENTREPO_ADMIN_PASSWORD=<独立的长随机管理员口令>
-AGENTREPO_PUBLIC_ORIGIN=https://<Hub机器名>.<tailnet>.ts.net
-AGENTREPO_TRUST_TAILSCALE_SERVE=true
+AGENTREPO_PUBLIC_ORIGIN=https://<Hub域名>
+# 使用同机 Caddy/nginx/Tailscale Serve 时：
+AGENTREPO_TRUST_SAME_HOST_PROXY=true
+# 或使用原生 TLS 时改为：
+# AGENTREPO_LISTEN_HOST=0.0.0.0
+# AGENTREPO_TLS_CERT=/etc/agentrepo/tls/fullchain.pem
+# AGENTREPO_TLS_KEY=/etc/agentrepo/tls/privkey.pem
 ```
 
 备份配置字段如下，值与安装路径一致：
@@ -135,7 +149,32 @@ sudo systemctl start agentrepo-backup.service
 sudo systemctl enable --now agentrepo-backup.timer
 ```
 
-不要在未填写凭据、未检查维护窗口与异地存储前启用 timer。timer 按 UTC 每天 03:00 触发、随机延迟最多 15 分钟，并启用 Persistent（停机期间错过的任务可能在恢复后补跑）；不要误认为按本地时间触发或重启后一定不会立即备份。首次启动失败应阅读本机 journal 并保留证据；分享日志前脱敏。Tailscale 尚未登录时 Hub 仍只在回环可用，不应为排查直接放开监听地址。
+不要在未填写凭据、未检查维护窗口与异地存储前启用 timer。timer 按 UTC 每天 03:00 触发、随机延迟最多 15 分钟，并启用 Persistent（停机期间错过的任务可能在恢复后补跑）；不要误认为按本地时间触发或重启后一定不会立即备份。首次启动失败应阅读本机 journal 并保留证据；分享日志前脱敏。未配置原生 TLS 或反代时，Hub 仍只在回环可用，不应为排查直接放开监听地址。
+
+### 4.3 原生 HTTPS 直连（可选）
+
+如果服务器有可用的证书，可以让 Hub 自己终止 TLS，不再依赖 Caddy/nginx/Tailscale：
+
+```sh
+agentrepo hub \
+  --listen-host 0.0.0.0 \
+  --port 7443 \
+  --data-dir /var/lib/agentrepo \
+  --tls-cert /etc/agentrepo/tls/fullchain.pem \
+  --tls-key /etc/agentrepo/tls/privkey.pem \
+  --public-origin https://hub.example.com:7443
+```
+
+要点：
+
+- 非回环监听缺少 TLS 或 `public-origin` 会在打开数据库前失败；
+- 证书必须包含 `public-origin` 的主机名，且必须在有效期内；
+- 证书更新后需要重启 Hub；
+- 防火墙只开放实际 HTTPS 端口，不能同时开放明文 HTTP 端口；
+- Runner 使用 `--hub-url https://hub.example.com:7443`，控制、终端和 Blob 会自动走 HTTPS/WSS；
+- 此时不要同时启用 `--trust-same-host-proxy`，直接 TLS 与同机代理信任互斥。
+
+如果坚持用同机 Caddy/nginx/Tailscale Serve 终止 TLS，则 Hub 保持回环监听，并启用 `AGENTREPO_TRUST_SAME_HOST_PROXY=true`。
 
 ## 5. Tailscale 接入（全部手动）
 
@@ -143,7 +182,7 @@ sudo systemctl enable --now agentrepo-backup.timer
 
 1. 安装并登录官方 Tailscale 客户端。个人模式电脑/手机使用自己的账号；共享 Hub 使用维护者账号，成员各自登录后接受共享。按 [节点共享文档](https://tailscale.com/docs/features/sharing)确认用户身份、设备 tag 和接收资格等限制，不假设所有跨 tailnet 组合均可用。
 2. 查看机器的完整 `*.ts.net` 名称，开启所需 MagicDNS/HTTPS 功能；证书透明日志会公开证书域名，机器命名不要包含敏感信息。参考 [Serve 文档](https://tailscale.com/docs/features/tailscale-serve)。
-3. 将 Hub 的 `AGENTREPO_PUBLIC_ORIGIN` 填成这个 HTTPS Origin，显式配置 `AGENTREPO_TRUST_TAILSCALE_SERVE=true`，再人工重启 Hub。HTTPS 外部来源缺少该同机代理信任配置会在打开数据库前拒绝启动；此设置不信任任意转发头，也不自动登录 Tailscale 用户。
+3. 将 Hub 的 `AGENTREPO_PUBLIC_ORIGIN` 填成这个 HTTPS Origin，显式配置 `AGENTREPO_TRUST_SAME_HOST_PROXY=true`（旧名 `AGENTREPO_TRUST_TAILSCALE_SERVE` 仍有效），再人工重启 Hub。HTTPS 外部来源缺少该同机代理信任配置会在打开数据库前拒绝启动；此设置不信任任意转发头，也不自动登录 Tailscale 用户。
 4. 在 Hub 主机执行以下示例，只代理已确认是 `hub` 的回环端口：
 
 ```sh

@@ -29,20 +29,22 @@
 
 不要使用新版本的 backup 命令去“试探”旧生产数据库：现有 backup 会以写模式打开 SQLite，可能触发迁移。Hub、local 或 backup 等写模式首次打开数据库都可能应用迁移；新 Hub 的代理配置检查虽在打开数据库前执行，并不保护其他命令免于迁移。只读 verify 不等同于可自动降级。
 
-## 3. 同机 Tailscale Serve 的显式信任
+## 3. 同机 HTTPS 反代 / Tailscale Serve 的显式信任
 
-配置示例（仅在实际使用同机 Serve 时启用）：
+配置示例（仅在实际使用同机 HTTPS 反代或 Serve 时启用）：
 
 ```sh
-AGENTREPO_PUBLIC_ORIGIN=https://YOUR-HUB.YOUR-TAILNET.ts.net
-AGENTREPO_TRUST_TAILSCALE_SERVE=true
+AGENTREPO_PUBLIC_ORIGIN=https://hub.example.com
+AGENTREPO_TRUST_SAME_HOST_PROXY=true
 ```
 
-也可用 Hub 参数 `--trust-tailscale-serve`，显式 `--trust-tailscale-serve=false` 优先于环境变量。只在 Hub 模式读取该环境；无效布尔值报静态错误，不回显原值。Hub 环境模板中的管理员口令默认留空，表示禁用口令登录，不提供可猜中的示例口令；首次部署及本次迁移后必须先配置自己的长随机口令。
+也可用 Hub 参数 `--trust-same-host-proxy`，显式 `--trust-same-host-proxy=false` 优先于环境变量。旧参数 `--trust-tailscale-serve` 与旧环境变量 `AGENTREPO_TRUST_TAILSCALE_SERVE` 仍兼容。只在 Hub 模式读取该环境；无效布尔值报静态错误，不回显原值。Hub 环境模板中的管理员口令默认留空，表示禁用口令登录，不提供可猜中的示例口令；首次部署及本次迁移后必须先配置自己的长随机口令。
+
+原生 HTTPS 直连不需要该信任开关：使用 `--listen-host` 绑定非回环地址，同时提供 `--tls-cert`、`--tls-key` 和精确的 HTTPS `public-origin`；缺少证书或来源会在打开数据库前失败。原生 TLS 与同机反代信任互斥。
 
 规则：
-- 默认不信任代理。非回环 HTTPS public-origin 没有显式开启 Serve 信任时，新 Hub 拒绝启动，并且不会因此打开数据库。
-- 开启信任必须配置精确的非回环 HTTPS 来源，不能是通配、路径或 HTTP Origin；后端仍只监听回环。
+- 默认不信任代理。回环监听配外部 HTTPS public-origin 时，没有显式开启同机代理信任，新 Hub 拒绝启动，并且不会因此打开数据库。
+- 开启信任必须配置精确的非回环 HTTPS 来源，不能是通配、路径或 HTTP Origin；后端仍只监听回环。原生 TLS 直连是独立模式，不需要也不能同时开启该信任。
 - 外部请求必须是回环 TCP 对端，并且外部 Host 或 HTTPS Origin 匹配配置；Host 被同机代理改写为回环时，浏览器的准确 HTTPS Origin 也可确认外部入口。
 - 不使用 Forwarded、X-Forwarded-Proto、X-Forwarded-For 自动确认 TLS 或客户端身份，伪造这些头不会打开外部入口。
 - 明确的本机 HTTP Host/Origin 不按外部代理处理，保留本机管理流程。若代理改写 Host 且无 Origin，无法与本机请求可靠区分；外部非浏览器客户端应保留公开 Host/提供准确 Origin，或使用正常 Bearer API，不依赖不明确的 Cookie 请求。

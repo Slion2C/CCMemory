@@ -90,6 +90,36 @@ func freePort(t *testing.T) int {
 	return port
 }
 
+func TestHubEnvironmentStripsTransportSettings(t *testing.T) {
+	for name, value := range map[string]string{
+		"AGENTREPO_PUBLIC_ORIGIN":         "https://inherited.example",
+		"AGENTREPO_LISTEN_HOST":           "0.0.0.0",
+		"AGENTREPO_TLS_CERT":              "/inherited/cert.pem",
+		"AGENTREPO_TLS_KEY":               "/inherited/key.pem",
+		"AGENTREPO_TRUST_SAME_HOST_PROXY": "true",
+		"AGENTREPO_TRUST_TAILSCALE_SERVE": "true",
+	} {
+		t.Setenv(name, value)
+	}
+	env := hubEnvironment("child-password")
+	joined := strings.Join(env, "\n")
+	for _, name := range []string{
+		"AGENTREPO_PUBLIC_ORIGIN",
+		"AGENTREPO_LISTEN_HOST",
+		"AGENTREPO_TLS_CERT",
+		"AGENTREPO_TLS_KEY",
+		"AGENTREPO_TRUST_SAME_HOST_PROXY",
+		"AGENTREPO_TRUST_TAILSCALE_SERVE",
+	} {
+		if strings.Contains(joined, name+"=") {
+			t.Fatalf("launcher leaked %s to the child Hub", name)
+		}
+	}
+	if !strings.Contains(joined, "AGENTREPO_ADMIN_PASSWORD=child-password") {
+		t.Fatal("launcher did not inject the child password")
+	}
+}
+
 func TestStartStopWithFakeChild(t *testing.T) {
 	child := newFakeChild()
 	var spawned Spec

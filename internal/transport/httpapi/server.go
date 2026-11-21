@@ -87,7 +87,8 @@ type Server struct {
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
 	PublicOrigins map[string]bool
-	// TrustTailscaleServe explicitly trusts a same-host loopback Serve proxy.
+	// TrustTailscaleServe is the legacy field name for an explicitly trusted
+	// same-host loopback HTTPS proxy (Tailscale Serve, Caddy, nginx, ...).
 	// It never enables identity-based login or forwarded-header inference.
 	TrustTailscaleServe bool
 	loginLimitOnce      sync.Once
