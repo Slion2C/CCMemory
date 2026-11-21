@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	records "agentrepo/internal/terminal/internal/records"
@@ -96,6 +97,7 @@ type launchRecord struct {
 	spec   Spec
 	state  State
 	launch Launch
+	path   string
 }
 
 // launchRecords reads the whole launch registry once, oldest first. States, the
@@ -141,6 +143,7 @@ func (m *Manager) readLaunchRecord(path string) (launchRecord, bool) {
 		spec:   spec,
 		state:  state,
 		launch: m.observedLaunch(spec, state, stateExists),
+		path:   path,
 	}, true
 }
 
@@ -256,6 +259,47 @@ func trimJSONSuffix(name string) string {
 	return name[:len(name)-len(".json")]
 }
 
+// sessionOpenEntry is the per-session-key single-flight lock plus the number of
+// goroutines holding or waiting for it. Reference counting removes the entry
+// when the last waiter releases it, so a long-lived service does not retain one
+// mutex per session forever.
+type sessionOpenEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockSessionOpen returns the release func for the session key's open lock and
+// blocks until that key is free. The returned func must be called exactly once.
+//
+// Launch already holds m.mu for the registry checks, so concurrent calls cannot
+// pass the reservation. This lock additionally makes the injected Open hook
+// itself single-flight per native copy: a hook that blocks (a real process
+// spawn) must never be entered twice for one session, and a caller that later
+// opens outside the registry mutex still gets the same guarantee.
+func (m *Manager) lockSessionOpen(key string) func() {
+	m.openMu.Lock()
+	if m.openLocks == nil {
+		m.openLocks = map[string]*sessionOpenEntry{}
+	}
+	entry := m.openLocks[key]
+	if entry == nil {
+		entry = &sessionOpenEntry{}
+		m.openLocks[key] = entry
+	}
+	entry.refs++
+	m.openMu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.openMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.openLocks, key)
+		}
+		m.openMu.Unlock()
+	}
+}
+
 // claimSession is the ticket #12 atomic reservation. Caller holds m.mu.
 func (m *Manager) claimSession(spec Spec) error {
 	// Keep validating the public catalog key even though home-scoped locks no
@@ -269,6 +313,15 @@ func (m *Manager) claimSession(spec Spec) error {
 		return err
 	}
 
+	// A worker that vanished without exit evidence leaves an unknown record and,
+	// after a Runner crash, a stale reservation. Both would otherwise wedge the
+	// session forever with no Hub-side way to confirm the death. The worker lock
+	// is the authority: a free lock beyond the startup grace window means no
+	// worker is driving the copy, and the native probe already ran, so a live
+	// Agent would still be fenced by its own native lock.
+	if err := m.reclaimVanishedLocked(spec); err != nil {
+		return err
+	}
 	// Existing registry records block first: this also covers launches written
 	// before reservations existed and records seeded by hand.
 	if blocking, ok := m.blockingLaunch(spec); ok {

@@ -27,7 +27,7 @@ UNIT = "agentrepo-runner.service"
 LABEL = "com.agentrepo.runner"
 OWNER = "agentrepo-runner-tools-v1"
 KEYS = {"schema_version", "binary", "data_dir", "hub_url", "device_name",
-        "codex_home", "claude_home", "codex_bin", "claude_bin", "path"}
+        "codex_home", "claude_home", "codex_bin", "claude_bin", "path", "session_policy", "tailnet", "tailnet_hostname", "agent_proxy", "agent_no_proxy"}
 REQUIRED = {"schema_version", "binary", "data_dir", "hub_url", "device_name"}
 
 
@@ -188,6 +188,28 @@ def validate_config(data, config_path=None):
     for key in ("codex_home", "claude_home", "codex_bin", "claude_bin"):
         if key in data:
             canonical(data[key], exists=True)
+    if "session_policy" in data:
+        require(data["session_policy"] in ("sync", "connect-only"),
+                "session_policy must be sync or connect-only")
+    if "agent_proxy" in data:
+        proxy = data["agent_proxy"]
+        require(isinstance(proxy, str) and proxy.strip() == proxy and proxy
+                and not any(c.isspace() for c in proxy) and "?" not in proxy and "#" not in proxy,
+                "agent_proxy must be a credential-free proxy URL without query or whitespace")
+        require(re.fullmatch(r"(https?|socks5h?)://[^/@]+", proxy) is not None,
+                "agent_proxy must not embed credentials or a path")
+    if "agent_no_proxy" in data:
+        require("agent_proxy" in data, "agent_no_proxy requires agent_proxy")
+        entries = data["agent_no_proxy"]
+        require(isinstance(entries, str) and entries and not any(c.isspace() for c in entries),
+                "agent_no_proxy must be a comma-separated list without whitespace")
+    if "tailnet" in data:
+        require(type(data["tailnet"]) is bool, "tailnet must be a boolean")
+    if "tailnet_hostname" in data:
+        require(data.get("tailnet") is True, "tailnet_hostname requires tailnet: true")
+        require(isinstance(data["tailnet_hostname"], str)
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", data["tailnet_hostname"]),
+                "tailnet_hostname must be a lowercase DNS label")
     if "path" in data:
         require(isinstance(data["path"], list) and bool(data["path"]), "path must be a nonempty array")
         for item in data["path"]:
@@ -389,6 +411,16 @@ def runner_args(config, pairing=None):
     for key in ("codex_home", "claude_home", "codex_bin", "claude_bin"):
         if key in config:
             result += ["--" + key.replace("_", "-"), config[key]]
+    if "session_policy" in config:
+        result += ["--session-policy", config["session_policy"]]
+    if "agent_proxy" in config:
+        result += ["--agent-proxy", config["agent_proxy"]]
+        if "agent_no_proxy" in config:
+            result += ["--agent-no-proxy", config["agent_no_proxy"]]
+    if config.get("tailnet"):
+        result += ["--tailnet"]
+        if "tailnet_hostname" in config:
+            result += ["--tailnet-hostname", config["tailnet_hostname"]]
     if pairing:
         result += ["--pair-token", pairing]
     return result

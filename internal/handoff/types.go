@@ -583,6 +583,9 @@ type Source struct {
 	DeviceID  string
 	CWD       string
 	CopyID    string
+	// ConnectOnly marks a lineage whose content never reached the Hub. Such a
+	// source cannot be handed off or migrated: the target would be empty.
+	ConnectOnly bool
 }
 
 // SourceResolver is the consumer-side port for proving that a source lineage

@@ -1,0 +1,14 @@
+# Redacted Clash Verge Rev sample. Only the keys this feature reads are real;
+# subscription URLs, tokens and proxy nodes are removed.
+verge_mixed_port: 7897
+verge_port: 7898
+verge_socks_port: 7899
+enable_system_proxy: true
+enable_tun_mode: false
+system_proxy_bypass: "localhost,127.0.0.1,192.168.0.0/16"
+proxy_auto_config: false
+use_default_bypass: true
+language: zh
+clash_core: verge-mihomo
+verge_conf_path: ""
+app_log_level: info

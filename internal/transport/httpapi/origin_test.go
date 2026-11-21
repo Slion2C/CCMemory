@@ -4,7 +4,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParsePublicOrigins(t *testing.T) {
@@ -94,6 +96,88 @@ func TestLocalModeStillRejectsExternalOrigin(t *testing.T) {
 	same := callHost(t, srv, http.MethodPost, "/api/refresh", "127.0.0.1:7433", "http://127.0.0.1:7433", "{}")
 	if same.Code != http.StatusOK {
 		t.Fatalf("local same origin = %d %s", same.Code, same.Body.String())
+	}
+}
+
+// The Hub installs the embedded node's certificate domain after the loopback
+// listener is already serving requests, so AddTailnetDomain races every request
+// that reads the host/origin allow-lists. This test drives both sides hard; with
+// -race it catches the fatal concurrent map read/write, and without it pins the
+// normalization (trim, lower-case, trailing root dot) and matching behaviour.
+func TestAddTailnetDomainConcurrentWithOriginReads(t *testing.T) {
+	const domain = "mibook-embed.tail8a7068.ts.net"
+	srv := &Server{AllowedHosts: Hosts("7434")}
+	// Reads must observe the domain once it is installed, whatever spelling the
+	// browser used.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if !srv.hostAllowed("127.0.0.1:7434") {
+					t.Errorf("loopback host stopped matching during AddTailnetDomain")
+					return
+				}
+				if !srv.originAllowed("127.0.0.1:7434", "http://127.0.0.1:7434") {
+					t.Errorf("same-origin http stopped matching during AddTailnetDomain")
+					return
+				}
+				// Before the domain lands these are false; afterwards true.
+				_ = srv.originAllowed("127.0.0.1:7434", "https://MIBOOK-EMBED.tail8a7068.ts.net")
+				_ = srv.originAllowed("127.0.0.1:7434", "http://"+domain)
+				_ = srv.tailnetDomainAllowed("MiBook-Embed.Tail8A7068.ts.net.")
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				srv.AddTailnetDomain("  MIBOOK-Embed.Tail8A7068.ts.net. ")
+			}
+		}()
+	}
+	// Wait for the writers first, then stop the readers: AddTailnetDomain must
+	// not be called after the reads stop (that would hide the race).
+	deadline := time.Now().Add(5 * time.Second)
+	for !srv.tailnetDomainAllowed(domain) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+
+	if !srv.tailnetDomainAllowed(domain) {
+		t.Fatal("normalized domain was not installed")
+	}
+	if !srv.hostAllowed("MiBook-Embed.Tail8A7068.ts.net") {
+		t.Fatal("domain Host header was not allowed")
+	}
+	if !srv.hostAllowed(domain + ":443") {
+		t.Fatal("domain:443 Host header was not allowed")
+	}
+	if !srv.originAllowed("127.0.0.1:7434", "https://MIBOOK-EMBED.tail8a7068.ts.net./") {
+		t.Fatal("normalized tailnet HTTPS origin was not accepted")
+	}
+	if srv.originAllowed("127.0.0.1:7434", "https://other.tail8a7068.ts.net") {
+		t.Fatal("an unlisted tailnet domain reached the origin allow-list")
+	}
+	// A plain-http Origin naming the certificate domain must stay rejected.
+	if srv.originAllowed("127.0.0.1:7434", "http://"+domain) {
+		t.Fatal("plain http origin on the certificate domain was accepted")
+	}
+	// Adding the same domain again is a no-op, and an empty input is ignored.
+	srv.AddTailnetDomain(domain)
+	srv.AddTailnetDomain("   ")
+	if !srv.hostAllowed(domain + ":443") {
+		t.Fatal("repeat AddTailnetDomain dropped the host entry")
 	}
 }
 

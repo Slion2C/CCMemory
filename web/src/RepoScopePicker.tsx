@@ -80,7 +80,7 @@ export default function RepoScopePicker({ value, onChange, disabled = false }: {
         <>
           {loading && <p className="new-session-note">正在读取仓库…</p>}
           {error && <p role="status" className="new-session-note">{error}</p>}
-          {!loading && repositories.length === 0 && !error && <p className="new-session-note">尚无可选仓库。可用规范标识引导首次设备接入。</p>}
+          {!loading && repositories.length === 0 && !error && <p className="new-session-note">尚无可选仓库。</p>}
           <div className="repo-scope-list">
             {repositories.map((repo) => (
               <label className="scope-choice" key={repo.repoKey}>

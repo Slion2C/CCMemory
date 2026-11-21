@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"agentrepo/internal/agentcatalog"
 	app "agentrepo/internal/app"
@@ -84,6 +85,168 @@ func TestRunnerLiveDefaults(t *testing.T) {
 	}
 	if cfg.DeltaInterval != livesync.DefaultDeltaInterval || cfg.DeltaBytesPerHour != 256<<20 {
 		t.Fatalf("delta defaults = %s / %d", cfg.DeltaInterval, cfg.DeltaBytesPerHour)
+	}
+	if cfg.CanonicalInterval != 0 {
+		t.Fatalf("canonical interval must stay unset so the engine resolves the default, got %s", cfg.CanonicalInterval)
+	}
+	if cfg.LiveProjection {
+		t.Fatal("projection must be off by default")
+	}
+}
+
+func TestRunnerLiveIntervalFlags(t *testing.T) {
+	cfg, err := parseArgsOutput([]string{
+		"runner", "--data-dir", t.TempDir(), "--hub-url", "http://127.0.0.1:9",
+		"--canonical-interval", "8s", "--live-projection",
+	}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CanonicalInterval != 8*time.Second || !cfg.LiveProjection {
+		t.Fatalf("explicit live flags = %s / %t", cfg.CanonicalInterval, cfg.LiveProjection)
+	}
+	// A faster delta interval alone stays valid: the engine follows it with a
+	// shorter canonical quiet period instead of the CLI pinning five seconds.
+	fast, err := parseArgsOutput([]string{
+		"runner", "--data-dir", t.TempDir(), "--hub-url", "http://127.0.0.1:9",
+		"--delta-interval", "2s",
+	}, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fast.CanonicalInterval != 0 || fast.DeltaInterval != 2*time.Second {
+		t.Fatalf("fast delta without canonical flag = %s / %s", fast.CanonicalInterval, fast.DeltaInterval)
+	}
+	for _, bad := range []string{"0", "-1s"} {
+		if _, err := parseArgsOutput([]string{
+			"runner", "--data-dir", t.TempDir(), "--hub-url", "http://127.0.0.1:9",
+			"--canonical-interval", bad,
+		}, discard()); err == nil {
+			t.Fatalf("explicit --canonical-interval %s must be rejected; leave it unset for the default, or use --delta-interval 0 to stop live sync", bad)
+		}
+	}
+}
+
+// TestRunnerIntervalAndBudgetValidation is table-driven because every one of
+// these flags has a documented boundary: both intervals use zero as "off",
+// while the byte budget has no "unlimited" value.
+func TestRunnerIntervalAndBudgetValidation(t *testing.T) {
+	base := []string{"runner", "--data-dir", t.TempDir(), "--hub-url", "http://127.0.0.1:9"}
+	cases := []struct {
+		name    string
+		flags   []string
+		wantErr string
+		check   func(*testing.T, app.Config)
+	}{
+		{
+			name:  "checkpoint interval zero disables",
+			flags: []string{"--checkpoint-interval", "0"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.CheckpointInterval != 0 {
+					t.Fatalf("checkpoint interval = %s", cfg.CheckpointInterval)
+				}
+			},
+		},
+		{
+			name:  "checkpoint interval positive",
+			flags: []string{"--checkpoint-interval", "6h"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.CheckpointInterval != 6*time.Hour {
+					t.Fatalf("checkpoint interval = %s", cfg.CheckpointInterval)
+				}
+			},
+		},
+		{
+			name:    "checkpoint interval negative",
+			flags:   []string{"--checkpoint-interval", "-1h"},
+			wantErr: "--checkpoint-interval",
+		},
+		{
+			name:  "delta interval zero disables live sync",
+			flags: []string{"--delta-interval", "0"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.DeltaInterval != 0 || cfg.CanonicalInterval != 0 {
+					t.Fatalf("delta/canonical = %s / %s", cfg.DeltaInterval, cfg.CanonicalInterval)
+				}
+			},
+		},
+		{
+			name:  "delta interval positive",
+			flags: []string{"--delta-interval", "2s"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.DeltaInterval != 2*time.Second {
+					t.Fatalf("delta interval = %s", cfg.DeltaInterval)
+				}
+			},
+		},
+		{
+			name:    "delta interval negative",
+			flags:   []string{"--delta-interval", "-1s"},
+			wantErr: "--delta-interval",
+		},
+		{
+			name:  "byte budget positive",
+			flags: []string{"--delta-bytes-per-hour", "1024"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.DeltaBytesPerHour != 1024 {
+					t.Fatalf("byte budget = %d", cfg.DeltaBytesPerHour)
+				}
+			},
+		},
+		{
+			name:  "byte budget upper range",
+			flags: []string{"--delta-bytes-per-hour", "1099511627776"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.DeltaBytesPerHour != 1<<40 {
+					t.Fatalf("byte budget = %d", cfg.DeltaBytesPerHour)
+				}
+			},
+		},
+		{
+			name:    "byte budget zero",
+			flags:   []string{"--delta-bytes-per-hour", "0"},
+			wantErr: "--delta-bytes-per-hour",
+		},
+		{
+			name:    "byte budget negative",
+			flags:   []string{"--delta-bytes-per-hour", "-1"},
+			wantErr: "--delta-bytes-per-hour",
+		},
+		{
+			name:  "canonical interval explicit positive",
+			flags: []string{"--canonical-interval", "8s"},
+			check: func(t *testing.T, cfg app.Config) {
+				if cfg.CanonicalInterval != 8*time.Second {
+					t.Fatalf("canonical interval = %s", cfg.CanonicalInterval)
+				}
+			},
+		},
+		{
+			name:    "canonical interval explicit zero stays rejected",
+			flags:   []string{"--canonical-interval", "0"},
+			wantErr: "--canonical-interval",
+		},
+		{
+			name:    "canonical interval negative stays rejected",
+			flags:   []string{"--canonical-interval", "-1s"},
+			wantErr: "--canonical-interval",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append(append([]string{}, base...), tc.flags...)
+			cfg, err := parseArgsOutput(args, discard())
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want it to name %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.check(t, cfg)
+		})
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -181,6 +180,32 @@ func (b *Bridge) WriteInput(p []byte) (int, error) {
 	}
 	b.lastInput = time.Now()
 	return b.pty.Write(p)
+}
+
+// lockInput acquires the shared PTY input lock for one HTTP request. Unlike a
+// plain Lock it gives up when the caller's context ends, so a request that
+// already timed out while /checkpoint-gate held the lock never delivers a stale
+// prompt into the PTY ("ghost input"). A lock acquired after the caller gave up
+// is released instead of being leaked.
+func (b *Bridge) lockInput(ctx context.Context) bool {
+	if b.inputMu.TryLock() {
+		return true
+	}
+	acquired := make(chan struct{})
+	go func() {
+		b.inputMu.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		return true
+	case <-ctx.Done():
+		go func() {
+			<-acquired
+			b.inputMu.Unlock()
+		}()
+		return false
+	}
 }
 
 // resize clamps, applies and broadcasts an explicit browser size. It is the
@@ -439,6 +464,38 @@ func (b *Bridge) control(client *bridgeClient, data []byte) {
 	}
 }
 
+// workerChannelTokens are the two independent bearer secrets of one worker
+// channel. The control token is published in the endpoint file for the service;
+// the hook token is only injected into the Agent's environment. Keeping them
+// separate means a process that can read the Agent's environment (any hook
+// command, shell tool or prompt-injected command) cannot drive the PTY, hold the
+// checkpoint gate or read the terminal.
+type workerChannelTokens struct {
+	Control string
+	Hook    string
+}
+
+// newWorkerChannelTokens generates both random 32-byte bearer secrets.
+func newWorkerChannelTokens() (workerChannelTokens, error) {
+	tokens := workerChannelTokens{}
+	for _, destination := range []*string{&tokens.Control, &tokens.Hook} {
+		random := make([]byte, 32)
+		if _, err := rand.Read(random); err != nil {
+			return workerChannelTokens{}, err
+		}
+		*destination = hex.EncodeToString(random)
+	}
+	return tokens, nil
+}
+
+// workerRequestAuthorized is the authentication rule shared by every loopback
+// route: the exact bearer token and no browser Origin. A page can never reach
+// the worker directly.
+func workerRequestAuthorized(r *http.Request, token string) bool {
+	return r.Header.Get("Origin") == "" &&
+		constantTimeMatch(r.Header.Get("Authorization"), "Bearer "+token)
+}
+
 // workerChannel is the worker's loopback listener for the service proxy. The
 // endpoint file appears only while the worker is alive.
 type workerChannel struct {
@@ -447,30 +504,34 @@ type workerChannel struct {
 	path     string
 }
 
-// listenWorkerChannel binds 127.0.0.1:0, generates the random bearer token, and
-// publishes <data-dir>/launches/<id>.endpoint for the service to read.
-func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) (*workerChannel, terminal.WorkerEndpoint, error) {
+// listenWorkerChannel binds 127.0.0.1:0, generates the two independent bearer
+// tokens, and publishes <data-dir>/launches/<id>.endpoint for the service to
+// read. Only the control token is published; the hook token is returned to the
+// caller so it can be injected into the Agent alone.
+func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) (*workerChannel, terminal.WorkerEndpoint, string, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法监听网页终端通道：%w", err)
+		return nil, terminal.WorkerEndpoint{}, "", fmt.Errorf("无法监听网页终端通道：%w", err)
 	}
-	random := make([]byte, 32)
-	if _, err := rand.Read(random); err != nil {
+	tokens, err := newWorkerChannelTokens()
+	if err != nil {
 		_ = listener.Close()
-		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法生成网页终端凭据：%w", err)
+		return nil, terminal.WorkerEndpoint{}, "", fmt.Errorf("无法生成网页终端凭据：%w", err)
 	}
-	token := hex.EncodeToString(random)
 	path := records.EndpointPathFor(specPath)
-	endpoint := terminal.WorkerEndpoint{Address: listener.Addr().String(), Token: token}
+	endpoint := terminal.WorkerEndpoint{Address: listener.Addr().String(), Token: tokens.Control}
 	if err := records.Write(path, endpoint); err != nil {
 		_ = listener.Close()
-		return nil, terminal.WorkerEndpoint{}, fmt.Errorf("无法写入网页终端通道信息：%w", err)
+		return nil, terminal.WorkerEndpoint{}, "", fmt.Errorf("无法写入网页终端通道信息：%w", err)
 	}
 
 	handler := http.NewServeMux()
-	handler.HandleFunc("POST /hook", hookHandler(token, onHook))
+	// The hook route accepts only the least-privilege hook token. The control
+	// routes below accept only the control token, which never leaves the worker
+	// and service metadata, so an Agent cannot escalate its own launch.
+	handler.HandleFunc("POST /hook", hookHandler(tokens.Hook, onHook))
 	handler.HandleFunc("POST /input", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		if !workerRequestAuthorized(r, tokens.Control) {
 			http.Error(w, "forbidden", 403)
 			return
 		}
@@ -483,8 +544,19 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 			http.Error(w, "invalid input", 400)
 			return
 		}
-		b.inputMu.Lock()
+		// A timed-out caller must not deliver a stale prompt: /checkpoint-gate can
+		// hold this lock for up to 12 seconds while the caller's request is
+		// already gone. Acquire cancellation-aware, then re-check the context
+		// after the lock is held.
+		if !b.lockInput(r.Context()) {
+			http.Error(w, "request cancelled", http.StatusRequestTimeout)
+			return
+		}
 		defer b.inputMu.Unlock()
+		if r.Context().Err() != nil {
+			http.Error(w, "request cancelled", http.StatusRequestTimeout)
+			return
+		}
 		if b.paused {
 			http.Error(w, "input closed", 409)
 			return
@@ -530,7 +602,7 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 	// Hold the common PTY input lock only while the authenticated request is alive.
 	// A disconnected Runner releases the gate without re-opening a stopped worker.
 	handler.HandleFunc("POST /checkpoint-gate", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		if !workerRequestAuthorized(r, tokens.Control) {
 			http.Error(w, "forbidden", 403)
 			return
 		}
@@ -553,7 +625,7 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 		}
 	})
 	handler.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		if !workerRequestAuthorized(r, tokens.Control) {
 			http.Error(w, "forbidden", 403)
 			return
 		}
@@ -566,11 +638,10 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 		w.WriteHeader(http.StatusNoContent)
 	})
 	handler.HandleFunc("/terminal", func(w http.ResponseWriter, r *http.Request) {
-		// The service is the only legitimate client: random bearer token, no
-		// browser Origin. A page can never reach the worker directly.
-		authorized := subtle.ConstantTimeCompare(
-			[]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1
-		if r.Method != http.MethodGet || r.Header.Get("Origin") != "" || !authorized {
+		// The service is the only legitimate client: control bearer token, no
+		// browser Origin. A page can never reach the worker directly, and the
+		// hook token (Agent-visible) cannot read the terminal either.
+		if r.Method != http.MethodGet || !workerRequestAuthorized(r, tokens.Control) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -578,7 +649,7 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 	})
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: handler}
 	go func() { _ = server.Serve(listener) }()
-	return &workerChannel{server: server, listener: listener, path: path}, endpoint, nil
+	return &workerChannel{server: server, listener: listener, path: path}, endpoint, tokens.Hook, nil
 }
 
 // Close stops the loopback listener and removes the endpoint record. It never

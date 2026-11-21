@@ -4,6 +4,7 @@
   "data_dir": "/home/REPLACE_WITH_USER/.local/share/agentrepo/runner-data",
   "hub_url": "https://REPLACE_WITH_HUB_FQDN.ts.net",
   "device_name": "REPLACE_WITH_DEVICE_NAME",
+  "session_policy": "sync",
   "path": [
     "/usr/local/bin",
     "/usr/bin"

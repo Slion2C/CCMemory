@@ -15,8 +15,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
 	"agentrepo/internal/platform/processjob"
@@ -84,6 +86,11 @@ type ProtocolRunner struct {
 	// the version (Hub head, lease claim, runtime, file size and mtime) still
 	// matches. Off by default: the synchronous path is unchanged.
 	NativeReadAsync bool
+	// PrefixDigests is shared with the device-side live worker so the protocol
+	// observation pool and the live preparation pool do not each rehash the whole
+	// acknowledged prefix of one appended native file. Nil keeps the uncached
+	// strict read.
+	PrefixDigests *livesync.PrefixDigestCache
 	// CheckpointInterval captures a native checkpoint for each lease this
 	// Runner holds at most this often. Zero disables periodic capture; explicit
 	// Hub requests are still answered.
@@ -100,9 +107,12 @@ type ProtocolRunner struct {
 	observeNext        int
 	observationBacklog bool
 	OnActivated        func(string)
-	Prepare            func(context.Context, string, *ProtocolRunner) error
-	Selection          map[string]string
-	DiscoverNew        func(context.Context, ProtocolReceipt) (sessions.Session, bool, error)
+	// PrepareStep runs the device-side preparation of one Step with the snapshot
+	// that Step already fetched, so preparation does not re-read the whole Hub
+	// state on every tick.
+	PrepareStep func(context.Context, string, *ProtocolRunner, lineage.Snapshot) error
+	Selection   map[string]string
+	DiscoverNew func(context.Context, ProtocolReceipt) (sessions.Session, bool, error)
 
 	Dir       string
 	Transport ProtocolTransport
@@ -157,7 +167,29 @@ type ProtocolRunner struct {
 	captureDone  chan struct{}
 	// observations holds the asynchronous observation jobs; see observation_jobs.go.
 	observations *observationQueue
+	// HeartbeatInterval throttles lease and reservation renewals on the Step path.
+	// Zero renews on every pass, which is the historical behavior tests rely on.
+	HeartbeatInterval time.Duration
+	// Clock is the time source for renewal scheduling. Nil uses the wall clock.
+	Clock func() time.Time
+	// lastHeartbeat records when each lease or initializing run was last renewed.
+	// Only the Step path writes it.
+	lastHeartbeat map[string]time.Time
+	// actionSeq counts protocol writes this Runner attempted. Step uses it to
+	// decide whether a pass could have changed remote state.
+	actionSeq atomic.Uint64
+	// blockingPublish makes every workspace checkpoint publication synchronous
+	// while a closer or handoff stop is converging. Close and StopForHandoff raise
+	// it: a background transfer that outlives runtime.release would be a request
+	// whose durable evidence was already reported without it.
+	blockingPublish atomic.Bool
 }
+
+// BlockingPublish reports whether checkpoint publications must complete
+// synchronously before a close or handoff stop may release anything. The
+// checkpoint job wrapper uses it to treat an otherwise periodic capture as
+// terminal.
+func (p *ProtocolRunner) BlockingPublish() bool { return p.blockingPublish.Load() }
 
 func protocolID() string { var b [16]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 
@@ -191,6 +223,16 @@ func (p *ProtocolRunner) Bind(device, runtime string) error {
 	if !p.stopObservations() {
 		return errors.New("observation workers did not stop before rebind")
 	}
+	// A capture pass carries the old token and runtime in its clone. Stopping the
+	// worker here is the symmetric half of Close: an accepted rebind must not leave
+	// a background capture running against identity that no longer exists. The
+	// Once is reset because a stopped worker must be startable again by this
+	// runner's next lease.
+	if !p.stopCaptureWorker() {
+		return errors.New("capture workers did not stop before rebind")
+	}
+	p.captureStart = sync.Once{}
+	p.captureStop, p.captureDone = nil, nil
 	p.device, p.runtimeID = device, runtime
 	p.processes = map[string]ManagedProcess{}
 	p.receipts = map[string]ProtocolReceipt{}
@@ -250,12 +292,40 @@ func (p *ProtocolRunner) Send(ctx context.Context, token string, q lineage.Reque
 	if q.RequestID == "" {
 		q.RequestID = protocolID()
 	}
+	// Count the attempt, not the success: a lost ACK may have committed too.
+	// Step compares this counter to know whether its snapshot is still current.
+	p.actionSeq.Add(1)
 	res, err := p.Transport.ProtocolAction(ctx, token, q)
 	if err != nil {
 		return res, fmt.Errorf("协议动作 %s：%w", q.Action, err)
 	}
 	return res, nil
 }
+
+// snapshotAfterWrites re-reads the Hub snapshot only when this pass attempted a
+// protocol write since seqBefore. Without a write the earlier snapshot is still
+// current, so an idle Runner skips an extra full-state round trip. When the
+// snapshot is re-read, the caller's state and copy maps are rebuilt in place so
+// later steps see the new rows.
+func (p *ProtocolRunner) snapshotAfterWrites(ctx context.Context, token string, seqBefore uint64, snap lineage.Snapshot, states map[string]lineage.State, copies map[string]lineage.Copy) (lineage.Snapshot, error) {
+	if p.actionSeq.Load() == seqBefore {
+		return snap, nil
+	}
+	fresh, err := p.Transport.ProtocolSnapshot(ctx, token)
+	if err != nil {
+		return snap, err
+	}
+	clear(states)
+	for _, s := range fresh.States {
+		states[s.ID] = s
+	}
+	clear(copies)
+	for _, c := range fresh.Copies {
+		copies[c.ID] = c
+	}
+	return fresh, nil
+}
+
 func (p *ProtocolRunner) register(ctx context.Context, snap lineage.Snapshot) error {
 	if snap.Runtime.ID == p.runtimeID {
 		p.runtime = snap.Runtime
@@ -327,13 +397,18 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		}
 		return lineage.ErrFenced
 	}
-	if p.Prepare != nil {
-		if err = p.Prepare(ctx, token, p); err != nil {
+	if p.PrepareStep != nil {
+		// Preparation writes protocol actions, so a fresh snapshot is only needed
+		// when this pass actually sent one.
+		seqBefore := p.actionSeq.Load()
+		if err = p.PrepareStep(ctx, token, p, snap); err != nil {
 			return err
 		}
-		snap, err = p.Transport.ProtocolSnapshot(ctx, token)
-		if err != nil {
-			return err
+		if p.actionSeq.Load() != seqBefore {
+			snap, err = p.Transport.ProtocolSnapshot(ctx, token)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	states := map[string]lineage.State{}
@@ -344,6 +419,7 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 	for _, c := range snap.Copies {
 		copies[c.ID] = c
 	}
+	receiptSeq := p.actionSeq.Load()
 	for id, r := range p.receipts {
 		if r.Phase == "acknowledged" && p.processes[id] == nil {
 			continue
@@ -414,16 +490,12 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 			}
 		}
 	}
-	snap, err = p.Transport.ProtocolSnapshot(ctx, token)
+	snap, err = p.snapshotAfterWrites(ctx, token, receiptSeq, snap, states, copies)
 	if err != nil {
 		return err
 	}
-	states = map[string]lineage.State{}
-	for _, s := range snap.States {
-		states[s.ID] = s
-	}
 	// A prepared Hub start must not wait behind unrelated history reads.
-	if p.Prepare != nil {
+	if p.PrepareStep != nil {
 		for _, s := range snap.States {
 			if s.Reservation != nil && s.Reservation.Runtime == p.runtime && s.Reservation.CopyID != "" {
 				if _, done := p.receipts[s.Reservation.RunID]; done {
@@ -450,6 +522,7 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		start = 0
 	}
 	p.observationBacklog = false
+	observeSeq := p.actionSeq.Load()
 	for i := start; i < len(items); i++ {
 		item := items[i]
 		p.observeNext = i + 1
@@ -490,12 +563,15 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 		p.observeNext = 0
 	}
 	// Re-read after uploads. Reservation expectations are checked at commit;
-	// no stale snapshot can manufacture an acquired lease.
-	snap, err = p.Transport.ProtocolSnapshot(ctx, token)
+	// no stale snapshot can manufacture an acquired lease. A pass that observed
+	// nothing new sent no write, so its earlier snapshot stays current.
+	snap, err = p.snapshotAfterWrites(ctx, token, observeSeq, snap, states, copies)
 	if err != nil {
 		return err
 	}
-	for _, s := range snap.States {
+	p.forgetStaleRenewals(snap)
+	for _, previous := range snap.States {
+		s := states[previous.ID]
 		if run := s.Runs[s.CurrentRun]; run.State == "pending" && run.Runtime == p.runtime && s.Reservation == nil && s.Lease != nil && s.Lease.Mode == "observed" && s.Lease.Runtime == p.runtime && s.Lease.CopyID == run.CopyID {
 			res, err := p.action(ctx, lineage.Request{Action: "start.reserve", LineageID: s.ID, Copy: lineage.Copy{ID: run.CopyID}, RunID: run.ID, ReservationID: "start-" + run.ID, ExpectedHead: s.HistoryHead, Claim: s.Lease.Claim})
 			if err != nil {
@@ -504,8 +580,8 @@ func (p *ProtocolRunner) Step(ctx context.Context, token string) error {
 			s = *res.State
 		}
 		if reserve := s.Reservation; reserve != nil && reserve.Runtime == p.runtime {
-			for _, c := range snap.Copies {
-				if c.ID == reserve.CopyID {
+			for _, copy := range snap.Copies {
+				if c := copies[copy.ID]; c.ID == reserve.CopyID {
 					if err = p.start(ctx, s, c); err != nil {
 						return err
 					}
@@ -624,6 +700,14 @@ func (p *ProtocolRunner) startCaptureWorker() {
 // the frozen tail itself, or a manual save could never reach its exact cut while the
 // step path defers record bodies.
 func (p *ProtocolRunner) captureClone(token string) *ProtocolRunner {
+	// The periodic throttle map is shared by every clone. A runner constructed
+	// without Bind (tests, embedded callers) has no map yet; allocate it here, on
+	// the scheduling goroutine before the job is handed to the worker, so the
+	// write-before-read invariant holds for the shared map itself. captureDue also
+	// performs a defensive check because a clone may be built directly.
+	if p.lastCapture == nil {
+		p.lastCapture = map[string]time.Time{}
+	}
 	return &ProtocolRunner{
 		Transport: p.Transport, CheckpointInterval: p.CheckpointInterval, Dir: p.Dir, Adapters: p.Adapters,
 		StoppedHistory: p.StoppedHistory, CapturedHistory: p.CapturedHistory, Capture: p.Capture, Publish: p.Publish,
@@ -670,6 +754,14 @@ func (p *ProtocolRunner) stopCaptureWorker() bool {
 func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) {
 	if p.Capture == nil || (p.StoppedHistory == nil && p.StoppedHistoryStream == nil) || (p.CapturedHistory == nil && p.CapturedHistoryStream == nil) || p.Publish == nil {
 		return
+	}
+	// Every path below records the attempt time for the periodic throttle. A
+	// runner constructed without Bind (or a clone built directly) starts with a
+	// nil map, so initialize it before the first write; reading a nil map is legal
+	// but writing one panics. The first-frame semantics are unchanged: no last
+	// attempt means the periodic capture is due immediately.
+	if p.lastCapture == nil {
+		p.lastCapture = map[string]time.Time{}
 	}
 	copies := map[string]lineage.Copy{}
 	for _, c := range snap.Copies {
@@ -1110,6 +1202,11 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 		var known *AcquisitionError
 		if errors.As(err, &known) {
 			failure = known.Failure
+			// Every refusal must keep an operator-readable reason: the Hub shows
+			// the message, and a bare code such as native_busy is not actionable.
+			if failure.Message == "" && known.Err != nil {
+				failure.Message = known.Error()
+			}
 		}
 		receipt.Failure = &failure
 		receipt.Phase = "failed"
@@ -1145,6 +1242,7 @@ func (p *ProtocolRunner) start(ctx context.Context, s lineage.State, c lineage.C
 	}
 	receipt.Run = res.State.Runs[r.ID]
 	receipt.Claim = res.State.Lease.Claim
+	p.noteLeaseState(*res.State)
 	receipt.Phase = "running"
 	if err = p.save(receipt); err != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1352,6 +1450,10 @@ func (p *ProtocolRunner) report(ctx context.Context, r ProtocolReceipt) error {
 func (p *ProtocolRunner) Close() error {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
+	// From here on every checkpoint publication must finish before the runtime is
+	// released. Close runs the final report below, and a background transfer that
+	// started earlier must not outlive it.
+	p.blockingPublish.Store(true)
 	// Stop background capture first, so no pass runs after the runtime is released.
 	captureJoined := p.stopCaptureWorker()
 	if !captureJoined {

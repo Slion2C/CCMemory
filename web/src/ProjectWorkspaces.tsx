@@ -117,9 +117,6 @@ export function ProjectWorkspaces({
   return (
     <section className="project-overview">
       <h2>{project.name}</h2>
-      <p className="panel-hint">
-        同项目的会话共享仓库身份；每个 Runner 分别保存本项目的默认工作区。
-      </p>
       <div className="panel-tabs">
         <button
           aria-pressed={tab === "sessions"}
@@ -149,10 +146,6 @@ export function ProjectWorkspaces({
         </div>
       ) : (
         <>
-          <p className="panel-hint">
-            不推荐多个会话同时使用同一工作区，建议使用独立
-            worktree。此提示不限制启动。
-          </p>
           {ids.map((id) => {
             const d = devices.find((d) => d.id === id);
             return (
@@ -323,10 +316,7 @@ export function ProjectWorkspaces({
               <button disabled={busy || !device || !path.trim()}>
                 登记并等待核验
               </button>
-              <p className="panel-hint">
-                登记不会移动文件。创建独立 worktree
-                请打开相应会话，从启动区域选择。
-              </p>
+              <p className="panel-hint">登记不会移动文件。</p>
             </form>
           )}
         </>

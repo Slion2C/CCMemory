@@ -1,0 +1,7 @@
+-- Idempotency receipts for high-frequency content actions carry a commit time so
+-- an offline verify --compact can bound their retention instead of keeping one
+-- row per batch forever. SQLite has no ADD COLUMN IF NOT EXISTS, and a legacy
+-- fixture may replay this version over a table that already has the column, so
+-- the additive step runs from applyOne in Go (see migrateReceiptRetention).
+--
+-- This file is intentionally statement-free; the checksum still pins the intent.

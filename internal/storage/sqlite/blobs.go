@@ -310,7 +310,10 @@ func (s *Store) PruneUnreferenced(ctx context.Context, remove func(string) error
 	if _, err := tx.ExecContext(ctx, `DELETE FROM checkpoint_gc_queue WHERE sha256 IN (SELECT sha256 FROM blob_objects UNION SELECT sha256 FROM blob_uploads)`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoint_gc_queue SELECT sha256 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_object_pins p WHERE p.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM blob_uploads u WHERE u.sha256=o.sha256)`); err != nil {
+	// Every pin table that references blob_objects with ON DELETE RESTRICT is a
+	// GC barrier. Missing one makes the whole prune transaction fail with a
+	// foreign-key error whenever a live/recovery pin exists.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoint_gc_queue SELECT sha256 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_object_pins p WHERE p.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_live_pins lp WHERE lp.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM protocol_recovery_pins rp WHERE rp.sha256=o.sha256) AND NOT EXISTS(SELECT 1 FROM blob_uploads u WHERE u.sha256=o.sha256)`); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM blob_objects WHERE sha256 IN (SELECT sha256 FROM checkpoint_gc_queue)"); err != nil {

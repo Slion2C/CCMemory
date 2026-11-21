@@ -205,22 +205,28 @@ func DeriveTurnState(tail []byte) sessions.TurnState {
 			continue
 		}
 		var r struct {
-			Type    string `json:"type"`
-			Message struct {
-				StopReason string `json:"stop_reason"`
-				Content    []struct {
-					Type string `json:"type"`
-				} `json:"content"`
+			Type        string `json:"type"`
+			IsSidechain bool   `json:"isSidechain"`
+			Message     struct {
+				StopReason string          `json:"stop_reason"`
+				Content    json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &r) != nil {
 			continue
 		}
+		if r.IsSidechain {
+			// Sub-agent turns are not part of the main conversation and cannot
+			// prove anything about the newest main turn.
+			continue
+		}
 		switch r.Type {
 		case "assistant":
-			for _, block := range r.Message.Content {
-				if block.Type == "tool_use" {
-					return sessions.TurnRunningTool
+			if blockTypes, ok := claudeContentBlockTypes(r.Message.Content); ok {
+				for _, blockType := range blockTypes {
+					if blockType == "tool_use" {
+						return sessions.TurnRunningTool
+					}
 				}
 			}
 			// A text-only turn is complete unless the record says it is still
@@ -231,8 +237,14 @@ func DeriveTurnState(tail []byte) sessions.TurnState {
 			}
 			return sessions.TurnThinking
 		case "user":
-			for _, block := range r.Message.Content {
-				if block.Type == "tool_result" {
+			blockTypes, ok := claudeContentBlockTypes(r.Message.Content)
+			if !ok {
+				// A plain string content (or a missing one) is the user's own
+				// prompt, not a tool result: the newest turn is the human's.
+				return sessions.TurnIdle
+			}
+			for _, blockType := range blockTypes {
+				if blockType == "tool_result" {
 					// The Agent still has to read this result and answer.
 					return sessions.TurnThinking
 				}
@@ -241,6 +253,28 @@ func DeriveTurnState(tail []byte) sessions.TurnState {
 		}
 	}
 	return sessions.TurnIdle
+}
+
+// claudeContentBlockTypes returns the types of a message's content blocks and
+// whether the content is block-shaped at all. Claude writes two legal
+// shapes: an array of blocks for rich turns and a plain JSON string for a
+// user's own prompt. Only the array can carry tool_use/tool_result evidence.
+func claudeContentBlockTypes(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(trimmed, &blocks) != nil {
+		return nil, false
+	}
+	types := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		types = append(types, block.Type)
+	}
+	return types, true
 }
 
 // claudeUserText extracts the text of a genuine user message from a Claude

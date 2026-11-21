@@ -3,25 +3,23 @@ package runnerengine
 import (
 	"agentrepo/internal/live"
 	"agentrepo/internal/sessions/lineage"
-	"path/filepath"
 )
 
 // Legacy exact-head outboxes impose a local dependency barrier, not a new
 // fairness guarantee for old Hubs. Never rewrite them to opt in retroactively.
+// A projection outbox only matters while that channel is enabled: with the
+// channel off it can never drain, so it must not block canonical history.
 func (l *LiveSync) legacyLiveOutbox(source string) bool {
-	if q, ok, err := (livesync.ProjectionStore{Dir: l.dir}).LoadPublish(source); err == nil && ok && q.Live != nil && q.Live.FenceMode == "" {
-		return true
-	}
-	tasks, err := (livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}).Load()
-	if err != nil {
-		return false
-	}
-	for _, task := range tasks {
-		if task.SourceKey == source && task.Publish != nil && task.Publish.Live != nil && task.Publish.Live.FenceMode == "" {
+	if l.projectionEnabled {
+		if q, ok, err := (livesync.ProjectionStore{Dir: l.dir}).LoadPublish(source); err == nil && ok && q.Live != nil && q.Live.FenceMode == "" {
 			return true
 		}
 	}
-	return false
+	_, legacy, err := l.deltaFacts(source)
+	if err != nil {
+		return false
+	}
+	return legacy
 }
 
 func (l *LiveSync) learnLiveCapabilities(snap lineage.Snapshot) {

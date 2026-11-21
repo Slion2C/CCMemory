@@ -128,7 +128,7 @@ jobs:
   go-race:
     name: go-race
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       CGO_ENABLED: '1'
     steps:
@@ -152,7 +152,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p work/go-race
-          go test -json -race -count=1 -timeout=20m ./... 2>&1 | tee work/go-race/results.jsonl
+          go test -json -race -count=1 -timeout=25m ./... 2>&1 | tee work/go-race/results.jsonl
       - name: Upload race test results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

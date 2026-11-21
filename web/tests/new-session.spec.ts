@@ -113,6 +113,66 @@ test("取消或失败时保留手填路径并提示原因", async ({ page }) => 
   await expect(page.getByTestId("new-session-cwd")).toHaveValue(cwd);
 });
 
+test("新建会话弹窗层级高于顶栏，背景工作区 inert", async ({ page }) => {
+  // 720p and 390px both place the fixed dialog under the 48px topbar band; the
+  // dialog must still win hit-testing there and the shell must be inert.
+  for (const size of [
+    { width: 1280, height: 720 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(size);
+    await page.goto(url);
+    await page.getByTestId("new-session-open").click();
+    const dialog = page.getByTestId("new-session-dialog");
+    await expect(dialog).toBeVisible();
+
+    const layers = await page.evaluate(() => {
+      const z = (selector: string) => {
+        const element = document.querySelector(selector);
+        return element ? Number(getComputedStyle(element).zIndex) || 0 : 0;
+      };
+      return {
+        topbar: z(".app-topbar"),
+        backdrop: z(".new-session-backdrop"),
+        dialog: z(".new-session-dialog"),
+      };
+    });
+    expect(layers.topbar).toBeGreaterThan(0);
+    expect(layers.backdrop).toBeGreaterThan(layers.topbar);
+    expect(layers.dialog).toBeGreaterThan(layers.topbar);
+
+    const dialogBox = (await dialog.boundingBox())!;
+    // <=760px must keep the media-query `width: auto`, i.e. the 12px inset
+    // on each side; a late fixed-width rule used to override that to 100%-32px.
+    if (size.width <= 760) {
+      expect(dialogBox.width).toBeGreaterThanOrEqual(size.width - 26);
+    }
+    const topbarBox = (await page.locator(".app-topbar").boundingBox())!;
+    const overlapTop = Math.max(dialogBox.y, topbarBox.y);
+    const overlapBottom = Math.min(
+      dialogBox.y + dialogBox.height,
+      topbarBox.y + topbarBox.height,
+    );
+    expect(overlapBottom).toBeGreaterThan(overlapTop);
+    const hit = await page.evaluate(
+      ({ x, y }) => {
+        const element = document.elementFromPoint(x, y);
+        return Boolean(element?.closest('[data-testid="new-session-dialog"]'));
+      },
+      {
+        x: dialogBox.x + dialogBox.width / 2,
+        y: (overlapTop + overlapBottom) / 2,
+      },
+    );
+    expect(hit).toBe(true);
+
+    await expect(page.locator(".app-frame")).toHaveAttribute("inert", "");
+    await dialog.locator(".new-session-head button").last().click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".app-frame")).not.toHaveAttribute("inert", "");
+  }
+});
+
 test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
   page,
   request,
@@ -123,8 +183,6 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
   const dialog = page.getByTestId("new-session-dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("heading", { name: "新建会话" })).toBeVisible();
-  // The web terminal is the default surface; no native window is promised.
-  await expect(page.getByTestId("login-hint")).toContainText("网页终端");
 
   await page.getByTestId("new-session-agent").selectOption("codex");
   await page.getByTestId("new-session-cwd").fill(cwd);
@@ -135,14 +193,6 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
     timeout: 15000,
   });
   await expect(status).toHaveText("终端运行中", { timeout: 20000 });
-
-  // The UI states where the session will appear and that login stays native.
-  await expect(page.getByTestId("catalog-pending")).toContainText(
-    "暂时不会出现在目录中",
-  );
-  await expect(page.getByTestId("login-hint")).toContainText(
-    "不会检测登录状态",
-  );
 
   const statusResponse = await request.get(url + "/api/status");
   expect(statusResponse.status()).toBe(200);

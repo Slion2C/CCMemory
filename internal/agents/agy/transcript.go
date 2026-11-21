@@ -41,9 +41,9 @@ var (
 	_ sessions.PackageTranscriptRenderer = Transcript{}
 )
 
-func (Transcript) Name() string          { return Agent }
-func (Transcript) RootDir(dir string) string { return dir }
-func (Transcript) CLI() command.CLI      { return CLI }
+func (Transcript) Name() string                    { return Agent }
+func (Transcript) RootDir(dir string) string       { return dir }
+func (Transcript) CLI() command.CLI                { return CLI }
 func (Transcript) Titles(string) map[string]string { return nil }
 
 func (Transcript) Match(rel string) bool {

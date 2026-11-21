@@ -42,8 +42,23 @@ const candidate = (id: string, selected: boolean) => ({
   updatedAt: "2026-11-16T10:00:00Z",
 });
 
-async function mockHub(page: Page, options: { admin?: boolean } = {}) {
+type PolicyMock = {
+  posts: () => number;
+  isRemoteOnly: () => boolean;
+};
+
+async function mockHub(
+  page: Page,
+  options: {
+    admin?: boolean;
+    remoteOnly?: boolean;
+    failPolicyWrite?: boolean;
+  } = {},
+): Promise<PolicyMock> {
   const admin = options.admin ?? true;
+  let remoteOnly = options.remoteOnly ?? false;
+  let posts = 0;
+  const failPolicyWrite = options.failPolicyWrite ?? false;
   await page.addInitScript(() => {
     class FixtureEventSource extends EventTarget {
       constructor(_url: string) {
@@ -91,9 +106,23 @@ async function mockHub(page: Page, options: { admin?: boolean } = {}) {
       };
     } else if (path === "/api/hub/tokens") {
       body = { tokens: [] };
+    } else if (path === "/api/client-policy") {
+      if (route.request().method() === "POST") {
+        posts += 1;
+        if (failPolicyWrite) {
+          await route.fulfill({ status: 500, json: { error: "服务器错误" } });
+          return;
+        }
+        remoteOnly = Boolean(route.request().postDataJSON().remoteOnly);
+        body = { remoteOnly };
+      } else {
+        // A plain GET is the read-only view of the persisted per-browser choice.
+        body = { remoteOnly };
+      }
     }
     await route.fulfill({ json: body });
   });
+  return { posts: () => posts, isRemoteOnly: () => remoteOnly };
 }
 
 test.beforeAll(async () => {
@@ -170,4 +199,38 @@ test("390px 下侧栏分组不产生横向溢出", async ({ page }) => {
     () => document.documentElement.scrollWidth > window.innerWidth,
   );
   expect(overflow).toBe(false);
+});
+
+test("仅遥控模式开关保存到 Hub 并在刷新后保留", async ({ page }) => {
+  const policy = await mockHub(page);
+  await page.goto(server.url);
+  const toggle = page.getByTestId("hub-remote-only-toggle");
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByText("云端备份正常", { exact: true })).toBeVisible();
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByText("暂停云端备份中", { exact: true })).toBeVisible();
+  expect(policy.posts()).toBe(1);
+  expect(policy.isRemoteOnly()).toBe(true);
+
+  // The preference is a Hub cookie; the browser-side mirror keeps the switch
+  // showing the persisted value even though the contract has no read-only GET.
+  await page.reload();
+  await expect(page.getByTestId("hub-remote-only-toggle")).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+});
+
+test("仅遥控模式写入失败时回滚开关并提示错误", async ({ page }) => {
+  const policy = await mockHub(page, { failPolicyWrite: true });
+  await page.goto(server.url);
+  const toggle = page.getByTestId("hub-remote-only-toggle");
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+  await expect.poll(() => policy.posts()).toBe(1);
+  // The optimistic switch must roll back when the Hub rejects the write.
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByText(/设置未生效：/)).toBeVisible();
 });
