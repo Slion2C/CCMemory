@@ -76,6 +76,8 @@ export default function LiveTerminal({
   const modeWaiters = useRef<Array<(ok: boolean) => void>>([]);
   const modeTimer = useRef<number | undefined>(undefined);
   const pendingTimer = useRef<number | undefined>(undefined);
+  const retryTimer = useRef<number | undefined>(undefined);
+  const retryCount = useRef(0);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [writable, setWritable] = useState(false);
   const [writer, setWriter] = useState(false);
@@ -229,6 +231,23 @@ export default function LiveTerminal({
           /* network loss is not an auth verdict */
         });
     };
+    // A manual start mounts this view while the run is still initializing, but
+    // the Runner registers its relay only once the execution reaches running.
+    // The first upgrade can therefore race the relay and fail with 409. Retry
+    // with bounded backoff instead of leaving a permanent "connection failed".
+    const retryDelays = [500, 1000, 2000, 3000, 5000];
+    const scheduleRetry = () => {
+      if (!current() || retryTimer.current !== undefined) return;
+      if (retryCount.current >= 10) return;
+      const delay =
+        retryDelays[Math.min(retryCount.current, retryDelays.length - 1)];
+      retryCount.current += 1;
+      updateConnection("connecting");
+      retryTimer.current = window.setTimeout(() => {
+        retryTimer.current = undefined;
+        if (current()) setAttempt((value) => value + 1);
+      }, delay);
+    };
     ws.onclose = () => {
       if (!current()) return;
       allowedRef.current = false;
@@ -237,6 +256,7 @@ export default function LiveTerminal({
       );
       settleMode(false);
       probeAuthentication();
+      scheduleRetry();
     };
     ws.onerror = () => {
       if (!current()) return;
@@ -244,6 +264,7 @@ export default function LiveTerminal({
       updateConnection("failed");
       settleMode(false);
       probeAuthentication();
+      scheduleRetry();
     };
     const abortStream = () => {
       allowedRef.current = false;
