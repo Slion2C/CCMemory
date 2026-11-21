@@ -5,8 +5,13 @@ import "time"
 const (
 	// DefaultDeltaInterval is the quiet period before a changed source is uploaded as a delta.
 	DefaultDeltaInterval = 60 * time.Second
-	// DefaultProjectionQuiet is the quiet period before projected text is sent.
-	// Projection is near real time and does not wait for the delta interval.
+	// DefaultCanonicalQuiet is the quiet period before deferred canonical history
+	// records are flushed to the Hub. Canonical history is what the Hub
+	// conversation view renders, so it follows near real time instead of the
+	// delta schedule.
+	DefaultCanonicalQuiet = 5 * time.Second
+	// DefaultProjectionQuiet is the quiet period before projected text is sent
+	// when the opt-in projection channel is enabled.
 	DefaultProjectionQuiet = 5 * time.Second
 )
 

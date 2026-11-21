@@ -21,10 +21,14 @@ func (p *ProtocolRunner) deferredMetadata(ctx context.Context, s *lineage.State,
 		}
 		if res.State != nil {
 			*s = *res.State
+			p.noteLeaseState(*s)
 		}
 		return nil
 	}
 	if s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID {
+		return nil
+	}
+	if !p.leaseRenewalDue(*s.Lease) {
 		return nil
 	}
 	res, err := p.action(ctx, lineage.Request{Action: "observer.heartbeat", LineageID: s.ID, Copy: *c, Claim: s.Lease.Claim})
@@ -33,6 +37,7 @@ func (p *ProtocolRunner) deferredMetadata(ctx context.Context, s *lineage.State,
 	}
 	if res.State != nil {
 		*s = *res.State
+		p.noteLeaseState(*s)
 	}
 	return nil
 }

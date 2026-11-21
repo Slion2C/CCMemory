@@ -297,7 +297,31 @@ func checkBackupOutput(cfg Config) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("无法检查备份对象目录：%w", err)
 	}
-	return refuseSourceDirOverlap(objects, layout)
+	if err := refuseSourceDirOverlap(objects, layout); err != nil {
+		return err
+	}
+	return checkBackupAssetOutput(out, cfg)
+}
+
+// checkBackupAssetOutput refuses an output whose summary or prompt-attachment
+// siblings would overlap the live source trees. Overlap in either direction is
+// unsafe: the backup walker would recurse into its own output, or a restore
+// would replace a tree that still holds the backup it is reading.
+func checkBackupAssetOutput(out string, cfg Config) error {
+	for _, kind := range backupAssetKinds() {
+		target, err := resolveExisting(out + backupAssetSuffix(kind))
+		if err != nil {
+			return fmt.Errorf("无法解析备份资产目录：%w", err)
+		}
+		source, err := resolveExisting(assetSourceDir(kind, cfg.DataDir))
+		if err != nil {
+			return fmt.Errorf("无法解析源资产目录：%w", err)
+		}
+		if sameOrWithin(target, source) || sameOrWithin(source, target) {
+			return fmt.Errorf("备份资产目录与源资产目录重叠，拒绝：%s", kind)
+		}
+	}
+	return nil
 }
 
 // sourceLayout holds the live source paths a backup must not overwrite or
@@ -494,6 +518,10 @@ func backupCheckpointBundle(ctx context.Context, st *sqlite.Store, cfg Config) e
 	if err = copySnapshotObjectsRoot(ctx, db, contentfs.ObjectsDir(cfg.DataDir), objects, nil, copied); err != nil {
 		return err
 	}
+	assets, err := backupAssetTrees(ctx, cfg, parent)
+	if err != nil {
+		return err
+	}
 	snapshot, err := os.Open(db)
 	if err != nil {
 		return err
@@ -511,13 +539,14 @@ func backupCheckpointBundle(ctx context.Context, st *sqlite.Store, cfg Config) e
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	return publishCheckpointBackup(parent, objects, name, cfg, copied)
+	return publishCheckpointBackup(parent, objects, name, cfg, copied, assets)
 }
 
 // Validate that the public objects entry still names the directory populated
-// above before installing its database. A pinned handle alone prevents escaped
-// writes but cannot make a renamed/detached bundle available at the public path.
-func publishCheckpointBackup(parent, objects *os.Root, name string, cfg Config, copied map[string]os.FileInfo) error {
+// above before installing its database, and that the asset siblings have not
+// been detached or replaced. A pinned handle alone prevents escaped writes but
+// cannot make a renamed/detached bundle available at the public path.
+func publishCheckpointBackup(parent, objects *os.Root, name string, cfg Config, copied map[string]os.FileInfo, assets map[string]os.FileInfo) error {
 	if err := checkBackupOutput(cfg); err != nil {
 		return err
 	}
@@ -552,6 +581,16 @@ func publishCheckpointBackup(parent, objects *os.Root, name string, cfg Config, 
 			return fmt.Errorf("备份对象在发布前发生变化，拒绝发布：%s", entry)
 		}
 	}
+	base := filepath.Base(cfg.BackupPath)
+	for kind, expected := range assets {
+		actual, err := parent.Lstat(base + backupAssetSuffix(kind))
+		if err != nil {
+			return fmt.Errorf("备份资产目录在发布前发生变化：%s: %w", kind, err)
+		}
+		if !actual.IsDir() || actual.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !os.SameFile(actual, expected) {
+			return fmt.Errorf("备份资产目录在发布前发生变化，拒绝发布：%s", kind)
+		}
+	}
 	// This check and rename are not one filesystem transaction. An adversarial
 	// directory owner may still remove/replace entries immediately after checking.
 	if err := replaceBackupFile(parent, name, filepath.Base(cfg.BackupPath)); err != nil {
@@ -566,8 +605,11 @@ func publishCheckpointBackup(parent, objects *os.Root, name string, cfg Config, 
 // syncPublished is a variable so tests can inject a directory sync failure.
 var syncPublished = syncBackupRoot
 
-// Mark the staged database before installation. A crash during restore can
-// never expose pre-disaster Git attestations in the replacement database.
+// restoreDatabase installs the staged snapshot as the live database. It is a
+// variable so tests can inject a failure between the asset swap and the database
+// swap, which is the crash window the pending-restore marker covers.
+var restoreDatabase = sqlite.RestoreAndVerify
+
 func restoreCheckpointBundle(ctx context.Context, cfg Config) (sqlite.BackupReport, error) {
 	stage, err := os.MkdirTemp(cfg.DataDir, ".restore-")
 	if err != nil {
@@ -604,7 +646,91 @@ func restoreCheckpointBundle(ctx context.Context, cfg Config) (sqlite.BackupRepo
 	if err != nil {
 		return sqlite.BackupReport{}, err
 	}
-	report, err := sqlite.RestoreAndVerify(ctx, db, cfg.DataDir)
+	// Verify and stage the summary/attachment trees before touching the live
+	// data directory. The marker below records the asset swap; the database is
+	// the commit point, and a marker left by a crash is rolled back on the next
+	// Hub/verify start.
+	marker := restorePending{
+		Version:    restorePendingFormatVersion,
+		Phase:      restorePhaseAssets,
+		BackupPath: cfg.RestorePath,
+		CreatedAt:  time.Now().UTC(),
+	}
+	markerWritten := false
+	_, assetCommit, err := restoreBackupAssets(ctx, cfg, stage, func(planned []installedAsset) error {
+		dirs := make(map[string]string, len(planned))
+		for _, item := range planned {
+			old := ""
+			if item.hadOld {
+				old = item.old
+			}
+			dirs[item.kind] = old
+		}
+		marker.RollbackDirs = dirs
+		if writeErr := writeRestorePending(cfg.DataDir, marker); writeErr != nil {
+			return writeErr
+		}
+		markerWritten = true
+		return nil
+	})
+	if err != nil {
+		// installBackupAssets already restored the swapped trees when it can. If
+		// that rollback succeeded, the marker is the only remaining trace.
+		var failure *assetInstallFailure
+		if markerWritten && (!errors.As(err, &failure) || failure.rollbackErr == nil) {
+			err = errors.Join(err, clearRestorePending(cfg.DataDir))
+		}
+		return sqlite.BackupReport{}, err
+	}
+	// Phase 2: park the live database (and its sidecars), record the path, then
+	// install the new snapshot. The on-disk phase stays swapping_assets until the
+	// record is written, so a failure before that point only rolls the trees back.
+	dbPath := databasePath(cfg.DataDir)
+	info, statErr := os.Lstat(dbPath)
+	hadDatabase := false
+	switch {
+	case statErr == nil:
+		if !info.Mode().IsRegular() {
+			return sqlite.BackupReport{}, errors.Join(
+				fmt.Errorf("数据库路径不是普通文件，拒绝恢复：%s", dbPath),
+				rollbackPendingRestore(cfg.DataDir, marker))
+		}
+		hadDatabase = true
+	case errors.Is(statErr, fs.ErrNotExist):
+	default:
+		return sqlite.BackupReport{}, errors.Join(statErr, rollbackPendingRestore(cfg.DataDir, marker))
+	}
+	markerBeforeDB := marker
+	marker.Phase = restorePhaseDB
+	marker.DBBackupPath = ""
+	if hadDatabase {
+		marker.DBBackupPath = databaseRestoreBackupPath(cfg.DataDir)
+	}
+	if err := writeRestorePending(cfg.DataDir, marker); err != nil {
+		return sqlite.BackupReport{}, errors.Join(err, rollbackPendingRestore(cfg.DataDir, markerBeforeDB))
+	}
+	if _, err := parkDatabaseForRestore(cfg.DataDir); err != nil {
+		return sqlite.BackupReport{}, errors.Join(err, rollbackPendingRestore(cfg.DataDir, marker))
+	}
+	report, dbErr := restoreDatabase(ctx, db, cfg.DataDir)
+	if dbErr != nil {
+		return report, errors.Join(dbErr, rollbackPendingRestore(cfg.DataDir, marker))
+	}
+	// Clearing the marker is the commit point. Until it is gone, startup treats
+	// the restore as uncommitted and rolls it back.
+	if err := clearRestorePending(cfg.DataDir); err != nil {
+		return report, fmt.Errorf("新数据库已安装，但无法清除恢复标记；下次启动将回滚本次恢复，请重新执行 restore：%w", err)
+	}
+	var cleanupErr error
+	if commitErr := assetCommit(); commitErr != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("数据库恢复成功，但旧资产目录清理失败：%w", commitErr))
+	}
+	if discardErr := discardDatabaseBackup(marker.DBBackupPath); discardErr != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("数据库恢复成功，但旧数据库备份清理失败：%w", discardErr))
+	}
+	if cleanupErr != nil {
+		return report, cleanupErr
+	}
 	for hash := range missing {
 		report.UnavailableObjects = append(report.UnavailableObjects, hash)
 	}

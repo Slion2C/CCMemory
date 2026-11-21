@@ -41,8 +41,9 @@ func (p *ProtocolRunner) readObservedWindow(ctx context.Context, item sessions.S
 		return livesync.NativeWindow{}, errors.New("native transcript adapter unavailable")
 	}
 	store := livesync.NativeWindowStore{
-		Dir:      filepath.Join(p.Dir, "runner", "live", "native-anchors"),
-		FormatID: item.Agent + "/" + lineage.RecordFormat + "/redaction-v1",
+		Dir:           filepath.Join(p.Dir, "runner", "live", "native-anchors"),
+		FormatID:      item.Agent + "/" + lineage.RecordFormat + "/redaction-v1",
+		PrefixDigests: p.PrefixDigests,
 	}
 	win, err := store.Read(ctx, item.File, item.File, adapter, hub)
 	if errors.Is(err, livesync.ErrNativeRace) {

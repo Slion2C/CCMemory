@@ -362,7 +362,7 @@ func DecideLivePublish(state State, q Request, copy Copy, existing *Receipt, hea
 		if existing.Hash != digest {
 			return Decision{}, true, ErrConflict
 		}
-		return Decision{State: state, Result: existing.Result}, true, nil
+		return Decision{State: state, Result: replayReceiptResult(*existing, state)}, true, nil
 	}
 	if state.Lease == nil {
 		return Decision{}, true, ErrFenced
@@ -696,6 +696,23 @@ func DecideStop(state State, q Request) (Decision, bool, error) {
 	if !p.FinalHistory.Valid() {
 		return Decision{}, true, ErrConflict
 	}
+	// A connect-only Run never froze or uploaded a native package. Its evidence
+	// names the Hub head at stop and marks the local tail unsynced; the marker is
+	// the durable non-migratable note handoff and restore must honour.
+	policy := NormalizeTransportPolicy(r.TransportPolicy)
+	if r.TransportPolicy == "" {
+		policy = NormalizeTransportPolicy(state.TransportPolicy)
+	}
+	if policy == TransportPolicyConnectOnly {
+		if p.CheckpointID != "" {
+			return Decision{}, true, ErrConflict
+		}
+		if !p.HistoryUnsynced {
+			proof := *p
+			proof.HistoryUnsynced = true
+			p = &proof
+		}
+	}
 	if p.CheckpointID != "" {
 		cp, ok := state.Checkpoints[p.CheckpointID]
 		if !ok || cp.Claim != q.Claim || cp.CoversThrough != p.FinalHistory {
@@ -752,7 +769,7 @@ func DecideHistoryBatch(state State, q Request, bound Copy, existing *Receipt, n
 		if existing.Hash != digest {
 			return Decision{}, true, ErrConflict
 		}
-		return Decision{State: state, Result: existing.Result}, true, nil
+		return Decision{State: state, Result: replayReceiptResult(*existing, state)}, true, nil
 	}
 	head, err := Advance(q.ExpectedHead, q.Lines)
 	if err != nil || head != q.ResultingHead || q.ExpectedHead != state.HistoryHead {
@@ -1009,6 +1026,9 @@ func DecideInit(state State, q Request, in InitInputs) (Decision, bool, error) {
 		} else {
 			run = Run{ID: q.RunID, Runtime: q.Runtime, State: "initializing", SessionAcquired: "unknown"}
 		}
+		// Freeze the session policy into this Run. A later session-level change
+		// must never turn this Run into a backup writer (or stop one early).
+		run.TransportPolicy = NormalizeTransportPolicy(state.TransportPolicy)
 		next.Reservation = &Reservation{ID: q.RunID, RunID: q.RunID, Runtime: q.Runtime, ExpectedHead: state.HistoryHead, ExpiresAt: in.Now.Add(reservationDuration)}
 		next.Runs[q.RunID] = run
 		next.CurrentRun = q.RunID
@@ -1079,13 +1099,27 @@ func DecideInit(state State, q Request, in InitInputs) (Decision, bool, error) {
 	return Decision{State: next}, true, nil
 }
 
-// DecideLineageCreate validates the repository identity of a new lineage.
+// DecideLineageCreate validates the repository identity of a new lineage and
+// stamps the requested transport policy. An invalid policy is refused rather
+// than silently downgraded to sync: the operator asked for a privacy contract
+// the Hub cannot honour.
 func DecideLineageCreate(state State, q Request) (State, bool, error) {
 	if q.Action != "lineage.create" {
 		return State{}, false, nil
 	}
 	if state.RepoKey != q.RepoKey {
 		return State{}, true, ErrConflict
+	}
+	policy := NormalizeTransportPolicy(q.TransportPolicy)
+	if !ValidTransportPolicy(policy) {
+		return State{}, true, ErrInvalid
+	}
+	// A lineage that predates the field has an empty policy, which reads as sync.
+	// Persist a non-empty request plus the contract version; an empty request
+	// keeps the legacy representation so old records round-trip unchanged.
+	if q.TransportPolicy != "" && state.TransportPolicy == "" {
+		state.TransportPolicy = policy
+		state.TransportPolicyVersion = TransportPolicyVersion
 	}
 	return state, true, nil
 }

@@ -2,6 +2,8 @@ package sessionfs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -263,5 +265,169 @@ func TestStreamRewindPreservingHeadResets(t *testing.T) {
 	frame := nextFrame(t, source)
 	if frame.Event != "reset" || frame.Messages[len(frame.Messages)-1].Text != "after!" {
 		t.Fatalf("rewind = %+v", frame)
+	}
+}
+
+func appendRecord(t *testing.T, path, text string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(claudeTurn(text)); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file that grows between the window snapshot and the read is an Agent
+// appending, not a rewrite: the stream must consume the appended bytes and move
+// the cursor to what it actually read.
+func TestStreamAllowsAppendDuringOpenWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	first := claudeTurn("窗口内的记录")
+	if err := os.WriteFile(path, []byte(first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path).(*streamSource)
+	frame, err := source.openWindow("backlog", func() {
+		appendRecord(t, path, "打开窗口期间追加")
+	})
+	if err != nil {
+		if errors.Is(err, sessions.ErrStaleCursor) {
+			t.Fatalf("legal append was reported as a stale cursor: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if len(frame.Messages) != 2 || frame.Messages[1].Text != "打开窗口期间追加" {
+		t.Fatalf("frame messages = %+v", frame.Messages)
+	}
+	if want := int64(len(first) + len(claudeTurn("打开窗口期间追加"))); frame.NextOffset != want {
+		t.Fatalf("nextOffset = %d, want %d", frame.NextOffset, want)
+	}
+	if source.offset != frame.NextOffset {
+		t.Fatalf("cursor = %d, want %d", source.offset, frame.NextOffset)
+	}
+}
+
+// A rewrite (changed head) or a truncation between the snapshot and the read is
+// still a genuine stale cursor.
+func TestStreamOpenWindowStillRejectsRewrite(t *testing.T) {
+	t.Run("rewritten head", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session.jsonl")
+		if err := os.WriteFile(path, []byte(claudeTurn("原始内容")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		source := openStream(t, path).(*streamSource)
+		_, err := source.openWindow("backlog", func() {
+			if err := os.WriteFile(path, []byte(claudeTurn("完全不同的重写内容")), 0600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !errors.Is(err, sessions.ErrStaleCursor) {
+			t.Fatalf("rewrite error = %v, want ErrStaleCursor", err)
+		}
+	})
+
+	t.Run("truncated file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session.jsonl")
+		long := claudeTurn(strings.Repeat("h", 1024))
+		if err := os.WriteFile(path, []byte(long), 0600); err != nil {
+			t.Fatal(err)
+		}
+		source := openStream(t, path).(*streamSource)
+		_, err := source.openWindow("backlog", func() {
+			// Keep the same head prefix but lose the tail: only the size proves
+			// this is a rewrite.
+			if err := os.WriteFile(path, []byte(long[:300]), 0600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !errors.Is(err, sessions.ErrStaleCursor) {
+			t.Fatalf("truncation error = %v, want ErrStaleCursor", err)
+		}
+	})
+}
+
+// An idle stream must decide "nothing changed" from metadata alone and never
+// reopen the transcript.
+func TestStreamIdlePollDoesNotReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(claudeTurn("第一句")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path).(*streamSource)
+	nextFrame(t, source)
+
+	opens := 0
+	source.openFile = func(path string) (*os.File, error) {
+		opens++
+		return os.Open(path)
+	}
+	for i := 0; i < 5; i++ {
+		frame, ok, err := source.poll()
+		if err != nil {
+			t.Fatalf("idle poll %d: %v", i, err)
+		}
+		if ok {
+			t.Fatalf("idle poll %d produced a frame: %+v", i, frame)
+		}
+	}
+	if opens != 0 {
+		t.Fatalf("idle poll reopened the transcript %d times", opens)
+	}
+}
+
+// A changed stream must validate and read through a single handle.
+func TestStreamAppendPollUsesOneHandle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(claudeTurn("第一句")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path).(*streamSource)
+	nextFrame(t, source)
+
+	opens := 0
+	source.openFile = func(path string) (*os.File, error) {
+		opens++
+		return os.Open(path)
+	}
+	appendRecord(t, path, "第二句")
+	frame, ok, err := source.poll()
+	if err != nil || !ok {
+		t.Fatalf("append poll = %+v ok=%v err=%v", frame, ok, err)
+	}
+	if len(frame.Messages) != 1 || frame.Messages[0].Text != "第二句" {
+		t.Fatalf("append frame = %+v", frame)
+	}
+	if opens != 1 {
+		t.Fatalf("append poll opened the transcript %d times, want 1", opens)
+	}
+}
+
+// Active appends must keep producing append frames with no false reset or stale
+// cursor, even when the writer keeps growing the file.
+func TestStreamActiveAppendNeverResets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(claudeTurn("起始")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := openStream(t, path)
+	if frame := nextFrame(t, source); frame.Event != "backlog" {
+		t.Fatalf("first frame = %+v", frame)
+	}
+	for i := 0; i < 12; i++ {
+		text := fmt.Sprintf("追加记录 %d", i)
+		appendRecord(t, path, text)
+		frame := nextFrame(t, source)
+		if frame.Event != "append" {
+			t.Fatalf("append %d event = %q", i, frame.Event)
+		}
+		if len(frame.Messages) != 1 || frame.Messages[0].Text != text {
+			t.Fatalf("append %d frame = %+v", i, frame)
+		}
 	}
 }

@@ -30,6 +30,19 @@ func (h handoffTargetLineage) CreateHandoffTarget(ctx context.Context, caller ha
 	return mapHandoffLineageError(err)
 }
 
+func (h handoffTargetLineage) DiscardHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error {
+	if h.protocol == nil {
+		return errors.New("Hub 未配置交接谱系服务")
+	}
+	err := h.protocol.DiscardHandoffTarget(ctx, lineage.Caller{
+		Principal: caller.Principal,
+		DeviceID:  caller.DeviceID,
+		Admin:     caller.Admin,
+		Repos:     caller.Repos,
+	}, sourceLineageID, targetLineageID, expectedSourceHead)
+	return mapHandoffLineageError(err)
+}
+
 // handoffTargetBinder binds the target device's native copy and imports its
 // first history window through one lineage transaction.
 type handoffTargetBinder struct {

@@ -65,6 +65,15 @@ func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.C
 	})
 }
 
+func (f handoffTestTargets) DiscardHandoffTarget(ctx context.Context, _ handoff.Caller, _, target, _ string) error {
+	return f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		if _, err := tx.State(target); err != nil {
+			return nil
+		}
+		return tx.DeleteState(target)
+	})
+}
+
 type handoffTestBinder struct{}
 
 func (handoffTestBinder) BindHandoffTarget(context.Context, handoffhub.TargetBinding) (string, error) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"agentrepo/internal/handoff"
 )
 
 // AgentLookup is the injected Agent catalogue. lineage validates and names
@@ -131,6 +133,12 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 		if !visible(caller, source.RepoKey) {
 			return ErrForbidden
 		}
+		// Cross-machine handoff copies the conversation to a new lineage. A
+		// connect-only source deliberately kept its content only on the device,
+		// so it cannot be migrated.
+		if source.ConnectOnly() {
+			return ErrTransportPolicy
+		}
 		existing, err := tx.State(targetID)
 		if err == nil {
 			if err := validateHandoffParent(source, existing, s.agents); err != nil {
@@ -156,6 +164,53 @@ func (s *Service) CreateHandoffTarget(ctx context.Context, caller Caller, source
 		return nil
 	})
 	return out, err
+}
+
+// DiscardHandoffTarget removes an empty target lineage a confirmation created but
+// never managed to reference from its handoff record. The target must still be
+// exactly the unbound handoff child of the recorded source cut and must carry no
+// copy, history, run or checkpoint, so a concurrent bind wins instead of being
+// discarded. Missing target means an earlier retry already cleaned it up.
+func (s *Service) DiscardHandoffTarget(ctx context.Context, caller Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error {
+	if !caller.Admin {
+		return ErrForbidden
+	}
+	if !productID(targetLineageID) {
+		return ErrConflict
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		target, err := tx.State(targetLineageID)
+		if errors.Is(err, ErrMissing) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		source, err := tx.State(sourceLineageID)
+		if errors.Is(err, ErrMissing) {
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if !visible(caller, source.RepoKey) {
+			return ErrForbidden
+		}
+		if source.ConnectOnly() {
+			return ErrTransportPolicy
+		}
+		if err := validateHandoffParent(source, target, s.agents); err != nil {
+			return err
+		}
+		if target.Parent.Head.Hash != expectedSourceHead {
+			return ErrConflict
+		}
+		if target.HistoryHead != EmptyHead() || len(target.DeviceCopies) != 0 ||
+			len(target.DeviceWorkspaces) != 0 || target.Open {
+			return ErrConflict
+		}
+		return tx.DeleteState(targetLineageID)
+	})
 }
 
 // localNativeCopy reports whether the starting runtime has a current local
@@ -220,8 +275,13 @@ func ValidateHandoffBinding(source, target State, agents AgentLookup, in Handoff
 		return Copy{}, Head{}, err
 	}
 	if !validID(in.CopyID) || !validID(in.DeviceID) || !validID(in.HomeID) ||
-		!validID(in.FileInstanceID) || !validID(in.NativeKey) || !validID(in.ThreadID) ||
-		!validID(in.CWD) {
+		!validID(in.FileInstanceID) || !validID(in.NativeKey) || !validID(in.ThreadID) {
+		return Copy{}, Head{}, ErrConflict
+	}
+	// A target CWD is a filesystem path, not a 256-byte identity. The Hub accepts
+	// up to 4096 bytes at creation, so binding must apply the same path rule
+	// instead of rejecting a valid request at the last step.
+	if !handoff.ValidPath(in.CWD, handoff.MaxHandoffPathBytes) {
 		return Copy{}, Head{}, ErrConflict
 	}
 	if len(in.Lines) == 0 || len(in.Lines) > 4096 {
@@ -258,6 +318,9 @@ func (s *Service) BindHandoffTarget(ctx context.Context, in HandoffTargetBinding
 		source, err := tx.State(target.Parent.LineageID)
 		if err != nil {
 			return err
+		}
+		if source.ConnectOnly() {
+			return ErrTransportPolicy
 		}
 		copy, head, err := ValidateHandoffBinding(source, target, s.agents, in)
 		if err != nil {

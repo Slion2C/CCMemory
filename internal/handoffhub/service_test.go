@@ -37,6 +37,9 @@ type fakeRepo struct {
 	records map[string]handoff.Record
 	events  []handoff.Event
 	active  map[string]string
+	// updateFailures makes the next N guarded updates fail without changing the
+	// record, exercising the confirm compensation path.
+	updateFailures int
 }
 
 func newFakeRepo() *fakeRepo {
@@ -142,6 +145,10 @@ func (f *fakeRepo) UpdateHandoffWithEvent(_ context.Context, record handoff.Reco
 	}
 	if current.Status != expected {
 		return handoff.ErrConflict
+	}
+	if f.updateFailures > 0 {
+		f.updateFailures--
+		return fmt.Errorf("注入的更新失败")
 	}
 	f.records[record.ID] = record
 	if !record.Status.Active() {
@@ -262,6 +269,8 @@ func TestCreateValidatesFields(t *testing.T) {
 		"missing device":  func(q *handoff.CreateRequest) { q.TargetDeviceID = "" },
 		"missing cwd":     func(q *handoff.CreateRequest) { q.TargetCwd = "" },
 		"relative cwd":    func(q *handoff.CreateRequest) { q.TargetCwd = "work/repo" },
+		"nul cwd":         func(q *handoff.CreateRequest) { q.TargetCwd = "/work/\x00repo" },
+		"too long cwd":    func(q *handoff.CreateRequest) { q.TargetCwd = "/" + strings.Repeat("a", handoff.MaxHandoffPathBytes) },
 		"unknown agent":   func(q *handoff.CreateRequest) { q.TargetAgent = "mystery" },
 		"same as source":  func(q *handoff.CreateRequest) { q.TargetAgent = "claude" },
 		"long request id": func(q *handoff.CreateRequest) { q.RequestID = string(make([]byte, 200)) },
@@ -281,6 +290,22 @@ func TestCreateValidatesFields(t *testing.T) {
 	}
 }
 
+// P1-10: creation already accepted 4096-byte target paths; this pins that a
+// >256-byte absolute CWD still creates the record, since binding now applies the
+// same path rule instead of the old 256-byte identity cap.
+func TestCreateAcceptsLongCwd(t *testing.T) {
+	service, repo, _ := newService(t)
+	request := validRequest()
+	request.TargetCwd = "/work/" + strings.Repeat("a", 300)
+	record, err := service.Create(context.Background(), admin, request)
+	if err != nil {
+		t.Fatalf("create with 300-byte cwd: %v", err)
+	}
+	if record.TargetCwd != request.TargetCwd || len(repo.records) != 1 {
+		t.Fatalf("record = %+v records=%d", record, len(repo.records))
+	}
+}
+
 func TestCreateRejectsUnboundSource(t *testing.T) {
 	service, repo, _ := newService(t)
 	q := validRequest()
@@ -290,6 +315,25 @@ func TestCreateRejectsUnboundSource(t *testing.T) {
 	}
 	if len(repo.records) != 0 {
 		t.Fatal("unbound source wrote a record")
+	}
+}
+
+// TestCreateRejectsConnectOnlySource pins P0-4: a connect-only lineage never
+// uploaded its conversation, so a cross-machine handoff target would be empty.
+// It is a terminal request error, refused before any record or source stop.
+func TestCreateRejectsConnectOnlySource(t *testing.T) {
+	service, repo, sources := newService(t)
+	sources.sources["lin-connect"] = handoff.Source{
+		LineageID: "lin-connect", Agent: "claude", DeviceID: "dev-source", ConnectOnly: true,
+	}
+	q := validRequest()
+	q.SourceLineageID = "lin-connect"
+	_, err := service.Create(context.Background(), admin, q)
+	if !errors.Is(err, handoff.ErrInvalidRequest) {
+		t.Fatalf("connect-only handoff = %v, want ErrInvalidRequest", err)
+	}
+	if len(repo.records) != 0 || len(repo.events) != 0 {
+		t.Fatalf("connect-only source created a handoff: records=%d events=%d", len(repo.records), len(repo.events))
 	}
 }
 

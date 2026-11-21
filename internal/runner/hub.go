@@ -139,8 +139,14 @@ func (p *ProtocolRunner) Initialize(ctx context.Context, id, run, agent, home, c
 	return nil
 }
 func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) error {
-	if _, err := p.action(ctx, lineage.Request{Action: "init.heartbeat", LineageID: r.LineageID, RunID: r.Run.ID}); err != nil {
-		return err
+	// A reservation lasts a minute, so the initializing heartbeat is renewed on
+	// the same throttled schedule as a lease. Discovery still runs every pass.
+	key := initRenewalKey(r.Run.ID)
+	if p.renewalDue(key) {
+		if _, err := p.action(ctx, lineage.Request{Action: "init.heartbeat", LineageID: r.LineageID, RunID: r.Run.ID}); err != nil {
+			return err
+		}
+		p.noteRenewed(key)
 	}
 	item, found, err := p.DiscoverNew(ctx, r)
 	if err != nil {
@@ -185,6 +191,7 @@ func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) 
 	r.Copy = c
 	r.Run = res.State.Runs[r.Run.ID]
 	r.Claim = res.State.Lease.Claim
+	p.noteLeaseState(*res.State)
 	r.Phase = "running"
 	if err = p.save(r); err != nil {
 		return err

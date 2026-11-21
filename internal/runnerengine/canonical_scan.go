@@ -79,7 +79,7 @@ func (l *LiveSync) readCanonicalScan(ctx context.Context, item sessions.Session,
 			}
 		}}
 		hooked := false
-		store := livesync.NativeWindowStore{Dir: filepath.Join(l.dir, "native-anchors"), FormatID: format, MaxSourceBytes: liveNativeSourceMaxBytes}
+		store := livesync.NativeWindowStore{Dir: filepath.Join(l.dir, "native-anchors"), FormatID: format, MaxSourceBytes: liveNativeSourceMaxBytes, PrefixDigests: l.prefixDigests}
 		if l.scanHook != nil {
 			store.ReadPermit = func(context.Context, int64) (func(), error) {
 				if !hooked {
