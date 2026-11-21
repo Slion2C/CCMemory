@@ -1,0 +1,111 @@
+{
+  "data": {
+    "info": {
+      "id": "ses_main001",
+      "projectID": "prj_001",
+      "cost": 0.012,
+      "tokens": {
+        "input": 100,
+        "output": 50,
+        "reasoning": 20,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "time": {
+        "created": 1700000000000,
+        "updated": 1700000005000
+      },
+      "title": "Fix build failure",
+      "location": {
+        "directory": "/repo/project"
+      }
+    },
+    "messages": [
+      {
+        "id": "msg_1",
+        "type": "user",
+        "time": {
+          "created": 1700000001000
+        },
+        "text": "Run tests and inspect failures"
+      },
+      {
+        "id": "msg_2",
+        "type": "assistant",
+        "time": {
+          "created": 1700000002000,
+          "completed": 1700000003000
+        },
+        "content": [
+          {
+            "type": "reasoning",
+            "text": "hidden chain of thought"
+          },
+          {
+            "type": "text",
+            "text": "Checking test suite."
+          },
+          {
+            "type": "tool",
+            "id": "call_ok",
+            "name": "bash",
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "go test ./..."
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PASS"
+                }
+              ]
+            },
+            "time": {
+              "created": 1700000002100,
+              "completed": 1700000002500
+            }
+          },
+          {
+            "type": "tool",
+            "id": "call_err",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {
+                "path": "missing.go"
+              },
+              "error": {
+                "type": "not_found",
+                "message": "file not found"
+              }
+            },
+            "time": {
+              "created": 1700000002600,
+              "completed": 1700000002700
+            }
+          }
+        ]
+      },
+      {
+        "id": "msg_3",
+        "type": "compaction",
+        "time": {
+          "created": 1700000003500
+        },
+        "status": "completed",
+        "reason": "auto"
+      },
+      {
+        "id": "msg_4",
+        "type": "idle",
+        "time": {
+          "created": 1700000004000
+        },
+        "outcome": "succeeded"
+      }
+    ]
+  }
+}

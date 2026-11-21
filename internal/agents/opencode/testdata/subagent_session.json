@@ -1,0 +1,45 @@
+{
+  "data": {
+    "info": {
+      "id": "ses_sub001",
+      "parentID": "ses_main001",
+      "projectID": "prj_001",
+      "cost": 0.002,
+      "tokens": {
+        "input": 20,
+        "output": 10,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "time": {
+        "created": 1700000006000,
+        "updated": 1700000007000
+      },
+      "title": "Subtask helper",
+      "location": {
+        "directory": "/repo/project"
+      }
+    },
+    "messages": [
+      {
+        "id": "msg_sub_1",
+        "type": "user",
+        "time": {
+          "created": 1700000006100
+        },
+        "text": "Investigate sub-agent file"
+      },
+      {
+        "id": "msg_sub_2",
+        "type": "idle",
+        "time": {
+          "created": 1700000006500
+        },
+        "outcome": "succeeded"
+      }
+    ]
+  }
+}

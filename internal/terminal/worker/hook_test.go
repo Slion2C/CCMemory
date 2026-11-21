@@ -1,6 +1,8 @@
 package worker
 
 import (
+	claude "agentrepo/internal/agents/claude"
+	codex "agentrepo/internal/agents/codex"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -125,7 +127,7 @@ func TestHookEndpointRejectsUnauthenticatedCallers(t *testing.T) {
 }
 
 func TestClaudeHookSettingsWiresEveryEventProcessLocally(t *testing.T) {
-	settings, err := claudeHookSettings(`"C:\Program Files\AgentRepo\agentrepo.exe"`)
+	settings, err := settingsHookJSON(`"C:\Program Files\AgentRepo\agentrepo.exe"`, "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +160,7 @@ func TestClaudeHookSettingsWiresEveryEventProcessLocally(t *testing.T) {
 }
 
 func TestHookInjectionIsProcessScopedOnlyForClaude(t *testing.T) {
-	args, env := hookInjection("codex", "127.0.0.1:1", "hook-secret")
+	args, env := hookInjection(codex.CLI, "127.0.0.1:1", "hook-secret")
 	if len(args) != 0 {
 		t.Fatalf("codex must not get CLI hook flags: %v", args)
 	}
@@ -166,7 +168,7 @@ func TestHookInjectionIsProcessScopedOnlyForClaude(t *testing.T) {
 		t.Fatalf("env = %v", env)
 	}
 
-	args, _ = hookInjection("claude", "127.0.0.1:1", "hook-secret")
+	args, _ = hookInjection(claude.CLI, "127.0.0.1:1", "hook-secret")
 	if len(args) != 2 || args[0] != "--settings" {
 		t.Fatalf("claude args = %v", args)
 	}

@@ -284,7 +284,7 @@ func runAgent(ctx context.Context, spec terminal.Spec, specPath string, in io.Re
 	// injected; the control token stays in the endpoint metadata. Claude takes
 	// the whole configuration as a command-line JSON string, so nothing global
 	// is edited.
-	hookArgs, hookEnv := hookInjection(spec.Agent, endpoint.Address, hookToken)
+	hookArgs, hookEnv := hookInjection(spec.CLI, endpoint.Address, hookToken)
 	cmd.Args = append(cmd.Args, hookArgs...)
 	cmd.Env = append(cmd.Env, hookEnv...)
 	if len(hookArgs) > 0 {

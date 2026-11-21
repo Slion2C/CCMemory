@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import { SquareTerminal } from "lucide-react";
-import { agentName, type DeviceInfo } from "./api";
+import { agentName, type AgentInfo, type DeviceInfo } from "./api";
 import HubConversation from "./HubConversation";
 import HubRunStatusBar, { type Act } from "./HubRunStatusBar";
 import HubSessionHistory from "./HubSessionHistory";
@@ -165,6 +165,8 @@ type Props = {
   devices: DeviceInfo[];
   candidates: Candidate[];
   catalog: Catalog;
+  /** Backend catalogue Agents, forwarded to the handoff target selector. */
+  agents?: AgentInfo[];
   run?: Run;
   lease?: Lease;
   live: boolean;
@@ -222,6 +224,7 @@ export default function HubSessionDetail({
   devices,
   candidates,
   catalog,
+  agents,
   run,
   lease,
   live,
@@ -311,6 +314,7 @@ export default function HubSessionDetail({
           devices={devices}
           candidates={candidates}
           catalog={catalog}
+          agents={agents}
           tab={tab}
           busy={busy}
           unknown={unknown}

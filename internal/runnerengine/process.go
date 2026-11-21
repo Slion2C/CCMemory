@@ -26,6 +26,36 @@ func NewProcess(job *processjob.Job, manager *terminal.Manager, id string) *Proc
 	return &Process{job: job, manager: manager, id: id}
 }
 
+// SessionID returns the native session identity this launch was started with.
+// A new managed session receives a caller-chosen ID before launch for Agents
+// that accept one (see sessions.NewSessionIDGenerator), which is what lets a
+// shared native store bind the new copy without scanning for a lone session.
+func (p *Process) SessionID() string {
+	if p.manager == nil {
+		return ""
+	}
+	for _, launch := range p.manager.States() {
+		if launch.ID == p.id {
+			return launch.NativeSessionID
+		}
+	}
+	return ""
+}
+
+// KnownSessionIDs reports whether the launch captured a pre-start native
+// session snapshot and returns the session IDs that already existed.
+func (p *Process) KnownSessionIDs() (bool, []string) {
+	if p.manager == nil {
+		return false, nil
+	}
+	for _, launch := range p.manager.States() {
+		if launch.ID == p.id {
+			return launch.DiscoveryReady, append([]string(nil), launch.KnownSessionIDs...)
+		}
+	}
+	return false, nil
+}
+
 func (p *Process) Pause(ctx context.Context) error {
 	if p.paused {
 		return nil

@@ -128,6 +128,19 @@ type SourceNative interface {
 	UserMessages(home, sessionID string) ([]string, error)
 }
 
+// SourceNativeWithoutCut is implemented by a source adapter whose native
+// state cannot be restored into an isolated home (it shares one device-wide
+// store). The pipeline then skips the isolated home and the cut restore; the
+// adapter's Home() must be the device-wide native home and RunSummaryTurn
+// must read it there.
+type SourceNativeWithoutCut interface{ SharedNativeStore() bool }
+
+// TargetNativePathlessRetry is implemented by a target adapter whose native
+// store has no file per session and whose creation is idempotent by a
+// pre-assigned session ID. A local receipt with an empty native path is then
+// still retriable by ID instead of being refused as corrupt.
+type TargetNativePathlessRetry interface{ PathlessRetry() bool }
+
 // TargetNative is the Agent-specific half of the target creation pipeline.
 type TargetNative interface {
 	Agent() string

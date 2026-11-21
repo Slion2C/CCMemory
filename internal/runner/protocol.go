@@ -21,7 +21,6 @@ import (
 	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/datalock"
-	"agentrepo/internal/platform/fileidentity"
 	"agentrepo/internal/platform/processjob"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -296,7 +295,11 @@ func (p *ProtocolRunner) Send(ctx context.Context, token string, q lineage.Reque
 	// Count the attempt, not the success: a lost ACK may have committed too.
 	// Step compares this counter to know whether its snapshot is still current.
 	p.actionSeq.Add(1)
-	return p.Transport.ProtocolAction(ctx, token, q)
+	res, err := p.Transport.ProtocolAction(ctx, token, q)
+	if err != nil {
+		return res, fmt.Errorf("协议动作 %s：%w", q.Action, err)
+	}
+	return res, nil
 }
 
 // snapshotAfterWrites re-reads the Hub snapshot only when this pass attempted a
@@ -910,7 +913,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		}
 		cp, err := p.Capture(ctx, r, mode)
 		if err != nil {
-			return err
+			return fmt.Errorf("采集阶段：%w", err)
 		}
 		if cp.ID == "" {
 			cp.ID, err = NewCheckpointID()
@@ -944,10 +947,11 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 	if p.CapturedHistoryStream != nil {
 		stats, err := p.uploadHistoryStream(ctx, r, &state, &copy, p.CapturedHistoryStream)
 		if err != nil {
-			return err
+			return fmt.Errorf("上传历史阶段：%w", err)
 		}
 		if stats.Cut != cp.NativeCut || stats.Head != cp.CoversThrough {
-			return lineage.ErrCheckpointLag
+			return fmt.Errorf("%w：记录边界不一致（采集 cut %+v head %+v；上传 cut %+v head %+v）",
+				lineage.ErrCheckpointLag, cp.NativeCut, cp.CoversThrough, stats.Cut, stats.Head)
 		}
 	} else {
 		scan, err := p.CapturedHistory(ctx, r)
@@ -959,7 +963,7 @@ func (p *ProtocolRunner) captureCheckpoint(ctx context.Context, s lineage.State,
 		}
 	}
 	if state.HistoryHead.Records < cp.CoversThrough.Records {
-		return lineage.ErrCheckpointLag
+		return fmt.Errorf("%w：Hub 历史头 %+v 落后于检查点 %+v", lineage.ErrCheckpointLag, state.HistoryHead, cp.CoversThrough)
 	}
 	if cp.Workspace != nil && (s.CheckpointSync == nil || s.CheckpointSync.Stage != "UPLOADING") {
 		p.checkpointProgress(ctx, s, c, r.CheckpointRequestID, "UPLOADING", "正在校验 Git 引用及会话对象")
@@ -1076,7 +1080,7 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 		}
 		p.homeLocks[home] = func() { _ = lock.Unlock(); _ = lock.Close() }
 	}
-	instance, err := fileidentity.ID(item.File)
+	instance, err := CopyInstanceID(item)
 	if err != nil {
 		return err
 	}

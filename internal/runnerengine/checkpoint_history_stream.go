@@ -3,6 +3,7 @@ package runnerengine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 
+	"agentrepo/internal/agentstate"
 	"agentrepo/internal/content"
 	"agentrepo/internal/live"
 	"agentrepo/internal/sessions"
@@ -76,6 +78,26 @@ func capturedCheckpointStream(cfg Options, adapters map[string]sessions.Transcri
 			if !lineage.ValidHash(file.SHA256) {
 				return lineage.TranscriptStats{}, lineage.ErrConflict
 			}
+			if _, ok := adapters[manifest.Agent].(sessions.PackageTranscriptRenderer); ok && file.Kind == agentstate.KindOpaque {
+				// An opaque package is one structured document. Render its
+				// records the same way the adapter does, then stream that file;
+				// the rendered bytes are the frozen record stream.
+				objectPath := filepath.Join(dir, file.SHA256)
+				payload, err := safefs.ReadBounded(ctx, objectPath, content.MaxObjectSize)
+				if err != nil {
+					return lineage.TranscriptStats{}, err
+				}
+				rendered, err := sessions.RenderPackageFile(filepath.Join(cfg.DataDir, "runner", "checkpoint-render"), adapters[manifest.Agent], payload)
+				if err != nil {
+					return lineage.TranscriptStats{}, err
+				}
+				defer os.Remove(rendered)
+				raw, err := safefs.ReadBounded(ctx, rendered, content.MaxObjectSize)
+				if err != nil {
+					return lineage.TranscriptStats{}, err
+				}
+				return streamCheckpointHistory(ctx, rendered, sha256Hex(raw), adapters[manifest.Agent], from, consume)
+			}
 			return streamCheckpointHistory(ctx, filepath.Join(dir, file.SHA256), file.SHA256, adapters[manifest.Agent], from, consume)
 		}
 		return lineage.TranscriptStats{}, lineage.ErrCheckpointLag
@@ -131,7 +153,7 @@ func streamCheckpointHistory(ctx context.Context, path, digest string, adapter s
 			return lineage.TranscriptStats{}, err
 		}
 		if last[0] != '\n' {
-			return lineage.TranscriptStats{}, lineage.ErrCheckpointLag
+			return lineage.TranscriptStats{}, fmt.Errorf("%w：记录流末尾没有换行", lineage.ErrCheckpointLag)
 		}
 	}
 	anchor := lineage.EmptyAnchor()
@@ -159,12 +181,12 @@ func streamCheckpointHistory(ctx context.Context, path, digest string, adapter s
 			return lineage.TranscriptStats{}, err
 		}
 		if len(window.Lines) == 0 {
-			return lineage.TranscriptStats{}, lineage.ErrCheckpointLag
+			return lineage.TranscriptStats{}, fmt.Errorf("%w：窗口没有记录", lineage.ErrCheckpointLag)
 		}
 		anchor = lineage.TranscriptAnchor{Head: window.Heads[len(window.Heads)-1], Cut: window.Cut}
 	}
 	if anchor.Head != from {
-		return lineage.TranscriptStats{}, lineage.ErrCheckpointLag
+		return lineage.TranscriptStats{}, fmt.Errorf("%w：重放头 %+v 与期望头 %+v 不一致", lineage.ErrCheckpointLag, anchor.Head, from)
 	}
 	for anchor.Cut.Offset < info.Size() {
 		window, err := read(256)

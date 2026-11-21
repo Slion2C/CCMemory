@@ -60,7 +60,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 	for _, adapter := range catalog.Transcripts() {
 		adapterMap[adapter.Name()] = adapter
 	}
-	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir}
+	source := &runnerengine.Source{Roots: roots, Transcripts: catalog.Transcripts(), Dir: cfg.DataDir, NativeHome: catalog.NativeHome}
 	transport := &hubclient.ControlClient{HubURL: cfg.HubURL}
 	executor, err := runnerExecutor(cfg, source, transport, cfg.WorkerExecutable)
 	if err != nil {
@@ -95,8 +95,6 @@ func runRunner(ctx context.Context, cfg Config) error {
 	engine := runnerengine.New(runnerengine.Options{
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL, SharedLockDir: cfg.SharedLockDir,
 		PairToken: cfg.PairToken, DeviceName: cfg.DeviceName,
-		CodexHome: cfg.CodexHome, ClaudeHome: cfg.ClaudeHome,
-		CodexBin: cfg.CodexBin, ClaudeBin: cfg.ClaudeBin,
 		RefreshInterval: cfg.RefreshInterval, CheckpointInterval: cfg.CheckpointInterval,
 		Source: source, Transport: transport, Executor: executor, Adapters: adapterMap,
 		Agents:             catalog,

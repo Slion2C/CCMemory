@@ -40,7 +40,8 @@ type Plan struct {
 	CreateDirs []string
 	// Warnings are non-blocking notes, such as a target CLI older than the
 	// source. Callers should surface them but must still apply the plan.
-	Warnings []string
+	Warnings   []string
+	stagedRoot string
 }
 
 // verifiedTargetOS lists the platforms the real probe has covered. A macOS
@@ -128,7 +129,10 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	if err != nil {
 		return plan, err
 	}
-	if projectDir == target.Home || !safefs.WithinOrEqual(target.Home, projectDir) {
+	_, isOpaque := adapter.(OpaquePackageAdapter)
+	// An opaque adapter's restore target is the home itself; per-file
+	// containment is the adapter's responsibility.
+	if (!isOpaque && projectDir == target.Home) || !safefs.WithinOrEqual(target.Home, projectDir) {
 		return plan, fmt.Errorf("%w：目标根目录越界：%s", ErrUnsafePath, projectDir)
 	}
 	attachmentRewrites, err := AttachmentRewritesFor(manifest, projectDir)
@@ -154,23 +158,25 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	planned := make([]PlannedFile, 0, len(manifest.Files))
 	for _, mf := range manifest.Files {
 		dst := ""
-		if mf.Kind == KindAttachment {
-			// Attachments live only below the adapter's target root, in the
-			// dedicated namespace. No adapter path or native auth path applies.
-			dst = filepath.Join(projectDir, filepath.FromSlash(mf.Path))
-		} else {
-			rel, err := adapter.TargetRel(manifest, mf.Path, resolvedCWD)
-			if err != nil {
-				return plan, err
+		if !isOpaque {
+			if mf.Kind == KindAttachment {
+				// Attachments live only below the adapter's target root, in the
+				// dedicated namespace. No adapter path or native auth path applies.
+				dst = filepath.Join(projectDir, filepath.FromSlash(mf.Path))
+			} else {
+				rel, err := adapter.TargetRel(manifest, mf.Path, resolvedCWD)
+				if err != nil {
+					return plan, err
+				}
+				dst = filepath.Join(target.Home, filepath.FromSlash(rel))
 			}
-			dst = filepath.Join(target.Home, filepath.FromSlash(rel))
-		}
-		contained := safefs.WithinOrEqual(projectDir, dst)
-		for _, root := range preparation.TargetRoots {
-			contained = contained || safefs.WithinOrEqual(root, dst)
-		}
-		if !contained {
-			return plan, fmt.Errorf("%w：目标路径越界：%s", ErrUnsafePath, dst)
+			contained := safefs.WithinOrEqual(projectDir, dst)
+			for _, root := range preparation.TargetRoots {
+				contained = contained || safefs.WithinOrEqual(root, dst)
+			}
+			if !contained {
+				return plan, fmt.Errorf("%w：目标路径越界：%s", ErrUnsafePath, dst)
+			}
 		}
 
 		source, ok := staged.Files[mf.Path]
@@ -208,7 +214,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 			Kind:      mf.Kind,
 			SourceSHA: mf.SHA256,
 		}
-		if adapter.Transforms(mf.Kind) {
+		if !isOpaque && adapter.Transforms(mf.Kind) {
 			opts := RewriteOptions{SessionID: manifest.NativeSessionID, CLIVersion: manifest.CLIVersion, SourceCWD: manifest.SourceCWD, SourceOS: manifest.SourceOS, TargetCWD: resolvedCWD, AttachmentMode: AttachmentAllowDeclared}
 			if specific, ok := preparation.Options[mf.Path]; ok {
 				opts = specific
@@ -231,17 +237,19 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 			pf.TargetSHA = mf.SHA256
 			pf.Size = info.Size()
 		}
-		skip, err := checkDestination(dst, pf.TargetSHA)
-		if err != nil && target.ReplaceExisting && errors.Is(err, ErrTargetCollision) {
-			info, statErr := os.Lstat(dst)
-			if statErr == nil && info.Mode().IsRegular() {
-				pf.PreviousSHA, err = HashFile(dst)
+		if !isOpaque {
+			skip, err := checkDestination(dst, pf.TargetSHA)
+			if err != nil && target.ReplaceExisting && errors.Is(err, ErrTargetCollision) {
+				info, statErr := os.Lstat(dst)
+				if statErr == nil && info.Mode().IsRegular() {
+					pf.PreviousSHA, err = HashFile(dst)
+				}
 			}
+			if err != nil {
+				return plan, err
+			}
+			pf.Skip = skip
 		}
-		if err != nil {
-			return plan, err
-		}
-		pf.Skip = skip
 		planned = append(planned, pf)
 	}
 
@@ -294,32 +302,35 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 		}
 	}
 
-	dirs := map[string]bool{}
-	// Every directory from the adapter's target root up to (not including) the
-	// home is checked, so a symlink swapped in for an intermediate root such as
-	// projects/ is rejected before MkdirAll follows it.
-	for dir := projectDir; dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
-		dirs[dir] = true
-	}
-	for _, f := range planned {
-		for dir := filepath.Dir(f.Dst); !dirs[dir] && dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
+	var dirList []string
+	if !isOpaque {
+		dirs := map[string]bool{}
+		// Every directory from the adapter's target root up to (not including) the
+		// home is checked, so a symlink swapped in for an intermediate root such as
+		// projects/ is rejected before MkdirAll follows it.
+		for dir := projectDir; dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
 			dirs[dir] = true
 		}
-	}
-	dirList := make([]string, 0, len(dirs))
-	for dir := range dirs {
-		dirList = append(dirList, dir)
-	}
-	sort.Slice(dirList, func(i, j int) bool {
-		di, dj := strings.Count(dirList[i], string(filepath.Separator)), strings.Count(dirList[j], string(filepath.Separator))
-		if di != dj {
-			return di < dj
+		for _, f := range planned {
+			for dir := filepath.Dir(f.Dst); !dirs[dir] && dir != target.Home && safefs.WithinOrEqual(target.Home, dir); dir = filepath.Dir(dir) {
+				dirs[dir] = true
+			}
 		}
-		return dirList[i] < dirList[j]
-	})
-	for _, dir := range dirList {
-		if err := checkDirectory(dir); err != nil {
-			return plan, err
+		dirList = make([]string, 0, len(dirs))
+		for dir := range dirs {
+			dirList = append(dirList, dir)
+		}
+		sort.Slice(dirList, func(i, j int) bool {
+			di, dj := strings.Count(dirList[i], string(filepath.Separator)), strings.Count(dirList[j], string(filepath.Separator))
+			if di != dj {
+				return di < dj
+			}
+			return dirList[i] < dirList[j]
+		})
+		for _, dir := range dirList {
+			if err := checkDirectory(dir); err != nil {
+				return plan, err
+			}
 		}
 	}
 
@@ -329,6 +340,7 @@ func (e *Engine) PlanRestore(manifest Manifest, staged Staged, target Target) (P
 	plan.Files = planned
 	plan.CreateDirs = dirList
 	plan.Warnings = warnings
+	plan.stagedRoot = staged.Root
 	return plan, nil
 }
 

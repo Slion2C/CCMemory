@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	claude "agentrepo/internal/agents/claude"
+	codex "agentrepo/internal/agents/codex"
 	terminal "agentrepo/internal/terminal"
 )
 
@@ -19,6 +21,7 @@ func TestCommandAppliesTheLaunchEnvironment(t *testing.T) {
 	}
 	spec := terminal.Spec{
 		Agent:      "codex",
+		CLI:        codex.CLI,
 		SessionID:  "01a1cee4-cc67-7681-984f-24c879c5275a",
 		CWD:        t.TempDir(),
 		Home:       home,
@@ -53,6 +56,7 @@ func TestCommandReplacesAnInheritedProxyValue(t *testing.T) {
 	}
 	spec := terminal.Spec{
 		Agent:      "claude",
+		CLI:        claude.CLI,
 		CWD:        t.TempDir(),
 		Home:       t.TempDir(),
 		Executable: self,

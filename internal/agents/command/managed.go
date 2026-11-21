@@ -14,35 +14,37 @@ var managedHelpCache sync.Map
 
 type helpKey struct {
 	path     string
+	flag     string
 	size     int64
 	modified int64
 }
 
-// ManagedArgs keeps a supported Codex TUI inside the supervised process tree.
-// Recent CLIs otherwise use a shared daemon whose Unix socket is derived from
+// ManagedArgs keeps a supported TUI inside the supervised process tree. Recent
+// Codex CLIs otherwise use a shared daemon whose Unix socket is derived from
 // CODEX_HOME and fails for long restored-home paths, including on Windows.
-// Older CLIs without this option keep their existing invocation.
-func ManagedArgs(agent, executable string, args []string) []string {
-	if agent != "codex" {
+// Older CLIs without the option keep their existing invocation.
+func ManagedArgs(cli CLI, executable string, args []string) []string {
+	flag := cli.DaemonOptOut
+	if flag == "" {
 		return args
 	}
 	info, err := os.Stat(executable)
 	if err != nil {
 		return args
 	}
-	key := helpKey{executable, info.Size(), info.ModTime().UnixNano()}
+	key := helpKey{executable, flag, info.Size(), info.ModTime().UnixNano()}
 	supported, cached := managedHelpCache.Load(key)
 	if !cached {
-		supported = supportsNoDaemon(executable)
+		supported = helpLists(executable, flag)
 		managedHelpCache.Store(key, supported)
 	}
 	if !supported.(bool) {
 		return args
 	}
-	return append([]string{"--no-daemon"}, args...)
+	return append([]string{flag}, args...)
 }
 
-func supportsNoDaemon(executable string) bool {
+func helpLists(executable, flag string) bool {
 	bin, args, err := Program(executable, "--help")
 	if err != nil {
 		return false
@@ -56,7 +58,7 @@ func supportsNoDaemon(executable string) bool {
 		return false
 	}
 	for _, field := range strings.Fields(string(output)) {
-		if field == "--no-daemon" {
+		if field == flag {
 			return true
 		}
 	}

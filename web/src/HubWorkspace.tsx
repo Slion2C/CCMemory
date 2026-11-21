@@ -5,6 +5,7 @@ import {
   agentName,
   fetchClientPolicy,
   updateClientPolicy,
+  resolveAgentOptions,
   type Agent,
   type DeviceInfo,
 } from "./api";
@@ -20,6 +21,7 @@ import HubCandidatesView from "./HubCandidatesView";
 import HubSessionDetail from "./HubSessionDetail";
 import { RemoteOnlyToggle } from "./HubRunStatusBar";
 import HubSidebar from "./HubSidebar";
+import { useAgents } from "./launches";
 import { useLiveRefresh } from "./liveRefresh";
 import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
@@ -83,6 +85,8 @@ export default function HubWorkspace({
     [creating, setCreating] = useState(false),
     [title, setTitle] = useState(""),
     [agent, setAgent] = useState<Agent>("claude"),
+    agents = useAgents(true),
+    agentOptions = resolveAgentOptions(agents, ["claude", "codex"]),
     [fullscreen, setFullscreen] = useState(false),
     [recoveryOpen, setRecoveryOpen] = useState(false),
     [replacementOpen, setReplacementOpen] = useState(false),
@@ -114,6 +118,14 @@ export default function HubWorkspace({
   const [scanNotice, setScanNotice] = useState("");
   const scanNoticeTimer = useRef<number | undefined>(undefined);
   const [mobileNavCollapsed, setMobileNavCollapsed] = useState(false);
+  useEffect(() => {
+    setAgent((current) => {
+      if (agentOptions.some((item) => item.name === current)) return current;
+      return agentOptions.some((item) => item.name === "claude")
+        ? "claude"
+        : (agentOptions[0]?.name ?? "claude");
+    });
+  }, [agents]);
   useEffect(
     () => () => {
       if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
@@ -751,8 +763,11 @@ export default function HubWorkspace({
                   value={agent}
                   onChange={(e) => setAgent(e.target.value as Agent)}
                 >
-                  <option value="claude">Claude Code</option>
-                  <option value="codex">Codex</option>
+                  {agentOptions.map((item) => (
+                    <option key={item.name} value={item.name}>
+                      {item.display}
+                    </option>
+                  ))}
                 </select>
               </label>
               <button className="primary" disabled={busy}>
@@ -812,6 +827,7 @@ export default function HubWorkspace({
               devices={devices}
               candidates={candidates}
               catalog={catalog}
+              agents={agents}
               run={run}
               lease={lease}
               live={!!live}

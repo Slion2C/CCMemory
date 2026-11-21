@@ -1,0 +1,48 @@
+{
+  "data": {
+    "info": {
+      "id": "ses_stream001",
+      "projectID": "prj_001",
+      "cost": 0.001,
+      "tokens": {
+        "input": 15,
+        "output": 5,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "time": {
+        "created": 1700000010000,
+        "updated": 1700000011000
+      },
+      "location": {
+        "directory": "/repo/stream"
+      }
+    },
+    "messages": [
+      {
+        "id": "msg_10",
+        "type": "user",
+        "time": {
+          "created": 1700000010100
+        },
+        "text": "Write a helper function"
+      },
+      {
+        "id": "msg_11",
+        "type": "assistant",
+        "time": {
+          "created": 1700000010200
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Partial streaming output..."
+          }
+        ]
+      }
+    ]
+  }
+}

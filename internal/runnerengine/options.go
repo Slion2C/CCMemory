@@ -1,6 +1,7 @@
 package runnerengine
 
 import (
+	command "agentrepo/internal/agents/command"
 	"context"
 	"time"
 
@@ -44,7 +45,9 @@ type AgentCapabilities interface {
 	Occupied(home string, item sessions.Session) bool
 	HomeFiles(agent string) []string
 	Home(agent string) string
+	NativeHome(agent, root string) string
 	Executable(agent string) string
+	CLI(agent string) command.CLI
 	InferAgent(id string) string
 	Names() []string
 }
@@ -60,11 +63,6 @@ type Options struct {
 
 	PairToken  string
 	DeviceName string
-
-	CodexHome  string
-	ClaudeHome string
-	CodexBin   string
-	ClaudeBin  string
 
 	// SessionPolicy is the transport policy stamped on lineages this Runner
 	// creates. Empty means the historical sync policy; app passes

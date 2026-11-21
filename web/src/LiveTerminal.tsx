@@ -128,6 +128,9 @@ export default function LiveTerminal({
   // finish writing before another caller may write to the same PTY.
   const sendInFlightRef = useRef(false);
   const modeTimer = useRef<number | undefined>(undefined);
+  // Bounded reconnect after a relay-race rejection; see scheduleRetry below.
+  const retryTimer = useRef<number | undefined>(undefined);
+  const retryCount = useRef(0);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [writable, setWritable] = useState(false);
   const [writer, setWriter] = useState(false);
@@ -187,6 +190,11 @@ export default function LiveTerminal({
     const container = host.current;
     if (!container) return;
     let disposed = false;
+    // Whether this mount ever completed a WebSocket upgrade. The bounded retry
+    // below exists for the first upgrade racing the Runner relay; once a
+    // connection was established, a later close is a real disconnect and is
+    // surfaced as such (the user can reconnect from the terminal tools).
+    let established = false;
     const epoch = sessionEpoch();
     const authSignal = sessionSignal();
     const current = () =>
@@ -266,6 +274,7 @@ export default function LiveTerminal({
         ws.close();
         return;
       }
+      established = true;
       // The shared PTY is never resized on connect. The worker's first size
       // frame reports its authoritative cols x rows, which this view mirrors.
       updateConnection("connected");
@@ -329,6 +338,24 @@ export default function LiveTerminal({
           /* network loss is not an auth verdict */
         });
     };
+    // A manual start mounts this view while the run is still initializing, but
+    // the Runner registers its relay only once the execution reaches running.
+    // The first upgrade can therefore race the relay and fail with 409. Retry
+    // with bounded backoff instead of leaving a permanent "connection failed".
+    // Only the initial upgrade is retried; see `established` above.
+    const retryDelays = [500, 1000, 2000, 3000, 5000];
+    const scheduleRetry = () => {
+      if (!current() || established || retryTimer.current !== undefined) return;
+      if (retryCount.current >= 10) return;
+      const delay =
+        retryDelays[Math.min(retryCount.current, retryDelays.length - 1)];
+      retryCount.current += 1;
+      updateConnection("connecting");
+      retryTimer.current = window.setTimeout(() => {
+        retryTimer.current = undefined;
+        if (current()) setAttempt((value) => value + 1);
+      }, delay);
+    };
     ws.onclose = () => {
       if (!current()) return;
       resetMode();
@@ -336,12 +363,14 @@ export default function LiveTerminal({
         connectionRef.current === "failed" ? "failed" : "closed",
       );
       probeAuthentication();
+      scheduleRetry();
     };
     ws.onerror = () => {
       if (!current()) return;
       resetMode();
       updateConnection("failed");
       probeAuthentication();
+      scheduleRetry();
     };
     const abortStream = () => {
       // Logout/epoch change aborts the session signal; `ws.onclose` ignores
@@ -361,6 +390,8 @@ export default function LiveTerminal({
       connectionRef.current = "closed";
       modePendingTargetRef.current = null;
       window.clearTimeout(modeTimer.current);
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
       const waiters = modeWaiters.current;
       modeWaiters.current = [];
       for (const resolve of waiters) resolve(false);

@@ -32,6 +32,7 @@ const (
 // closed and surface the wrapped detail; none of them permits falling back to a
 // blank session.
 var (
+	ErrUnsupported            = errors.New("暂不支持该原生状态包范围")
 	ErrUnsupportedAgent       = errors.New("暂不支持该 Agent 的原生状态包")
 	ErrInvalidManifest        = errors.New("原生状态包清单无效")
 	ErrUnsafePath             = errors.New("路径不安全，已拒绝")

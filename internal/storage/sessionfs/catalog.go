@@ -1,24 +1,42 @@
 package sessionfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	sessions "agentrepo/internal/sessions"
 )
 
+const defaultMaterializeTimeout = 30 * time.Second
+
+// DerivedBase and DerivedRoot are owned by sessions; these wrappers keep the
+// storage callers unchanged.
+var (
+	DerivedBase = sessions.DerivedBase
+	DerivedRoot = sessions.DerivedRoot
+)
+
 // Catalog is a concurrency-safe, read-only index of native sessions.
 type Catalog struct {
-	adapters map[string]sessions.TranscriptAdapter
-	mu       sync.RWMutex
-	Roots    []sessions.Root
-	items    map[string]sessions.Session
-	cache    map[string]cachedSession
+	adapters           map[string]sessions.TranscriptAdapter
+	mu                 sync.RWMutex
+	Roots              []sessions.Root
+	DerivedDir         string
+	MaterializeTimeout time.Duration
+	// matMu serializes derived-log synchronization so two Refresh calls never
+	// write the same derived files at once. It is separate from mu: a slow
+	// native export must not block List, Get or history reads.
+	matMu sync.Mutex
+	items map[string]sessions.Session
+	cache map[string]cachedSession
 	// warningDetails is the machine-readable companion of the last Refresh
 	// warnings, so the API can expose stable kinds without parsing messages.
 	warningDetails []sessions.WarningDetail
@@ -50,6 +68,8 @@ func New(roots []sessions.Root, adapters ...sessions.TranscriptAdapter) *Catalog
 // It returns the new session list and non-fatal warnings for unreadable,
 // corrupt or unsupported records. The scan is strictly read-only.
 func (c *Catalog) Refresh() ([]sessions.Session, []string) {
+	synced := c.materializeRoots()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -67,7 +87,7 @@ func (c *Catalog) Refresh() ([]sessions.Session, []string) {
 			details = append(details, sessions.WarningDetail{Kind: string(problem.Kind), Message: message})
 			continue
 		}
-		rootWarnings, rootDetails := c.scanRoot(root, adapter, next, nextCache)
+		rootWarnings, rootDetails := c.scanRoot(root, adapter, synced[rootKey(root)], next, nextCache)
 		warnings = append(warnings, rootWarnings...)
 		details = append(details, rootDetails...)
 	}
@@ -76,6 +96,44 @@ func (c *Catalog) Refresh() ([]sessions.Session, []string) {
 	c.cache = nextCache
 	c.warningDetails = details
 	return c.listLocked(), warnings
+}
+
+// materialized is the outcome of one root's derived-log synchronization.
+type materialized struct {
+	warnings []sessions.Warning
+	err      error
+}
+
+func rootKey(root sessions.Root) [2]string { return [2]string{root.Agent, root.Home} }
+
+// materializeRoots synchronizes the derived logs of every materializing root
+// before the catalog lock is taken. Roots whose native home is absent, or
+// whose catalog has no derived directory, are left to scanRoot.
+func (c *Catalog) materializeRoots() map[[2]string]materialized {
+	out := map[[2]string]materialized{}
+	if c.DerivedDir == "" {
+		return out
+	}
+	c.matMu.Lock()
+	defer c.matMu.Unlock()
+	timeout := c.MaterializeTimeout
+	if timeout <= 0 {
+		timeout = defaultMaterializeTimeout
+	}
+	for _, root := range c.Roots {
+		materializer, ok := c.adapters[root.Agent].(sessions.TranscriptMaterializer)
+		if !ok {
+			continue
+		}
+		if st, err := os.Lstat(root.Home); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		warnings, err := materializer.Materialize(ctx, root.Home, DerivedRoot(c.DerivedDir, root.Agent, root.Home))
+		cancel()
+		out[rootKey(root)] = materialized{warnings: warnings, err: err}
+	}
+	return out
 }
 
 // WarningDetails returns the machine-readable kinds of the warnings produced by
@@ -94,7 +152,7 @@ func (c *Catalog) WarningDetails() []sessions.WarningDetail {
 // which paths are transcripts and how to read them. Warnings are returned as
 // strings for the existing API and as machine-readable details for callers that
 // need the stable kind.
-func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapter, next map[string]sessions.Session, nextCache map[string]cachedSession) ([]string, []sessions.WarningDetail) {
+func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapter, synced materialized, next map[string]sessions.Session, nextCache map[string]cachedSession) ([]string, []sessions.WarningDetail) {
 	warnings := []string{}
 	details := []sessions.WarningDetail{}
 	addDetail := func(message string, kind sessions.WarningKind) {
@@ -116,18 +174,55 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 		return []string{fmt.Sprintf("无法读取 %s: %v", root.Home, err)}, details
 	}
 
-	rootPath := adapter.RootDir(root.Home)
-	if st, err := os.Lstat(rootPath); err == nil {
-		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return []string{adapter.Name() + ": 会话根目录必须是普通目录，不能是符号链接"}, details
+	scanHome := root.Home
+	_, isMaterializer := adapter.(sessions.TranscriptMaterializer)
+	if isMaterializer {
+		if c.DerivedDir == "" {
+			return []string{fmt.Sprintf("%s: 未配置派生会话目录，已跳过", adapter.Name())}, details
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else {
-		return []string{fmt.Sprintf("无法读取 %s: %v", rootPath, err)}, details
+		derivedRoot := DerivedRoot(c.DerivedDir, adapter.Name(), root.Home)
+		matWarnings, matErr := synced.warnings, synced.err
+		for _, problem := range matWarnings {
+			if problem.Detail == "" {
+				continue
+			}
+			message := problem.Detail
+			if !strings.HasPrefix(message, adapter.Name()+":") {
+				message = fmt.Sprintf("%s: %s", adapter.Name(), message)
+			}
+			addDetail(message, problem.Kind)
+		}
+		if matErr != nil {
+			addDetail(fmt.Sprintf("%s: 同步派生会话失败，沿用上次结果：%v", adapter.Name(), matErr), "")
+		}
+		if st, err := os.Lstat(derivedRoot); err == nil {
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				addDetail(adapter.Name()+": 派生目录必须是普通目录，不能是符号链接", "")
+				return warnings, details
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			return warnings, details
+		} else {
+			addDetail(fmt.Sprintf("无法读取 %s: %v", derivedRoot, err), "")
+			return warnings, details
+		}
+		scanHome = derivedRoot
 	}
 
-	titles := adapter.Titles(root.Home)
+	rootPath := adapter.RootDir(scanHome)
+	if st, err := os.Lstat(rootPath); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			addDetail(adapter.Name()+": 会话根目录必须是普通目录，不能是符号链接", "")
+			return warnings, details
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		return warnings, details
+	} else {
+		addDetail(fmt.Sprintf("无法读取 %s: %v", rootPath, err), "")
+		return warnings, details
+	}
+
+	titles := adapter.Titles(scanHome)
 	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if !errors.Is(walkErr, os.ErrNotExist) {
@@ -183,9 +278,9 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 				// Sub-agent transcripts are internal and never warned about.
 				return nil
 			}
-			if !sessions.ValidSessionID(info.ID) {
-				// The session key and resume command require a UUID; a native
-				// file with any other identity stays untouched but unlisted.
+			if !sessions.ValidSessionIDFor(adapter, info.ID) {
+				// The session key and resume command require a valid native ID;
+				// a native file with any other identity stays untouched but unlisted.
 				warnings = append(warnings, problemMessages...)
 				details = append(details, problemDetails...)
 				problem := sessions.NewInvalidIDWarning(info.ID)
@@ -194,6 +289,7 @@ func (c *Catalog) scanRoot(root sessions.Root, adapter sessions.TranscriptAdapte
 			}
 			cached = cachedSession{
 				session: sessions.Session{
+					Derived: isMaterializer,
 					Key:     sessions.Key(adapter.Name(), info.ID),
 					ID:      info.ID,
 					Agent:   adapter.Name(),

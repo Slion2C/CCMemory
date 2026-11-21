@@ -699,7 +699,8 @@ test("Hub 页面空闲无高频轮询，执行通知合并刷新", async ({ page
     before = { ...f.counts };
   await page.waitForTimeout(6200);
   expect(f.counts).toEqual(before);
-  expect(f.counts["/api/status"]).toBeUndefined();
+  // The Agent catalogue is read once when the page mounts; it is not polled.
+  expect(f.counts["/api/status"] ?? 0).toBeLessThanOrEqual(1);
   expect(f.counts["/api/sessions"]).toBeUndefined();
   f.setPending();
   await signal(page, "executions", 30);

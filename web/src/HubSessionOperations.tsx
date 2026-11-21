@@ -1,5 +1,5 @@
 import { useMemo, useState, type RefObject } from "react";
-import type { DeviceInfo } from "./api";
+import type { AgentInfo, DeviceInfo } from "./api";
 import CheckpointBranches from "./CheckpointBranches";
 import HandoffPanel from "./HandoffPanel";
 import HubCheckpointSection from "./HubCheckpointSection";
@@ -29,6 +29,8 @@ type OperationsProps = {
   devices: DeviceInfo[];
   candidates: Candidate[];
   catalog: Catalog;
+  /** Backend catalogue Agents, forwarded to the handoff target selector. */
+  agents?: AgentInfo[];
   tab: "conversation" | "terminal" | "history";
   busy: boolean;
   unknown: boolean;
@@ -65,6 +67,7 @@ export default function HubSessionOperations({
   devices,
   candidates,
   catalog,
+  agents,
   tab,
   busy,
   unknown,
@@ -133,6 +136,7 @@ export default function HubSessionOperations({
             admin={admin}
             sessionId={v.id}
             sourceAgent={v.agent}
+            agents={agents}
             projectId={v.state.projectId ?? ""}
             devices={devices}
             candidates={candidates}

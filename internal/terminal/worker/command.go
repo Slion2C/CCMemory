@@ -14,8 +14,8 @@ import (
 // home, resume arguments only. It adds no flag that could bypass login,
 // approval or sandbox.
 func Command(spec terminal.Spec) (*exec.Cmd, error) {
-	if spec.Agent != "codex" && spec.Agent != "claude" {
-		return nil, terminal.Launchf("不支持的 Agent：%s", spec.Agent)
+	if spec.Agent == "" || spec.CLI.Name != spec.Agent {
+		return nil, terminal.Launchf("不支持的 Agent：%s（启动登记缺少匹配的 Agent 描述）", spec.Agent)
 	}
 	cwd, err := terminal.PrepareCWD(spec.CWD)
 	if err != nil {
@@ -43,6 +43,6 @@ func Command(spec terminal.Spec) (*exec.Cmd, error) {
 	// spec.Env is the launch-scoped Agent environment (for example a proxy);
 	// the native home variable is still forced below so it can never be
 	// duplicated or overridden by a stale value.
-	cmd.Env = command.Environment(spec.Agent, spec.Home, terminal.MergeAgentEnv(os.Environ(), spec.Env))
+	cmd.Env = command.Environment(spec.CLI, spec.Home, terminal.MergeAgentEnv(os.Environ(), spec.Env))
 	return cmd, nil
 }

@@ -375,7 +375,7 @@ func TestStreamIdlePollDoesNotReopen(t *testing.T) {
 		return os.Open(path)
 	}
 	for i := 0; i < 5; i++ {
-		frame, ok, err := source.poll()
+		frame, ok, err := source.poll(context.Background())
 		if err != nil {
 			t.Fatalf("idle poll %d: %v", i, err)
 		}
@@ -403,7 +403,7 @@ func TestStreamAppendPollUsesOneHandle(t *testing.T) {
 		return os.Open(path)
 	}
 	appendRecord(t, path, "第二句")
-	frame, ok, err := source.poll()
+	frame, ok, err := source.poll(context.Background())
 	if err != nil || !ok {
 		t.Fatalf("append poll = %+v ok=%v err=%v", frame, ok, err)
 	}

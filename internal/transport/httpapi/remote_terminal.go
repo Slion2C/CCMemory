@@ -39,6 +39,9 @@ type remoteRun struct {
 	ring    []byte
 	total   int64
 	size    []byte
+	// connectOnly marks a session whose output is only relayed while someone
+	// watches; its buffer is dropped when the last viewer leaves.
+	connectOnly bool
 	// demand reports that this Runner gates output on browser subscription, so
 	// the Hub must tell it when the first viewer arrives and the last one leaves.
 	demand bool
@@ -368,6 +371,7 @@ func (s *Server) remoteRelay(w http.ResponseWriter, r *http.Request) {
 		claim: claim, up: conn, clients: map[*remoteWatcher]bool{},
 		size:         wire.EncodeSizeFrame(100, 30),
 		demand:       demand,
+		connectOnly:  connectOnly,
 		inputHolder:  current.InputHolder,
 		inputVersion: current.InputVersion,
 	}
@@ -528,12 +532,14 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		s.relayMu.Lock()
 		delete(rr.clients, watcher)
 		last := len(rr.clients) == 0
-		if last {
-			// The Hub is a relay, not an archive. Drop buffered output once nobody
-			// is watching, but keep the byte counter so a later replay reports the
-			// gap instead of pretending it saw everything.
+		if last && rr.connectOnly {
+			// Connect-only sessions are not backed up while nobody watches, so
+			// their buffer is dropped and a later replay reports the gap.
 			rr.ring = nil
 		}
+		// A sync session keeps its bounded replay window: a page refresh
+		// detaches and reattaches within a second, and an idle TUI emits no new
+		// output in that gap. RemoteReplayLimit keeps it a recent-output buffer.
 		s.relayMu.Unlock()
 		if last {
 			s.setTerminalDemand(rr, false)

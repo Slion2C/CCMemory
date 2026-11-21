@@ -32,7 +32,6 @@ func runnerProtocol(cfg Config, source runner.WorkspaceSource, transport *hubcli
 		DataDir:            cfg.DataDir,
 		Agents:             cfg.agentCatalog(),
 		State:              cfg.recoveryEngine(),
-		CodexHome:          cfg.CodexHome,
 		SessionAcquisition: cfg.SessionAcquisition,
 		Checkpoints:        checkpointService{engine: checkpoints},
 		Quiescence: func(r runner.ProtocolReceipt) runnerengine.Quiescence {

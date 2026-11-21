@@ -142,15 +142,26 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	if originalMain == "" {
 		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
 	}
-	// Read the pre-redaction frozen copy first. It is the reference the source
-	// concurrency guard compares against, and it proves that redaction preserved
-	// the canonical head the Hub derives from the original native bytes.
-	originalScan, err := transcriptStatsFromFile(ctx, originalMain, transcript)
-	if err != nil {
-		return lineage.Checkpoint{}, err
-	}
-	if !originalScan.Head.Valid() || !originalScan.Complete {
-		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+	// An opaque Agent package is one structured document, not a record stream.
+	// It has to be rendered before the transcript chain can be scanned, so the
+	// pre-redaction cut check below applies only to record streams. Redacting an
+	// opaque package rewrites its bytes, and the rendered head is derived from
+	// the uploaded object on both sides, so there is no width-preserving
+	// reference to compare against here.
+	_, renderer := transcript.(sessions.PackageTranscriptRenderer)
+	opaque := renderer && stateAdapter.MainKind() == agentstate.KindOpaque
+	var originalScan lineage.TranscriptStats
+	if !opaque {
+		// Read the pre-redaction frozen copy first. It is the reference the source
+		// concurrency guard compares against, and it proves that redaction preserved
+		// the canonical head the Hub derives from the original native bytes.
+		originalScan, err = transcriptStatsFromFile(ctx, originalMain, transcript)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		if !originalScan.Head.Valid() || !originalScan.Complete {
+			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+		}
 	}
 	if workspace != nil {
 		after, err := ws.Capture(ctx, item.CWD)
@@ -188,25 +199,45 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		return lineage.Checkpoint{}, err
 	}
 	var scan lineage.TranscriptStats
+	var renderedPath string
 	objects := map[string]bool{}
 	for _, file := range result.Manifest.Files {
 		objects[file.SHA256] = true
-		if file.Kind == stateAdapter.MainKind() {
-			scan, err = transcriptStatsFromFile(ctx, e.objectPath(file.SHA256), transcript)
-			if err != nil {
-				return lineage.Checkpoint{}, err
+		if file.Kind != stateAdapter.MainKind() {
+			continue
+		}
+		scanFile := e.objectPath(file.SHA256)
+		if opaque {
+			// An opaque package is one structured document, not a record
+			// stream. Render its records exactly as the adapter would, then
+			// scan that; the rendered bytes stand in for the native file.
+			payload, readErr := safefs.ReadBounded(ctx, scanFile, content.MaxObjectSize)
+			if readErr != nil {
+				return lineage.Checkpoint{}, readErr
 			}
+			renderedPath, readErr = sessions.RenderPackageFile(filepath.Join(e.opts.DataDir, "runner", "checkpoint-render"), transcript, payload)
+			if readErr != nil {
+				return lineage.Checkpoint{}, readErr
+			}
+			defer os.Remove(renderedPath)
+			scanFile = renderedPath
+		}
+		scan, err = transcriptStatsFromFile(ctx, scanFile, transcript)
+		if err != nil {
+			return lineage.Checkpoint{}, err
 		}
 	}
 	if !scan.Head.Valid() || !scan.Complete {
-		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+		return lineage.Checkpoint{}, fmt.Errorf("%w：采集的记录流不完整（head=%+v complete=%v）", lineage.ErrCheckpointLag, scan.Head, scan.Complete)
 	}
-	if workspace != nil {
+	if workspace != nil && !opaque {
 		// Redaction preserves record byte widths, so the redacted frozen copy
 		// must decode to the same canonical head and the same native offsets as
 		// the original freeze. The Hub canonical history comes from the original
 		// native bytes, so a differing head would mean the package no longer
-		// describes the history it claims to cover.
+		// describes the history it claims to cover. An opaque package is
+		// excluded: both sides render its uploaded document, and redacting the
+		// structured document is not width-preserving.
 		if scan.Cut.Offset != originalScan.Cut.Offset || scan.Head != originalScan.Head {
 			return lineage.Checkpoint{}, fmt.Errorf("脱敏后的原生记录与冻结切点不一致")
 		}
@@ -231,24 +262,30 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	sort.Strings(cp.Objects)
 	// Recoverability comes from the recovery rules, never a constant. The
 	// default probe never runs an Agent, so "verified" needs a passed native
-	// resume that this path does not have.
-	files := make([]agentstate.SourceFile, 0, len(result.Manifest.Files))
-	var mainFrozen string
-	for _, file := range result.Manifest.Files {
-		files = append(files, agentstate.SourceFile{NativePath: e.objectPath(file.SHA256), Logical: file.Path, Kind: file.Kind})
-		if file.Kind == stateAdapter.MainKind() {
-			mainFrozen = e.objectPath(file.SHA256)
+	// resume that this path does not have. An opaque package has no file layout
+	// for the inspect pass, and only a real resume could prove it, so it stays
+	// partial instead of claiming more than was checked.
+	if opaque {
+		cp.Recoverability = "partial"
+	} else {
+		files := make([]agentstate.SourceFile, 0, len(result.Manifest.Files))
+		var mainFrozen string
+		for _, file := range result.Manifest.Files {
+			files = append(files, agentstate.SourceFile{NativePath: e.objectPath(file.SHA256), Logical: file.Path, Kind: file.Kind})
+			if file.Kind == stateAdapter.MainKind() {
+				mainFrozen = e.objectPath(file.SHA256)
+			}
 		}
-	}
-	layout := agentstate.Layout{Home: item.Home, MainFile: mainFrozen, SessionID: result.Manifest.NativeSessionID}
-	binding := captureBinding(result.ManifestSHA256, scan.Cut.Hash, scan.Cut.Offset)
-	report, err := engine.InspectRecoveryBound(ctx, item.Agent, layout, files, e.opts.ResumeProbe, filepath.Join(e.opts.DataDir, "runner", "resume-probe"), "", binding)
-	if err != nil {
-		return lineage.Checkpoint{}, err
-	}
-	cp.Recoverability, err = checkpointRecoverability(report)
-	if err != nil {
-		return lineage.Checkpoint{}, err
+		layout := agentstate.Layout{Home: item.Home, MainFile: mainFrozen, SessionID: result.Manifest.NativeSessionID}
+		binding := captureBinding(result.ManifestSHA256, scan.Cut.Hash, scan.Cut.Offset)
+		report, err := engine.InspectRecoveryBound(ctx, item.Agent, layout, files, e.opts.ResumeProbe, filepath.Join(e.opts.DataDir, "runner", "resume-probe"), "", binding)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		cp.Recoverability, err = checkpointRecoverability(report)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
 	}
 	// Workspace already binds native state to a Git snapshot in the manifest.
 	// Only native-only checkpoints need the standalone code bundle.
@@ -257,10 +294,15 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		return lineage.Checkpoint{}, err
 	}
 	if workspace == nil {
-		prefix, _, prefixErr := livesync.PrefixDigest(ctx, originalMain, cp.NativeCut.Offset, MaxPrefixVerifyBytes)
+		evidenceSource := originalMain
+		evidenceFile := item.File
+		if opaque {
+			evidenceSource, evidenceFile = renderedPath, renderedPath
+		}
+		prefix, _, prefixErr := livesync.PrefixDigest(ctx, evidenceSource, cp.NativeCut.Offset, MaxPrefixVerifyBytes)
 		if prefixErr == nil {
 			code, codeErr := CaptureEvidence(ctx, EvidenceInput{
-				SourceRoot: item.CWD, CheckpointID: cp.ID, SessionKey: item.Key, NativeFile: item.File,
+				SourceRoot: item.CWD, CheckpointID: cp.ID, SessionKey: item.Key, NativeFile: evidenceFile,
 				CutOffset: cp.NativeCut.Offset, CutPrefix: prefix,
 				ObjectDir:      filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects"),
 				AdapterVersion: cp.NativeCut.AdapterVersion,

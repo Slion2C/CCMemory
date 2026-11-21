@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,7 +48,7 @@ func TestRuntimeIDStaysAcrossReconnect(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- (&Client{Transport: &ControlClient{HubURL: srv.URL}, DataDir: dir, CodexBin: filepath.Join(dir, "missing-codex"), ClaudeBin: filepath.Join(dir, "missing-claude"), Heartbeat: time.Hour}).Run(ctx, nil)
+		errCh <- (&Client{Transport: &ControlClient{HubURL: srv.URL}, DataDir: dir, Heartbeat: time.Hour}).Run(ctx, nil)
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -148,7 +147,7 @@ func TestRevokedTokenRedeemsNewPairingCode(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- (&Client{
-			Transport: &ControlClient{HubURL: srv.URL}, DataDir: dir, CodexBin: filepath.Join(dir, "missing-codex"), ClaudeBin: filepath.Join(dir, "missing-claude"), PairToken: pairCode, Heartbeat: time.Hour,
+			Transport: &ControlClient{HubURL: srv.URL}, DataDir: dir, PairToken: pairCode, Heartbeat: time.Hour,
 		}).Run(ctx, nil)
 	}()
 	select {

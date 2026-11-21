@@ -2,11 +2,12 @@ package agentcatalog
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
+	"agentrepo/internal/agents/command"
 	"agentrepo/internal/agentstate"
 	"agentrepo/internal/handoff"
 	"agentrepo/internal/handoffadapter"
@@ -19,7 +20,6 @@ type Agent interface {
 	Name() string
 	Display() string
 	DefaultHomeDir() string
-	HomeEnv() string
 	LegacyHomeFlag() string
 	LegacyBinFlag() string
 	// MatchTokens identify legacy records whose Agent field is empty.
@@ -29,9 +29,20 @@ type Agent interface {
 
 	Transcript() sessions.TranscriptAdapter
 	State() agentstate.Adapter
+	// NativeHome maps an isolated home directory chosen by AgentRepo to the
+	// directory used as this Agent's native home.
+	NativeHome(root string) string
+	// IsolatedRunnerHome reports whether AgentRepo gives each lineage its own
+	// runner home. A device-wide store (OpenCode) returns false, and its
+	// configured home wins over the runner path.
+	IsolatedRunnerHome() bool
 	TurnEnded(raw []byte) bool
 	HistoryBase(path string) (string, error)
 	Occupied(home string, item sessions.Session) bool
+	WriterLockPath(home, sessionID string) string
+	WriterHeld(path string) (bool, error)
+	RecoveryRewriteData(manifest agentstate.Manifest) (json.RawMessage, error)
+	TextOnlyRecordType(typ string) bool
 	HomeFiles() []string
 
 	HandoffSource(cfg AgentConfig, deps HandoffDeps) handoffadapter.SourceRole
@@ -70,15 +81,23 @@ func (c Config) Get(name string) AgentConfig {
 	return c.Agents[name]
 }
 
-// DefaultConfig resolves each descriptor's default home from its environment
-// variable or user home. Only the CLI uses it; app tests that construct Config
-// directly keep empty homes disabled.
-func DefaultConfig(userHome string) Config {
+// DefaultConfig resolves each descriptor's default home using its state
+// adapter's ResolveHome(""). Only the CLI uses it; app tests that construct
+// Config directly keep empty homes disabled.
+func DefaultConfig(_ string) Config {
+	return defaultConfigForAgents(DefaultAgents())
+}
+
+func defaultConfigForAgents(agents []Agent) Config {
 	cfg := NewConfig()
-	for _, agent := range DefaultAgents() {
-		home := os.Getenv(agent.HomeEnv())
-		if home == "" {
-			home = filepath.Join(userHome, agent.DefaultHomeDir())
+	for _, agent := range agents {
+		state := agent.State()
+		if state == nil {
+			continue
+		}
+		home, err := state.ResolveHome("")
+		if err != nil || home == "" {
+			continue
 		}
 		cfg.Set(agent.Name(), home, "")
 	}
@@ -107,26 +126,37 @@ type Catalog struct {
 	state    *agentstate.Engine
 }
 
+type configurable interface {
+	withConfig(AgentConfig) Agent
+}
+
 // New builds a catalogue. Empty agents selects DefaultAgents.
 func New(cfg Config, agents []Agent) *Catalog {
 	if len(agents) == 0 {
 		agents = DefaultAgents()
 	}
+	configured := make([]Agent, 0, len(agents))
+	for _, agent := range agents {
+		if cAgent, ok := agent.(configurable); ok {
+			agent = cAgent.withConfig(cfg.Get(agent.Name()))
+		}
+		configured = append(configured, agent)
+	}
 	c := &Catalog{
-		agents: append([]Agent(nil), agents...),
-		byName: make(map[string]Agent, len(agents)),
+		agents: configured,
+		byName: make(map[string]Agent, len(configured)),
 		config: cfg,
 	}
-	adapters := make([]agentstate.Adapter, 0, len(agents))
-	for _, agent := range agents {
+	adapters := make([]agentstate.Adapter, 0, len(configured))
+	for _, agent := range configured {
 		c.byName[agent.Name()] = agent
 		adapters = append(adapters, agent.State())
 		if agent.Fallback() {
 			c.fallback = agent
 		}
 	}
-	if c.fallback == nil && len(agents) > 0 {
-		c.fallback = agents[0]
+	if c.fallback == nil && len(configured) > 0 {
+		c.fallback = configured[0]
 	}
 	c.state = agentstate.New(adapters...)
 	return c
@@ -219,11 +249,37 @@ func (c *Catalog) StateEngineWithAttachments(policy agentstate.AttachmentPolicy)
 	return agentstate.NewWithAttachmentPolicy(policy, c.Adapters()...)
 }
 
+// CLI returns one Agent's executable descriptor. An unknown name yields a
+// descriptor that carries only the name, so Resolve reports a readable error.
+func (c *Catalog) CLI(name string) command.CLI {
+	if agent, ok := c.byName[name]; ok {
+		return agent.State().CLI()
+	}
+	return command.CLI{Name: name}
+}
+
 // Executable returns one Agent's configured binary, or "".
 func (c *Catalog) Executable(name string) string { return c.config.Get(name).Bin }
 
 // Home returns one Agent's configured native home, or "".
 func (c *Catalog) Home(name string) string { return c.config.Get(name).Home }
+
+// NativeHome maps a home directory AgentRepo chose for agent to the directory
+// that Agent actually uses. An isolated Agent maps the runner path into its own
+// tree; a device-wide Agent uses its configured home when one is set, because
+// its state is not per-lineage. An unknown agent returns root unchanged.
+func (c *Catalog) NativeHome(agent, root string) string {
+	a, ok := c.byName[agent]
+	if !ok {
+		return root
+	}
+	if !a.IsolatedRunnerHome() {
+		if home := c.config.Get(agent).Home; home != "" {
+			return home
+		}
+	}
+	return a.NativeHome(root)
+}
 
 // HomeFiles returns the login/configuration files a Runner may reuse.
 func (c *Catalog) HomeFiles(name string) []string {
@@ -257,6 +313,64 @@ func (c *Catalog) Occupied(home string, item sessions.Session) bool {
 	return false
 }
 
+// WriterLockPath returns the native writer lock path for a session, or "" when
+// the Agent cannot detect another native writer.
+func (c *Catalog) WriterLockPath(agent, home, id string) string {
+	if a, ok := c.byName[agent]; ok {
+		return a.WriterLockPath(home, id)
+	}
+	return ""
+}
+
+// WriterHeld reports whether another native client holds the writer lock at path.
+func (c *Catalog) WriterHeld(agent, path string) (bool, error) {
+	if a, ok := c.byName[agent]; ok {
+		return a.WriterHeld(path)
+	}
+	return false, nil
+}
+
+// RecoveryRewriteData returns the adapter-owned rewrite parameters derived from
+// a server-side manifest for text-only recovery verification.
+func (c *Catalog) RecoveryRewriteData(manifest agentstate.Manifest) (json.RawMessage, error) {
+	if agent, ok := c.byName[manifest.Agent]; ok {
+		return agent.RecoveryRewriteData(manifest)
+	}
+	return nil, fmt.Errorf("%w: unsupported agent %q", agentstate.ErrUnsupported, manifest.Agent)
+}
+
+// TextOnlyRecordType reports whether typ is an accepted top-level transcript
+// record type for agent under text-only recovery verification.
+func (c *Catalog) TextOnlyRecordType(agent, typ string) bool {
+	if a, ok := c.byName[agent]; ok {
+		return a.TextOnlyRecordType(typ)
+	}
+	return false
+}
+
+// HandoffCatalog exposes only handoff-capable Agents while keeping the
+// catalogue's display labels.
+type HandoffCatalog struct {
+	catalog *Catalog
+	capable map[string]bool
+}
+
+func (h HandoffCatalog) Supported(agent string) bool { return h.capable[agent] }
+func (h HandoffCatalog) Display(agent string) string { return h.catalog.Display(agent) }
+
+// HandoffAgents returns the subset of Agents that implement at least one
+// handoff role for Hub-side validation.
+func (c *Catalog) HandoffAgents() HandoffCatalog {
+	capable := make(map[string]bool, len(c.agents))
+	for _, agent := range c.agents {
+		cfg := c.config.Get(agent.Name())
+		if agent.HandoffSource(cfg, HandoffDeps{}) != nil || agent.HandoffTarget(cfg, HandoffDeps{}) != nil {
+			capable[agent.Name()] = true
+		}
+	}
+	return HandoffCatalog{catalog: c, capable: capable}
+}
+
 // Handoff builds the registry from every descriptor. app supplies runtime
 // dependencies once; adding an Agent does not touch app's handoff wiring.
 func (c *Catalog) Handoff(deps HandoffDeps) *handoffadapter.Registry {
@@ -265,13 +379,17 @@ func (c *Catalog) Handoff(deps HandoffDeps) *handoffadapter.Registry {
 	infos := make([]handoffadapter.AgentInfo, 0, len(c.agents))
 	for _, agent := range c.agents {
 		cfg := c.config.Get(agent.Name())
-		if source := agent.HandoffSource(cfg, deps); source != nil {
+		source := agent.HandoffSource(cfg, deps)
+		if source != nil {
 			sources = append(sources, source)
 		}
-		if target := agent.HandoffTarget(cfg, deps); target != nil {
+		target := agent.HandoffTarget(cfg, deps)
+		if target != nil {
 			targets = append(targets, target)
 		}
-		infos = append(infos, handoffadapter.AgentInfo{Name: agent.Name(), Display: agent.Display()})
+		if source != nil || target != nil {
+			infos = append(infos, handoffadapter.AgentInfo{Name: agent.Name(), Display: agent.Display()})
+		}
 	}
 	return handoffadapter.NewRegistry(sources, targets, infos)
 }

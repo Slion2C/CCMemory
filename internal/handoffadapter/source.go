@@ -120,16 +120,25 @@ func (s *Source) Summarize(ctx context.Context, task handoffengine.Task) (handof
 		return handoff.Summary{}, err
 	}
 
-	home, cleanup, err := isolatedSummaryHome(s.cfg.DataDir, s.native.Agent()+"-home-")
-	if err != nil {
-		return handoff.Summary{}, err
-	}
-	defer cleanup()
-	if err := restoreSummaryCut(ctx, s.cfg.Engine, cut.Dir, manifest, home, sourceCWD); err != nil {
-		return handoff.Summary{}, err
-	}
-	if err := s.native.SeedHome(ctx, home); err != nil {
-		return handoff.Summary{}, err
+	var home string
+	if shared, ok := s.native.(SourceNativeWithoutCut); ok && shared.SharedNativeStore() {
+		home, err = s.native.Home()
+		if err != nil {
+			return handoff.Summary{}, fmt.Errorf("无法确定 %s home：%w", s.cfg.Display, err)
+		}
+	} else {
+		var cleanup func()
+		home, cleanup, err = isolatedSummaryHome(s.cfg.DataDir, s.native.Agent()+"-home-")
+		if err != nil {
+			return handoff.Summary{}, err
+		}
+		defer cleanup()
+		if err := restoreSummaryCut(ctx, s.cfg.Engine, cut.Dir, manifest, home, sourceCWD); err != nil {
+			return handoff.Summary{}, err
+		}
+		if err := s.native.SeedHome(ctx, home); err != nil {
+			return handoff.Summary{}, err
+		}
 	}
 	userMessages, err := s.native.UserMessages(home, manifest.NativeSessionID)
 	if err != nil {

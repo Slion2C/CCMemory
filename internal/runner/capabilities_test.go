@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	command "agentrepo/internal/agents/command"
 )
 
 const canarySecret = "CANARY-SECRET-9f3a2c"
@@ -64,7 +66,7 @@ func TestProbeReportsVersionWithoutCredentialFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	snap := Probe([]AgentBin{{Name: "codex", Bin: exe}, {Name: "claude", Bin: filepath.Join(dir, "missing-claude.exe")}})
+	snap := Probe([]AgentBin{{CLI: command.CLI{Name: "codex"}, Bin: exe}, {CLI: command.CLI{Name: "claude"}, Bin: filepath.Join(dir, "missing-claude.exe")}})
 	body, err := json.Marshal(snap)
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +102,7 @@ func TestJavaScriptEntryUsesNodeAndKeepsProbeLimits(t *testing.T) {
 	if err := os.WriteFile(script, []byte("process.stdout.write('not-executed')\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got := probeAgent("codex", script)
+	got := probeAgent(command.CLI{Name: "codex"}, script)
 	if !got.Available || !strings.Contains(got.Version, "4.5.6") || got.Path != script {
 		t.Fatalf("js probe = %+v", got)
 	}

@@ -53,6 +53,10 @@ func openResources(dir string, roots []sessions.Root, local, readOnly bool) (*re
 // policy selects content.DefaultUploadPolicy. A writable open starts the managed
 // cleanup loop. A read-only open never starts it.
 func openResourcesWithUploadPolicy(dir string, roots []sessions.Root, local, readOnly bool, policy *content.UploadPolicy) (*resources, error) {
+	return openResourcesWithCatalog(dir, roots, nil, local, readOnly, policy)
+}
+
+func openResourcesWithCatalog(dir string, roots []sessions.Root, transcripts []sessions.TranscriptAdapter, local, readOnly bool, policy *content.UploadPolicy) (*resources, error) {
 	var st *sqlite.Store
 	var err error
 	if readOnly {
@@ -83,13 +87,23 @@ func openResourcesWithUploadPolicy(dir string, roots []sessions.Root, local, rea
 		_ = st.Close()
 		return nil, err
 	}
-	return newResources(dir, st, blobs, roots, local, readOnly), nil
+	return newResourcesWithTranscripts(dir, st, blobs, roots, transcripts, local, readOnly), nil
 }
 
 func newResources(dir string, st *sqlite.Store, blobs *content.Blobs, roots []sessions.Root, local, readOnly bool) *resources {
+	return newResourcesWithTranscripts(dir, st, blobs, roots, nil, local, readOnly)
+}
+
+func newResourcesWithTranscripts(dir string, st *sqlite.Store, blobs *content.Blobs, roots []sessions.Root, transcripts []sessions.TranscriptAdapter, local, readOnly bool) *resources {
+	if len(transcripts) == 0 {
+		transcripts = agentcatalog.Default().Transcripts()
+	}
+	derivedDir := sessionfs.DerivedBase(dir)
 	var source sessions.Source = sqlite.Source{Store: st, DeviceID: st.DeviceID()}
 	if local {
-		source = sessionfs.Source{Catalog: sessionfs.New(roots, agentcatalog.Default().Transcripts()...), Directory: sqlite.Source{Store: st, DeviceID: st.DeviceID(), LocalOnly: true}}
+		cat := sessionfs.New(roots, transcripts...)
+		cat.DerivedDir = derivedDir
+		source = sessionfs.Source{Catalog: cat, Directory: sqlite.Source{Store: st, DeviceID: st.DeviceID(), LocalOnly: true}}
 	}
 	var deviceHub *devices.Devices
 	if !local && !readOnly {
@@ -100,7 +114,7 @@ func newResources(dir string, st *sqlite.Store, blobs *content.Blobs, roots []se
 		support.Online = deviceHub.Online
 		support.Refreshed = deviceHub.BroadcastRefresh
 	}
-	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: agentcatalog.Default().Transcripts()}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
+	svc := catalog.New(st, source, sessionfs.HistoryReader{Adapters: transcripts, DerivedDir: derivedDir}, st.DeviceID(), sessionfs.LegacyAnnotations{File: filepath.Join(dir, "metadata.json")}, support)
 	r := &resources{Service: svc, db: st, blobs: blobs, devices: deviceHub}
 	if !readOnly {
 		r.startRunCleanup()

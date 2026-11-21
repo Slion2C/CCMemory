@@ -446,7 +446,7 @@ func phase9StageRecoveryTarget(t *testing.T, ctx context.Context, hubURL, hubDir
 	if err := verifyCodeBindingContext(ctx, hubDir, cp); err != nil {
 		t.Fatalf("production code binding verification failed for %q: %v", cp.ID, err)
 	}
-	pkg, err := recoveryPackageVerifier(hubDir)(ctx, state, sourceCopy, cp)
+	pkg, err := recoveryPackageVerifier(hubDir, agentcatalog.Default())(ctx, state, sourceCopy, cp)
 	if err != nil {
 		t.Fatalf("production recovery package verification failed for %q: %v", cp.ID, err)
 	}

@@ -30,7 +30,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 		_ = lock.Close()
 	}()
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, cfg.agentCatalog().Roots(), true, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, cfg.agentCatalog().Roots(), cfg.agentCatalog().Transcripts(), true, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func runLocal(ctx context.Context, cfg Config) (runErr error) {
 	terminals.AgentEnv = agentEnv
 	terminals.SharedLockDir = cfg.SharedLockDir
 	terminals.OwnerMode = terminal.OwnerModeLocal
-	terminals.SetPreflight(localSessionPreflight(nil))
+	terminals.SetPreflight(localSessionPreflight(cfg.agentCatalog(), nil))
 	cfg.configureTerminal(terminals)
 	if cfg.NativeTerminal {
 		terminals.Open = terminal.OpenNative

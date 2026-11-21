@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	command "agentrepo/internal/agents/command"
 	"time"
 )
 
@@ -30,13 +31,16 @@ type Spec struct {
 	Key string `json:"key"`
 	// LockKey identifies the physical native copy. Key remains the catalog key.
 	// Empty in older records, whose workers still lock Key.
-	LockKey    string   `json:"lockKey,omitempty"`
-	Agent      string   `json:"agent"`
-	SessionID  string   `json:"sessionId"`
-	CWD        string   `json:"cwd"`
-	Home       string   `json:"home"`
-	Executable string   `json:"executable"`
-	Args       []string `json:"args"`
+	LockKey    string `json:"lockKey,omitempty"`
+	Agent      string `json:"agent"`
+	SessionID  string `json:"sessionId"`
+	CWD        string `json:"cwd"`
+	Home       string `json:"home"`
+	Executable string `json:"executable"`
+	// CLI is the Agent's executable descriptor, captured when the launch is
+	// built so the worker needs no Agent list of its own.
+	CLI  command.CLI `json:"cli"`
+	Args []string    `json:"args"`
 	// Env is the launch-scoped environment for the Agent process only. It is
 	// applied over the worker's own environment, so an Agent can be given a
 	// proxy without depending on whoever started the Runner. It never contains

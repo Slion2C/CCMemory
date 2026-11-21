@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"agentrepo/internal/platform/pathidentity"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
@@ -17,6 +18,7 @@ type Source struct {
 	Roots       []sessions.Root
 	Transcripts []sessions.TranscriptAdapter
 	Dir         string
+	NativeHome  func(agent, root string) string
 	All         bool
 	Fast        bool
 	discovery   *discovery
@@ -25,7 +27,7 @@ type Source struct {
 
 // ProtocolView returns the protocol-facing view over the same discovery cache.
 func (s *Source) ProtocolView() *Source {
-	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, All: true, Fast: true, discovery: s.scanCache()}
+	return &Source{Roots: s.Roots, Transcripts: s.Transcripts, Dir: s.Dir, NativeHome: s.NativeHome, All: true, Fast: true, discovery: s.scanCache()}
 }
 
 type discovery struct {
@@ -55,10 +57,26 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 	if err != nil {
 		return err
 	}
+	known := make(map[string]bool, len(s.Transcripts))
+	for _, adapter := range s.Transcripts {
+		if adapter != nil {
+			known[adapter.Name()] = true
+		}
+	}
 	for _, path := range paths {
 		agent := filepath.Base(path)
-		if agent == "codex" || agent == "claude" {
-			roots = append(roots, sessions.Root{Agent: agent, Home: path})
+		if known[agent] {
+			home := path
+			if s.NativeHome != nil {
+				home = s.NativeHome(agent, path)
+			}
+			// Agents without per-run isolated homes (e.g. OpenCode per ADR-0007 §3)
+			// resolve NativeHome outside the runner home dir; avoid adding a scan
+			// root per runner/homes/*/<agent> entry.
+			if !safefs.WithinOrEqual(path, home) {
+				continue
+			}
+			roots = append(roots, sessions.Root{Agent: agent, Home: home})
 		}
 	}
 	if d.catalogs == nil {
@@ -73,6 +91,9 @@ func (s *Source) Scan(ctx context.Context, device string) error {
 		catalog := d.catalogs[key]
 		if catalog == nil {
 			catalog = sessionfs.New([]sessions.Root{root}, s.Transcripts...)
+			if s.Dir != "" {
+				catalog.DerivedDir = sessionfs.DerivedBase(s.Dir)
+			}
 			d.catalogs[key] = catalog
 		}
 		items, _ := catalog.Refresh()

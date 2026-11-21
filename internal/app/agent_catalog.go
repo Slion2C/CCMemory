@@ -7,6 +7,8 @@ import (
 	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/claude"
 	"agentrepo/internal/agents/codex"
+	command "agentrepo/internal/agents/command"
+	"agentrepo/internal/sessions"
 	"agentrepo/internal/terminal"
 )
 
@@ -45,12 +47,25 @@ func (c Config) agentCatalog() *agentcatalog.Catalog {
 	return agentcatalog.New(c.mergedAgentConfig(), nil)
 }
 
+// launchAdapter gives the terminal manager one Agent's resume arguments from its
+// transcript adapter and its executable descriptor from its state adapter.
+type launchAdapter struct {
+	sessions.TranscriptAdapter
+	cli command.CLI
+}
+
+func (a launchAdapter) CLI() command.CLI { return a.cli }
+
+func (a launchAdapter) ValidSessionID(id string) bool {
+	return sessions.ValidSessionIDFor(a.TranscriptAdapter, id)
+}
+
 // commandAdapters returns each Agent's terminal command adapter.
 func (c Config) commandAdapters() []terminal.CommandAdapter {
 	catalog := c.agentCatalog()
 	out := make([]terminal.CommandAdapter, 0, len(catalog.Agents()))
 	for _, agent := range catalog.Agents() {
-		out = append(out, agent.Transcript())
+		out = append(out, launchAdapter{TranscriptAdapter: agent.Transcript(), cli: agent.State().CLI()})
 	}
 	return out
 }

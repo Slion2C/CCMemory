@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/auth"
 	"agentrepo/internal/handoffhub"
 	"agentrepo/internal/hubctl"
@@ -71,7 +70,7 @@ func runHub(ctx context.Context, cfg Config) (runErr error) {
 		return err
 	}
 
-	svc, err := openResourcesWithUploadPolicy(cfg.DataDir, nil, false, false, cfg.UploadPolicy)
+	svc, err := openResourcesWithCatalog(cfg.DataDir, nil, cfg.agentCatalog().Transcripts(), false, false, cfg.UploadPolicy)
 	if err != nil {
 		return err
 	}
@@ -288,16 +287,29 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		_ = listener.Close()
 		return err
 	}
+	derivedDir := sessionfs.DerivedBase(cfg.DataDir)
+	catalog := cfg.agentCatalog()
+	transcripts := catalog.Transcripts()
+	handoffAgents := catalog.HandoffAgents()
+	agents := make([]httpapi.AgentInfo, 0, len(catalog.Agents()))
+	for _, agent := range catalog.Agents() {
+		agents = append(agents, httpapi.AgentInfo{
+			Name:    agent.Name(),
+			Display: agent.Display(),
+			Handoff: handoffAgents.Supported(agent.Name()),
+		})
+	}
 	boundPort, err := strconv.Atoi(port)
 	if err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("无法解析监听端口：%w", err)
 	}
 	app := &httpapi.Server{
+		Agents:       agents,
 		Sessions:     svc.Service,
 		SessionKeys:  hubSessionKeyAuthorizer(cfg, svc),
-		Streams:      sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
-		Activity:     sessionfs.Streamer{Adapters: agentcatalog.Default().Transcripts()},
+		Streams:      sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
+		Activity:     sessionfs.Streamer{Adapters: transcripts, DerivedDir: derivedDir},
 		Blobs:        svc.blobs,
 		Assets:       assets,
 		AllowedHosts: httpapi.Hosts(port),
@@ -380,7 +392,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			Summaries: summaries,
 			Targets:   handoffTargetLineage{protocol: app.Protocol},
 			Redactor:  handoffRedactor{},
-			Agents:    agentCatalog,
+			Agents:    agentCatalog.HandoffAgents(),
 		})
 		app.HandoffDevices = handoffhub.NewDevice(svc.db, handoffhub.Options{
 			Summaries: summaries,
@@ -396,7 +408,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// separate switch that lets it issue or submit.
 		app.Recovery = lineage.NewRecoveryService(svc.db, lineage.RecoveryOptions{
 			Enabled:       cfg.RecoveryVerificationEnabled,
-			VerifyPackage: recoveryPackageVerifier(cfg.DataDir),
+			VerifyPackage: recoveryPackageVerifier(cfg.DataDir, agentCatalog),
 		})
 		if err := app.Executions.Recover(ctx, "", ""); err != nil {
 			_ = listener.Close()

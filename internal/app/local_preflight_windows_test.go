@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/agents/codex"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/terminal"
@@ -33,7 +34,7 @@ func TestLocalPreflightRealWindowsHandleHashedKeyAndHome(t *testing.T) {
 			syscall.CloseHandle(handle)
 		}
 	}()
-	m.SetPreflight(localSessionPreflight(nil))
+	m.SetPreflight(localSessionPreflight(agentcatalog.Default(), nil))
 	opened := 0
 	m.Open = func(string, string) error { opened++; return nil }
 	_, err = m.Launch(key, "codex", preflightSessionID, cwd, home)
@@ -58,7 +59,7 @@ func TestLocalPreflightRealWindowsHandleHashedKeyAndHome(t *testing.T) {
 func TestLocalPreflightDoesNotProbeAnotherHome(t *testing.T) {
 	m, cwd, home := localPreflightManager(t)
 	other := t.TempDir()
-	m.SetPreflight(localSessionPreflight(func(path string) (bool, error) {
+	m.SetPreflight(localSessionPreflight(agentcatalog.Default(), func(path string) (bool, error) {
 		if path != codex.WriterLockPath(home, preflightSessionID) || path == codex.WriterLockPath(other, preflightSessionID) {
 			t.Fatalf("wrong native home: %s", path)
 		}
