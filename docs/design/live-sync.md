@@ -2,8 +2,6 @@
 
 本文件描述 `internal/live`、`internal/runner/canonical.go` 与 `internal/runnerengine/runner_live.go` 的实际行为，以及仍未完成的部分。它不改变 lineage 的 chain、expectedHead 或完整行语义，也不推进规范历史头。
 
-默认配置（P1）：**规范历史正文静默防抖 5 秒**（`--canonical-interval`，`MaxWait` 25 秒），**事件增量静默防抖 60 秒**（`--delta-interval`），**历史投影默认停发**（`--live-projection` 才启用）。Hub 对话页消费的是规范历史，所以实时性由 canonical 通道提供，投影不再承担界面渲染职责。
-
 ## 1. canonical 正文不再走 Step 旁路
 
 - `ProtocolRunner.DeferBodies` 开启时（由 `--delta-interval > 0` 决定），观察者路径只发元数据：无租约时以 Hub 头注册租约（不带 `Lines`），已持有的租约只心跳。Step 不再发送任何 `history.batch`。
@@ -37,7 +35,7 @@
 
 - 没有已提交基线时不会自动整包上传。`--live-bootstrap` 才允许 Runner 自己捕获新的基线（包括改写后的新基线），默认关闭。
 - 不开启 bootstrap 时，增量可以采纳一个已存在的 checkpoint 作为基线。候选必须属于当前 copy，未归档，并由本机验证：清单字节的摘要与 checkpoint 的 `manifest` 相符；冻结的主会话文件与清单摘要相符；原生文件在切点之前的字节与冻结文件相同；从冻结前缀重新推导出的 `NativeCut` 与 Hub 记录的相同。所有候选都不通过时返回 `errNeedBaseline`，不写 ledger，也不上传。手动完整检查点因此可以直接建立增量 ledger；已有 ledger 因文件替换、重写、截断、history_base 或依赖闭包变化而失效时，也会先尝试采纳另一份已提交且本机验证可用的检查点，再决定是否需要显式 bootstrap。不会重新采纳当前失效基线；候选闭包仍缺失时跳过，不改写旧 ledger。新基线必须重新计算前缀与闭包并再次通过 PlanDelta，不递归重试。
-- 投影不依赖这些检查；它是显式开启的可选通道（`--live-projection`），默认关闭时既不读取原生文件，也不产生投影位置或 CAS 对象。
+- 投影不依赖这些检查，它在默认设置下即可开始。
 - 自动基线在 `runner/live/baseline/` 保存版本化冻结任务，Capture 成功后先落盘再发送。候选随机 ID、原生/代码对象描述符、逐对象 ACK、旧 ledger 指纹与最终 put 请求跨 tick/重启保留，不再每次重捕获。对象均经 live store 计费与续传；完整 checkpoint.put 先持久、再按完整 JSON 计费，回执丢失/不匹配保留原请求。只有确认 Hub 精确存储的内容后才提交 ledger；另一个 ledger 不自动覆盖冻结意图。Capture 到任务首次落盘之间的本地崩溃仍可能重捕获，但该窗口尚未发送对象。永久拒绝任务保持阻断，显式处置/替代的操作界面尚待补齐。
 - `live.publish` 的请求体字节计入同一个预算。
 - 预算在 `runner/live/budget.json` 中持久化，重启不重置。余额不足是本窗口可重试的 `budget`；单次预留大于整个窗口容量则返回 `BudgetCapacityError`（`errors.Is(..., ErrBudgetRequestTooLarge)`），诊断为固定的 `budget_capacity`，需要调整配置，不能假称等下个小时就会恢复。后一种情况不改写预算文件，也不删除或改写任何已持久化的发送任务；增加容量后按原 requestId/batchId/清单字节重放。比较采用减法避免整数溢出，拒绝负数用量与无效参数。
@@ -50,22 +48,13 @@
 
 ## 4. 调度
 
-- 投影默认停发：Hub 对话页直接渲染规范历史，投影只在显式设置 `--live-projection` 时运行。开启后投影防抖 5 秒。增量防抖默认 60 秒（`--delta-interval`）。
-- 规范历史正文有独立的短防抖，默认有效值 5 秒（`--canonical-interval`；CLI 留空表示使用引擎默认，显式 0 会被拒绝；`MaxWait` 为 quiet 的 5 倍），与 60 秒的 delta 解耦：用户停笔后 Hub 对话页在约 10 秒内拿到新记录，不再等满分钟级 delta 周期。
-- 通道之间仍有顺序约束：delta 到期时若 canonical 正文尚未发出，先 flush canonical，再发布并提交增量；反过来，canonical 已刷完、且没有 `--live-projection` 遗留的旧精确头 outbox 时，delta 不被 canonical 的静默计时阻塞。
-- 投影与增量、canonical 各自独立：一方失败不阻止另一方，失败的错误合并返回。
+- 投影防抖 5 秒；增量防抖默认 60 秒（`--delta-interval`），增量到期时先 flush canonical 正文，再发布并提交增量。投影与增量各自独立：一方失败不阻止另一方，失败的错误合并返回。
 - MaxWait 按首次未提交变化计时，使持续写入的源也进入待调度状态；它不是有限带宽竞争下的发送期限或公平下界。
-- canonical 的短防抖有 O(已确认前缀) 的严格核验成本：每次真正 flush 都会重新哈希原生文件已确认前缀（缓存只避免重复解码，不作为命中依据）。空闲源不会触发（`canonChanged` 为零时 `Due` 为假），但持续写入的会话会更频繁地做整前缀核验；需要更低磁盘开销时可显式调大 `--canonical-interval`，代价是 Hub 对话页刷新变慢。
 - 阶段七改为请求级两级等权服务：先选累计服务量最少的就绪 lineage，再选其中服务量最少的 canonical/delta/projection 通道；bootstrap 共用 delta 份额。每个单元最多一个 HTTP 请求尝试，之后重新选择。`budget.json` v2 在一次原子写入中提交窗口用量、两级服务计数、最后计费位置及被拒绝的大请求优先权；旧 `scheduler.json` 仅作一次迁移输入，保留旧窗口用量和负欠额，不兑现正信用，且不删除原文件。损坏、未知版本、溢出失败关闭。
 - 不再按 tick 或小时授予信用。空转、重启和预算拒绝不重置服务量；重新活跃的流从当前公平水位进入，不累积休眠追赶奖励。固定持续就绪集合中，每级服务量偏差由进入时偏差和最大不可分割请求决定；硬预算仍逐请求限制。所选合法请求放不下本窗余额时保留其下一窗优先权，不让小请求反复抢光余额。永久容量错误、未满足依赖、网络故障不属于可服务集合，也不提供任意墙钟发送期限。
 - Blob 的 UploadStep 持久保存实际 uploadID、partSize、已确认分片与期限，每次只做 init、一个 part 或 complete；不在每拍重发 init，不重切仍有效的服务端分片。投影对象 ACK 也单独持久化，上传后暂停可直接进入 publish，待确认投影重启后立即可重放，不重新等待防抖。
 - 请求级交错要求 publish 不因同一租约下 canonical 前进而失效。新 Hub 宣告 `live-prefix-fence/v1`；仅新批次使用 `prefix-v1`，在事务内校验完整 ExpectedHead 是当前 canonical 历史的真实前缀，并保持 lease/epoch/runtime/copy/run 和 manifest 锚点一致。它不推进 canonical，也不赋予可恢复性。空模式仍执行旧精确 head 规则，旧 JSON/receipt 摘要和已保存 outbox 不变；旧精确 outbox 使用本地依赖屏障避免自身 canonical 请求越过它，因此旧 Hub 不宣称具备新模式的完全交错保证。CPU/磁盘扫描公平仍需阶段八处理。
 - 主 JSONL 静默时，依赖仍有独立的 30 秒元数据检查：Claude 只遍历当前会话 UUID 的伴随目录，Codex 只 stat ledger 已声明的依赖，不扫描整个日期目录或 Agent home。每次最多 4096 项、32 层，ReadDir 分批 128 项；不调用 Collect，不读取或哈希正文。变化仅唤醒 delta，实际发送仍走严格闭包/内容校验；新增和修改可产生 From == To 的仅依赖增量，删除不静默退休旧依赖。初次采样不重复置脏，超限/元数据错误只提供唤醒和诊断，不成为新的发送许可。size/mtime/mode 指纹只是调度提示，同尺寸且保留时间戳的覆写不保证及时发现，不可把它作为上传完整性证明。持续巡检错误可能反复重置 quiet 计时，此时由 MaxWait 兜底；默认 quiet=60 秒时可能等到约 5 分钟才尝试严格发送，不是 60 秒的硬时延保证。
-- 后台 worker 以 1 秒 tick 观察租约：空闲 pass 只读内存快照并对每个持有租约的会话做一次 `os.Stat`，不解析正文、不扫描目录、不发网络请求，也不读投影/ledger/任务游标、不重写 `status-*.json`（诊断只在观测到变化或真正执行单元时落盘）；依赖巡检与诊断上报仍各自保持 30 秒节奏，规范历史与增量防抖不变。异步准备池完成一次成功的本地读取后会非阻塞唤醒 worker（`prepReady`），已准备好的结果在下一拍立即被消费，不再空等一个完整 tick；失败的准备不唤醒，避免持续报错的源形成热循环。
-- 单轮 tick 只调用一次 `source.Snapshot`，按 `NativeKey` 建索引交给每个会话；原生 home 匹配先比 `Key`，再用文件身份比较（兼容 Windows 盘符大小写与符号链接），不再逐会话 `EvalSymlinks`。
-- 前缀摘要按 `(路径, 文件身份, size, mtime)` 共享缓存：追加/截断/重写都会失效，只在读取前后校验源未变时写回；同一 tick 内 canonical、依赖闭包、投影切点复用已验证前缀，避免重复全量重哈希。`deltas/` 任务清单与 baseline 存在性也按 tick 缓存，任务 Save/Remove 时精确失效。
-- 本地 GC 每 5 分钟低频执行（1s tick 不扫盘）：`deltas/dependency-objects/*.staged` 仅删除超过 1 小时且未被任何 pending delta task 引用的文件（任务集损坏时 fail-closed），`blob-cursors/*.json` 只删 `done` 或已过期的游标。
-- 停止/交接前，周期维护任务先收敛，最终检查点在 runtime.release 之前同步上传并经 Hub 确认；周期/手动采集仍异步。
 - 后台 worker 与 `client.Run` 共用取消信号，停止时最多等待 5 秒。Step 只把快照交给 worker，不等待网络。
 
 ## 5. 验证记录
@@ -80,7 +69,7 @@
 2. **原生附件**：Codex 附件尚未实现；不得用投影或 delta 完整性冒充附件闭包完整。
 3. **大记录**：超过 4 MiB 的完整原生记录仍显式阻断增量，需要人工完整检查点；没有分段的大记录上传协议。canonical 对未完成尾行保持保守等待，不能据此宣称最终检查点完整。
 4. **真实栈覆盖范围**：`live_http_integration_test.go` 已运行 liveSync 本身并连到真实 Hub HTTP listener、sqlite 与 CAS；仍未覆盖独立 Hub 进程、跨物理设备和真实 Agent native resume。这些边界不能从同进程合成会话测试推断为已通过。
-5. **前端范围**：Hub 界面不再展示实时投影视图，也不再提供投影正文搜索；投影通道默认停发（`--live-projection` 才启用），事件增量按默认配置上传并存储，`/live/{kind}` 分页与 `/live/search` 接口照常可读。搜索接口每次最多返回 32 条命中，是有限结果而非全量遍历；查询最多 256 个 UTF-8 字节，不接受换行或 NUL。客户端不下载或解释 delta scope 正文，不把投影转换为规范历史。
+5. **前端范围**：已提供只读“投影”标签、来源、顺序分页、追尾后的增量刷新和独立投影正文搜索。搜索每次最多 32 条命中，明确是有限结果而非全量遍历；不会改变顺序列表游标，清空后回到原列表。查询最多 256 个 UTF-8 字节，不接受换行或 NUL，清空/新查询/切换 lineage 会隔离迟到响应。不下载或解释 delta scope 正文，不把投影转换为规范历史。
 6. **预算边界**：后台 canonical 批次按序列化后的整个请求计费，与投影、增量共用持久预算；停止与显式完整检查点是最终一致性路径，不等待后台防抖，强制提交精确尾部。这些显式路径不代表同一后台预算下的吞吐保证。诊断有独立的有界发送限制，见 [live-status-diagnostics](live-status-diagnostics.md)。
 7. **恢复失败行为**：没有可用新检查点时保留旧 ledger 并报告 `baseline-required`，不会自动捕获完整基线；开启 `--live-bootstrap` 才允许自动捕获。规范历史已分歧时仍需协议协调/fork，手动换基线不会绕过 canonical 冲突校验。
 8. **预算公平与自动基线边界**：阶段七已接入 §4 的单文件原子计费、请求级两级服务调度和持久基线任务；专项测试包含不同大小请求的服务偏差、加入退出、重启、窗口与失败注入，以及真实 HTTP 下 80 KiB 基线/32 KiB 预算跨窗且 Capture 一次。该结果不是任意动态依赖、故障网络或任意低预算的墙钟时限证明；旧 Hub 的精确 outbox 仍有依赖屏障，CPU/磁盘公平尚待处理。固定容量错误保留旧请求/分片，不重切有效 upload。永久拒绝基线任务的显式处置入口仍待补齐。后续开发已加入可配置的空闲 24 小时／绝对 7 天期限、逐已提交分片续期、原子配额准入和 429 持久退避；这些新改动仍需独立整体验证。配额计声明中的未完成字节，不是包含清理失败残留的实际磁盘硬上限，也不保证极小预算能在期限内完成。

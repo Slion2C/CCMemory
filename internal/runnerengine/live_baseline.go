@@ -117,7 +117,8 @@ func (l *LiveSync) baselineTaskPath(lineageID string) string {
 // An unreadable or invalid task counts as pending, so the scheduler runs it and
 // reports the error instead of skipping the lineage.
 func (l *LiveSync) pendingBaselineTask(lineageID string) bool {
-	return l.baselineFacts(lineageID)
+	_, ok, err := l.loadBaselineTask(lineageID)
+	return err != nil || ok
 }
 
 // loadBaselineTask reads and validates the task of a lineage. A missing file is
@@ -351,16 +352,11 @@ func (l *LiveSync) saveBaselineTask(t *baselineTask) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if err := atomicfile.Write(path, raw); err != nil {
-		return err
-	}
-	l.invalidateBaselineTask(t.LineageID)
-	return nil
+	return atomicfile.Write(path, raw)
 }
 
 func (l *LiveSync) removeBaselineTask(lineageID string) error {
 	err := os.Remove(l.baselineTaskPath(lineageID))
-	l.invalidateBaselineTask(lineageID)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"embed"
 	"encoding/hex"
 	"fmt"
@@ -180,11 +179,6 @@ func (s *Store) applyOne(ctx context.Context, m Migration, replaceGC bool) error
 			return fmt.Errorf("迁移执行实体失败：%w", err)
 		}
 	}
-	if m.Version == 30 {
-		if err := migrateReceiptRetention(ctx, tx); err != nil {
-			return fmt.Errorf("迁移回执保留列失败：%w", err)
-		}
-	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO schema_migrations (version, name, checksum, applied_at)
 		VALUES (?, ?, ?, ?)
@@ -220,28 +214,6 @@ func splitSQL(sqlText string) []string {
 		out = append(out, stmt)
 	}
 	return out
-}
-
-// migrateReceiptRetention adds the created_at column and its prune index to
-// protocol_receipts. It is an additive, idempotent step: older builds and legacy
-// test fixtures that already carry the column replay this version unchanged.
-func migrateReceiptRetention(ctx context.Context, tx *sql.Tx) error {
-	var columns int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('protocol_receipts') WHERE name='created_at'`).Scan(&columns); err != nil {
-		return err
-	}
-	if columns == 0 {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE protocol_receipts ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	// Existing rows are admitted for one full retention window from the upgrade
-	// instead of being dropped on the first compact.
-	if _, err := tx.ExecContext(ctx, `UPDATE protocol_receipts SET created_at=? WHERE created_at=''`, now()); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS protocol_receipts_operation_created ON protocol_receipts(operation, created_at)`)
-	return err
 }
 
 // migrationCount is used by tests to assert a re-open does not re-apply.

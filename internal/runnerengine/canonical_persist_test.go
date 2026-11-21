@@ -52,11 +52,6 @@ func newPersistFixture(t *testing.T, records int) persistFixture {
 		cfg: Config{
 			DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}),
 			DeltaInterval: 60 * 1e9, DeltaBytesPerHour: 1 << 30,
-			// The live-sync fixture keeps the channel set and canonical timing the
-			// original tests were written against. Projection is opt-in in
-			// production; tests that prove the default-off behaviour construct
-			// their own Config.
-			CanonicalInterval: 60 * 1e9, LiveProjection: true,
 		},
 		hub:  &growthHub{state: state, rt: rt, copy: c},
 		item: item, rt: rt, copy: c, file: item.File,

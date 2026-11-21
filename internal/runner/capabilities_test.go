@@ -1,66 +1,23 @@
 package runner
 
 import (
-	"context"
-	"crypto/sha256"
+	command "agentrepo/internal/agents/command"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	command "agentrepo/internal/agents/command"
 )
 
 const canarySecret = "CANARY-SECRET-9f3a2c"
 
-// fakeBinRoot is created once per test process by TestMain. Cached fake
-// executables keep a stable path across repeated -count runs, so Windows
-// Defender scans each new image once instead of once per probe test. Rebuilding
-// every fake into a fresh t.TempDir() made the first `--version` execution of
-// each new .exe contend with that scan and exceed the probe deadline.
-var fakeBinRoot string
-
-// fakeBins caches built executables by name+source. A failed build is never
-// stored, so a later test retries instead of reusing a bad result.
-var fakeBins sync.Map
-
-// fakeBinBuildMu serializes builds so concurrent callers cannot compile the
-// same source twice; cache reads stay safe without it.
-var fakeBinBuildMu sync.Mutex
-
-func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "agentrepo-runner-fake-")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "create fake binary directory: %v\n", err)
-		os.Exit(1)
-	}
-	fakeBinRoot = dir
-	code := m.Run()
-	if err := os.RemoveAll(dir); err != nil {
-		fmt.Fprintf(os.Stderr, "remove fake binary directory: %v\n", err)
-	}
-	os.Exit(code)
-}
-
-// shortenVersionTimeout temporarily shrinks the version probe deadline so a
-// timeout test finishes quickly instead of waiting for the 5s production bound.
-func shortenVersionTimeout(t *testing.T, d time.Duration) {
-	t.Helper()
-	original := versionTimeout
-	versionTimeout = d
-	t.Cleanup(func() { versionTimeout = original })
-}
-
 func TestProbeReportsVersionWithoutCredentialFiles(t *testing.T) {
-	exe := buildFake(t, "codex.exe", fakeVersionSource)
-	dir := filepath.Dir(exe)
+	dir := t.TempDir()
+	exe := buildFake(t, dir, "codex.exe", fakeVersionSource)
 	for _, name := range []string{"auth.json", "credentials.json", ".git-credentials"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(canarySecret+"\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -92,13 +49,12 @@ func TestProbeReportsVersionWithoutCredentialFiles(t *testing.T) {
 }
 
 func TestJavaScriptEntryUsesNodeAndKeepsProbeLimits(t *testing.T) {
-	node := buildFake(t, "node.exe", fakeNodeSource)
+	dir := t.TempDir()
+	node := buildFake(t, dir, "node.exe", fakeNodeSource)
 	if filepath.Base(node) != "node.exe" {
 		t.Fatalf("node = %s", node)
 	}
-	// nodeRuntime resolves the runtime beside the .js entry, so the script lives
-	// in the cached node's directory.
-	script := filepath.Join(filepath.Dir(node), "codex.js")
+	script := filepath.Join(dir, "codex.js")
 	if err := os.WriteFile(script, []byte("process.stdout.write('not-executed')\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -110,27 +66,26 @@ func TestJavaScriptEntryUsesNodeAndKeepsProbeLimits(t *testing.T) {
 		t.Fatalf("version limit failed: %q", got.Version)
 	}
 
-	slowNode := buildFake(t, "node.exe", fakeSleepSource)
-	slowScript := filepath.Join(filepath.Dir(slowNode), "codex.js")
-	if err := os.WriteFile(slowScript, []byte("nope\n"), 0o600); err != nil {
+	slowDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(slowDir, "codex.js"), []byte("nope\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	shortenVersionTimeout(t, 300*time.Millisecond)
+	_ = buildFake(t, slowDir, "node.exe", fakeSleepSource)
 	done := make(chan string, 1)
-	go func() { done <- commandVersion(slowScript) }()
+	go func() { done <- commandVersion(filepath.Join(slowDir, "codex.js")) }()
 	select {
 	case version := <-done:
 		if strings.Contains(version, canarySecret) {
 			t.Fatalf("slow js probe returned %q", version)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("javascript version probe exceeded the shortened deadline")
+		t.Fatal("javascript version probe exceeded the 3s deadline")
 	}
 }
 
 func TestVersionProbeTimesOut(t *testing.T) {
-	exe := buildFake(t, "slow.exe", fakeSleepSource)
-	shortenVersionTimeout(t, 300*time.Millisecond)
+	dir := t.TempDir()
+	exe := buildFake(t, dir, "slow.exe", fakeSleepSource)
 	done := make(chan string, 1)
 	go func() { done <- commandVersion(exe) }()
 	select {
@@ -139,68 +94,34 @@ func TestVersionProbeTimesOut(t *testing.T) {
 			t.Fatalf("slow probe returned %q", got)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("version probe exceeded the shortened deadline")
+		t.Fatal("version probe exceeded 3s deadline")
 	}
 }
 
-// buildFake returns a process-wide cached fake executable. The file keeps the
-// requested base name because nodeRuntime looks for "node.exe" beside a .js
-// entry; each distinct source therefore gets its own cache directory.
-func buildFake(t *testing.T, name, source string) string {
+func buildFake(t *testing.T, dir, name, source string) string {
 	t.Helper()
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(name+"\x00"+source)))
-	if cached, ok := fakeBins.Load(key); ok {
-		return cached.(string)
-	}
-	fakeBinBuildMu.Lock()
-	defer fakeBinBuildMu.Unlock()
-	if cached, ok := fakeBins.Load(key); ok {
-		return cached.(string)
-	}
-	out, err := compileFake(key, name, source)
-	if err != nil {
-		t.Fatalf("build fake agent: %v", err)
-	}
-	fakeBins.Store(key, out)
-	return out
-}
-
-func compileFake(key, name, source string) (string, error) {
-	dir := filepath.Join(fakeBinRoot, key)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	srcDir := filepath.Join(dir, "src")
+	srcDir := filepath.Join(dir, name+"-src")
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
-		return "", err
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module fakeagent\n\ngo 1.25.0\n"), 0o600); err != nil {
-		return "", err
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(source), 0o600); err != nil {
-		return "", err
+		t.Fatal(err)
 	}
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		return "", err
+		t.Fatal(err)
 	}
 	out := filepath.Join(dir, name)
 	cmd := exec.Command(goBin, "build", "-o", out, ".")
 	cmd.Dir = srcDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if body, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("%w\n%s", err, body)
+		t.Fatalf("build fake agent: %v\n%s", err, body)
 	}
-	// Execute the new image once with a generous deadline so the operating
-	// system's first-run scan completes here rather than inside a probe whose
-	// deadline is only versionTimeout. The fake sleepers exit immediately when
-	// FAKE_WARM is set.
-	warmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	warm := exec.CommandContext(warmCtx, out)
-	warm.Env = append(os.Environ(), "FAKE_WARM=1")
-	_ = warm.Run()
-	return out, nil
+	return out
 }
 
 const fakeVersionSource = `package main
@@ -222,15 +143,9 @@ func main() {
 
 const fakeSleepSource = `package main
 
-import (
-	"os"
-	"time"
-)
+import "time"
 
 func main() {
-	if os.Getenv("FAKE_WARM") != "" {
-		return
-	}
 	time.Sleep(30 * time.Second)
 }
 `

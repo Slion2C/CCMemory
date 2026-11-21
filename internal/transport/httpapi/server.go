@@ -8,7 +8,6 @@ import (
 	"github.com/coder/websocket"
 	"io"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -64,15 +63,10 @@ type Server struct {
 	// Agents lists catalogue Agents in UI presentation order.
 	Agents   []AgentInfo
 	Sessions SessionDirectory
-	// SessionKeys, when non-nil, authorizes exactly one session key at a time
-	// for the terminal/execution hot paths. app injects an implementation backed
-	// by an exact-key session read; a nil field keeps the historical
-	// full-directory snapshot decision so behaviour is unchanged until wiring.
-	SessionKeys SessionKeyAuthorizer
-	Streams     sessions.StreamOpener
-	Blobs       ContentService
-	Terminal    TerminalService
-	Activity    ActivityReader
+	Streams  sessions.StreamOpener
+	Blobs    ContentService
+	Terminal TerminalService
+	Activity ActivityReader
 	// DirectoryPicker opens the host's native folder chooser. Local mode sets
 	// it; hub and runner modes leave it nil so the routes stay unavailable.
 	DirectoryPicker func(context.Context) (string, error)
@@ -82,9 +76,6 @@ type Server struct {
 	// HubLauncher starts a Hub child process from Local mode. Hub and runner
 	// modes leave it nil so the launch routes stay unavailable.
 	HubLauncher HubLauncher
-	// TailscaleProxy configures a proxy client's bypass list so the Tailscale
-	// MagicDNS origin stays reachable. Local mode sets it; hub and runner leave it nil.
-	TailscaleProxy TailscaleProxy
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
 	Handoffs HandoffService
@@ -92,23 +83,10 @@ type Server struct {
 	// device recorded on each handoff and is never usable by an administrator.
 	HandoffDevices HandoffDeviceService
 	Assets         fs.FS
-	// hostMu guards AllowedHosts and TailnetDomains. The Hub starts serving the
-	// loopback listener before the embedded tailnet node finishes enrolling, so
-	// the tailnet domain is installed while request handlers are already reading
-	// these maps. request-time reads take hostMu.RLock; AddTailnetDomain is the
-	// only supported mutation once Handler() starts serving. Startup-time writes
-	// (public origin hosts installed by the composition root before Serve) are
-	// safe because no handler can observe the maps yet.
-	hostMu       sync.RWMutex
-	AllowedHosts map[string]bool
+	AllowedHosts   map[string]bool
 	// PublicOrigins is the hub allow-list of external origins (scheme://host:port).
 	// Local mode leaves it nil so the loopback http rule stays unchanged.
-	// It is installed before serving and never mutated afterwards.
 	PublicOrigins map[string]bool
-	// TailnetDomains are the embedded node's certificate domains. An HTTPS Origin
-	// on one of them is accepted without listing it in PublicOrigins, because the
-	// Hub itself terminates that TLS listener. Guarded by hostMu.
-	TailnetDomains map[string]bool
 	// TrustTailscaleServe is the legacy field name for an explicitly trusted
 	// same-host loopback HTTPS proxy (Tailscale Serve, Caddy, nginx, ...).
 	// It never enables identity-based login or forwarded-header inference.
@@ -248,60 +226,6 @@ func Hosts(port string) map[string]bool {
 	}
 }
 
-// normalizeHostDomain lower-cases one certificate domain and strips the trailing
-// root dot, so the same name configured in any spelling matches one entry.
-func normalizeHostDomain(raw string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
-}
-
-// AddTailnetDomain registers one embedded-node certificate domain after the Hub
-// has already started serving. It is safe to call concurrently with request
-// handlers: the tailnet domain list and the Host allow-list are updated in one
-// critical section, under the same lock every request-time read takes. The
-// domain is normalized (trim, lower-case, trailing dot removed) and adding the
-// same domain twice has no effect.
-func (s *Server) AddTailnetDomain(domain string) {
-	domain = normalizeHostDomain(domain)
-	if domain == "" {
-		return
-	}
-	s.hostMu.Lock()
-	defer s.hostMu.Unlock()
-	if s.TailnetDomains == nil {
-		s.TailnetDomains = map[string]bool{}
-	}
-	s.TailnetDomains[domain] = true
-	if s.AllowedHosts == nil {
-		s.AllowedHosts = map[string]bool{}
-	}
-	// HTTPS on the tailnet listener always uses port 443, but a Host header may
-	// omit the default port, so both spellings are allowed, as before.
-	s.AllowedHosts[domain] = true
-	s.AllowedHosts[domain+":443"] = true
-}
-
-// hostAllowed reports whether a request Host header is in the allow-list.
-func (s *Server) hostAllowed(host string) bool {
-	s.hostMu.RLock()
-	defer s.hostMu.RUnlock()
-	return s.AllowedHosts[normalizeHostDomain(host)]
-}
-
-// tailnetDomainAllowed reports whether name is one of the embedded node's
-// certificate domains. Callers that need "any domain configured" separately use
-// hasTailnetDomains: the http same-host rule only downgrades a configured name.
-func (s *Server) tailnetDomainAllowed(name string) bool {
-	s.hostMu.RLock()
-	defer s.hostMu.RUnlock()
-	return s.TailnetDomains[normalizeHostDomain(name)]
-}
-
-func (s *Server) hasTailnetDomains() bool {
-	s.hostMu.RLock()
-	defer s.hostMu.RUnlock()
-	return len(s.TailnetDomains) > 0
-}
-
 // Handler returns the complete HTTP handler, including the local-access and
 // JSON-only request guards.
 func (s *Server) Handler() http.Handler {
@@ -373,9 +297,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hub-launcher", s.hubLauncherStatus)
 	mux.HandleFunc("POST /api/hub-launcher/start", s.hubLauncherStart)
 	mux.HandleFunc("POST /api/hub-launcher/stop", s.hubLauncherStop)
-	mux.HandleFunc("GET /api/local/tailscale-proxy", s.tailscaleProxyStatus)
-	mux.HandleFunc("POST /api/local/tailscale-proxy/apply", s.tailscaleProxyApply)
-	mux.HandleFunc("POST /api/local/tailscale-proxy/rollback", s.tailscaleProxyRollback)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -440,7 +361,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 				"base-uri 'none'; form-action 'self'")
 		w.Header().Set("Cache-Control", "no-store")
 
-		if !s.hostAllowed(r.Host) {
+		if !s.AllowedHosts[strings.ToLower(r.Host)] {
 			fail(w, http.StatusForbidden, "仅允许本机地址访问")
 			return
 		}
@@ -504,7 +425,7 @@ func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request, repositor
 		}
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取会话目录", err)
+		fail(w, http.StatusInternalServerError, "无法读取会话目录："+err.Error())
 		return
 	}
 	if repo != "" {
@@ -593,7 +514,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	// for this write endpoint.
 	warnings, details, err := s.directory().Refresh()
 	if err != nil {
-		failInternal(w, r, "无法刷新目录", err)
+		fail(w, http.StatusInternalServerError, "无法刷新目录："+err.Error())
 		return
 	}
 	if warnings == nil {
@@ -627,7 +548,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取会话", err)
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return
 	}
 	if !ok {
@@ -648,7 +569,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 			failLaunch(w, http.StatusConflict, message, err)
 			return
 		}
-		failInternal(w, r, "无法打开原生终端", err)
+		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
 	s.notifyChange("launches")
@@ -660,9 +581,6 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 // `confirmed` is a 400, never a silent success. Acknowledging never kills a
 // process; a launch whose worker still holds the session lock is refused.
 func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
-	if !s.requireHubAdmin(w, r) {
-		return
-	}
 	if s.Terminal == nil {
 		fail(w, http.StatusInternalServerError, "终端功能未启用")
 		return
@@ -680,7 +598,7 @@ func (s *Server) acknowledge(w http.ResponseWriter, r *http.Request) {
 	if err := s.Terminal.Acknowledge(r.PathValue("id")); err != nil {
 		message, ok := terminal.UserMessage(err)
 		if !ok {
-			failInternal(w, r, "无法解除终端状态", err)
+			fail(w, http.StatusInternalServerError, fmt.Sprintf("无法解除终端状态：%v", err))
 			return
 		}
 		if terminal.IsNotFound(err) {
@@ -724,9 +642,6 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 // Malformed or unsupported input is HTTP 400; a directory or Agent install the
 // user can fix is HTTP 409, matching openSession.
 func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
-	if !s.requireHubAdmin(w, r) {
-		return
-	}
 	if s.Terminal == nil {
 		fail(w, http.StatusInternalServerError, "终端功能未启用")
 		return
@@ -782,7 +697,7 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 			failLaunch(w, http.StatusConflict, message, err)
 			return
 		}
-		failInternal(w, r, "无法打开原生终端", err)
+		fail(w, http.StatusInternalServerError, fmt.Sprintf("无法打开原生终端：%v", err))
 		return
 	}
 	s.notifyChange("launches")
@@ -813,7 +728,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		for _, launch := range launches {
 			ok, err := s.launchVisible(r, launch)
 			if err != nil {
-				failInternal(w, r, "无法读取会话", err)
+				fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 				return
 			}
 			if ok {
@@ -894,7 +809,7 @@ func (s *Server) allowTerminal(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取会话", err)
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return false
 	}
 	return true
@@ -919,7 +834,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取会话", err)
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return
 	}
 	if !found {
@@ -960,7 +875,7 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取会话", err)
+		fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
 		return
 	}
 	if !ok {
@@ -973,7 +888,7 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		failInternal(w, r, "无法读取管理属性", err)
+		fail(w, http.StatusInternalServerError, "无法读取管理属性："+err.Error())
 		return
 	}
 
@@ -1010,12 +925,12 @@ func (s *Server) annotate(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusServiceUnavailable, "管理属性存储未就绪")
 			return
 		}
-		failInternal(w, r, "管理属性保存失败", err)
+		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
 		return
 	}
 	updated, err := dir.Apply(current)
 	if err != nil {
-		failInternal(w, r, "管理属性保存失败", err)
+		fail(w, http.StatusInternalServerError, "管理属性保存失败："+err.Error())
 		return
 	}
 	s.notifyChange("directory")
@@ -1047,28 +962,6 @@ func fail(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
-}
-
-// failInternal records the real cause server-side and answers one generic
-// message. Internal store errors, filesystem paths and credentials must never
-// reach a remote client through a 5xx response body.
-func failInternal(w http.ResponseWriter, r *http.Request, message string, err error) {
-	method, path := "", ""
-	if r != nil && r.URL != nil {
-		method, path = r.Method, r.URL.Path
-	}
-	log.Printf("httpapi: %s %s: %v", method, path, err)
-	fail(w, http.StatusInternalServerError, message)
-}
-
-// requireHubAdmin makes host-only terminal management administrator-only in Hub
-// mode. Local mode has no authenticator: that process is the machine owner.
-func (s *Server) requireHubAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if s.Auth == nil {
-		return true
-	}
-	_, ok := s.requireAdmin(w, r)
-	return ok
 }
 
 // failLaunch adds the blocking launch to the shared error shape. The UI reads

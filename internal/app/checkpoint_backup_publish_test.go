@@ -97,16 +97,10 @@ func TestCheckpointBackupPublishReplacesExistingBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if !isBackupArtifact(e.Name(), filepath.Base(out)) {
+		if e.Name() != "backup.db" && e.Name() != "backup.db.objects" {
 			t.Fatalf("staging residue left behind: %s", e.Name())
 		}
 	}
-}
-
-// isBackupArtifact names every current backup output entry: the database plus the
-// object CAS and the two asset trees.
-func isBackupArtifact(name, base string) bool {
-	return name == base || name == base+".objects" || name == base+".summaries" || name == base+".prompt-attachments"
 }
 
 func TestCheckpointBackupPublishCASFailureKeepsPreviousBackup(t *testing.T) {
@@ -136,7 +130,7 @@ func TestCheckpointBackupPublishCASFailureKeepsPreviousBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if !isBackupArtifact(e.Name(), filepath.Base(out)) {
+		if e.Name() != "backup.db" && e.Name() != "backup.db.objects" {
 			t.Fatalf("staging residue left behind after failure: %s", e.Name())
 		}
 	}
@@ -575,7 +569,7 @@ func TestCheckpointBackupPublishRefusesDetachedObjectsRoot(t *testing.T) {
 	if err := parent.Mkdir(objectName, 0700); err != nil {
 		t.Fatal(err)
 	}
-	err = publishCheckpointBackup(parent, objects, name, Config{DataDir: source, BackupPath: out}, nil, nil)
+	err = publishCheckpointBackup(parent, objects, name, Config{DataDir: source, BackupPath: out}, nil)
 	if err == nil || !strings.Contains(err.Error(), "对象目录在发布前发生变化") {
 		t.Fatalf("detached root accepted: %v", err)
 	}
@@ -645,7 +639,7 @@ func TestCheckpointBackupPublishRefusesReplacedShardOrObject(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err = publishCheckpointBackup(parent, objects, name, Config{DataDir: source, BackupPath: out}, copied, nil)
+			err = publishCheckpointBackup(parent, objects, name, Config{DataDir: source, BackupPath: out}, copied)
 			if err == nil || !strings.Contains(err.Error(), "备份对象在发布前发生变化") {
 				t.Fatalf("replaced entry accepted: %v", err)
 			}

@@ -19,10 +19,7 @@ const ManifestFormatV2 = "agentrepo.native-state/2"
 const (
 	MaxLineBytes  = 16 << 20
 	maxProbeBytes = 64 << 10
-	// probeTimeout bounds each readiness command. A first-run CLI on Windows may
-	// be slowed by antivirus scanning, so 5s keeps the probe bounded without
-	// killing a healthy process under load.
-	probeTimeout = 5 * time.Second
+	probeTimeout  = 3 * time.Second
 	// maxAgentDataBytes bounds the adapter-owned manifest extension. It is
 	// settings, not session content, so a small cap keeps the manifest atomic.
 	MaxAgentDataBytes = 1 << 20

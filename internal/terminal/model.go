@@ -39,19 +39,10 @@ type Spec struct {
 	Executable string `json:"executable"`
 	// CLI is the Agent's executable descriptor, captured when the launch is
 	// built so the worker needs no Agent list of its own.
-	CLI  command.CLI `json:"cli"`
-	Args []string    `json:"args"`
-	// Env is the launch-scoped environment for the Agent process only. It is
-	// applied over the worker's own environment, so an Agent can be given a
-	// proxy without depending on whoever started the Runner. It never contains
-	// credentials: proxy URLs with userinfo are rejected before a spec is written.
-	Env []string `json:"env,omitempty"`
-	// SharedLockDir and OwnerMode let a worker fence its native copy across
-	// AgentRepo instances on one machine (Local mode versus a Hub Runner).
-	SharedLockDir   string   `json:"sharedLockDir,omitempty"`
-	OwnerMode       string   `json:"ownerMode,omitempty"`
-	DiscoveryReady  bool     `json:"discoveryReady,omitempty"`
-	KnownSessionIDs []string `json:"knownSessionIds,omitempty"`
+	CLI             command.CLI `json:"cli"`
+	Args            []string    `json:"args"`
+	DiscoveryReady  bool        `json:"discoveryReady,omitempty"`
+	KnownSessionIDs []string    `json:"knownSessionIds,omitempty"`
 	// Writable is the protocol-level browser-input switch. It is false unless a
 	// browser explicitly enables it; both the service proxy and the worker drop
 	// browser input while it stays false.

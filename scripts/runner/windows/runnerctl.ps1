@@ -15,13 +15,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-# A session started by Task Scheduler can run without this shell's module path.
-# Cmdlets such as Get-ScheduledTask must autoload, so the engine's own module
-# directory is guaranteed present before anything else runs.
-$engineModules = Join-Path $PSHOME 'Modules'
-if (-not (($env:PSModulePath -split ';') -contains $engineModules)) {
-    $env:PSModulePath = if ([string]::IsNullOrEmpty($env:PSModulePath)) { $engineModules } else { $engineModules + ';' + $env:PSModulePath }
-}
 $script:Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $script:Sid = $script:Identity.User.Value
 $script:ManagedRoot = Join-Path $env:LOCALAPPDATA 'AgentRepo\Runner'
@@ -97,7 +90,7 @@ function Assert-String([object]$Value, [string]$Name) {
     }
 }
 function Validate-Config([object]$Raw) {
-    $allowed = @('schema_version', 'binary', 'data_dir', 'hub_url', 'device_name', 'codex_home', 'claude_home', 'codex_bin', 'claude_bin', 'path', 'session_policy', 'tailnet', 'tailnet_hostname', 'agent_proxy', 'agent_no_proxy')
+    $allowed = @('schema_version', 'binary', 'data_dir', 'hub_url', 'device_name', 'codex_home', 'claude_home', 'codex_bin', 'claude_bin', 'path')
     foreach ($property in $Raw.PSObject.Properties) {
         if ($allowed -cnotcontains $property.Name) { Fail 'Configuration contains an unknown or forbidden field.' }
     }
@@ -132,44 +125,6 @@ function Validate-Config([object]$Raw) {
             if ($name.EndsWith('_bin') -and -not [IO.File]::Exists($optionalPath)) { Fail 'An optional Agent entry must be an existing file.' }
             $normal[$name] = $optionalPath
         }
-    }
-    $proxyProperty = $Raw.PSObject.Properties['agent_proxy']
-    if ($null -ne $proxyProperty) {
-        $proxy = $proxyProperty.Value
-        if ($proxy -isnot [string] -or [string]::IsNullOrWhiteSpace($proxy) -or $proxy -match '[\s?#]' -or $proxy -notmatch '^(https?|socks5h?)://[^/@]+$') {
-            Fail 'agent_proxy must be a credential-free http(s) or socks5 proxy URL without path, query or whitespace.'
-        }
-        $normal['agent_proxy'] = $proxy
-    }
-    $noProxyProperty = $Raw.PSObject.Properties['agent_no_proxy']
-    if ($null -ne $noProxyProperty) {
-        if ($null -eq $proxyProperty) { Fail 'agent_no_proxy requires agent_proxy.' }
-        $noProxy = $noProxyProperty.Value
-        if ($noProxy -isnot [string] -or [string]::IsNullOrWhiteSpace($noProxy) -or $noProxy -match '\s') {
-            Fail 'agent_no_proxy must be a comma-separated list without whitespace.'
-        }
-        $normal['agent_no_proxy'] = $noProxy
-    }
-    if ($null -ne $Raw.PSObject.Properties['tailnet']) {
-        $tailnet = Field $Raw 'tailnet'
-        if ($tailnet -isnot [bool]) { Fail 'tailnet must be a boolean.' }
-        if ($tailnet) { $normal['tailnet'] = $true }
-    }
-    if ($null -ne $Raw.PSObject.Properties['tailnet_hostname']) {
-        if (-not ($normal.Contains('tailnet'))) { Fail 'tailnet_hostname requires tailnet: true.' }
-        $hostname = Field $Raw 'tailnet_hostname'
-        if ($hostname -isnot [string] -or [string]::IsNullOrWhiteSpace($hostname) -or $hostname -notmatch '^[a-z0-9][a-z0-9-]{0,62}$') {
-            Fail 'tailnet_hostname must be a lowercase DNS label.'
-        }
-        $normal['tailnet_hostname'] = $hostname
-    }
-    $policyProperty = $Raw.PSObject.Properties['session_policy']
-    if ($null -ne $policyProperty) {
-        $policy = $policyProperty.Value
-        if ($policy -isnot [string] -or @('sync', 'connect-only') -cnotcontains $policy) {
-            Fail 'session_policy must be sync or connect-only.'
-        }
-        $normal['session_policy'] = $policy
     }
     $pathEntries = Field $Raw 'path'
     if ($null -ne $pathEntries) {
@@ -239,14 +194,7 @@ function Protect-DataTree([string]$Directory) {
 }
 function Assert-PrivateAcl([string]$Path) {
     Assert-NoReparse $Path
-    # Read the security descriptor through .NET rather than the Get-Acl cmdlet:
-    # a failed Microsoft.PowerShell.Security autoload inside a non-interactive
-    # task must not block the managed Runner.
-    $acl = if ([IO.Directory]::Exists($Path)) {
-        (New-Object IO.DirectoryInfo($Path)).GetAccessControl()
-    } else {
-        (New-Object IO.FileInfo($Path)).GetAccessControl()
-    }
+    $acl = Get-Acl -LiteralPath $Path
     $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if (@($script:Sid, 'S-1-5-18', 'S-1-5-32-544') -notcontains $ownerSid) { Fail 'Managed state is owned by an unexpected principal.' }
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
@@ -280,14 +228,7 @@ function Write-PrivateJson([string]$Path, [object]$Value) {
     $json = ConvertTo-Json -InputObject $Value -Depth 8
     [IO.File]::WriteAllText($temp, $json, $script:Utf8)
     Protect-PrivatePath $temp $false
-    if ([IO.File]::Exists($Path)) {
-        # Windows PowerShell's File.Replace rejects a null backup path with
-        # "The path is not of a legal form", so a transient backup is used and
-        # removed immediately; the receipt never keeps a second copy.
-        $backup = $temp + '.bak'
-        [IO.File]::Replace($temp, $Path, $backup)
-        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-    } else { [IO.File]::Move($temp, $Path) }
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, $null) } else { [IO.File]::Move($temp, $Path) }
 }
 function Read-Anchor {
     if (-not [IO.File]::Exists($script:AnchorPath)) { return $null }
@@ -364,7 +305,7 @@ function Quote-NativeArgument([string]$Value) {
     return $builder.ToString()
 }
 function Join-NativeArguments([string[]]$Arguments) { return (($Arguments | ForEach-Object { Quote-NativeArgument $_ }) -join ' ') }
-function Task-Arguments { return Join-NativeArguments @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:InstalledScript, '-Action', 'run', '-Config', $script:ConfigPath) }
+function Task-Arguments { return Join-NativeArguments @('-NoProfile', '-NonInteractive', '-File', $script:InstalledScript, '-Action', 'run', '-Config', $script:ConfigPath) }
 function Find-Task {
     $tasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ceq $script:TaskName })
     if ($tasks.Count -gt 1) { Fail 'Unexpected duplicate task ownership.' }
@@ -396,15 +337,6 @@ function Runner-Arguments([object]$Cfg) {
         $value = Field $Cfg $entry[0]
         if ($null -ne $value) { $arguments += @($entry[1], [string]$value) }
     }
-    $policy = Field $Cfg 'session_policy'
-    if ($null -ne $policy) { $arguments += @('--session-policy', $policy) }
-    $agentProxy = Field $Cfg 'agent_proxy'
-    if ($null -ne $agentProxy) { $arguments += @('--agent-proxy', $agentProxy) }
-    $agentNoProxy = Field $Cfg 'agent_no_proxy'
-    if ($null -ne $agentNoProxy) { $arguments += @('--agent-no-proxy', $agentNoProxy) }
-    if ((Field $Cfg 'tailnet') -eq $true) { $arguments += '--tailnet' }
-    $tailnetHostname = Field $Cfg 'tailnet_hostname'
-    if ($null -ne $tailnetHostname) { $arguments += @('--tailnet-hostname', $tailnetHostname) }
     return $arguments
 }
 function New-NativeStartInfo([object]$Cfg, [string[]]$Arguments) {
@@ -556,11 +488,8 @@ function Invoke-Run {
             Assert-NoReparse $stdoutPath; Assert-NoReparse $stderrPath
             if ([IO.File]::Exists($stdoutPath)) { Assert-PrivateAcl $stdoutPath }
             if ([IO.File]::Exists($stderrPath)) { Assert-PrivateAcl $stderrPath }
-            # Buffer size 1 keeps the managed log readable while the Runner is
-            # alive; a default-sized buffer would hide the startup lines for the
-            # whole session.
-            $stdoutFile = New-Object IO.FileStream($stdoutPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 1)
-            $stderrFile = New-Object IO.FileStream($stderrPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 1)
+            $stdoutFile = [IO.File]::Open($stdoutPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            $stderrFile = [IO.File]::Open($stderrPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
             $process = New-Object Diagnostics.Process; $process.StartInfo = $info
             [void]$process.Start()
             $outCopy = $process.StandardOutput.BaseStream.CopyToAsync($stdoutFile)

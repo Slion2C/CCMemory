@@ -170,6 +170,14 @@ export default function NewSessionDialog({
                 </button>
               </p>
             )}
+            <p className="new-session-note" data-testid="catalog-pending">
+              新会话暂时不会出现在目录中：Agent
+              保存第一条原生记录后，关闭本窗口并点击“刷新”即可看到。
+            </p>
+            <p className="new-session-note" data-testid="login-hint">
+              如果 Agent 尚未登录，请在右侧网页终端中完成登录或审批；AgentRepo
+              不会代为登录，也不会检测登录状态。
+            </p>
             <div className="new-session-actions">
               <button onClick={reset}>
                 <Play size={15} aria-hidden />
@@ -254,7 +262,12 @@ export default function NewSessionDialog({
               </datalist>
             </div>
             <p className="new-session-note">
-              目录必须已存在，且不会被自动创建。
+              目录必须已存在，且不会被自动创建。可以点击“浏览…”在本机打开系统目录选择器；
+              浏览器无法自行获取绝对路径，也可以直接粘贴完整路径。
+            </p>
+            <p className="new-session-note" data-testid="login-hint">
+              如果 Agent 尚未登录，请在右侧网页终端中完成登录或审批；AgentRepo
+              不会代为登录，也不会检测登录状态。
             </p>
             {error && (
               <p

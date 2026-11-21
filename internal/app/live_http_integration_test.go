@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,8 +26,6 @@ import (
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/contentfs"
 	"agentrepo/internal/transport/hubclient"
-
-	_ "modernc.org/sqlite"
 )
 
 // These tests exercise the app's actual LiveSync scheduler and its production
@@ -188,10 +184,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	}
 	copy := lineage.Copy{ID: "live-http-copy", DeviceID: runtime.DeviceID, HomeID: home, FileInstanceID: identity, NativeKey: item.Key, LineageID: "live-http-lineage"}
 	f := &liveHTTPFixture{t: t, ctx: ctx, hubDir: hubDir, item: item, copy: copy, runtime: runtime, client: client, token: token, forwarder: forwarder,
-		// This fixture keeps the pre-P1 channel set and canonical cadence so the
-		// isolation semantics it proves stay comparable. The default-off
-		// projection and short canonical debounce have their own test below.
-		cfg: Config{DataDir: t.TempDir(), RunnerConfig: RunnerConfig{HubURL: proxy.URL, DeltaInterval: time.Minute, CanonicalInterval: time.Minute, DeltaBytesPerHour: 32 << 20, LiveProjection: true}}}
+		cfg: Config{DataDir: t.TempDir(), RunnerConfig: RunnerConfig{HubURL: proxy.URL, DeltaInterval: time.Minute, DeltaBytesPerHour: 32 << 20}}}
 	result := f.action("runtime.register", nil)
 	if result.Runtime == nil {
 		t.Fatal("runtime.register did not return a runtime")
@@ -258,8 +251,7 @@ func (f *liveHTTPFixture) workerWithBootstrap(bootstrap bool) *runnerengine.Live
 	worker := runnerengine.NewLiveSync(runnerengine.Options{
 		DataDir: f.cfg.DataDir, HubURL: f.cfg.HubURL, State: f.cfg.recoveryEngine(),
 		DeltaInterval: f.cfg.DeltaInterval, DeltaBytesPerHour: f.cfg.DeltaBytesPerHour,
-		LiveBootstrap: bootstrap, CanonicalInterval: f.cfg.CanonicalInterval,
-		LiveProjection: f.cfg.LiveProjection,
+		LiveBootstrap: bootstrap,
 	}, protocol, source, f.client, adapters)
 	f.t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -475,150 +467,6 @@ func TestLiveSyncHTTPIntegrationProjectionCanonicalAndDelta(t *testing.T) {
 	if err != nil || len(hits.Hits) != 1 || hits.Authority != lineage.AuthorityHistoryOnly {
 		t.Fatalf("real Hub projection search = %+v, %v", hits, err)
 	}
-}
-
-// Production defaults: canonical history follows its short quiet period, and the
-// opt-in projection channel never runs. The Hub conversation view reads that
-// canonical history, so nothing should be duplicated or stored for projection.
-func TestLiveSyncHTTPIntegrationDefaultFlushesCanonicalWithoutProjection(t *testing.T) {
-	f := newLiveHTTPFixture(t)
-	f.cfg.LiveProjection = false
-	f.cfg.CanonicalInterval = livesync.DefaultCanonicalQuiet
-	worker := f.worker()
-	now := time.Now()
-	if err := f.pass(worker, now); err != nil {
-		t.Fatal(err)
-	}
-	// The canonical quiet period is five seconds; the delta interval is a minute.
-	if err := f.pass(worker, now.Add(6*time.Second)); err != nil {
-		t.Fatalf("default canonical flush through real Hub HTTP: %v", err)
-	}
-	_, state := f.snapshot()
-	if state.HistoryHead.Records != 2 {
-		t.Fatalf("canonical history did not follow its short debounce: %+v", state.HistoryHead)
-	}
-	history, err := f.client.ProtocolHistory(f.ctx, f.token, state.ID, 0)
-	if err != nil || len(history.Lines) != 2 || history.Through != state.HistoryHead {
-		t.Fatalf("canonical tail did not reach the real Hub: %+v, %v", history, err)
-	}
-	// Nothing was planned, uploaded or published for projection, and no
-	// projection cursor was created.
-	if page := f.page(lineage.KindProjection); len(page.Items) != 0 {
-		t.Fatalf("projection was stored while disabled: %+v", page)
-	}
-	if accepted := f.forwarder.accepted(lineage.KindProjection); len(accepted) != 0 {
-		t.Fatalf("projection was published while disabled: %+v", accepted)
-	}
-	if projection, err := (livesync.ProjectionStore{Dir: worker.Dir()}).LoadState(f.copy.LineageID); err != nil || projection.Generation != 0 {
-		t.Fatalf("disabled projection wrote a cursor: %+v, %v", projection, err)
-	}
-	// The disabled channel still reports itself as idle, keeping live-status/v1
-	// backwards compatible.
-	if err := f.pass(worker, now.Add(12*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	statusFiles, err := filepath.Glob(filepath.Join(worker.Dir(), "status-*.json"))
-	if err != nil || len(statusFiles) != 1 {
-		t.Fatalf("runner diagnostics absent: %v, %v", statusFiles, err)
-	}
-	statusRaw, err := os.ReadFile(statusFiles[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var status livesync.Status
-	if err := json.Unmarshal(statusRaw, &status); err != nil {
-		t.Fatal(err)
-	}
-	if status.Projection.Pending != "none" || status.Projection.HasMore {
-		t.Fatalf("disabled projection reported pending work: %+v", status.Projection)
-	}
-
-	// The fresh Hub stored no projection live items, CAS references or objects:
-	// canonical bodies live in protocol_history, so any CAS object here would be
-	// a duplicated projection copy.
-	if got := hubRowCount(t, f.hubDir, `SELECT COUNT(*) FROM protocol_live_items WHERE kind = 'projection'`); got != 0 {
-		t.Fatalf("disabled projection stored %d Hub live items", got)
-	}
-	if got := hubRowCount(t, f.hubDir, `SELECT COUNT(*) FROM blob_refs WHERE kind = 'history-projection'`); got != 0 {
-		t.Fatalf("disabled projection stored %d Hub CAS references", got)
-	}
-	if got := countFiles(t, contentfs.ObjectsDir(f.hubDir)); got != 0 {
-		t.Fatalf("disabled projection stored %d CAS objects", got)
-	}
-
-	// The delta channel still follows its own 60-second schedule. Bootstrap is
-	// explicit here; no projection work is allowed to appear around it.
-	cp := f.bootstrap(worker, now.Add(12*time.Second))
-	if cp.ID == "" {
-		t.Fatal("baseline with the default channel set produced no checkpoint")
-	}
-	f.append("user", "default delta question")
-	f.append("assistant", "default delta answer")
-	if err := f.pass(worker, now.Add(79*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.pass(worker, now.Add(85*time.Second)); err != nil {
-		t.Fatalf("canonical flush before the delta: %v", err)
-	}
-	if err := f.pass(worker, now.Add(145*time.Second)); err != nil {
-		t.Fatalf("delta at its 60-second quiet period: %v", err)
-	}
-	if accepted := f.forwarder.accepted(lineage.KindDelta); len(accepted) != 1 {
-		t.Fatalf("default delta was not published at 60s: %+v", accepted)
-	}
-	_, state = f.snapshot()
-	if state.HistoryHead.Records != 4 {
-		t.Fatalf("canonical head after the default delta round: %+v", state.HistoryHead)
-	}
-	if page := f.page(lineage.KindProjection); len(page.Items) != 0 {
-		t.Fatalf("projection appeared during the delta round: %+v", page)
-	}
-	if got := hubRowCount(t, f.hubDir, `SELECT COUNT(*) FROM protocol_live_items WHERE kind = 'projection'`); got != 0 {
-		t.Fatalf("delta round stored %d projection live items", got)
-	}
-	if got := hubRowCount(t, f.hubDir, `SELECT COUNT(*) FROM blob_refs WHERE kind = 'history-projection'`); got != 0 {
-		t.Fatalf("delta round stored %d projection CAS references", got)
-	}
-}
-
-// hubRowCount reads one scalar from a stopped-or-running Hub database. The
-// connection is read-only, so it cannot disturb a live Hub's SQLite state.
-func hubRowCount(t *testing.T, hubDir, query string) int {
-	t.Helper()
-	path := filepath.ToSlash(databasePath(hubDir))
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var n int
-	if err := db.QueryRow(query).Scan(&n); err != nil {
-		t.Fatalf("read Hub row count (%s): %v", query, err)
-	}
-	return n
-}
-
-func countFiles(t *testing.T, dir string) int {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return 0
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			n += countFiles(t, filepath.Join(dir, entry.Name()))
-			continue
-		}
-		n++
-	}
-	return n
 }
 
 func TestLiveSyncHTTPIntegrationLostDeltaACKReplaysAfterWorkerRestart(t *testing.T) {

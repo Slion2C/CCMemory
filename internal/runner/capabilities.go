@@ -15,9 +15,7 @@ import (
 	devices "agentrepo/internal/devices"
 )
 
-// versionTimeout bounds `<bin> --version`. It is a variable so tests can shrink
-// it to exercise the deadline path without waiting for the production bound.
-var versionTimeout = 5 * time.Second
+const versionTimeout = 3 * time.Second
 
 // Snapshot is the environment and Agent summary sent to the hub. The probe
 // that builds it only resolves the configured executables and runs
@@ -75,7 +73,7 @@ func probeAgent(cli command.CLI, bin string) devices.AgentCapability {
 	return cap
 }
 
-// commandVersion runs path --version with the versionTimeout deadline, a closed stdin, and
+// commandVersion runs path --version with a 3s deadline, a closed stdin, and
 // at most 512 bytes of combined output.
 func commandVersion(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)

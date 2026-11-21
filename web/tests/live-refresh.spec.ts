@@ -25,12 +25,9 @@ async function mount(
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
   let recoveryFailure = "";
-  let commandFailure = "";
-  let replacement: Record<string, unknown> | null = null;
   let copies = [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }];
   let deviceCopies: Record<string, string> | undefined;
   let projectViews: unknown[] | undefined;
-  let candidateOverride: unknown[] | null = null;
   let catalog: unknown = {};
   let state = "stopped",
     selected = false,
@@ -293,7 +290,7 @@ async function mount(
         ],
       },
       "/api/hub/candidates": {
-        candidates: candidateOverride ?? [
+        candidates: [
           {
             id: "candidate-one",
             deviceId: "a",
@@ -323,19 +320,9 @@ async function mount(
       await route.fulfill({ json: {} });
       return;
     }
-    if (path === "/api/hub/protocol/snapshot") {
-      await route.fulfill({
-        json: { replacements: replacement ? [replacement] : [] },
-      });
-      return;
-    }
     if (path.endsWith("/commands")) {
       const body = route.request().postDataJSON();
       commands.push(body);
-      if (commandFailure) {
-        await route.fulfill({ status: 409, json: { error: commandFailure } });
-        return;
-      }
       if (body.action === "checkpoint") {
         checkpointRequest = {
           id: body.requestId,
@@ -354,13 +341,9 @@ async function mount(
   await page
     .getByRole("button", { name: "Hub 验收会话", exact: false })
     .click();
-  // A stopped session with synced history starts with its tools collapsed (a
-  // background history update must never fold a panel the operator opened), so
-  // the fixture opens the disclosure when the picker is not already shown.
-  const runner = page.getByRole("combobox", { name: "执行 Runner" });
-  if (!(await runner.isVisible().catch(() => false)))
-    await page.locator("details.hub-ops > summary").click();
-  await expect(runner).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "执行 Runner" }),
+  ).toBeVisible();
   await page.waitForTimeout(700);
   return {
     counts,
@@ -370,9 +353,6 @@ async function mount(
     },
     setProjectViews: (next: unknown[]) => {
       projectViews = next;
-    },
-    setCandidates: (next: unknown[]) => {
-      candidateOverride = next;
     },
     setCopies: (next: typeof copies, bindings: Record<string, string>) => {
       copies = next;
@@ -396,12 +376,6 @@ async function mount(
     failRecovery: (message: string) => {
       state = "not_started";
       recoveryFailure = message;
-    },
-    failCommand: (message: string) => {
-      commandFailure = message;
-    },
-    setReplacement: (value: Record<string, unknown>) => {
-      replacement = value;
     },
   };
 }
@@ -735,49 +709,21 @@ test("隐藏页面暂停刷新，恢复与 SSE 重连补同步", async ({ page }
   await expect(
     page.getByText("Runner A · 等待 Runner 准备", { exact: true }),
   ).toBeVisible();
-  // Coming back from a hidden period is a reconnect: the page re-reads every
-  // resource once, without an operator-triggered refresh.
-  await expect
-    .poll(() => f.counts["/api/hub/sessions"])
-    .toBeGreaterThanOrEqual(before["/api/hub/sessions"] + 1);
+  await page.waitForTimeout(250);
   const after = f.counts["/api/hub/sessions"];
-  // A later open on the already-connected stream is not a reconnect and must
-  // not trigger another full round of endpoint reads.
   await page.evaluate(() =>
     (
       window as unknown as { testStreams: EventTarget[] }
     ).testStreams[0].dispatchEvent(new Event("open")),
   );
-  await page.waitForTimeout(500);
-  expect(f.counts["/api/hub/sessions"]).toBe(after);
-});
-test("SSE 首连不重复全量刷新，断线重连才补同步一次", async ({ page }) => {
-  const f = await mount(page);
-  // The initial mount already loaded the session list. The first EventSource
-  // "open" must not broadcast "all" and fetch the same endpoints a second time.
-  expect(f.counts["/api/hub/sessions"]).toBe(1);
-  const after = f.counts["/api/hub/sessions"];
-  await page.evaluate(() => {
-    const stream = (
-      window as unknown as {
-        testStreams: Array<EventTarget & { onerror?: (event: Event) => void }>;
-      }
-    ).testStreams[0];
-    stream.onerror?.(new Event("error"));
-  });
-  // After the error the client reconnects and resynchronises every resource.
-  await expect
-    .poll(() => f.counts["/api/hub/sessions"], { timeout: 8000 })
-    .toBe(after + 1);
+  await expect.poll(() => f.counts["/api/hub/sessions"]).toBe(after + 1);
 });
 test("本地候选显式导入和停止监听", async ({ page }) => {
   await mount(page);
   await page
     .getByRole("button", { name: "Runner 本地会话", exact: true })
     .click();
-  const before = page.locator('[data-candidate-state="new"]');
-  await expect(before).toHaveCount(1);
-  await expect(before.getByText("未导入", { exact: true })).toBeVisible();
+  await expect(page.getByText("未导入", { exact: true })).toBeVisible();
   const request = page.waitForRequest(
     (r) => r.url().endsWith("/listening") && r.method() === "POST",
   );
@@ -787,114 +733,11 @@ test("本地候选显式导入和停止监听", async ({ page }) => {
     id: "candidate-one",
     selected: true,
   });
-  const listening = page.locator('[data-candidate-state="listening"]');
-  await expect(listening).toHaveCount(1);
-  await expect(listening).toContainText("已同步 12 条");
   await expect(
-    listening.getByRole("button", { name: "查看会话", exact: true }),
+    page.getByRole("button", { name: "停止监听", exact: true }),
   ).toBeVisible();
-  // Stopping lives in the row menu so the row keeps one primary action.
-  await listening
-    .getByRole("button", { name: "更多操作：本地候选会话", exact: true })
-    .click();
-  await listening
-    .getByRole("button", { name: "停止监听", exact: true })
-    .click();
-  await expect(page.locator('[data-candidate-state="new"]')).toHaveCount(1);
-});
-
-test("候选会话按状态分段筛选，并区分已停止监听的条目", async ({ page }) => {
-  const f = await mount(page);
-  f.setCandidates([
-    {
-      id: "candidate-listening",
-      deviceId: "a",
-      nativeKey: "listening",
-      title: "正在监听的会话",
-      agent: "claude",
-      cwd: "E:/a",
-      selected: true,
-      present: true,
-      syncedRecords: 42,
-      lineageId: "hub-one",
-    },
-    {
-      id: "candidate-stopped",
-      deviceId: "a",
-      nativeKey: "stopped",
-      title: "停止监听的会话",
-      agent: "codex",
-      cwd: "E:/b",
-      selected: false,
-      present: true,
-      syncedRecords: 0,
-      lineageId: "hub-two",
-    },
-    {
-      id: "candidate-b",
-      deviceId: "b",
-      nativeKey: "b-new",
-      title: "Runner B 的新会话",
-      agent: "claude",
-      cwd: "E:/c",
-      selected: false,
-      present: true,
-      syncedRecords: 0,
-    },
-  ]);
-  await signal(page, "directory");
-  await page
-    .getByRole("button", { name: "Runner 本地会话", exact: true })
-    .click();
-  await expect(page.getByRole("button", { name: /^全部 3$/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /^监听中 1$/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /^未导入 2$/ })).toBeVisible();
-
-  const stopped = page.locator('[data-candidate-state="stopped"]');
-  await expect(stopped).toHaveCount(1);
-  await expect(stopped.getByText("已停止监听", { exact: true })).toBeVisible();
-  await expect(
-    stopped.getByRole("button", { name: "恢复监听", exact: true }),
-  ).toBeVisible();
-
-  await page.getByRole("button", { name: /^监听中 1$/ }).click();
-  await expect(page.locator(".candidate-row")).toHaveCount(1);
-  await expect(page.locator(".candidate-row")).toContainText("正在监听的会话");
-
-  await page.getByRole("button", { name: /^未导入 2$/ }).click();
-  await expect(page.locator(".candidate-row")).toHaveCount(2);
-
-  // Runner filter narrows the list without changing the tab counts' meaning.
-  await page
-    .getByRole("combobox", { name: "按 Runner 筛选" })
-    .selectOption("b");
-  await expect(page.locator(".candidate-row")).toHaveCount(1);
-  await expect(page.locator(".candidate-row")).toContainText(
-    "Runner B 的新会话",
-  );
-  await expect(page.getByRole("button", { name: /^全部 1$/ })).toBeVisible();
-
-  await page
-    .getByRole("button", { name: "更多操作：Runner B 的新会话", exact: true })
-    .click();
-  const menu = page.locator(".candidate-menu");
-  await expect(menu).toBeVisible();
-  await expect(menu).toContainText("路径");
-  await expect(menu).toContainText("E:/c");
-  await expect(menu).toContainText("candidate-b");
-
-  for (const [name, width] of [
-    ["desktop", 1440],
-    ["mobile", 390],
-  ] as const) {
-    await page.setViewportSize({ width, height: 960 });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
-    await page.screenshot({ path: `../work/candidates-${name}.png` });
-  }
+  await page.getByRole("button", { name: "停止监听", exact: true }).click();
+  await expect(page.getByText("未导入", { exact: true })).toBeVisible();
 });
 test("Hub 会话按仓库分组并保留折叠和路径搜索", async ({ page }) => {
   await mount(page);
@@ -1377,56 +1220,6 @@ test("观察租约手动保存原生检查点，失败后显示原因并可立�
   await page.getByTestId("hub-save-checkpoint").click();
   await expect(page.getByTestId("hub-save-checkpoint")).toBeDisabled();
   expect(f.commands.filter((c) => c.action === "checkpoint")).toHaveLength(2);
-});
-
-test("启动返回 recovery_confirmation_required 时自动打开异常恢复", async ({
-  page,
-}) => {
-  const f = await mount(page);
-  f.failCommand("recovery_confirmation_required");
-  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
-  await page
-    .getByRole("button", { name: "在所选 Runner 启动", exact: true })
-    .click();
-  await expect(page.getByRole("dialog", { name: "异常恢复" })).toBeVisible();
-});
-
-test("启动返回 fenced 时弹出对应的运行实例替换", async ({ page }) => {
-  const f = await mount(page);
-  f.failCommand("fenced");
-  f.setReplacement({
-    id: "replacement-1",
-    oldRuntime: {
-      deviceId: "a",
-      runtimeId: "rt-old",
-      generation: 9,
-      machineId: "a",
-    },
-    newRuntime: {
-      deviceId: "a",
-      runtimeId: "rt-new",
-      generation: 9,
-      machineId: "a",
-    },
-    expiresAt: "2099-11-03T10:00:00Z",
-    affected: [],
-  });
-  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
-  await page
-    .getByRole("button", { name: "在所选 Runner 启动", exact: true })
-    .click();
-  const dialog = page.getByRole("dialog", { name: "运行实例替换" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("rt-old");
-  await expect(dialog).toContainText("rt-new");
-  await dialog.getByRole("checkbox").check();
-  const request = page.waitForRequest(
-    (r) =>
-      r.url().endsWith("/api/hub/protocol/actions") &&
-      r.postDataJSON()?.action === "runtime.replacement.confirm",
-  );
-  await dialog.getByRole("button", { name: "确认替换失联运行实例" }).click();
-  expect((await request).postDataJSON().replacement.id).toBe("replacement-1");
 });
 
 for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {

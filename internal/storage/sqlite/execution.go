@@ -11,41 +11,13 @@ import (
 	"agentrepo/internal/sessions/lineage"
 )
 
-// executionView projects one committed state for the compatibility API. The
-// in-memory clock/runtime fences are applied, but the migrated state is written
-// back only when the fences actually changed a stored field: a read view must not
-// rewrite every lineage row it projects.
 func (t *protocolTx) executionView(state lineage.State) (sessions.ExecutionView, error) {
-	before, err := lineage.StateStorageKey(state)
-	if err != nil {
-		return sessions.ExecutionView{}, err
-	}
 	if err := lineage.Expire(t, &state, time.Now().UTC()); err != nil {
 		return sessions.ExecutionView{}, err
 	}
-	after, err := lineage.StateStorageKey(state)
-	if err != nil {
+	if err := t.PutState(state); err != nil {
 		return sessions.ExecutionView{}, err
 	}
-	if after != before {
-		if err := t.PutState(state); err != nil {
-			return sessions.ExecutionView{}, err
-		}
-	}
-	return t.projectExecutionView(state)
-}
-
-// executionViewReadOnly projects a state read on the reader pool. It applies the
-// same fences in memory and never writes, so a read-only transaction remains
-// read-only.
-func (t *protocolTx) executionViewReadOnly(state lineage.State) (sessions.ExecutionView, error) {
-	if err := lineage.Expire(t, &state, time.Now().UTC()); err != nil {
-		return sessions.ExecutionView{}, err
-	}
-	return t.projectExecutionView(state)
-}
-
-func (t *protocolTx) projectExecutionView(state lineage.State) (sessions.ExecutionView, error) {
 	var journal string
 	err := t.tx.QueryRowContext(t.ctx, `SELECT progress_json FROM execution_operation_journal WHERE lineage_id=?`, state.ID).Scan(&journal)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -97,16 +69,15 @@ func fenceHistory(ctx context.Context, tx *sql.Tx, device, native string, claim 
 
 func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.ExecutionView, error) {
 	var out sessions.ExecutionView
-	err := s.ProtocolReadTransaction(ctx, func(tx lineage.ReadTransaction) error {
-		t := tx.(*protocolTx)
-		state, err := t.State(key)
+	err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		state, err := tx.State(key)
 		if errors.Is(err, lineage.ErrMissing) {
 			return sessions.ErrExecutionMissing
 		}
 		if err != nil {
 			return err
 		}
-		out, err = t.executionViewReadOnly(state)
+		out, err = tx.(*protocolTx).executionView(state)
 		return err
 	})
 	return out, err
@@ -114,14 +85,14 @@ func (s *Store) ReadExecution(ctx context.Context, key string) (sessions.Executi
 
 func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, error) {
 	out := []sessions.ExecutionView{}
-	err := s.ProtocolReadTransaction(ctx, func(tx lineage.ReadTransaction) error {
+	err := s.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
 		t := tx.(*protocolTx)
 		rows, err := t.tx.QueryContext(t.ctx, `SELECT state_json FROM protocol_lineages ORDER BY lineage_id`)
 		if err != nil {
 			return err
 		}
-		// Close the cursor before resolving proofs: opening a second statement on
-		// the same read connection while a cursor is live is not portable.
+		// Close the cursor before resolving proofs: the single writer connection cannot run the
+		// proof reads while this query is still open.
 		var raws []string
 		for rows.Next() {
 			var raw string
@@ -144,7 +115,7 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, e
 			if err = t.applyRecovery(&state); err != nil {
 				return err
 			}
-			e, err := t.executionViewReadOnly(state)
+			e, err := t.executionView(state)
 			if err != nil {
 				return err
 			}
@@ -153,53 +124,6 @@ func (s *Store) ListExecutions(ctx context.Context) ([]sessions.ExecutionView, e
 		return nil
 	})
 	return out, err
-}
-
-// VerifyControl is the read-only twin of Control. It projects the committed
-// execution view on the reader pool, applies the same clock/runtime fences in
-// memory, and runs the control predicate. It never opens a writer transaction,
-// so a caller can keep a Hub-to-Runner network write outside SQLite: the
-// per-keystroke Hub terminal path must not hold the global write lock while a
-// slow peer stalls a websocket write.
-func (s *Store) VerifyControl(ctx context.Context, key string, q sessions.ExecutionRequest) error {
-	if key == "" || len(key) > 256 {
-		return sessions.ErrExecutionConflict
-	}
-	db := s.read
-	if db == nil {
-		db = s.write
-	}
-	if db == nil {
-		return sql.ErrConnDone
-	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	t := &protocolTx{ctx: ctx, tx: tx, recoveryEnabled: s.recoveryEnabled.Load(), recoveryNow: time.Now().UTC()}
-	state, err := t.State(key)
-	if errors.Is(err, lineage.ErrMissing) {
-		return sessions.ErrExecutionMissing
-	}
-	if err != nil {
-		return err
-	}
-	// The write path applies the clock/runtime fences before projecting. Do the
-	// same in memory, without writing the migrated state back.
-	if err = lineage.Expire(t, &state, time.Now().UTC()); err != nil {
-		return err
-	}
-	var journal string
-	err = tx.QueryRowContext(ctx, `SELECT progress_json FROM execution_operation_journal WHERE lineage_id=?`, state.ID).Scan(&journal)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	view, err := executionView(state, []byte(journal), t.Copy)
-	if err != nil {
-		return err
-	}
-	return view.CheckControl(q)
 }
 
 // ChangeExecution adapts the old presentation reducer to canonical facts.

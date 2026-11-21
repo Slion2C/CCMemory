@@ -335,12 +335,6 @@ func TestFakeAgentProcess(t *testing.T) {
 	if mode == "" {
 		t.Skip("only runs when the worker starts the fake agent")
 	}
-	// Test-only seam for the two-token worker channel: the fake Agent records
-	// the minimum-privilege hook token it was injected with, so tests can prove
-	// that token cannot touch the control plane.
-	if path := os.Getenv("AGENTREPO_FAKE_HOOK_TOKEN_FILE"); path != "" {
-		_ = os.WriteFile(path, []byte(os.Getenv("AGENTREPO_HOOK_TOKEN")), 0o600)
-	}
 	if pidPath := os.Getenv("AGENTREPO_FAKE_AGENT_PID"); pidPath != "" {
 		_ = os.WriteFile(pidPath, []byte(fmt.Sprint(os.Getpid())), 0o600)
 	}

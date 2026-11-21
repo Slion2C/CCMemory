@@ -3,9 +3,7 @@ package hubclient
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,19 +13,6 @@ import (
 	"agentrepo/internal/terminal"
 	"github.com/coder/websocket"
 )
-
-// relayDialURL builds the relay WebSocket URL. A native session key may contain
-// slashes, so it must travel as one escaped path segment; appending the escaped
-// segment to the apiURL-built base keeps %2F from being escaped a second time
-// (which apiURL would do because it replaces the whole path).
-func relayDialURL(hubURL, sessionKey string) (string, error) {
-	base, err := apiURL(hubURL, "/api/hub/executions")
-	if err != nil {
-		return "", err
-	}
-	endpoint := base + "/" + url.PathEscape(sessionKey) + "/relay"
-	return "ws" + strings.TrimPrefix(endpoint, "http"), nil
-}
 
 // Relay opens outbound connections only. The worker token never leaves this
 // device; the Hub authenticates the device and verifies the bound RunClaim.
@@ -51,18 +36,13 @@ func (c *ControlClient) Relay(ctx context.Context, token string, claim sessions.
 	return ctx.Err()
 }
 func (c *ControlClient) relayOnce(ctx context.Context, token string, claim sessions.RunClaim, ep terminal.WorkerEndpoint) error {
-	url, err := relayDialURL(c.HubURL, claim.SessionKey)
+	url, err := apiURL(c.HubURL, "/api/hub/executions/"+claim.SessionKey+"/relay")
 	if err != nil {
 		return err
 	}
-	remote, res, err := websocket.Dial(ctx, url, hubWebSocket(&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}}))
+	url = "ws" + strings.TrimPrefix(url, "http")
+	remote, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}})
 	if err != nil {
-		// A failed handshake can still carry a response; release it so a refused
-		// relay retry does not leak connection bodies.
-		if res != nil && res.Body != nil {
-			_, _ = io.Copy(io.Discard, res.Body)
-			_ = res.Body.Close()
-		}
 		if res != nil && res.StatusCode == 409 {
 			return sessions.ErrExecutionFenced
 		}

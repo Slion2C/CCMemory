@@ -77,8 +77,7 @@ func publicOrigin(raw string) (string, []string, error) {
 // originAllowed reports whether a browser Origin may call this server.
 // Local mode leaves PublicOrigins empty, so only http from the same Host passes.
 // Hub mode also accepts a configured public origin when a TLS proxy rewrites
-// Host to the loopback address the process actually bound, and the embedded
-// tailnet domain when this process terminates HTTPS itself.
+// Host to the loopback address the process actually bound.
 func (s *Server) originAllowed(reqHost, origin string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" || u.Scheme == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -87,31 +86,7 @@ func (s *Server) originAllowed(reqHost, origin string) bool {
 	if key, ok := canonicalOrigin(u); ok && s.PublicOrigins[key] {
 		return true
 	}
-	if s.tailnetOrigin(u) {
-		return true
-	}
-	if u.Scheme == "http" {
-		// The embedded node only serves HTTPS, so a plain-http Origin naming its
-		// certificate domain must not pass the same-host rule.
-		if s.tailnetDomainAllowed(u.Hostname()) {
-			return false
-		}
-		return strings.EqualFold(u.Host, reqHost)
-	}
-	return false
-}
-
-// tailnetOrigin accepts only the embedded node's own certificate domain over
-// HTTPS on the default port. Any other name still needs an explicit origin.
-func (s *Server) tailnetOrigin(u *url.URL) bool {
-	if u.Scheme != "https" || !s.hasTailnetDomains() {
-		return false
-	}
-	name := strings.ToLower(u.Hostname())
-	if name == "" || (u.Port() != "" && u.Port() != "443") {
-		return false
-	}
-	return s.tailnetDomainAllowed(name)
+	return u.Scheme == "http" && strings.EqualFold(u.Host, reqHost)
 }
 
 func canonicalOrigin(u *url.URL) (string, bool) {

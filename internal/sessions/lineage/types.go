@@ -13,7 +13,6 @@ import (
 
 var (
 	ErrConflict             = errors.New("protocol_conflict")
-	ErrInvalid              = errors.New("protocol_invalid")
 	ErrFenced               = errors.New("fenced")
 	ErrMissing              = errors.New("protocol_not_found")
 	ErrForbidden            = errors.New("protocol_forbidden")
@@ -409,61 +408,6 @@ type Result struct {
 type Receipt struct {
 	Hash   string `json:"hash"`
 	Result Result `json:"result"`
-	// Summary is set for the bounded receipts of high-frequency content
-	// actions. Those actions commit many times per minute and their Result.State
-	// snapshot duplicates the lineage row, so only the idempotency facts and the
-	// small result fields are retained. A nil Summary is the historical full
-	// receipt and is replayed exactly.
-	Summary *ReceiptSummary `json:"summary,omitempty"`
-}
-
-// ReceiptSummary is the bounded idempotency record stored for a high-frequency
-// content action. It keeps the protocol version of the request, the lineage and
-// the canonical head the first commit produced, plus the small fields of Result
-// (event, live authority, ...). Result.State itself is intentionally omitted and
-// rebuilt from the current committed lineage row when a retry is answered.
-//
-// A summary never grants authority: every replay still re-checks runtime
-// fencing, repository scope and the current state.
-type ReceiptSummary struct {
-	Version int    `json:"version"`
-	StateID string `json:"stateId,omitempty"`
-	Head    Head   `json:"head"`
-	Result  Result `json:"result"`
-}
-
-// MarshalJSON stores a summary receipt as a compact object instead of writing
-// the zero Result shape beside it.
-func (r Receipt) MarshalJSON() ([]byte, error) {
-	if r.Summary == nil {
-		type full Receipt
-		return json.Marshal(full(r))
-	}
-	type bounded struct {
-		Hash    string         `json:"hash"`
-		Summary ReceiptSummary `json:"summary"`
-	}
-	return json.Marshal(bounded{Hash: r.Hash, Summary: *r.Summary})
-}
-
-// summaryResult rebuilds the replay result of a summarized receipt against one
-// committed state read in the same transaction. The first commit's canonical
-// head is restored so a caller's ACK validation is not defeated by canonical
-// history that moved on after the original answer was lost.
-func (r Receipt) summaryResult(state State) Result {
-	if r.Summary == nil {
-		return r.Result
-	}
-	out := r.Summary.Result
-	snapshot := state
-	if r.Summary.StateID != "" && snapshot.ID == "" {
-		snapshot.ID = r.Summary.StateID
-	}
-	if r.Summary.Head.Valid() {
-		snapshot.HistoryHead = r.Summary.Head
-	}
-	out.State = &snapshot
-	return out
 }
 
 type HistoryPage struct {
@@ -569,38 +513,6 @@ type StateRuntimeTx interface {
 	RuntimeTx
 }
 
-// RuntimeReader is the narrow runtime view the expiry fence reads. It lets a
-// pure read transaction apply the same clock/runtime fences as a write without
-// being able to persist them.
-type RuntimeReader interface {
-	Runtime(string) (Runtime, error)
-}
-
-// ReadTransaction is the read-only view of the protocol aggregates. A pure read
-// path (snapshot, session list, history page, live projection, execution view)
-// takes one of these on the reader pool, so it never contends for the global
-// writer lock. No method here can persist the effects of Expire: a read samples
-// the clock/runtime fences in memory only, and a later write transaction applies
-// them authoritatively.
-type ReadTransaction interface {
-	WorkspaceCatalog() (WorkspaceCatalog, error)
-	Runtime(string) (Runtime, error)
-	Replacements(device string, after time.Time) ([]RuntimeReplacement, error)
-	Listening(string) ([]Listening, error)
-	State(string) (State, error)
-	States() ([]State, error)
-	Copy(string) (Copy, error)
-	Copies() ([]Copy, error)
-	Receipt(string, string, string) (Receipt, error)
-	HeadAt(string, int64) (Head, error)
-	History(string, int64, int) ([]string, error)
-	LiveStatus(string) (LiveStatusRecord, error)
-	LiveHead(lineage, copy, kind string) (LiveHead, error)
-	LiveBatch(lineage, kind, batch string) (Receipt, error)
-	LiveItems(lineage, kind string, after int64, limit int) ([]LiveItem, error)
-	SearchLive(lineage, query string, limit int) ([]LiveItem, error)
-}
-
 // Transaction is the composite used by cross-aggregate protocol actions.
 // Single-aggregate helpers take the narrow interface they actually use.
 type Transaction interface {
@@ -615,14 +527,6 @@ type Transaction interface {
 
 type Store interface {
 	ProtocolTransaction(context.Context, func(Transaction) error) error
-}
-
-// ReadStore is the optional read-pool extension of Store. A Store that
-// implements it lets Service run pure reads on a multi-connection read pool; a
-// legacy Store (usually a test double) automatically falls back to
-// ProtocolTransaction. The fallback is still correct but shares the writer.
-type ReadStore interface {
-	ProtocolReadTransaction(context.Context, func(ReadTransaction) error) error
 }
 
 // CheckpointVerifier is an adapter-backed trust boundary. It must verify the

@@ -1,9 +1,6 @@
 package httpapi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -32,8 +29,7 @@ func (s *Server) protocolSnapshot(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "接口不存在")
 		return
 	}
-	caller := protocolCaller(r)
-	out, err := s.Protocol.Snapshot(r.Context(), caller)
+	out, err := s.Protocol.Snapshot(r.Context(), protocolCaller(r))
 	if err != nil {
 		protocolError(w, err)
 		return
@@ -50,23 +46,7 @@ func (s *Server) protocolSnapshot(w http.ResponseWriter, r *http.Request) {
 			out.Capabilities = append(out.Capabilities, capability)
 		}
 	}
-	raw, err := json.Marshal(out)
-	if err != nil {
-		fail(w, 500, "无法编码协议快照")
-		return
-	}
-	// A Runner polls its whole Hub state every few seconds. The tag lets it skip
-	// the transfer when nothing changed. It is bound to the caller identity, so
-	// one principal's snapshot can never answer another's request.
-	sum := sha256.Sum256(append([]byte(caller.Principal+"\x00"), raw...))
-	tag := `"` + hex.EncodeToString(sum[:16]) + `"`
-	w.Header().Set("ETag", tag)
-	if r.Header.Get("If-None-Match") == tag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(raw)
+	response(w, out)
 }
 
 func snapshotHasCapability(capabilities []string, want string) bool {

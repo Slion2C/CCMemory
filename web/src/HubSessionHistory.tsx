@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import type { Message } from "./api";
 import FoldableText from "./FoldableText";
 import { failure } from "./hubFailure";
@@ -6,8 +6,8 @@ import {
   buildConversationItems,
   summarizeToolCalls,
 } from "./hubConversationModel";
-import { emptyHubHistory, loadHubHistory, type HubHistoryWindow } from "./hubHistory";
-import { isAbortError } from "./authView";
+import { loadHubHistory } from "./hubHistory";
+import { useLiveRefresh } from "./liveRefresh";
 
 const roleNames: Record<string, string> = {
   user: "你",
@@ -25,40 +25,21 @@ export default function HubSessionHistory({
   const [messages, setMessages] = useState<Message[]>([]),
     [error, setError] = useState(""),
     [limit, setLimit] = useState(128);
-  const windowRef = useRef<HubHistoryWindow>(emptyHubHistory(id));
-  useEffect(() => {
-    setMessages([]);
-    setLimit(128);
-    setError("");
-    windowRef.current = emptyHubHistory(id);
-  }, [id]);
-  // The parent already reloads the session list on a Hub "history" event, so a
-  // changed record count is the single incremental trigger here as well.
-  useEffect(() => {
-    const controller = new AbortController();
-    let cancelled = false;
-    void loadHubHistory(
-      id,
-      count,
-      limit,
-      windowRef.current,
-      controller.signal,
-    )
-      .then((next) => {
-        if (cancelled) return;
-        windowRef.current = next;
-        setMessages(next.messages);
-        setError("");
-      })
-      .catch((cause) => {
-        if (cancelled || isAbortError(cause)) return;
-        setError(failure(cause));
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [id, count, limit]);
+  const load = useCallback(
+    async (current: () => boolean) => {
+      try {
+        const out = await loadHubHistory(id, count, limit);
+        if (current()) {
+          setMessages(out);
+          setError("");
+        }
+      } catch (e) {
+        if (current()) setError(failure(e));
+      }
+    },
+    [id, count, limit],
+  );
+  useLiveRefresh(load, "history");
   const items = buildConversationItems(messages);
   return (
     <section className="hub-history" aria-label="规范历史">

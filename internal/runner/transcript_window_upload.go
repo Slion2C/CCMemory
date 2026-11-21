@@ -91,7 +91,6 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 				return err
 			}
 			*s = *res.State
-			p.noteLeaseState(*s)
 			return nil
 		}
 		// A Hub start intent chooses its Copy only after checking local files.
@@ -106,7 +105,6 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 					return err
 				}
 				*s = *res.State
-				p.noteLeaseState(*s)
 				break
 			}
 		}
@@ -156,7 +154,6 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 				return err
 			}
 			*s = *res.State
-			p.noteLeaseState(*s)
 			if res.Authority != "claim" {
 				return nil
 			}
@@ -166,11 +163,6 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 		}
 		if s.Lease.Runtime != p.runtime || s.Lease.CopyID != c.ID {
 			return lineage.ErrFenced
-		}
-		// With nothing new to send this pass exists only to keep the lease alive,
-		// and renewals are throttled to a fraction of the Hub lease duration.
-		if re == rs && !p.leaseRenewalDue(*s.Lease) {
-			return nil
 		}
 		q := lineage.Request{Action: "observer.heartbeat", LineageID: s.ID, Copy: *c, Claim: s.Lease.Claim}
 		if re > rs {
@@ -185,9 +177,6 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 			return err
 		}
 		*s = *res.State
-		if q.Action == "observer.heartbeat" {
-			p.noteLeaseState(*s)
-		}
 		if s.HistoryHead == local {
 			return nil
 		}

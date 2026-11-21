@@ -259,11 +259,6 @@ export default function App() {
     let disposed = false;
     let events: EventSource | undefined;
     let retry: number | undefined;
-    // A reconnect means this page may have missed events; it must re-read every
-    // resource once. The first successful connection is not a reconnect: the
-    // initial load already fetched the same data, so broadcasting "all" here
-    // would issue a duplicate first-screen round of every endpoint.
-    let wasDisconnected = false;
     const epoch = sessionEpoch();
     const signal = sessionSignal();
     const current = () => !disposed && sessionCurrent(epoch) && !signal.aborted;
@@ -275,21 +270,12 @@ export default function App() {
     };
     const connect = () => {
       disconnect();
-      if (!current() || document.hidden) {
-        // While hidden the stream is closed. Treat the next open as a reconnect
-        // so a page that was away catches up once it becomes visible again.
-        wasDisconnected = true;
-        return;
-      }
+      if (!current() || document.hidden) return;
       const stream = new EventSource("/api/events");
       events = stream;
       const active = () => current() && events === stream;
       stream.addEventListener("open", () => {
-        if (!active()) return;
-        if (wasDisconnected) {
-          wasDisconnected = false;
-          notifyResource("all");
-        }
+        if (active()) notifyResource("all");
       });
       stream.addEventListener("history", () => {
         if (active()) notifyResource("history");
@@ -314,7 +300,6 @@ export default function App() {
       });
       stream.onerror = () => {
         if (!active()) return;
-        wasDisconnected = true;
         disconnect();
         void checkStreamAuthentication()
           .then((valid) => {
@@ -594,18 +579,7 @@ export default function App() {
           ...(sidebarRef.current?.querySelectorAll<HTMLElement>(
             'button:not(:disabled), input, select, summary, [tabindex="0"]',
           ) ?? []),
-        ].filter((el) => {
-          // A closed <details> can still lay its children out in modern Chrome
-          // (content-visibility), so getClientRects alone would let the focus trap
-          // land on an invisible button instead of the visible summary.
-          if (typeof el.checkVisibility === "function") {
-            return el.checkVisibility({
-              checkOpacity: true,
-              checkVisibilityCSS: true,
-            });
-          }
-          return el.getClientRects().length > 0;
-        });
+        ].filter((el) => el.getClientRects().length > 0);
         const first = focusable[0],
           last = focusable.at(-1);
         if (event.shiftKey && document.activeElement === first) {
@@ -667,7 +641,7 @@ export default function App() {
     <div
       className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
     >
-      <div className="app-frame" inert={newOpen || hubLauncherOpen}>
+      <div className="app-frame" inert={newOpen}>
         <WorkbenchTopbar
           projectValue={activeProject}
           projectOptions={projectFilterOptions}
@@ -910,6 +884,8 @@ export default function App() {
           )}
           {panelOpen ? (
             <SessionPanel
+              remote={auth?.mode === "hub"}
+              admin={auth?.admin ?? false}
               session={panelSession}
               launch={panelLaunch}
               launches={launches}

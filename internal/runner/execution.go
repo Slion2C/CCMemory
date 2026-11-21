@@ -62,7 +62,7 @@ type Executor struct {
 	BeforeStop          func(context.Context, sessions.ExecutionView) error
 	DeliverInput        func(context.Context, ManagedProcess, string, string) error
 	Stream              func(context.Context, string, sessions.RunClaim, ManagedProcess) error
-	streams             map[string]*streamRelay
+	streams             map[string]context.CancelFunc
 	streamWG            sync.WaitGroup
 	deviceID, runtimeID string
 	processes           map[string]ManagedProcess
@@ -76,52 +76,7 @@ func (x *Executor) Bind(device, runtime string) {
 	x.processes = map[string]ManagedProcess{}
 	x.receipts = map[string]runReceipt{}
 	x.claims = map[string]*sessions.RunClaim{}
-	x.streams = map[string]*streamRelay{}
-}
-
-// streamRelay is one terminal relay goroutine. Its identity lets the goroutine
-// remove exactly its own registration after a later ResetStream or stop replaced
-// it; a context.CancelFunc cannot be compared, and the map would leak one dead
-// entry per stopped run for the life of the Runner.
-type streamRelay struct{ cancel context.CancelFunc }
-
-// startStreamLocked registers and starts the terminal relay for one run. The
-// caller holds x.mu. The goroutine unregisters itself when it returns, so a
-// relay that a transient error ended does not block a later restart.
-func (x *Executor) startStreamLocked(id string, parent context.Context, token string, claim sessions.RunClaim, p ManagedProcess) {
-	if x.Stream == nil || x.streams[id] != nil {
-		return
-	}
-	streamCtx, cancel := context.WithCancel(parent)
-	relay := &streamRelay{cancel: cancel}
-	x.streams[id] = relay
-	x.streamWG.Add(1)
-	go func() {
-		defer x.streamWG.Done()
-		defer x.dropStream(id, relay)
-		_ = x.Stream(streamCtx, token, claim, p)
-	}()
-}
-
-// dropStream removes a relay registration only when it is still the one this
-// goroutine created.
-func (x *Executor) dropStream(id string, relay *streamRelay) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.streams[id] == relay {
-		delete(x.streams, id)
-	}
-}
-
-// stopLocal unregisters and cancels the terminal relay of a run whose managed
-// process is being stopped, reaped or fenced. The caller holds x.mu. Without it
-// a stopped run keeps its relay context and map entry until shutdown, and a
-// later rebind cannot prove that the previous terminal is gone.
-func (x *Executor) stopLocal(id string) {
-	if relay := x.streams[id]; relay != nil {
-		relay.cancel()
-		delete(x.streams, id)
-	}
+	x.streams = map[string]context.CancelFunc{}
 }
 
 func (x *Executor) receiptPath(id string) string {
@@ -208,7 +163,6 @@ func (x *Executor) Step(ctx context.Context, token string, flush func(context.Co
 				}
 				p.Close()
 				delete(x.processes, id)
-				x.stopLocal(id)
 			}
 		}
 		if r.DeviceID != x.deviceID || r.RuntimeID != x.runtimeID {
@@ -318,10 +272,17 @@ func (x *Executor) start(ctx context.Context, token string, e sessions.Execution
 	if errors.Is(err, sessions.ErrExecutionFenced) {
 		return errors.Join(err, x.fenceLocked(ctx, r.NativeKey))
 	}
-	if err == nil {
-		// The process is running; publish the durable receipt before the
-		// terminal relay starts.
-		x.startStreamLocked(r.ID, ctx, token, claim, x.processes[r.ID])
+	if err == nil && x.Stream != nil && x.streams[r.ID] == nil {
+		streamCtx, cancel := context.WithCancel(ctx)
+		x.streams[r.ID] = cancel
+		p := x.processes[r.ID]
+		x.streamWG.Add(1)
+		go func() {
+			defer x.streamWG.Done()
+			// A terminal can be refused during a normal handoff. Only the
+			// execution/control path may stop a process or discard its supervisor.
+			_ = x.Stream(streamCtx, token, claim, p)
+		}()
 	}
 	return err
 }
@@ -354,10 +315,6 @@ func (x *Executor) stop(ctx context.Context, token string, e sessions.ExecutionV
 		if err := stopManaged(ctx, p); err != nil {
 			return err
 		}
-		// The process is stopped, so its terminal relay has nothing left to
-		// serve. Cancel and unregister it now; the final evidence upload below
-		// does not need the terminal.
-		x.stopLocal(r.ID)
 		cursor, err := flush(ctx, r.NativeKey)
 		if err != nil {
 			return err
@@ -412,7 +369,6 @@ func (x *Executor) fenceLocked(ctx context.Context, native string) error {
 		if x.receipts[id].NativeKey == native {
 			result = errors.Join(result, stopManaged(ctx, p), p.Close())
 			delete(x.processes, id)
-			x.stopLocal(id)
 		}
 	}
 	x.claimMu.Lock()
@@ -423,8 +379,8 @@ func (x *Executor) fenceLocked(ctx context.Context, native string) error {
 func (x *Executor) CancelStreams() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	for _, relay := range x.streams {
-		relay.cancel()
+	for _, cancel := range x.streams {
+		cancel()
 	}
 }
 
@@ -451,7 +407,8 @@ func (x *Executor) WaitStreams() error {
 
 // ResetStream changes the fencing claim when an initializing process becomes managed.
 func (x *Executor) ResetStream(id string) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	x.stopLocal(id)
+	if cancel := x.streams[id]; cancel != nil {
+		cancel()
+		delete(x.streams, id)
+	}
 }

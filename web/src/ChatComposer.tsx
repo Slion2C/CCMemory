@@ -209,6 +209,9 @@ export default function ChatComposer({
           发送
         </button>
       </div>
+      <p className="chat-composer-hint">
+        Enter 发送 · Shift+Enter 换行 · 输入写入同一个终端会话
+      </p>
       {error && (
         <p className="banner error" role="alert" data-testid="chat-error">
           {error}

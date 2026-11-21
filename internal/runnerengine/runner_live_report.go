@@ -65,14 +65,6 @@ func (l *LiveSync) reportDiagnostic(ctx context.Context, now time.Time, token st
 	if !ok || s.Lease == nil {
 		return
 	}
-	// The in-memory gate keeps an idle one-second tick from reading the status and
-	// outbox files just to hit the wire interval. The durable timestamp below is
-	// still authoritative across restarts.
-	tr := l.trackOf(s.ID)
-	if !tr.nextReportAt.IsZero() && now.Before(tr.nextReportAt) {
-		return
-	}
-	tr.nextReportAt = now.Add(lineage.LiveStatusInterval)
 	status, err := l.loadLiveStatus(s.ID)
 	if err != nil {
 		return

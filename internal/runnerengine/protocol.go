@@ -33,14 +33,7 @@ func (c Options) recoveryEngine() *agentstate.Engine {
 }
 
 func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hubclient.ControlClient, x *runner.Executor, adapters map[string]sessions.TranscriptAdapter) *runner.ProtocolRunner {
-	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters, NativeReadAsync: cfg.DeltaInterval > 0, HeartbeatInterval: runner.DefaultHeartbeatInterval, SessionPolicy: cfg.SessionPolicy}
-	// One prefix-digest cache instance is shared with LiveSync (NewLiveSync reads
-	// it back from this runner), so protocol observation, canonical flush and
-	// delta planning do not each rehash the same acknowledged native prefix.
-	p.PrefixDigests = cfg.PrefixDigests
-	if p.PrefixDigests == nil {
-		p.PrefixDigests = livesync.NewPrefixDigestCache()
-	}
+	p := &runner.ProtocolRunner{Dir: cfg.DataDir, Transport: transport, Source: source, Adapters: adapters, NativeReadAsync: cfg.DeltaInterval > 0}
 	p.Active = x.MaintainManaged
 	p.StoppedHistoryStream = stoppedCheckpointStream(cfg, source, adapters)
 	p.CapturedHistoryStream = capturedCheckpointStream(cfg, adapters)
@@ -88,24 +81,6 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 		return nil
 	}
 	p.Acquire = func(ctx context.Context, r sessions.RunView) (runner.AcquiredProcess, error) {
-		// The same machine can run Local mode and this Runner over one native
-		// home. Only the shared fence knows about the other instance, so every
-		// start probes it before creating a process.
-		busy := func(nativeID, agent, cwd, home string) error {
-			if cfg.SharedLockDir == "" {
-				return nil
-			}
-			key := terminal.SharedLockKeyFor(agent, nativeID, cwd, home)
-			owner, held := terminal.ProbeSharedLock(cfg.SharedLockDir, key)
-			if !held {
-				return nil
-			}
-			message := terminal.SharedLockMessageFor(owner)
-			return &runner.AcquisitionError{
-				Failure: lineage.StartFailure{Reason: "native_busy", ProcessState: "not_created", SessionAcquired: "never", Message: message},
-				Err:     fmt.Errorf("%s", message),
-			}
-		}
 		// NativeKey is a catalog digest. Resolve it only within the already discovered
 		// source and the run's target home before probing the real native session ID.
 		var items []sessions.Session
@@ -116,7 +91,6 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 				return runner.AcquiredProcess{}, &runner.AcquisitionError{Failure: lineage.StartFailure{Reason: "unknown", ProcessState: "not_created", SessionAcquired: "never"}, Err: err}
 			}
 		}
-		matched := false
 		for _, item := range items {
 			if item.Key != r.NativeKey {
 				continue
@@ -130,22 +104,11 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 			if homeErr != nil || targetErr != nil || !strings.EqualFold(home, target) {
 				continue
 			}
-			matched = true
-			if err := busy(item.ID, item.Agent, item.CWD, home); err != nil {
-				return runner.AcquiredProcess{}, err
-			}
 			if cfg.Agents != nil && cfg.Agents.Occupied(home, item) {
 				return runner.AcquiredProcess{}, &runner.AcquisitionError{
-					Failure: lineage.StartFailure{Reason: "native_busy", ProcessState: "not_created", SessionAcquired: "never", Message: "会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"},
+					Failure: lineage.StartFailure{Reason: "native_busy", ProcessState: "not_created", SessionAcquired: "never"},
 					Err:     fmt.Errorf("会话已在另一个 Codex 客户端打开，请先关闭那个窗口再启动"),
 				}
-			}
-		}
-		if !matched {
-			// A brand-new session has no native ID yet; its fence key is derived
-			// from the Agent and directory exactly like the launch registry's.
-			if err := busy("", r.Agent, r.CWD, r.Home); err != nil {
-				return runner.AcquiredProcess{}, err
 			}
 		}
 		process, err := x.Start(ctx, r)
@@ -155,11 +118,6 @@ func NewProtocolRunner(cfg Options, source runner.WorkspaceSource, transport *hu
 			if errors.As(err, &safe) {
 				if safe.NotCreated {
 					f.ProcessState, f.SessionAcquired = "not_created", "never"
-					// A refused launch keeps its own reason: a shared-fence or
-					// native-lock conflict is native_busy, not an unknown fault.
-					if reason := terminal.FailureReason(err); reason == "native_busy" {
-						f.Reason = "native_busy"
-					}
 					if message, ok := terminal.UserMessage(err); ok {
 						f.Message = message
 					} else {

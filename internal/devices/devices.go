@@ -192,12 +192,6 @@ func (d *Devices) CreatePairing(ctx context.Context, name string, repos []string
 
 // Pair redeems a pairing code for a long-lived device token. The raw token is
 // returned once; the database stores only its hash.
-//
-// The one-time code is consumed by the store's own write transaction, which is
-// atomic, so the slow SQLite I/O runs outside Devices.mu. Only the short
-// in-memory bookkeeping (generation bump and draining sockets that used the old
-// token) holds the global lock; a pairing flood can no longer stall heartbeats,
-// presence or Executions.Recover.
 func (d *Devices) Pair(ctx context.Context, req PairInput) (string, error) {
 	if !strings.HasPrefix(req.Token, prefixPairing) || len(req.Token) > 512 {
 		return "", ErrPairingRejected
@@ -226,21 +220,17 @@ func (d *Devices) Pair(ctx context.Context, req PairInput) (string, error) {
 		Hostname:     trimField(req.Hostname, 128),
 		Capabilities: req.Capabilities,
 	}
+	// Pairing can replace a device's scope. Serialize it with snapshot ingest
+	// and revoke, then disconnect sockets authenticated with the old token.
 	d.mu.Lock()
-	stopped := d.stopped
-	d.mu.Unlock()
-	if stopped {
+	if d.stopped {
+		d.mu.Unlock()
 		return "", ErrDeviceToken
 	}
-	// Pairing can replace a device's scope. The store consumes the code and
-	// upserts the device in one transaction; a concurrent second redeem of the
-	// same code still fails there.
 	if err := d.store.RedeemPairingToken(ctx, auth.HashToken(req.Token), device, hash); err != nil {
+		d.mu.Unlock()
 		return "", err
 	}
-	// Short critical section: the new token invalidates sockets authenticated
-	// with the old one, and snapshot ingest must see the new generation.
-	d.mu.Lock()
 	d.generation[device.ID]++
 	fns := d.live.drain(device.ID)
 	d.mu.Unlock()

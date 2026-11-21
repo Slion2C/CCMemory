@@ -1,13 +1,10 @@
 package lineage
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
 	"time"
-
-	"agentrepo/internal/handoff"
 )
 
 const handoffSourceHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -139,122 +136,5 @@ func TestDecideHandoffTargetSupportsEitherDirectionAndRejectsSameAgent(t *testin
 	}
 	if _, err := DecideHandoffTarget(source, "lin-target", "mystery", handoffSourceHash, testHandoffAgents{}, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("unknown agent err = %v", err)
-	}
-}
-
-func handoffBindingWithCWD(cwd string) HandoffTargetBinding {
-	return HandoffTargetBinding{
-		TargetLineageID: "lin-target",
-		SourceLineageID: "lin-source",
-		CopyID:          "copy-1",
-		DeviceID:        "dev-target",
-		HomeID:          "/home/codex",
-		FileInstanceID:  "instance-1",
-		NativeKey:       "native-1",
-		ThreadID:        "thread-1",
-		CWD:             cwd,
-		Lines:           []string{"{\"messages\":[]}\n"},
-	}
-}
-
-// P1-10: binding accepted target paths up to 4096 bytes, but the old validID
-// check capped CWD at 256 bytes and rejected a legitimate target at the last
-// step. A 300-byte absolute path must bind.
-func TestValidateHandoffBindingAcceptsLongPathCWD(t *testing.T) {
-	source := handoffSourceState()
-	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-	target, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, testHandoffAgents{}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	binding := handoffBindingWithCWD("/work/" + strings.Repeat("a", 300))
-	if len(binding.CWD) <= 256 {
-		t.Fatalf("fixture cwd = %d bytes, want > 256", len(binding.CWD))
-	}
-	if _, head, err := ValidateHandoffBinding(source, target, testHandoffAgents{}, binding); err != nil || head.Records != 1 {
-		t.Fatalf("binding with 300-byte cwd = %v, %v", head, err)
-	}
-}
-
-// P1-10: empty, over-limit and NUL-bearing target paths stay invalid.
-func TestValidateHandoffBindingRejectsInvalidCWD(t *testing.T) {
-	source := handoffSourceState()
-	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-	target, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, testHandoffAgents{}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cases := map[string]string{
-		"empty":    "",
-		"nul":      "/work/\x00repo",
-		"too long": "/" + strings.Repeat("a", handoff.MaxHandoffPathBytes),
-		"newline":  "/work/repo\n",
-	}
-	for name, cwd := range cases {
-		t.Run(name, func(t *testing.T) {
-			if _, _, err := ValidateHandoffBinding(source, target, testHandoffAgents{}, handoffBindingWithCWD(cwd)); !errors.Is(err, ErrConflict) {
-				t.Fatalf("err = %v, want ErrConflict", err)
-			}
-		})
-	}
-}
-
-func discardTestService(store Store) *Service {
-	return New(store, Options{Now: func() time.Time { return time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC) }, HandoffAgents: testHandoffAgents{}})
-}
-
-// P1-10: compensation removes only the still-unbound, empty handoff target, so a
-// confirm that could not record its transition leaves no orphan lineage.
-func TestDiscardHandoffTargetRemovesUnboundEmptyTarget(t *testing.T) {
-	store := newMemStore()
-	source := handoffSourceState()
-	target, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, testHandoffAgents{}, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.states[source.ID] = source
-	store.states[target.ID] = target
-	service := discardTestService(store)
-	adminCaller := Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}
-
-	if err := service.DiscardHandoffTarget(context.Background(), Caller{Principal: "user"}, source.ID, target.ID, handoffSourceHash); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("non-admin err = %v", err)
-	}
-	if _, ok := store.states[target.ID]; !ok {
-		t.Fatal("non-admin removed the target lineage")
-	}
-	if err := service.DiscardHandoffTarget(context.Background(), adminCaller, source.ID, target.ID, handoffSourceHash); err != nil {
-		t.Fatalf("discard: %v", err)
-	}
-	if _, ok := store.states[target.ID]; ok {
-		t.Fatal("unbound target lineage survived compensation")
-	}
-	// A missing target is an idempotent success: an earlier retry cleaned it.
-	if err := service.DiscardHandoffTarget(context.Background(), adminCaller, source.ID, target.ID, handoffSourceHash); err != nil {
-		t.Fatalf("repeated discard: %v", err)
-	}
-}
-
-// A target that already imported history belongs to a bind and must never be
-// discarded by the confirm compensation path.
-func TestDiscardHandoffTargetKeepsBoundTarget(t *testing.T) {
-	store := newMemStore()
-	source := handoffSourceState()
-	target, err := DecideHandoffTarget(source, "lin-target", "codex", handoffSourceHash, testHandoffAgents{}, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	target.DeviceCopies = map[string]string{"dev-target": "copy-1"}
-	target.DeviceWorkspaces = map[string]string{"dev-target": "/work/repo"}
-	target.Open = true
-	store.states[source.ID] = source
-	store.states[target.ID] = target
-	service := discardTestService(store)
-	adminCaller := Caller{Principal: "admin", Admin: true, Repos: []string{"*"}}
-	if err := service.DiscardHandoffTarget(context.Background(), adminCaller, source.ID, target.ID, handoffSourceHash); !errors.Is(err, ErrConflict) {
-		t.Fatalf("bound target discard err = %v, want ErrConflict", err)
-	}
-	if _, ok := store.states[target.ID]; !ok {
-		t.Fatal("bound target lineage was removed")
 	}
 }

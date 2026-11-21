@@ -52,7 +52,7 @@ func (l *LiveSync) fitProjectionRequestWithProofs(ctx context.Context, store liv
 					if proofs != nil {
 						return batch, q, fmt.Errorf("projection cut lacks its prepared exact-byte proof")
 					}
-					prefix, _, err := l.prefixDigests.DigestForFile(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
+					prefix, _, err := livesync.PrefixDigest(ctx, item.File, batch.End.Offset, maxPrefixVerifyBytes)
 					if err != nil {
 						return batch, q, err
 					}

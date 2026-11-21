@@ -43,16 +43,23 @@ func (l *LiveSync) pollDependencies(ctx context.Context, now time.Time, item ses
 		// large inventory wakes the normal strict sender rather than silently
 		// disabling dependencies or permanently blocking existing delta uploads.
 		if ctx.Err() == nil {
-			tr.delta.mark(now)
+			markDeltaDirty(tr, now)
 		}
 		return err
 	}
 	if tr.dependencySampled && fingerprint != tr.dependencyFingerprint {
-		tr.delta.mark(now)
+		markDeltaDirty(tr, now)
 	}
 	tr.dependencySampled = true
 	tr.dependencyFingerprint = fingerprint
 	return nil
+}
+
+func markDeltaDirty(tr *sourceTrack, now time.Time) {
+	tr.deltaChanged = now
+	if tr.deltaDirty.IsZero() {
+		tr.deltaDirty = now
+	}
 }
 
 // dependencyMetadata inventories only the adapter's session-specific companion

@@ -469,7 +469,7 @@ func (c *BlobClient) request(ctx context.Context, method, path string, body io.R
 func (c *BlobClient) do(req *http.Request) (*http.Response, error) {
 	client := c.HTTPClient
 	if client == nil {
-		client = hubHTTP(blobTransferClient)
+		client = blobTransferClient
 	}
 	return client.Do(req)
 }

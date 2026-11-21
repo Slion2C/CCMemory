@@ -71,16 +71,9 @@ Claude/Codex TUI ──写──▶ 原生 JSONL
 绑定持久保存为独立记录，worker 原始锁不变；前端只向精确匹配的会话开放输入。
 `transcriptPath` 只在服务端使用，不进入响应。
 
-## 发送回显与防重
-
-Hub 对话页向运行中的终端发送消息时，先在本地显示一条弱化的「发送中…／已发送到终端，等待同步…」气泡并跟随滚到底部；这条气泡不写入持久化记录，也不改变恢复语义。规范历史到达后按发送时的用户消息基线做 FIFO 文本对账，只消除已经落盘的本地回显，既不重复展示，也能区分先后两次相同的文本。输入层另有同步互斥与长按（`event.repeat`）忽略，避免连按把同一文本并发写进 PTY 多次。
-
-未发送的文字与图片草稿按会话保存在前端内存 store，切换对话/终端页签或组件重挂载后恢复；每条上传中的草稿有独立 `AbortController`，删除草稿或卸载时中止上传，失败会清理该草稿并显示原因。对话页同时渲染会话级 `connect-only` 徽标与终端入口：该策略下 Hub 不接收历史/检查点，旧历史仍可查看。操控端的 remoteOnly 是浏览器级偏好，只暂停该浏览器附着期间的备份，不改变这里的本地回显或历史渲染。
-
 ## 低带宽投影
 
-
-投影是**可选通道**（`--live-projection`，默认关闭）；Hub 对话页读取规范历史，因此默认配置下不生成这份紧凑副本。启用后 `livesync` 的投影仍固定 `canonical=false`、`recoverable=false`、`authority=history-only`，
+`livesync` 的投影仍固定 `canonical=false`、`recoverable=false`、`authority=history-only`，
 640 KiB 信封上限与 `budget.json` 计费不变。区别只在于 `compactForProjection`：
 
 - 无结构元数据的记录仍只投影 user/assistant 文本（未知工具输出永不上传）；

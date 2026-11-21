@@ -78,10 +78,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "SSE 不受支持")
 		return
 	}
-	// streaming is set once the SSE preamble is flushed. From that point on the
-	// 200 status and text/event-stream media type are committed, so an error
-	// must close the stream rather than append a JSON body to it.
-	streaming := false
 	if r.URL.Query().Get("once") != "1" {
 		if !guard.Check() {
 			return
@@ -90,7 +86,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		flusher.Flush()
-		streaming = true
 	}
 	writeEvent := func(event sessions.HubEvent) bool {
 		if !guard.Check() {
@@ -113,11 +108,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if hasCursor {
 		catchup, err := svc.EventsAfter(queryCtx, repos, after)
 		if err != nil {
-			if streaming {
-				// The stream is already committed; a JSON error body here would
-				// corrupt the SSE framing the client is parsing.
-				return
-			}
 			fail(output, http.StatusInternalServerError, "无法读取事件")
 			return
 		}

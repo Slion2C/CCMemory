@@ -7,14 +7,12 @@ import (
 	"log"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"agentrepo/internal/agentcatalog"
 	"agentrepo/internal/catalog"
 	"agentrepo/internal/content"
 	"agentrepo/internal/devices"
 	"agentrepo/internal/sessions"
-	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitmeta"
 	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/storage/sqlite"
@@ -66,16 +64,6 @@ func openResourcesWithCatalog(dir string, roots []sessions.Root, transcripts []s
 	}
 	if err != nil {
 		return nil, err
-	}
-	if !readOnly {
-		// The project/workspace catalogue migration is a startup cost, not a
-		// per-poll cost: historically every snapshot/session read scanned all
-		// lineages on the writer connection to keep the catalogue current. A
-		// read-only verify never writes.
-		if err := lineage.MigrateWorkspaceCatalog(context.Background(), st, time.Now().UTC()); err != nil {
-			_ = st.Close()
-			return nil, err
-		}
 	}
 	resolved := content.DefaultUploadPolicy()
 	if policy != nil {

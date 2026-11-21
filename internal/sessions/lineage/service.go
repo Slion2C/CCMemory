@@ -136,60 +136,6 @@ const reservationDuration = 60 * time.Second
 // request left behind by an offline device must not block a later request.
 const checkpointRequestDuration = 2 * time.Minute
 
-// readTransaction runs one pure read callback. A store with a multip-reader
-// pool serves it without touching the single writer connection; a legacy store
-// (usually a test double) degrades to the historical write transaction, where the
-// callback still only reads. The fallback keeps old doubles working unchanged.
-func (s *Service) readTransaction(ctx context.Context, fn func(ReadTransaction) error) error {
-	if rs, ok := s.store.(ReadStore); ok {
-		return rs.ProtocolReadTransaction(ctx, fn)
-	}
-	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
-		return fn(tx)
-	})
-}
-
-// persistReadFences writes back the clock/runtime fences a read sampled in
-// memory. A pure read never writes while the state it projected is unchanged;
-// when a lease actually expired (or a legacy fork metadata repair was displayed)
-// one short write transaction persists the transition, preserving the historical
-// behavior without growing the WAL on every idle poll.
-//
-// The write re-reads each state and re-applies the same fences, so it can never
-// clobber a newer concurrent transition with the stale read snapshot.
-func (s *Service) persistReadFences(ctx context.Context, changed []State, repairForkMetadata bool) error {
-	if len(changed) == 0 {
-		return nil
-	}
-	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
-		for _, seen := range changed {
-			state, err := tx.State(seen.ID)
-			if errors.Is(err, ErrMissing) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			before, err := persistedStateKey(state)
-			if err != nil {
-				return err
-			}
-			if repairForkMetadata {
-				if err := inheritForkMetadata(tx, &state); err != nil {
-					return err
-				}
-			}
-			if err := Expire(tx, &state, s.now().UTC()); err != nil {
-				return err
-			}
-			if err := putStateIfChanged(tx, &state, before); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error) {
 	capabilities := append([]string(nil), s.capabilities...)
 	if len(capabilities) == 0 {
@@ -198,10 +144,12 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		capabilities = []string{CapabilityLivePrefixFence, CapabilityLiveQuotaStatus}
 	}
 	out := Snapshot{States: []State{}, Copies: []Copy{}, Replacements: []RuntimeReplacement{}, Capabilities: capabilities}
-	var changed []State
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
+		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
 		}
 		if caller.DeviceID != "" {
 			r, err := tx.Runtime(caller.DeviceID)
@@ -239,24 +187,13 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		visible := map[string]bool{}
 		for _, state := range states {
 			if allowed(caller, state.RepoKey) {
-				// The clock/runtime fences are sampled in memory only. A read must
-				// not rewrite the lineage row; when a fence actually changes the
-				// stored state, persistReadFences commits it after the read.
-				before, err := persistedStateKey(state)
-				if err != nil {
-					return err
-				}
 				if err := Expire(tx, &state, s.now().UTC()); err != nil {
 					return err
 				}
 				out.States = append(out.States, state)
 				visible[state.ID] = true
-				after, err := persistedStateKey(state)
-				if err != nil {
+				if err := tx.PutState(state); err != nil {
 					return err
-				}
-				if after != before {
-					changed = append(changed, state)
 				}
 			}
 		}
@@ -271,9 +208,6 @@ func (s *Service) Snapshot(ctx context.Context, caller Caller) (Snapshot, error)
 		}
 		return nil
 	})
-	if err == nil {
-		err = s.persistReadFences(ctx, changed, false)
-	}
 	return out, err
 }
 
@@ -282,7 +216,7 @@ func (s *Service) History(ctx context.Context, caller Caller, id string, after i
 		return HistoryPage{}, ErrConflict
 	}
 	var page HistoryPage
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err
@@ -322,7 +256,7 @@ func allowed(c Caller, repo string) bool {
 	return false
 }
 func runtimeEqual(a, b Runtime) bool { return a == b && a.Generation > 0 }
-func currentRuntime(tx RuntimeReader, r Runtime) error {
+func currentRuntime(tx RuntimeTx, r Runtime) error {
 	stored, err := tx.Runtime(r.DeviceID)
 	if errors.Is(err, ErrMissing) || (err == nil && !runtimeEqual(stored, r)) {
 		return ErrFenced
@@ -368,7 +302,6 @@ func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[
 			}
 			if changed {
 				refreshRestorable(&state)
-				pruneIssuedClaims(&state)
 				if err := tx.PutState(state); err != nil {
 					return err
 				}
@@ -379,8 +312,7 @@ func (s *Service) RequireWorkspaceVerification(ctx context.Context, missing map[
 }
 func (s *Service) Get(ctx context.Context, caller Caller, id string) (State, error) {
 	var state State
-	var changed []State
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		var err error
 		state, err = tx.State(id)
 		if err != nil {
@@ -389,28 +321,11 @@ func (s *Service) Get(ctx context.Context, caller Caller, id string) (State, err
 		if !allowed(caller, state.RepoKey) {
 			return ErrForbidden
 		}
-		// Expire samples the same fences a write would, but a read never
-		// persists them: the next protocol action applies them in its own
-		// transaction. A fence that actually changed is committed afterwards.
-		before, err := persistedStateKey(state)
-		if err != nil {
-			return err
-		}
 		if err = Expire(tx, &state, s.now().UTC()); err != nil {
 			return err
 		}
-		after, err := persistedStateKey(state)
-		if err != nil {
-			return err
-		}
-		if after != before {
-			changed = append(changed, state)
-		}
-		return nil
+		return tx.PutState(state)
 	})
-	if err == nil {
-		err = s.persistReadFences(ctx, changed, false)
-	}
 	return state, err
 }
 
@@ -439,30 +354,12 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 	if caller.DeviceID == "" && q.Action != "runtime.register" && q.Action != "start.reserve" && q.Action != "lineage.create" && q.Action != "fork.create" && q.Action != "run.stop" && q.Action != "session.policy" {
 		return Result{}, ErrForbidden
 	}
-	if q.Action == "lineage.create" {
-		// The transport policy is a privacy contract: an unknown value is refused
-		// before any row is created instead of defaulting to sync.
-		if !ValidTransportPolicy(NormalizeTransportPolicy(q.TransportPolicy)) {
-			return Result{}, ErrInvalid
-		}
-	}
 	hash := HashRequest(q)
 	if q.RequestHash != "" && q.RequestHash != hash {
 		return Result{}, ErrConflict
 	}
-	// checkpoint.put/audit prove their CAS and Git evidence outside the writer:
-	// a read-only pre-check, then the verifier with no transaction open. The
-	// short write transaction below only re-checks the fences and commits.
-	verification, err := s.preverifyCheckpoint(ctx, caller, q, hash)
-	if err != nil {
-		return Result{}, err
-	}
-	apply := s
-	if verification != nil {
-		apply = s.withCheckpointVerificationGate(verification)
-	}
 	var result Result
-	err = s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		now := s.now().UTC() // sample AFTER entering the serialized transaction
 		if q.Action != "runtime.register" {
 			// Live publishing is authored by the device itself. Administrators may
@@ -490,13 +387,6 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 					return ErrConflict
 				}
 				state = State{ID: q.LineageID, RepoKey: q.RepoKey, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
-				// Persist the operator's policy with the creation itself. An empty
-				// request keeps the historical empty representation, which reads as
-				// sync, so old lineages remain wire-compatible.
-				if q.TransportPolicy != "" {
-					state.TransportPolicy = NormalizeTransportPolicy(q.TransportPolicy)
-					state.TransportPolicyVersion = TransportPolicyVersion
-				}
 			} else if err != nil {
 				return err
 			}
@@ -530,7 +420,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 					return err
 				}
 			}
-			result = replayReceiptResult(old, state)
+			result = old.Result
 			return refreshResultRecovery(tx, &result)
 		}
 		if !errors.Is(err, ErrMissing) {
@@ -564,18 +454,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 			if err = Expire(tx, &state, now); err != nil {
 				return err
 			}
-			// Bound the claim history on every accepted write: only the active
-			// lease claim and the newest grants can still be referenced.
-			pruneIssuedClaims(&state)
-			// The pre-flight decision was made under this lease and epoch. If a
-			// concurrent grant moved them the proof no longer describes this
-			// authority, so the write is fenced and the Runner retries.
-			if verification != nil {
-				if err := verification.checkLeaseUnchanged(state); err != nil {
-					return err
-				}
-			}
-			result, err = apply.transition(ctx, tx, caller, &state, q, now)
+			result, err = s.transition(ctx, tx, caller, &state, q, now)
 			if err == nil {
 				err = tx.PutState(state)
 			}
@@ -589,7 +468,7 @@ func (s *Service) Apply(ctx context.Context, caller Caller, q Request) (Result, 
 		if err := refreshResultRecovery(tx, &result); err != nil {
 			return err
 		}
-		return tx.PutReceipt(caller.Principal, q.Action, q.RequestID, storedReceipt(q.Action, hash, q.Version, result))
+		return tx.PutReceipt(caller.Principal, q.Action, q.RequestID, Receipt{Hash: hash, Result: result})
 	})
 	if err != nil {
 		return Result{}, err
@@ -671,9 +550,7 @@ func registerRuntime(tx Transaction, caller Caller, q Request) (Result, error) {
 }
 
 // Expire applies clock/runtime fences without claiming that a process stopped.
-// It only reads the runtime row, so both a write transaction and a pure read
-// transaction can sample the same fences; a read keeps the result in memory.
-func Expire(tx RuntimeReader, state *State, now time.Time) error {
+func Expire(tx StateRuntimeTx, state *State, now time.Time) error {
 	// Persist legacy ownership before dropping an expired runtime or lease.
 	state.MaintenanceDeviceID = state.MaintenanceDevice()
 	for id, run := range state.Runs {
@@ -731,7 +608,7 @@ func owns(state *State, q Request) error {
 	return nil
 }
 
-func boundCopy(tx interface{ Copy(string) (Copy, error) }, state *State, q Request) (Copy, error) {
+func boundCopy(tx CopyTx, state *State, q Request) (Copy, error) {
 	c, err := tx.Copy(q.Copy.ID)
 	if err != nil {
 		return c, err
@@ -769,7 +646,6 @@ func grant(state *State, q Request, mode string, now time.Time) {
 	state.Epoch++
 	state.Lease = &Lease{Claim: Claim{LeaseID: newID(), Epoch: state.Epoch, Runtime: q.Runtime, CopyID: q.Copy.ID}, Mode: mode, Base: state.HistoryHead, ExpiresAt: now.Add(leaseDuration)}
 	state.IssuedClaims[state.Lease.LeaseID] = state.Lease.Claim
-	pruneIssuedClaims(state)
 }
 
 func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller, state *State, q Request, now time.Time) (Result, error) {
@@ -961,7 +837,8 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 					result.Event = event
 				}
 				if effect.PutReceipt != nil {
-					receipt := storedReceipt(effect.PutReceipt.Action, effect.PutReceipt.Receipt.Hash, q.Version, result)
+					receipt := effect.PutReceipt.Receipt
+					receipt.Result = result
 					if err := tx.PutReceipt(effect.PutReceipt.Key, effect.PutReceipt.Action, effect.PutReceipt.BatchID, receipt); err != nil {
 						return Result{}, err
 					}

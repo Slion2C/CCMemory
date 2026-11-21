@@ -419,7 +419,7 @@ func (s *Service) LiveItems(ctx context.Context, caller Caller, id, kind string,
 		return LivePage{}, ErrConflict
 	}
 	var page LivePage
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err
@@ -454,7 +454,7 @@ func (s *Service) LiveSearch(ctx context.Context, caller Caller, id, query strin
 		return LiveSearch{}, ErrConflict
 	}
 	out := LiveSearch{Query: query, Authority: AuthorityHistoryOnly, Hits: []LiveItem{}}
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err

@@ -56,7 +56,7 @@ func TestDependencyOnlyPollSchedulesAddModifyAndDelete(t *testing.T) {
 			}
 			live.bootstrap = false // deletion needs explicit new material, never an implicit capture
 			tr := live.trackOf(f.hub.state.ID)
-			if !tr.delta.changed.IsZero() || !tr.proj.changed.IsZero() {
+			if !tr.deltaChanged.IsZero() || !tr.projChanged.IsZero() {
 				t.Fatalf("fixture must settle both streams before the companion changes: %+v", tr)
 			}
 			native, err := os.Stat(f.file)
@@ -83,7 +83,7 @@ func TestDependencyOnlyPollSchedulesAddModifyAndDelete(t *testing.T) {
 			if err := pass(pollAt); err != nil {
 				t.Fatalf("metadata poll: %v", err)
 			}
-			if tr.delta.changed.IsZero() || !tr.proj.changed.IsZero() {
+			if tr.deltaChanged.IsZero() || !tr.projChanged.IsZero() {
 				t.Fatal("companion change must dirty delta only")
 			}
 			err = pass(pollAt.Add(2 * time.Minute))
@@ -146,20 +146,20 @@ func TestDependencyPollIsMetadataOnlyAndLowFrequency(t *testing.T) {
 	if err := live.pollDependencies(ctx, now, f.item, f.hub.state.ID, tr); err != nil {
 		t.Fatal(err)
 	}
-	if !tr.delta.changed.IsZero() {
+	if !tr.deltaChanged.IsZero() {
 		t.Fatal("initial inventory must not add another dirty signal")
 	}
 	writeDependency(t, path, "still not JSON, changed size")
 	if err := live.pollDependencies(ctx, now.Add(time.Second), f.item, f.hub.state.ID, tr); err != nil {
 		t.Fatal(err)
 	}
-	if !tr.delta.changed.IsZero() {
+	if !tr.deltaChanged.IsZero() {
 		t.Fatal("poll ignored its cadence")
 	}
 	if err := live.pollDependencies(ctx, now.Add(dependencyPollInterval), f.item, f.hub.state.ID, tr); err != nil {
 		t.Fatal(err)
 	}
-	if tr.delta.changed.IsZero() || !tr.proj.changed.IsZero() {
+	if tr.deltaChanged.IsZero() || !tr.projChanged.IsZero() {
 		t.Fatal("due metadata change must wake delta only")
 	}
 }
@@ -194,14 +194,14 @@ func TestDependencyPollCodexKnownDependencyOnly(t *testing.T) {
 	if err := live.pollDependencies(ctx, now.Add(dependencyPollInterval), item, "codex-poll", tr); err != nil {
 		t.Fatal(err)
 	}
-	if !tr.delta.changed.IsZero() {
+	if !tr.deltaChanged.IsZero() {
 		t.Fatal("unrelated Codex rollout woke this lineage")
 	}
 	writeDependency(t, dep, "changed declared dependency")
 	if err := live.pollDependencies(ctx, now.Add(2*dependencyPollInterval), item, "codex-poll", tr); err != nil {
 		t.Fatal(err)
 	}
-	if tr.delta.changed.IsZero() || !tr.proj.changed.IsZero() {
+	if tr.deltaChanged.IsZero() || !tr.projChanged.IsZero() {
 		t.Fatal("known Codex dependency did not wake delta only")
 	}
 }
@@ -222,7 +222,7 @@ func TestDependencyPollBoundAndCancellation(t *testing.T) {
 	if err := live.pollDependencies(ctx, now, f.item, f.hub.state.ID, tr); !errors.Is(err, errDependencyPollLimit) {
 		t.Fatalf("deep metadata tree must stop at a bound: %v", err)
 	}
-	if tr.delta.changed.IsZero() {
+	if tr.deltaChanged.IsZero() {
 		t.Fatal("bounded hint must wake strict sender, not disable it")
 	}
 	cancelled, cancel := context.WithCancel(ctx)
@@ -231,7 +231,7 @@ func TestDependencyPollBoundAndCancellation(t *testing.T) {
 	if err := live.pollDependencies(cancelled, now, f.item, f.hub.state.ID, clean); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled poll = %v", err)
 	}
-	if !clean.delta.changed.IsZero() {
+	if !clean.deltaChanged.IsZero() {
 		t.Fatal("cancelled metadata hint must not dirty a stopped worker")
 	}
 }

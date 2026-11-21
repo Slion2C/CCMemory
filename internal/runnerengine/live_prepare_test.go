@@ -3,7 +3,6 @@ package runnerengine
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,7 +17,7 @@ func preparationContext(t *testing.T) context.Context {
 }
 func preparationQueue(t *testing.T, ctx context.Context) *livePreparations {
 	t.Helper()
-	p := newLivePreparations(ctx, nil)
+	p := newLivePreparations(ctx)
 	t.Cleanup(func() { _ = p.close(ctx) })
 	return p
 }
@@ -144,7 +143,7 @@ func TestLivePreparationPanicFailsClosedWithoutKillingQueue(t *testing.T) {
 func TestLivePreparationShutdownFailureRemainsVisibleAfterDone(t *testing.T) {
 	owner, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	queue := newLivePreparations(context.Background(), nil)
+	queue := newLivePreparations(context.Background())
 	gate := make(chan struct{})
 	started := make(chan struct{})
 	var once sync.Once
@@ -214,169 +213,5 @@ func TestLivePreparationCompatibilityPathIsSynchronous(t *testing.T) {
 	value, err := worker.prepare(context.Background(), "source", "v", func(context.Context) (any, error) { return 123, nil })
 	if err != nil || value != 123 || worker.preparations != nil {
 		t.Fatal("unlimited compatibility path spawned a background queue")
-	}
-}
-
-// A completed preparation must wake the network owner instead of making it wait
-// for the next ticker.
-func TestLivePreparationSuccessSignalsWake(t *testing.T) {
-	ctx := preparationContext(t)
-	wakes := make(chan struct{}, 1)
-	p := newLivePreparations(ctx, func() {
-		select {
-		case wakes <- struct{}{}:
-		default:
-		}
-	})
-	t.Cleanup(func() { _ = p.close(ctx) })
-	if _, err := p.get(ctx, "source/canonical", "v1", func(context.Context) (any, error) { return "prepared", nil }); !errors.Is(err, errUnitYield) {
-		t.Fatal(err)
-	}
-	select {
-	case <-wakes:
-	case <-ctx.Done():
-		t.Fatal("successful preparation did not signal wake")
-	}
-	if value, err := p.get(ctx, "source/canonical", "v1", func(context.Context) (any, error) { return "recomputed", nil }); err != nil || value != "prepared" {
-		t.Fatalf("prepared result was not reusable: %v %v", value, err)
-	}
-}
-
-// A failing preparation must not wake the worker: a source that keeps failing
-// would otherwise spin the tick loop without any backoff.
-func TestLivePreparationFailureDoesNotSignalWake(t *testing.T) {
-	ctx := preparationContext(t)
-	var wakes atomic.Int32
-	p := newLivePreparations(ctx, func() { wakes.Add(1) })
-	t.Cleanup(func() { _ = p.close(ctx) })
-	failure := errors.New("preparation failed")
-	if _, err := p.get(ctx, "source/canonical", "v1", func(context.Context) (any, error) { return nil, failure }); !errors.Is(err, errUnitYield) {
-		t.Fatal(err)
-	}
-	if err := p.wait(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.get(ctx, "source/canonical", "v1", func(context.Context) (any, error) { return nil, failure }); !errors.Is(err, failure) {
-		t.Fatalf("failed preparation result not returned: %v", err)
-	}
-	if got := wakes.Load(); got != 0 {
-		t.Fatalf("failed preparation woke the worker %d times", got)
-	}
-}
-
-func TestPreparationCompletionWakesNextTickWithoutClockAdvance(t *testing.T) {
-	f := productionDefaults(newPersistFixture(t, 3))
-	live := f.liveFor(t)
-	live.store = newRecordingStore()
-	ctx := context.Background()
-	now := t0UTC()
-	live.Offer("tok", f.hub.snapshot())
-	if err := live.TickOnce(ctx, now); err != nil {
-		t.Fatal(err)
-	}
-	// The quiet period has elapsed, so this pass admits a canonical read and
-	// yields; the worker finishes it and must signal the wake channel.
-	if err := live.TickOnce(ctx, now.Add(6*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-live.prepReady:
-	case <-time.After(3 * time.Second):
-		t.Fatal("preparation completion did not wake the live worker")
-	}
-	for i := 0; i < 4 && f.hub.state.HistoryHead.Records != 3; i++ {
-		if err := live.TickOnce(ctx, now.Add(6*time.Second)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if head := f.hub.state.HistoryHead; head.Records != 3 {
-		t.Fatalf("woken pass did not send the prepared canonical snapshot: %+v", head)
-	}
-}
-
-// Run's select loop actually starts a pass on a preparation wake, with the
-// production ticker replaced by a channel this test never sends to.
-func TestRunLoopTicksOnPreparationWake(t *testing.T) {
-	f := newPersistFixture(t, 2)
-	live := f.liveFor(t)
-	live.Offer("tok", f.hub.snapshot())
-	ticks := make(chan struct{}, 8)
-	live.tickHook = func() {
-		select {
-		case ticks <- struct{}{}:
-		default:
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		live.runLoop(ctx, make(chan time.Time))
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-loopDone:
-		case <-time.After(5 * time.Second):
-			t.Error("runLoop did not exit after cancellation")
-		}
-	})
-	select {
-	case <-ticks:
-		t.Fatal("runLoop ticked before any ticker or wake event")
-	case <-time.After(100 * time.Millisecond):
-	}
-	live.prepReady <- struct{}{}
-	select {
-	case <-ticks:
-	case <-time.After(10 * time.Second):
-		t.Fatal("preparation wake did not start a runLoop pass")
-	}
-}
-
-// Once a source settles, an idle pass must not rewrite status-*.json: that is the
-// durable I/O a one-second tick would otherwise repeat forever.
-func TestIdleTickDoesNotRewriteLiveStatus(t *testing.T) {
-	f := productionDefaults(newPersistFixture(t, 3))
-	live := f.liveFor(t)
-	ctx := context.Background()
-	now := t0UTC()
-	live.Offer("tok", f.hub.snapshot())
-	if err := live.TickOnce(ctx, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := live.TickOnce(ctx, now.Add(6*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	// A scheduled canonical read is prepared on one pass and consumed on a later
-	// one; drain that bounded pipeline before judging idle behaviour.
-	for i := 0; i < 8 && f.hub.state.HistoryHead.Records != 3; i++ {
-		if err := live.TickOnce(ctx, now.Add(time.Duration(6+i)*time.Second)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if head := f.hub.state.HistoryHead; head.Records != 3 {
-		t.Fatalf("canonical tail did not flush: %+v", head)
-	}
-	path := live.statusPath(f.hub.state.ID)
-	settled, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("diagnostics were not written for the real change: %v", err)
-	}
-	settledRaw, _ := os.ReadFile(path)
-	reads := live.transcriptReads.Load()
-	if err := live.TickOnce(ctx, now.Add(7*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	idle, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idleRaw, _ := os.ReadFile(path)
-	if !settled.ModTime().Equal(idle.ModTime()) || settled.Size() != idle.Size() {
-		t.Fatalf("an idle tick rewrote live diagnostics: %s -> %s\n%s\n%s", settled.ModTime(), idle.ModTime(), settledRaw, idleRaw)
-	}
-	if got := live.transcriptReads.Load(); got != reads {
-		t.Fatalf("an idle tick read the transcript %d times", got-reads)
 	}
 }

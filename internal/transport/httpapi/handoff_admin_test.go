@@ -65,15 +65,6 @@ func (f handoffTestTargets) CreateHandoffTarget(ctx context.Context, _ handoff.C
 	})
 }
 
-func (f handoffTestTargets) DiscardHandoffTarget(ctx context.Context, _ handoff.Caller, _, target, _ string) error {
-	return f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
-		if _, err := tx.State(target); err != nil {
-			return nil
-		}
-		return tx.DeleteState(target)
-	})
-}
-
 type handoffTestBinder struct{}
 
 func (handoffTestBinder) BindHandoffTarget(context.Context, handoffhub.TargetBinding) (string, error) {
@@ -344,17 +335,10 @@ func TestHandoffCancelIsIdempotentAndAudited(t *testing.T) {
 	if err != nil || len(events) != 2 {
 		t.Fatalf("events = %+v, %v", events, err)
 	}
-	// Events created in the same clock tick have no stable relative order; find
-	// the cancel event by action instead of assuming an index.
-	var cancelled *handoff.Event
-	for i := range events {
-		if events[i].Action == handoff.EventCancelled {
-			cancelled = &events[i]
-		}
-	}
-	if cancelled == nil || cancelled.FromStatus != handoff.StatusRequested ||
-		cancelled.ToStatus != handoff.StatusCancelled || cancelled.ActorID == "" {
-		t.Fatalf("cancel event = %+v", events)
+	last := events[1]
+	if last.Action != handoff.EventCancelled || last.FromStatus != handoff.StatusRequested ||
+		last.ToStatus != handoff.StatusCancelled || last.ActorID == "" {
+		t.Fatalf("cancel event = %+v", last)
 	}
 }
 

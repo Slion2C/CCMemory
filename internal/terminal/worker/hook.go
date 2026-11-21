@@ -14,6 +14,7 @@ import (
 
 	command "agentrepo/internal/agents/command"
 	"agentrepo/internal/protocol/hook"
+	terminal "agentrepo/internal/terminal"
 )
 
 // Hook injection is launch-scoped: the worker tells the Agent it starts how to
@@ -25,10 +26,9 @@ const (
 	// so an unreachable worker is dropped instead of retried.
 	hookPostTimeout = 2 * time.Second
 	// hookEnv* name the callback the injected hook command uses. The token is
-	// the least-privilege hook token: the Agent already runs as this user with
-	// this worker's PTY, but that must not hand it the control-plane credential
-	// (input injection, checkpoint gating, terminal read). This token only
-	// authorizes POST /hook on the loopback channel.
+	// handed to the Agent's own environment: the Agent already runs as this
+	// user with this worker's PTY, so the loopback token is inside the same
+	// trust boundary and never grants anything beyond its own launch.
 	hookEnvAddress = "AGENTREPO_HOOK_ADDR"
 	hookEnvToken   = "AGENTREPO_HOOK_TOKEN"
 )
@@ -115,19 +115,15 @@ func hookHandler(token string, onHook func(hook.Payload)) http.HandlerFunc {
 // hookInjection returns the argv and environment additions that make the Agent
 // report its hook events to this worker.
 //
-// The injected credential is the hook token, never the control token: the Agent
-// (and any command or prompt it runs) can report hook events, but it cannot
-// call /input, /checkpoint-gate, /pause or read /terminal.
-//
 // The CLI descriptor names the injection style. Claude accepts a JSON settings
 // string on the command line, so the whole configuration is process-scoped.
 // An Agent without a process-scoped style (Codex reads hooks only from its
 // config directory) is left uninjected rather than editing a user's global
 // configuration; transcript-derived activity still applies there.
-func hookInjection(cli command.CLI, address, hookToken string) (args, env []string) {
+func hookInjection(cli command.CLI, endpoint terminal.WorkerEndpoint) (args, env []string) {
 	env = []string{
-		hookEnvAddress + "=" + address,
-		hookEnvToken + "=" + hookToken,
+		hookEnvAddress + "=" + endpoint.Address,
+		hookEnvToken + "=" + endpoint.Token,
 	}
 	if cli.Hooks != command.HookSettingsJSON {
 		return nil, env

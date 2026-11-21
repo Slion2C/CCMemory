@@ -22,25 +22,19 @@ type HistoryMessage = {
 function view(
   options: {
     running?: boolean;
-    stopped?: boolean;
     count?: number;
     unknown?: boolean;
     staleUnknown?: boolean;
-    transportPolicy?: string;
   } = {},
 ) {
   const count = options.count ?? 2;
   const runID = options.unknown ? "run-unknown" : "run-one";
   const runs =
-    options.running || options.unknown || options.stopped
+    options.running || options.unknown
       ? {
           [runID]: {
             id: runID,
-            state: options.unknown
-              ? "stop_unknown"
-              : options.running
-                ? "running"
-                : "stopped",
+            state: options.unknown ? "stop_unknown" : "running",
             runtime: {
               deviceId: "dev-a",
               runtimeId: "rt-a",
@@ -66,99 +60,58 @@ function view(
     updatedAt: "2026-11-16T10:00:00Z",
     state: {
       lineageId: "hub-one",
-      currentRun:
-        options.running || options.unknown || options.stopped ? runID : "",
+      currentRun: options.running ? runID : options.unknown ? runID : "",
       runs,
       historyHead: { historyOffset: 0, recordCount: count, chainHash: "" },
       lease: undefined,
-      ...(options.transportPolicy
-        ? { transportPolicy: options.transportPolicy }
-        : {}),
     },
     copies: [],
   };
-}
-
-type HistoryMock = {
-  counts: Record<string, number>;
-  setMessages: (messages: HistoryMessage[], count?: number) => void;
-  setCount: (count: number) => void;
-  setTransportPolicy: (policy?: string) => void;
-};
-
-// splitRecords turns the fixture messages into `count` synced records so the
-// history endpoint can honour the `after` cursor like the real Hub does.
-function splitRecords(messages: HistoryMessage[], count: number): string[] {
-  if (count <= 0) return [];
-  if (!messages.length)
-    return Array.from({ length: count }, () =>
-      JSON.stringify({ messages: [] }),
-    );
-  const per = Math.max(1, Math.ceil(messages.length / count));
-  const records: string[] = [];
-  for (let index = 0; index < count; index++) {
-    records.push(
-      JSON.stringify({ messages: messages.slice(index * per, (index + 1) * per) }),
-    );
-  }
-  return records;
 }
 
 async function mockHub(
   page: Page,
   options: {
     running?: boolean;
-    stopped?: boolean;
     count?: number;
     unknown?: boolean;
     staleUnknown?: boolean;
-    transportPolicy?: string;
     messages?: HistoryMessage[];
   } = {},
-): Promise<HistoryMock> {
-  const state = {
-    messages:
-      options.messages ??
-      ([
-        { role: "user", text: "第一个问题" },
-        { role: "assistant", text: "第一个回答" },
-        {
-          role: "tool",
-          text: "",
-          meta: { kind: "tool_call", callId: "call-1", toolName: "exec" },
-        },
-        {
-          role: "tool",
-          text: "exec 输出",
-          meta: { kind: "tool_result", callId: "call-1" },
-        },
-        {
-          role: "tool",
-          text: "",
-          meta: { kind: "tool_call", callId: "call-2", toolName: "sleep" },
-        },
-        {
-          role: "tool",
-          text: "sleep 输出",
-          meta: { kind: "tool_result", callId: "call-2" },
-        },
-      ] as HistoryMessage[]),
-    // One history line may carry several messages; the default fixture is a
-    // single synced record so paging advances exactly once.
-    count: options.count ?? 1,
-    running: options.running,
-    stopped: options.stopped,
-    unknown: options.unknown,
-    staleUnknown: options.staleUnknown,
-    transportPolicy: options.transportPolicy,
-  };
-  const counts: Record<string, number> = {};
+) {
+  const messages =
+    options.messages ??
+    ([
+      { role: "user", text: "第一个问题" },
+      { role: "assistant", text: "第一个回答" },
+      {
+        role: "tool",
+        text: "",
+        meta: { kind: "tool_call", callId: "call-1", toolName: "exec" },
+      },
+      {
+        role: "tool",
+        text: "exec 输出",
+        meta: { kind: "tool_result", callId: "call-1" },
+      },
+      {
+        role: "tool",
+        text: "",
+        meta: { kind: "tool_call", callId: "call-2", toolName: "sleep" },
+      },
+      {
+        role: "tool",
+        text: "sleep 输出",
+        meta: { kind: "tool_result", callId: "call-2" },
+      },
+    ] as HistoryMessage[]);
+  // One history line may carry several messages; the mock returns them as a
+  // single synced record so paging advances exactly once.
+  const count = options.count ?? 1;
   await page.addInitScript(() => {
     class FixtureEventSource extends EventTarget {
       constructor(_url: string) {
         super();
-        const holder = window as unknown as { __testStreams?: EventTarget[] };
-        holder.__testStreams = [...(holder.__testStreams ?? []), this];
         queueMicrotask(() => this.dispatchEvent(new Event("open")));
       }
       close() {}
@@ -169,9 +122,7 @@ async function mockHub(
     });
   });
   await page.route("**/api/**", async (route) => {
-    const url = new URL(route.request().url());
-    const path = url.pathname;
-    counts[path] = (counts[path] ?? 0) + 1;
+    const path = new URL(route.request().url()).pathname;
     let body: unknown = {};
     if (path === "/api/auth/status") {
       body = {
@@ -183,12 +134,10 @@ async function mockHub(
     } else if (path === "/api/hub/sessions") {
       body = [
         view({
-          running: state.running,
-          stopped: state.stopped,
-          count: state.count,
-          unknown: state.unknown,
-          staleUnknown: state.staleUnknown,
-          transportPolicy: state.transportPolicy,
+          running: options.running,
+          count,
+          unknown: options.unknown,
+          staleUnknown: options.staleUnknown,
         }),
       ];
     } else if (path === "/api/hub/devices") {
@@ -202,24 +151,12 @@ async function mockHub(
     } else if (path === "/api/hub/projects") {
       body = { projects: {}, workspaces: {} };
     } else if (path.includes("/history")) {
-      const after = Number(url.searchParams.get("after") ?? 0);
-      body = { lines: splitRecords(state.messages, state.count).slice(after) };
+      body = {
+        lines: count === 0 ? [] : [JSON.stringify({ messages })],
+      };
     }
     await route.fulfill({ json: body });
   });
-  return {
-    counts,
-    setMessages: (messages, count) => {
-      state.messages = messages;
-      state.count = count ?? messages.length;
-    },
-    setCount: (count) => {
-      state.count = count;
-    },
-    setTransportPolicy: (policy) => {
-      state.transportPolicy = policy;
-    },
-  };
 }
 
 test.beforeAll(async () => {
@@ -245,6 +182,7 @@ test("默认对话页签把规范历史渲染为对话，并可切换其他页�
   ).toHaveAttribute("aria-pressed", "true");
   await expect(conversation).toContainText("第一个问题");
   await expect(conversation).toContainText("第一个回答");
+  await expect(conversation).toContainText("来自 Hub 规范历史");
 
   const group = conversation.getByTestId("hub-tool-group");
   await expect(group).toHaveCount(1);
@@ -344,19 +282,26 @@ test("启动卡位于页签上方，历史区内部不重复启动选项", async
   expect(startBox!.y).toBeLessThan(tabsBox!.y);
 
   await page.getByRole("button", { name: "历史", exact: true }).click();
-  const history = page.getByTestId("hub-history-panel");
-  await expect(history).toBeVisible();
-  await expect(
-    history.getByRole("heading", { name: "规范历史" }),
-  ).toBeVisible();
+  await expect(page.getByTestId("history-subtab-canonical")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
   // The launch card is global, but never duplicated inside the history panel.
   await expect(start).toBeVisible();
   await expect(
-    history.getByRole("combobox", { name: "执行 Runner" }),
+    page
+      .getByTestId("hub-history-panel")
+      .getByRole("combobox", { name: "执行 Runner" }),
   ).toHaveCount(0);
   await expect(page.getByRole("region", { name: "跨 Agent 交接" })).toHaveCount(
     0,
   );
+  await page.getByTestId("history-subtab-projection").click();
+  await expect(
+    page
+      .getByTestId("hub-history-panel")
+      .getByRole("combobox", { name: "执行 Runner" }),
+  ).toHaveCount(0);
   await page.getByRole("button", { name: "对话", exact: true }).click();
   const handoff = page.getByRole("region", { name: "跨 Agent 交接" });
   await expect(handoff).toBeVisible();
@@ -400,9 +345,7 @@ test("运行中不显示会话操作，首屏直接显示对话", async ({ page 
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
   await expect(page.locator("details.hub-ops")).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: /正在运行 · 打开终端/ }),
-  ).toBeVisible();
+  await expect(page.getByText("来自 Hub 规范历史")).toBeVisible();
 });
 
 test("会话页可全屏并用 Escape 退出", async ({ page }) => {
@@ -441,310 +384,4 @@ test("390px 下对话与页签不产生横向溢出", async ({ page }) => {
     () => document.documentElement.scrollWidth > window.innerWidth,
   );
   expect(overflow).toBe(false);
-});
-
-test("390px 对话有界内滚动到底，侧栏折叠且状态栏不横向溢出", async ({
-  page,
-}) => {
-  const messages = Array.from({ length: 30 }, (_, index) => ({
-    role: "assistant" as const,
-    text: `第 ${index + 1} 段历史\n第二行内容`,
-  }));
-  await mockHub(page, { running: true, messages, count: 30 });
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-
-  const conversation = page.getByRole("region", { name: "对话" });
-  await expect(conversation).toContainText("第 30 段历史");
-  const scroll = conversation.locator(".hub-conversation-scroll");
-  // scrollToBottom only works while the region itself overflows: unbounded
-  // `max-height: none` made scrollHeight === clientHeight with scrollTop 0.
-  await expect
-    .poll(() => scroll.evaluate((el) => el.scrollTop))
-    .toBeGreaterThan(0);
-  const metrics = await scroll.evaluate((el) => {
-    const style = getComputedStyle(el);
-    return {
-      maxHeight: style.maxHeight,
-      overflowY: style.overflowY,
-      scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight,
-      scrollTop: el.scrollTop,
-    };
-  });
-  expect(metrics.maxHeight).not.toBe("none");
-  expect(metrics.overflowY).toBe("auto");
-  expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
-  expect(metrics.scrollTop).toBeGreaterThan(0);
-
-  const composer = page.getByTestId("hub-composer");
-  await expect(composer).toBeVisible();
-  const composerBox = (await composer.boundingBox())!;
-  const scrollBox = (await scroll.boundingBox())!;
-  expect(scrollBox.y + scrollBox.height).toBeLessThanOrEqual(composerBox.y + 1);
-
-  // A selected session collapses the sidebar to a compact bar; tapping it
-  // re-opens the list, and the sidebar's own control collapses it again.
-  const sidebar = page.locator(".hub-sidebar");
-  const navToggle = page.getByTestId("hub-mobile-nav-toggle");
-  await expect(sidebar).toBeHidden();
-  await expect(navToggle).toBeVisible();
-  await expect(navToggle).toContainText("对话验收会话");
-  await expect(navToggle).toHaveAttribute("aria-expanded", "false");
-  await navToggle.click();
-  await expect(sidebar).toBeVisible();
-  await page.getByTestId("hub-mobile-nav-collapse").click();
-  await expect(sidebar).toBeHidden();
-
-  const statusActions = page.locator(".hub-session-status-actions");
-  await expect(statusActions).toBeVisible();
-  const wrapped = await statusActions.evaluate((el) => {
-    const style = getComputedStyle(el);
-    return {
-      flexWrap: style.flexWrap,
-      scrollWidth: el.scrollWidth,
-      clientWidth: el.clientWidth,
-    };
-  });
-  expect(wrapped.flexWrap).toBe("wrap");
-  expect(wrapped.scrollWidth).toBeLessThanOrEqual(wrapped.clientWidth + 1);
-  expect(
-    await page
-      .getByTestId("hub-composer-input")
-      .evaluate((el) => getComputedStyle(el).minWidth),
-  ).toBe("0px");
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= window.innerWidth,
-    ),
-  ).toBe(true);
-});
-
-
-async function signalHistory(page: Page) {
-  await page.evaluate(() =>
-    window.dispatchEvent(
-      new CustomEvent("agentrepo-change", { detail: "history" }),
-    ),
-  );
-}
-
-test("connect-only 会话显示仅连接模式徽标、说明并可切到终端", async ({
-  page,
-}) => {
-  await mockHub(page, {
-    messages: [],
-    count: 0,
-    transportPolicy: "connect-only",
-  });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-
-  const banner = page.getByTestId("hub-connect-only");
-  await expect(banner).toBeVisible();
-  await expect(banner).toContainText("仅连接模式");
-  await expect(banner).toContainText("不向 Hub 上传对话历史与检查点");
-  const notice = page.getByTestId("hub-connect-only-notice");
-  await expect(notice).toBeVisible();
-  await expect(notice).toContainText("仅连接模式");
-  await expect(
-    page.getByRole("button", { name: "切换到终端", exact: true }),
-  ).toHaveCount(2);
-
-  await banner.getByRole("button", { name: "切换到终端" }).click();
-  await expect(
-    page.getByRole("button", { name: "终端", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByRole("region", { name: "对话" })).toHaveCount(0);
-});
-
-test("历史增量只拉取新增尾部记录，不重复不重排", async ({ page }) => {
-  const hub = await mockHub(page, {
-    messages: [
-      { role: "user", text: "第一条" },
-      { role: "assistant", text: "第二条" },
-    ],
-    count: 2,
-  });
-  const cursorRequests: number[] = [];
-  page.on("request", (request) => {
-    const url = new URL(request.url());
-    if (url.pathname.includes("/history"))
-      cursorRequests.push(Number(url.searchParams.get("after") ?? 0));
-  });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const conversation = page.getByRole("region", { name: "对话" });
-  await expect(conversation).toContainText("第二条");
-  await expect.poll(() => cursorRequests).toEqual([0]);
-
-  hub.setMessages(
-    [
-      { role: "user", text: "第一条" },
-      { role: "assistant", text: "第二条" },
-      { role: "assistant", text: "第三条" },
-    ],
-    3,
-  );
-  await signalHistory(page);
-  await expect(conversation).toContainText("第三条");
-  // Only the records after the loaded cursor are requested; the window is
-  // appended instead of being re-read in full.
-  await expect.poll(() => cursorRequests).toEqual([0, 2]);
-  await expect(conversation.getByText("第一条", { exact: true })).toHaveCount(1);
-  await expect(conversation.getByText("第二条", { exact: true })).toHaveCount(1);
-  await expect(conversation.getByText("第三条", { exact: true })).toHaveCount(1);
-});
-
-test("后台历史同步不会折叠用户正在操作的面板", async ({ page }) => {
-  const hub = await mockHub(page, {
-    messages: [
-      { role: "user", text: "第一条" },
-      { role: "assistant", text: "第二条" },
-    ],
-    count: 2,
-  });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const ops = page.locator("details.hub-ops");
-  await expect(ops).not.toHaveAttribute("open", "");
-  await ops.locator("summary").click();
-  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
-
-  hub.setMessages(
-    [
-      { role: "user", text: "第一条" },
-      { role: "assistant", text: "第二条" },
-      { role: "assistant", text: "第三条" },
-    ],
-    3,
-  );
-  await signalHistory(page);
-  await expect(
-    page.getByRole("region", { name: "对话" }).getByText("第三条", { exact: true }),
-  ).toBeVisible();
-  // A background record-count update must leave the open panel untouched.
-  await expect(ops).toHaveAttribute("open", "");
-  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
-});
-
-
-test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状态", async ({
-  page,
-}) => {
-  await mockHub(page, { messages: [], count: 0 });
-  const handoff = {
-    id: "handoff-one",
-    status: "summary_ready",
-    active: true,
-    cancellable: true,
-    attempt: 1,
-    sourceLineageId: "hub-one",
-    sourceAgent: "unknown",
-    sourceDeviceId: "dev-a",
-    targetAgent: "claude",
-    targetDeviceId: "dev-a",
-    targetCwd: "D:/target",
-    summaryBytes: 12,
-    summaryTokensEstimated: 3,
-    skillVersion: "summary-v1",
-    redactionRuleVersion: "r1",
-    redactionCount: 0,
-    createdAt: "2026-11-16T10:00:00Z",
-    updatedAt: "2026-11-16T10:01:00Z",
-  };
-  await page.route("**/api/hub/handoffs**", async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/summary")) {
-      await route.fulfill({
-        json: {
-          summary: {
-            sha256: "a".repeat(64),
-            bytes: 12,
-            tokensEstimated: 3,
-            skillVersion: "summary-v1",
-            redactionRuleVersion: "r1",
-            redactionCount: 0,
-          },
-          body: "交接摘要正文",
-        },
-      });
-      return;
-    }
-    if (path === "/api/hub/handoffs") {
-      await route.fulfill({ json: [handoff] });
-      return;
-    }
-    await route.fulfill({ json: handoff });
-  });
-  // An unknown source Agent offers both targets, so the form defaults to Codex
-  // while the already-created handoff is targeting Claude.
-  await page.route("**/api/hub/sessions", (route) =>
-    route.fulfill({
-      json: [{ ...view({ messages: [], count: 0 }), agent: "" }],
-    }),
-  );
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  await expect(page.getByTestId("handoff-confirm")).toHaveText(
-    "确认并创建 Claude Code 会话",
-  );
-});
-
-test("重新尝试启动回退到原运行 Runner 而不是发送空设备", async ({ page }) => {
-  await mockHub(page, { messages: [], count: 0, stopped: true });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const retry = page.getByTestId("hub-retry-start");
-  await expect(retry).toBeEnabled();
-  const command = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/commands") && request.method() === "POST",
-  );
-  await retry.click();
-  expect((await command).postDataJSON()).toMatchObject({
-    action: "start",
-    deviceId: "dev-a",
-  });
-});
-
-test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", async ({
-  page,
-}) => {
-  await mockHub(page, { messages: [], count: 0 });
-  const base = view({ messages: [], count: 0, stopped: true });
-  const noTarget = {
-    ...base,
-    state: {
-      ...base.state,
-      runs: {
-        "run-one": {
-          ...base.state.runs["run-one"],
-          runtime: { deviceId: "", runtimeId: "", generation: 1 },
-        },
-      },
-    },
-  };
-  await page.route("**/api/hub/sessions", (route) =>
-    route.fulfill({ json: [noTarget] }),
-  );
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const retry = page.getByTestId("hub-retry-start");
-  await expect(retry).toBeDisabled();
-  const hint = page.getByTestId("hub-retry-start-hint");
-  await expect(hint).toContainText("暂无可用执行 Runner");
-  await hint.getByRole("button", { name: "展开启动设置" }).click();
-  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
-});
-
-test("停止状态未知时重新尝试启动禁用并引导异常恢复", async ({ page }) => {
-  await mockHub(page, { messages: [], count: 0, unknown: true });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  await expect(page.getByTestId("hub-retry-start")).toBeDisabled();
-  await expect(page.getByTestId("hub-retry-start-hint")).toContainText(
-    "停止状态未知",
-  );
 });

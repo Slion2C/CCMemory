@@ -105,10 +105,7 @@ func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch d
 	if oldHead == "" {
 		oldHead = batch.FileHeadHash
 	}
-	warnings, err := json.Marshal(batch.Warnings)
-	if err != nil {
-		return sessions.SyncBoundary{}, 0, fmt.Errorf("无法序列化历史同步告警：%w", err)
-	}
+	warnings, _ := json.Marshal(batch.Warnings)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_sync_cursors (device_id,session_key,file_head_hash,committed_offset,synced_records,warnings_json,synced_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,session_key) DO UPDATE SET file_head_hash=excluded.file_head_hash,committed_offset=excluded.committed_offset,synced_records=excluded.synced_records,warnings_json=excluded.warnings_json,synced_at=excluded.synced_at`, deviceID, batch.SessionKey, oldHead, committed, synced, string(warnings), now()); err != nil {
 		return sessions.SyncBoundary{}, 0, err
 	}
@@ -118,17 +115,10 @@ func (s *Store) AppendHistoryBatch(ctx context.Context, deviceID string, batch d
 		if err != nil {
 			return sessions.SyncBoundary{}, 0, err
 		}
-		seq, err = res.LastInsertId()
-		if err != nil {
-			return sessions.SyncBoundary{}, 0, fmt.Errorf("无法读取历史事件序号：%w", err)
-		}
+		seq, _ = res.LastInsertId()
 		// Bound the append-only replay window while retaining the newest
-		// sequence numbers for Last-Event-ID clients. A trim failure means the
-		// event table keeps growing without bound, so it is an error, not
-		// ignorable housekeeping: the caller retries the idempotent batch.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM hub_events WHERE seq <= (SELECT COALESCE(MAX(seq),0)-10000 FROM hub_events)`); err != nil {
-			return sessions.SyncBoundary{}, 0, fmt.Errorf("无法裁剪历史事件回放窗口：%w", err)
-		}
+		// sequence numbers for Last-Event-ID clients.
+		_, _ = tx.ExecContext(ctx, `DELETE FROM hub_events WHERE seq <= (SELECT COALESCE(MAX(seq),0)-10000 FROM hub_events)`)
 	}
 	if err := tx.Commit(); err != nil {
 		return sessions.SyncBoundary{}, 0, err
@@ -210,12 +200,7 @@ func (s *Store) ReadPersistedHistory(ctx context.Context, deviceID, sessionKey s
 func (s *Store) SyncBoundary(ctx context.Context, deviceID, sessionKey string, online bool) (sessions.SyncBoundary, error) {
 	b := sessions.SyncBoundary{DeviceID: deviceID, DeviceOnline: online}
 	var name string
-	// A missing device row is a legitimate empty display name (for example a
-	// device removed from this pairing generation). Anything else is a storage
-	// failure that must not be reported as "unknown device".
-	if err := s.read.QueryRowContext(ctx, `SELECT name FROM devices WHERE id=?`, deviceID).Scan(&name); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return b, err
-	}
+	_ = s.read.QueryRowContext(ctx, `SELECT name FROM devices WHERE id=?`, deviceID).Scan(&name)
 	b.DeviceName = name
 	var repo string
 	if err := s.read.QueryRowContext(ctx, `SELECT repo_key FROM sessions WHERE device_id=? AND session_key=?`, deviceID, sessionKey).Scan(&repo); err == nil {
@@ -465,27 +450,28 @@ func verifyDB(ctx context.Context, path string) (BackupReport, error) {
 	return BackupReport{Database: path, Repositories: repos, Sessions: sessions, Messages: messages, MaxCommittedOffset: maxOffset.Int64, Integrity: integrity, ForeignKeys: fk}, nil
 }
 
-// requiredBackupTables is every table the latest embedded migration history
-// creates, including tables the migration runner itself creates
-// (schema_migrations). Transient tables that a migration drops or renames in
-// place (for example blob_refs_with_repo_key or the legacy execution tables)
-// are intentionally absent. TestRequiredBackupTablesMatchLatestMigrations
-// compares this list with a freshly migrated database, so a new migration that
-// creates a table fails that test until the table is added here.
 var requiredBackupTables = []string{
 	"devices", "sessions", "annotations", "scan_roots", "legacy_metadata_imports",
 	"pairing_tokens", "auth_sessions", "blob_objects", "blob_refs", "blob_uploads",
 	"blob_parts", "device_workspaces", "device_snapshots", "session_sync_cursors",
 	"session_messages", "hub_events", "schema_migrations",
 	"protocol_runtimes", "protocol_lineages", "protocol_copies", "protocol_receipts",
-	"protocol_history", "protocol_object_pins", "protocol_listening",
-	"protocol_live_heads", "protocol_live_batches", "protocol_live_items", "protocol_live_pins",
-	"protocol_live_status", "protocol_runtime_replacements", "checkpoint_gc_queue",
-	"protocol_entity_ids", "execution_operation_journal", "project_workspace_catalog",
+	"protocol_history", "protocol_object_pins", "protocol_live_pins", "protocol_entity_ids", "execution_operation_journal",
 	"protocol_recovery_trust_keys", "protocol_recovery_profiles", "protocol_recovery_challenges",
 	"protocol_recovery_acceptances", "protocol_recovery_revocations", "protocol_recovery_pins",
-	"handoffs", "handoff_events", "handoff_event_actions",
-	"execution_approvals",
+}
+
+// recoveryHistoryRecorded reports whether the recorded history includes the recovery evidence
+// migration, under its PR release-candidate name (0016) or its merged name (0018). Main's 0016
+// (checkpoint GC) and 0017 (project workspaces) never create recovery tables, so a history without
+// that name is not required to carry them.
+func recoveryHistoryRecorded(ctx context.Context, db *sql.DB) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE name IN ('0016_recovery_evidence.sql','0018_recovery_evidence.sql')").Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("无法读取备份迁移版本：%w", err)
+	}
+	return n > 0, nil
 }
 
 func validateSchema(ctx context.Context, db *sql.DB) error {
@@ -505,12 +491,21 @@ func validateSchema(ctx context.Context, db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("无法读取 SQLite 表结构：%w", err)
 	}
-	required, err := requiredTablesForHistory(ctx, db)
+	expectRecovery, err := recoveryHistoryRecorded(ctx, db)
 	if err != nil {
 		return err
 	}
 	missing := make([]string, 0)
-	for _, name := range required {
+	for _, name := range requiredBackupTables {
+		if strings.HasPrefix(name, "protocol_recovery_") && !expectRecovery {
+			continue
+		}
+		if name == "protocol_live_pins" && present["checkpoint_gc_queue"] && !present["protocol_live_heads"] {
+			var legacy int
+			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations WHERE version=12 AND name='0012_checkpoint_gc.sql'").Scan(&legacy); err == nil && legacy == 1 {
+				continue
+			}
+		}
 		if !present[name] {
 			missing = append(missing, name)
 		}

@@ -142,7 +142,7 @@ func (s *Service) reportLiveStatus(ctx context.Context, c Caller, q Request) (Re
 
 func (s *Service) LiveStatus(ctx context.Context, c Caller, id string) (LiveStatusView, error) {
 	view := LiveStatusView{Status: "missing"}
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err

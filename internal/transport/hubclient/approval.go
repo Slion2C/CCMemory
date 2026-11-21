@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 
 	"agentrepo/internal/sessions"
 )
@@ -25,30 +24,23 @@ func (c *ControlClient) CreateApproval(ctx context.Context, token, sessionKey st
 	if err != nil {
 		return sessions.ApprovalRequest{}, err
 	}
-	endpoint, err := executionApprovalsURL(c.HubURL, sessionKey, "/approvals")
-	if err != nil {
-		return sessions.ApprovalRequest{}, err
-	}
-	return c.approvalCall(ctx, token, http.MethodPost, endpoint, body)
+	return c.approvalCall(ctx, token, http.MethodPost, "/api/hub/executions/"+sessionKey+"/approvals", body)
 }
 
 // ListApprovals returns the session's prompts. The Runner uses it to pick up
 // decisions and to reconcile after a lost response.
 func (c *ControlClient) ListApprovals(ctx context.Context, token, sessionKey string) ([]sessions.ApprovalRequest, error) {
-	endpoint, err := executionApprovalsURL(c.HubURL, sessionKey, "/approvals")
+	url, err := apiURL(c.HubURL, "/api/hub/executions/"+sessionKey+"/approvals")
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	res, err := hubHTTP(controlClient).Do(req)
+	res, err := controlClient.Do(req)
 	if err != nil {
-		if res != nil && res.Body != nil {
-			_ = res.Body.Close()
-		}
 		return nil, err
 	}
 	defer res.Body.Close()
@@ -74,37 +66,22 @@ func (c *ControlClient) ConfirmApproval(ctx context.Context, token, sessionKey, 
 	if err != nil {
 		return sessions.ApprovalRequest{}, err
 	}
-	endpoint, err := executionApprovalsURL(c.HubURL, sessionKey, "/approvals/"+url.PathEscape(id)+"/confirm")
+	return c.approvalCall(ctx, token, http.MethodPost, "/api/hub/executions/"+sessionKey+"/approvals/"+id+"/confirm", body)
+}
+
+func (c *ControlClient) approvalCall(ctx context.Context, token, method, path string, body []byte) (sessions.ApprovalRequest, error) {
+	url, err := apiURL(c.HubURL, path)
 	if err != nil {
 		return sessions.ApprovalRequest{}, err
 	}
-	return c.approvalCall(ctx, token, http.MethodPost, endpoint, body)
-}
-
-// executionApprovalsURL builds one approval URL with the session key (and any
-// caller-supplied id) in a single escaped path segment. Passing url.PathEscape
-// output through apiURL would double-escape the percent sign, so the escaped
-// segment is appended to the base URL apiURL returns.
-func executionApprovalsURL(hubURL, sessionKey, suffix string) (string, error) {
-	base, err := apiURL(hubURL, "/api/hub/executions")
-	if err != nil {
-		return "", err
-	}
-	return base + "/" + url.PathEscape(sessionKey) + suffix, nil
-}
-
-func (c *ControlClient) approvalCall(ctx context.Context, token, method, endpoint string, body []byte) (sessions.ApprovalRequest, error) {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return sessions.ApprovalRequest{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := hubHTTP(controlClient).Do(req)
+	res, err := controlClient.Do(req)
 	if err != nil {
-		if res != nil && res.Body != nil {
-			_ = res.Body.Close()
-		}
 		return sessions.ApprovalRequest{}, err
 	}
 	defer res.Body.Close()

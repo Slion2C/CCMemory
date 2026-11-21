@@ -166,12 +166,6 @@ export default function SessionList({
                 />
                 <Folder size={15} aria-hidden />
                 <span className="project-name">{name}</span>
-                {/* Local-only repositories are visible facts, not details-panel
-                    trivia: the project heading must say why a group cannot be
-                    shared across devices without opening the details panel. */}
-                {repository?.localOnly || items.some((item) => item.localOnly) ? (
-                  <span className="repo-local-only">仅限本机</span>
-                ) : null}
                 <span className="project-count">{items.length} 个会话</span>
                 <span className="sr-only" data-testid="project-path">
                   {repository?.localOnly ? items[0]?.project : project}
@@ -258,6 +252,9 @@ export default function SessionList({
                 </p>
               )}
               <h3>目录报告 · {repository?.workspaces.length ?? 0} 个目录</h3>
+              <p className="project-details-hint">
+                以下为最近一次扫描结果；仅展示状态，不修改文件。
+              </p>
               <div className="repo-workspaces" data-testid="repo-workspaces">
                 {repository?.workspaces.map((workspace) => (
                   <div

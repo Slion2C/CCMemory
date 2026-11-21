@@ -231,9 +231,7 @@ HTTPS_PROXY=http://127.0.0.1:7899
 NO_PROXY=100.64.0.0/10,fd7a:115c:a1e0::/48,localhost,127.0.0.1,::1
 ```
 
-控制面代理应只监听回环地址，并限制目标为 Tailscale 域名；不要把普通互联网流量交给它。仓库内的实现是 [`scripts/deployment/tsproxy`](../scripts/deployment/tsproxy/main.go)，它按三级顺序自动回退：原生 IPv6（默认 2 秒）→ 本机 Clash/FlClash 混合端口 `7890`（默认 4 秒）→ 原生 IPv4（默认 5 秒）。这样无论处在双栈网络、纯 IPv4 热点，还是开/关本机代理，控制面都有可用通路；非白名单目标一律返回 `403`，不会变成通用代理。它使用自带的公共 DNS，并过滤 `28.0.0.0/8` 与 `198.18.0.0/15` 的 fake-IP 占位地址。
-
-代理进程必须是**开机级**任务，而不是用户登录后才启动，否则电脑重启停在锁屏界面时 Tailscale 控制面仍然离线，表现为 `fetch control key ... context deadline exceeded`。`install-local-host.ps1` 会把它注册为 `SYSTEM` 身份的 `AtStartup` 任务，并同时移除 `hosts` 里手工写死的 `controlplane.tailscale.com` 行（代理已自行解析控制面，写死反而在切换到纯 IPv4 网络时必定失败）。
+控制面代理应只监听回环地址，并限制目标为 Tailscale 域名；不要把普通互联网流量交给它。代理进程应随用户登录自动启动并守护重启，否则 Hub 所在电脑重启后 Tailscale 控制面可能离线，表现为 `fetch control key ... context deadline exceeded`。
 
 另一台电脑的 Clash/FlClash 规则必须把 tailnet 放到直连之前，例如：
 
@@ -261,72 +259,12 @@ dns:
 pwsh -File scripts/deployment/check-tailscale-serve.ps1 -Origin https://<机器名>.<tailnet>.ts.net
 ```
 
-诊断脚本只读检查 Tailscale、Serve、MagicDNS、控制面代理端口、Hub loopback、HTTPS 入口，以及本机代理开启时的**同浏览器路径**：
+脚本只读检查 Tailscale、Serve、MagicDNS、控制面代理端口、Hub loopback 和 HTTPS 入口，不修改系统。手工用 PowerShell/curl 验证时必须绕过系统代理，否则会走代理并误报失败：
 
 ```powershell
-pwsh -File scripts/deployment/check-tailscale-serve.ps1 -Origin https://<机器名>.<tailnet>.ts.net
+Invoke-WebRequest https://<origin>/api/auth/status -NoProxy
+curl.exe --noproxy "*" https://<origin>/api/auth/status
 ```
-
-其中两项要分开看：
-
-- `Hub via Serve (direct)`（`-NoProxy`）只证明 Serve 与 Hub 之间正常；
-- `Hub via Serve (system proxy on)`（**故意不加** `-NoProxy`）才是外部浏览器真实走的路径。
-
-如果前者通过、后者失败，说明 Serve 没问题，是本机代理把 `*.ts.net` 当成普通站点转走了。此时运行一键分流脚本，而不是去改 Serve。
-
-### 5.4 一键配置本机代理分流
-
-Hub 所在电脑与外部电脑都要把 tailnet 从代理里摘出来；`configure-clash-tailscale.ps1` 做这件事，直接修改代理客户端自身的配置：
-
-```powershell
-pwsh -File scripts/deployment/configure-clash-tailscale.ps1 -Action check    # 只读报告缺哪几项
-pwsh -File scripts/deployment/configure-clash-tailscale.ps1 -Action apply    # 写入并重启 FlClash
-pwsh -File scripts/deployment/configure-clash-tailscale.ps1 -Action rollback # 从最近一次备份还原
-```
-
-`apply` 会先优雅停止 FlClash（否则它退出时会把内存里的旧设置写回磁盘）、备份 `shared_preferences.json` / `config.yaml` / `database.sqlite` 与注册表绕过列表，然后：
-
-1. 把 `*.ts.net`、`100.*` 并入 `networkProps.bypassDomain`，FlClash 会把它们写进 Windows 系统代理绕过列表，更新机场订阅后仍然保留；
-2. 同步刷新 `HKCU` 的 `ProxyOverride`，让已经打开的浏览器立即生效。
-
-两点必须遵守的边界：
-
-- **不要直接写 FlClash 的 `rules` 表。** 向 `database.sqlite` 的 Drift `rules` 表插入全局规则实测会让 FlClash 无法加载配置：生成的 `config.yaml` 变成 0 字节，核心只绑定 DNS 端口而不绑定 `7890`。需要全局规则时用 FlClash 界面（工具 → 规则）添加。
-- **不要猜 `dns-override-keys` / `tun-override-keys` 的枚举值。** 写入无法识别的键会破坏 FlClash 的偏好解码。脚本默认不改动这两项；只有在界面上已经选过至少一个 TUN 字段、从而能读到真实键名格式时，才用 `-IncludeOverrideKeys` 追加路由排除。
-
-启用 TUN 时仍建议在界面上关闭它：只保留系统代理时系统里只有 Tailscale 一张虚拟网卡，不会出现两张网卡抢路由、也不会劫持 `53` 端口影响 MagicDNS。
-
-### 5.5 Local 工作台的内置一键分流
-
-Local 顶栏的「启动 Hub」弹窗内有 **Tailscale 分流** 区，Hub 是否运行都能打开。它只做一件事：把 `*.ts.net` 追加到代理客户端自己的系统代理绕过项，并同步 Windows 有效绕过列表。
-
-- 入口与接口只存在于 Windows 的 Local 模式；Hub 模式不注册这些路由。
-- 自动追加的条目只有 `*.ts.net`。早期建议里的 `100.*` 范围大于 Tailscale 的 `100.64.0.0/10`，首版不新增该通配符，用户已有条目一律保留。
-- 客户端配置的订阅、生成的 `config.yaml`、`database.sqlite`、DNS/TUN 枚举都不在写入范围内。
-
-**支持范围**
-
-| 客户端 | 状态 | 说明 |
-| --- | --- | --- |
-| FlClash 0.9.x | 自动配置已实机验证 | 修改 `shared_preferences.json` 的 `flutter.config.networkProps.bypassDomain` |
-| Clash Verge Rev | 仅检测与手动指引 | 自动写入按版本放行；本版本尚未完成任何发行版的实机验证，因此不会自动改写 `verge.yaml` |
-
-发现下列情况时不会自动写入，界面会给出具体原因与客户端内的处理步骤：
-
-- PAC 自动配置脚本生效（绕过列表不参与决策）；
-- 客户端处于 TUN 模式（流量不经过系统代理绕过列表；指引包含 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 路由排除与 `+.ts.net` 的 fake-IP 排除）；
-- 两个受支持客户端同时在运行、系统代理归属不明确；
-- 配置布局与已验证版本不一致、无法读取版本，或该 Clash Verge Rev 版本未经验证。
-
-**事务与撤销**
-
-一次应用会：核对检测时返回的 `revision`（文件指纹）→ 备份原文件与注册表绕过状态到 `%LOCALAPPDATA%\AgentRepo\proxysplit\<操作编号>\` → 原子写入 → 重新读取校验 → 更新 Windows 绕过列表 → 返回操作编号。
-
-- 配置已保存但浏览器路径未确认时，结果状态是 `saved-unverified`，不会冒充成功；请在客户端开启系统代理后重新检测。
-- 撤销要求文件指纹仍等于应用后的指纹；用户之后又改过配置时返回冲突并保留备份。
-- 应用与撤销在同一台机器上串行执行，两个窗口不会同时写同一文件。
-
-需要脚本化或排障时可继续使用 [5.4](#54-一键配置本机代理分流) 的 PowerShell 入口；两者写入同一组条目，幂等。
 
 ## 6. Runner、个人电脑与手机
 
@@ -339,119 +277,6 @@ Runner 配对、自启与停止按 [Runner 安装](runner-installation.md) 使�
 各平台自启、停止与升级见 [Runner 安装](runner-installation.md)。Linux 受管执行还需要 user/PID namespace；AppArmor 的 per-binary 放行方案由后续任务审查，本文不自动执行全局 sysctl 或禁用 AppArmor。macOS 不具备现有可证明的受管进程树监督时，只承诺观察上传边界，不承诺网页受管执行。正常停止 Runner 见 [runner-stop](<design/runner-stop.md>)。
 
 手机安装 Tailscale 并保持连接，然后在浏览器打开完整 Hub HTTPS 地址并用 Hub 凭据登录；共享接收者使用完整域名。手机 VPN 与其他 VPN 应用可能冲突，需依系统实际配置处理。电脑断电、网络中断或休眠时，不能指望浏览器继续执行任务；不自动修改用户电源策略。手机端输入法、软键盘、窗口尺寸及终端输入必须在 iOS/Android 真机验收。
-
-### 6.1 第 2 台 Runner：直连与传输减量
-
-第 2 台 Runner 使用 Hub 的完整 Tailscale HTTPS 地址，例如 `https://mibook.tail8a7068.ts.net`。Hub 同机的 Runner 继续走回环。如果远端 Runner 的启动环境配置了 `HTTPS_PROXY`，把 Hub 的完整域名加入该进程已有的 `NO_PROXY`，然后用相同启动环境验证 Hub 可达。
-
-1. 两端分别运行 `tailscale netcheck`，记录 `UDP` 和 `IPv6`。两端具备公网 IPv6 且允许 UDP 时，Tailscale 可以通过 IPv6 建立 WireGuard 直连。
-2. 从第 2 台电脑运行 `tailscale ping --c=10 <Hub节点名>`。开始阶段可能显示 `via DERP(...)`，随后出现具体 IP 和端口表示找到直连路径。看到 `[公网IPv6]:端口` 才确认是公网 IPv6 直连。开始实际传输后再运行 `tailscale status --active`，记录 Hub 对端是 `direct`、DERP 还是 Peer Relay。
-3. 持续走中继时，先检查两端公网 IPv6、UDP 及防火墙，再换到可用的热点或其他网络复测。仍需调整时，由网络管理员根据设备实际使用的 Tailscale UDP 端口评估防火墙放行、端口映射或 UPnP。
-
-| 用途 | `session_policy` | 操作 |
-| --- | --- | --- |
-| 保留跨机接续 | `sync`（默认） | 沿用 `--checkpoint-interval=0`、关闭 `--live-bootstrap`、关闭 `--live-projection` 的默认设置。日常上传规范历史（静默约 5 秒即刷出）和具备基线时的事件增量，体积随内容变化；不再有第二份投影存储。换机前等当前回合结束，点「保存检查点」，等待成功后再接续。 |
-| 只看终端或遥控 | `connect-only` | 新建会话停止上传历史、投影、增量和检查点。心跳、控制和观看时的终端输出仍占用带宽。已有会话保留原策略，运行中的实例沿用启动时冻结的策略。 |
-
-自启配置使用 `runnerctl` 的 `session_policy` 字段。手动启动时对应 `--session-policy=sync` 或 `--session-policy=connect-only`。详见 [Runner 安装](runner-installation.md#2-配置契约)。
-
-代码先用 Git 推送到常用远程，目标设备提前拉取或准备同一仓库的克隆。检查点的工作区代码通过 Git 隐藏引用同步，未推送提交、已跟踪修改和未忽略文件仍可能增大 Git 上传。把无需搬运的生成物留在 Git 忽略范围内，并检查它们是否已被跟踪。Hub 分片传输原生对象，按摘要复用已有内容。详见 [检查点](design/checkpoints.md#保存和恢复)和[实时同步](design/live-sync.md#3-引导与预算)。
-
-双机验收用测试会话记录传输期间的链路类型，分别记录 Git 推送与 Hub 原生对象上传的字节数和耗时。随后从成功的检查点在目标 Runner 恢复 `sync` 会话，并验证新建的 `connect-only` 会话可以看终端和遥控，且不会生成检查点。
-
-### 6.2 Windows 个人模式：口令落盘与固定启动入口
-
-Hub 的管理员口令不写入命令行、任务参数或配置文件。`install-local-host.ps1 -Action install-hub` 把口令加密为 DPAPI 密文，并把**唯一**的启动入口写成固定脚本，两者都放在 `D:\Tools\AgentRepo`：
-
-| 文件 | 作用 |
-| --- | --- |
-| `hub-admin.dpapi` | 当前 Windows 账号加密的口令密文，ACL 只含本账号与 `SYSTEM` |
-| `start-hub.ps1` | 唯一的守护入口：解密→只给子进程设置 `AGENTREPO_ADMIN_PASSWORD`→拉起 Hub→按退避重启 |
-
-密文用 `DataProtectionScope::CurrentUser` 生成，因此**换 Windows 账号、换机器或拷走文件都无法解密**。首次安装若已有旧位置的密文（`hub\admin-password.dpapi`）会先验证再迁移，不要求重新输入口令；需要换口令时才用 `-RotateAdminPassword`，口令通过隐藏提示输入，不出现在参数里。
-
-```powershell
-# 写入或更新密文与入口（复用已有密文时不提示口令）
-pwsh -File scripts/deployment/install-local-host.ps1 -Action install-hub
-# 换口令：隐藏输入，密文原子替换，旧密文在 hub\ 下保留
-pwsh -File scripts/deployment/install-local-host.ps1 -Action install-hub -RotateAdminPassword
-# 重启 Hub：同一入口，任务拉起，校验监听进程确实由该守护启动
-pwsh -File scripts/deployment/install-local-host.ps1 -Action restart-hub
-# 手动启动（等同任务动作）；-Once 只尝试一次并以 Hub 的退出码结束
-pwsh -File D:\Tools\AgentRepo\start-hub.ps1
-pwsh -File D:\Tools\AgentRepo\start-hub.ps1 -Once
-```
-
-守护脚本的行为：持有 `hub\hub-guardian.lock` 的独占锁，第二个实例直接退出而不是再拉一个 Hub；端口已被占用时拒绝启动并记日志；密文缺失、损坏或不属于当前账号时停止启动并返回非零；Hub 退出后按 1→30 秒退避重试，长时间正常运行后退避复位；`hub\hub.stop` 存在时正常退出。日志 `hub\hub-run.log` 只记录时间和退出码。
-
-登录自启使用同一个入口：`AgentRepo-Hub` 任务以**当前交互用户**、最低权限运行，执行时限改为无限（默认 72 小时会终止守护），重复注册不会产生并行守护。Windows 账号未登录时 Hub 不可用，这是 DPAPI CurrentUser 的代价。
-
-排障：`-Action status` 会报告密文可解密性、入口是否存在、任务时限、守护数量以及监听进程是否属于该守护。密文损坏或账号不匹配时，用 `-RotateAdminPassword` 重新写入。回退：旧入口 `hub\run-hub.ps1` 与旧密文仍在原处，重新 `Register-ScheduledTask` 指向它即可；`-Action uninstall` 只撤销自启登记，保留密文、入口与日志。
-
-## 6.3 可选：内置 Tailscale 节点（免装系统客户端）
-
-AgentRepo 可以把 Tailscale 节点编进自己的进程，于是 **Hub 和远程 Runner 都不再需要安装系统 Tailscale 客户端**。内置节点只承载 AgentRepo 自己的 Hub 流量；浏览器、Git 与 Agent 的模型请求仍走各自原来的网络路径。
-
-```powershell
-# Hub：回环入口照常，另在 tailnet 内提供 HTTPS
-agentrepo.exe hub --port 7434 --data-dir D:\hub-CCmemory `
-  --tailnet --tailnet-hostname agentrepo-embed `
-  --public-origin https://agentrepo-embed.<tailnet>.ts.net
-
-# 第二台机器：Runner 经内置节点连 Hub，无需系统客户端
-agentrepo.exe runner --data-dir <runner目录> --device-name <名字> `
-  --hub-url https://agentrepo-embed.<tailnet>.ts.net --tailnet `
-  --tailnet-hostname <本机节点名>
-```
-
-| 要点 | 说明 |
-| --- | --- |
-| 互斥 | `--tailnet` 不能与 `--tls-cert`/`--tls-key`、`--trust-same-host-proxy` 同时使用，Hub 监听仍必须是回环 |
-| 首次入网 | 无既有节点状态时会打印一次性登录链接，需在浏览器完成授权；也可用一次性 auth key 做无人值守首次入网 |
-| 节点状态 | 存放于数据目录下的 `tailnet/`，需保持稳定，否则每次启动都会重新入网并占用新的设备名额 |
-| 域名 | 远程入口使用节点实际分配的 `<hostname>.<tailnet>.ts.net`；必须启用 MagicDNS 与 HTTPS 证书，签发会把域名写入公开的证书透明度日志 |
-| 回退 | 内置节点起不来时 Hub 仍提供回环入口并打印原因；去掉 `--tailnet` 即可回到原来的 Serve 或原生 TLS 方案 |
-
-内置节点仍需要 Tailscale 的协调服务：它负责登记节点、分发获准连接的对端密钥与地址、下发访问策略，并协助打洞。会话、终端与检查点数据在设备之间传输，能直连就直连，否则经中继转发。协调服务短时不可用时，已入网节点可凭缓存继续通信，首次入网与策略更新仍需它。
-
-## 6.4 Agent 子进程的代理设置
-
-AgentRepo 启动的 Agent（Codex、Claude）不读 Windows 的「系统代理」，它继承的是 Runner/Local 进程自己的环境。在国内这类必须走代理的环境里，如果不显式配置，Agent 会连不上自己的后端，表现为运行刚开始就 `Agent 进程退出：exit status 1`，且 Agent 自己的日志里没有记录（死在初始化日志之前）。
-
-```powershell
-agentrepo.exe runner --data-dir <runner目录> --device-name <名字> `
-  --hub-url http://127.0.0.1:7434 `
-  --agent-proxy http://127.0.0.1:7890
-```
-
-| 规则 | 说明 |
-| --- | --- |
-| 作用范围 | 只设置 Agent 子进程的 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`，不改变 AgentRepo 自身访问 Hub 的方式 |
-| 回环保底 | `NO_PROXY` 始终包含 `127.0.0.1`、`localhost`、`::1`，本机 Hub、终端 worker 与 hook 注入不会被代理截走 |
-| 额外直连 | `--agent-no-proxy` 追加主机列表，例如内网服务或镜像站；启用 `--tailnet` 时节点名也会加入 |
-| 禁止凭据 | 代理地址会写进 `launches/<id>.json`，因此带用户名口令、路径、查询或空白的地址会被拒绝 |
-| 持久化 | Runner 自启配置里写 `agent_proxy`/`agent_no_proxy`，配对与登录自启都会带上；仅靠重启机器不会丢掉 |
-| 生效时机 | 只影响之后启动的 Agent，已在运行的会话需要重新启动 |
-
-排查顺序：先确认代理本身可用（`curl -x http://127.0.0.1:7890 https://<Agent后端>` 不应超时），再确认启动登记里确实写了代理（`launches/<id>.json` 的 `env` 字段）。若代理可达但后端返回 **403 + Cloudflare blocked 页面**，那是**出口节点 IP 被拦截**，与代理配置无关，需要换节点复测，不能当作 AgentRepo 缺陷。
-
-## 6.5 同机 Local 与 Runner 的会话互斥
-
-一台电脑同时跑 Local（例如 `--port 7433`）和 Hub+Runner 时，两者各有自己的数据目录（`launches/` 锁互不可见），却共用同一套原生目录。同一个 Codex/Claude 会话如果两边同时启动，会出现两个进程抢同一份原生文件，或者一方被 Codex 自己的线程锁挡住、只看到一个没有解释的 `native_busy`。
-
-Local 和 Runner 因此共用一份**跨实例会话锁**，默认位于 `%LOCALAPPDATA%\AgentRepo\native-locks`（`--shared-lock-dir` 可覆盖）。规则：
-
-| 行为 | 说明 |
-| --- | --- |
-| 锁身份 | 按 (Agent, 原生会话 ID, 规范化原生 home) 计算文件名，和终端 worker 锁一致 |
-| 存活依据 | 只认被真实持有的 OS 文件锁；进程崩溃后内核释放锁，残留的 `.owner.json` 不会永久占住会话 |
-| 拒绝时机 | 启动前检查，不写启动预留、不拉起 worker，因此失败不会留下需要人工清理的启动记录 |
-| 归因文案 | 记录持有方的模式：本机 Local → “此会话正在本机 AgentRepo 本地模式中运行”；Runner → “此会话正在本机 Hub Runner 中运行” |
-| 同目录 | 同一 agent、同一原生 home、同一目录下，新建会话与已运行会话互斥；两个不同的既有会话可以并存 |
-| 不抢占 | 只拒绝，不杀进程；Runner 的 observed 观察租约不受影响，仍可只读同步 |
-| 崩溃回收 | 若某个实例的 worker 在未写结束状态时消失（Runner 崩溃、进程被强杀），记录会停在运行态并挡住后续重试，Hub 侧也没有确认入口。启动时会回收这类记录：仅当 worker 锁确实空闲、且记录早于启动宽限窗口（30 秒）时才标记为已结束并清除残留预留；真正存活的外部 Agent 仍由原生线程锁挡住 |
-
-`--shared-lock-dir ""` 会关闭该互斥，只在明确知道只有一个实例使用这些原生目录时才这样做。
 
 ## 7. 一致性备份协议
 
@@ -498,8 +323,6 @@ Local 和 Runner 因此共用一份**跨实例会话锁**，默认位于 `%LOCAL
 ## 8. 人工恢复演练与切换
 
 **只恢复到新目录，保留旧生产数据。** 以下步骤由管理员在维护计划中手动执行；不在脚本中自动切换或破坏性覆盖。先停止备份 timer，并确认没有正在运行的备份；若要切换生产，再正常停止 Hub 和相关 Runner，保留停止证据。
-
-恢复是“资产先换入、SQLite 最后换入”的多文件操作。若进程在两步之间崩溃，目标目录会留下 `hub/.restore-pending.json`：下次 Hub/verify/restore 启动会在打开数据库前发现它，快照完整时自动回滚到旧资产与旧 DB，残缺时拒绝启动并提示按本指引重新恢复。看到该标记时不要手工删除或把新数据库指过去，先保留现场并按第 2 步重新执行恢复。
 
 1. 选取来自可信存储、含 `COMPLETE` 的快照。以 root 读取私有备份，核对 manifest、当前二进制 SHA-256 和全部报告。**使用数据库和对象前先校验存储副本**：
 

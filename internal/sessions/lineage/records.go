@@ -215,10 +215,8 @@ func (rr *recordReader) next(ctx context.Context) (nativeRecord, bool, error) {
 	if messages == nil {
 		messages = []sessions.Message{}
 	}
-	// Redact every displayable field, not only Text: Meta carries shell commands,
-	// diff previews, plans and questions that may quote credentials.
 	for i := range messages {
-		messages[i] = redact.Message(messages[i])
+		messages[i].Text = redact.Text(messages[i].Text)
 	}
 	data, err := json.Marshal(Record{Messages: messages})
 	if err != nil {

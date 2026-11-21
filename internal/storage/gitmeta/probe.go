@@ -18,11 +18,7 @@ import (
 	"agentrepo/internal/sessions"
 )
 
-// probeTimeout bounds one ProbeDirectory call. Creating an isolated metadata
-// directory, copying refs and running several serial git.exe processes is slow
-// under Windows concurrency, so the bound is deliberately generous. It is a
-// variable only so tests can shrink it to exercise the deadline path.
-var probeTimeout = 5 * time.Second
+const probeTimeout = 2 * time.Second
 
 var (
 	errNoGitRepository = errors.New("not a Git repository")

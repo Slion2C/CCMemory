@@ -87,24 +87,9 @@ type Manager struct {
 	// older session just because it was recently modified.
 	SnapshotNative func() ([]sessions.Session, error)
 	mu             sync.Mutex
-	// openMu guards openLocks, the per-session-key single-flight entries that
-	// keep one native copy from being driven by two workers even when the Open
-	// hook blocks or a caller opens outside the registry mutex.
-	openMu      sync.Mutex
-	openLocks   map[string]*sessionOpenEntry
-	Dir         string
-	Self        string
-	Executables map[string]string
-	// SharedLockDir is the cross-instance native-session fence shared by Local
-	// mode and a Hub Runner on the same machine. Empty keeps this manager
-	// isolated, which is what tests and single-mode runs want.
-	SharedLockDir string
-	// OwnerMode names this manager in shared lock records: local or runner.
-	OwnerMode string
-	// AgentEnv is applied to every Agent process this manager starts, on top of
-	// the worker's environment. The composition root sets it from configuration
-	// so an Agent keeps its proxy settings across a Runner restart.
-	AgentEnv []string
+	Dir            string
+	Self           string
+	Executables    map[string]string
 	// Open starts the worker. The default (OpenHidden) creates no console
 	// window; --native-terminal injects OpenNative instead. Injectable so tests
 	// never open a real window.
@@ -181,15 +166,6 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 			}
 		}
 	}
-	// The native-copy identity is needed both by the shared fence and by the
-	// worker lock, so it is derived before any check that names the copy.
-	spec.LockKey = nativeCopyLockKey(spec)
-	// The shared fence runs before the native probe: when another AgentRepo
-	// instance on this machine already runs the session, the refusal must name
-	// that instance instead of an unnamed native client.
-	if err := m.sharedConflict(spec); err != nil {
-		return Launch{}, err
-	}
 	// Only a resumed session has a native copy to probe; a managed new session
 	// with a pre-assigned ID has no session yet.
 	if id != "" && key != "" && m.preflight != nil {
@@ -197,20 +173,12 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 			return Launch{}, err
 		}
 	}
+	spec.LockKey = nativeCopyLockKey(spec)
 	spec.ID = randomHex(16)
 	spec.Created = time.Now().UTC()
 	if spec.ID == "" {
 		return Launch{}, errors.New("无法生成终端启动凭据")
 	}
-	if len(m.AgentEnv) > 0 {
-		env, err := NormalizeAgentEnv(m.AgentEnv)
-		if err != nil {
-			return Launch{}, err
-		}
-		spec.Env = env
-	}
-	spec.SharedLockDir = m.SharedLockDir
-	spec.OwnerMode = m.OwnerMode
 
 	if err := m.claimSession(spec); err != nil {
 		return Launch{}, err
@@ -228,11 +196,6 @@ func (m *Manager) Launch(key, agent, id, cwd, home string) (Launch, error) {
 	if err := records.Write(path, spec); err != nil {
 		return Launch{}, fmt.Errorf("无法写入终端启动登记：%w", err)
 	}
-	// One worker per native copy: the reservation below already refuses a second
-	// live launch, and this per-session lock keeps the Open hook itself
-	// single-flight while it spawns the process.
-	unlockOpen := m.lockSessionOpen(spec.SessionLockKey())
-	defer unlockOpen()
 	if m.Open == nil {
 		m.Open = OpenHidden
 	}

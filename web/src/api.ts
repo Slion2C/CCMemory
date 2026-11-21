@@ -137,6 +137,59 @@ export type TurnState =
   | "awaiting_approval"
   | "awaiting_input";
 
+/** One decoded message inside a history-only projection record. */
+export type LiveMessage = {
+  role: string;
+  kind?: string;
+  text: string;
+  timestamp?: string;
+  meta?: StructuredMeta;
+  lineOffset?: number;
+  lineEndOffset?: number;
+  msgIndex?: number;
+};
+
+/**
+ * One projected native record. `omitted` records keep their position and hash
+ * but carry no text, so a single oversized line never blocks the cursor.
+ */
+export type LiveProjectionRecord = {
+  recordId: string;
+  offset: number;
+  endOffset: number;
+  rawHash: string;
+  omitted?: boolean;
+  messages: LiveMessage[];
+};
+
+/** One accepted live item. Only `projection` items carry readable text. */
+export type LiveItem = {
+  seq: number;
+  kind: string;
+  copyId: string;
+  batchId: string;
+  authority?: string;
+  projection?: LiveProjectionRecord;
+  generation: number;
+  manifestSha256: string;
+};
+
+/** One page of one live kind. `authority` is never canonical. */
+export type LivePage = {
+  kind: string;
+  authority: string;
+  items: LiveItem[];
+  next: number;
+  hasMore: boolean;
+};
+
+/** Bounded projection-only search hits, never canonical or restorable. */
+export type LiveSearch = {
+  query: string;
+  authority: "history-only";
+  hits: LiveItem[];
+};
+
 export type WarningDetail = { kind: string; message: string };
 
 export type History = {
@@ -364,23 +417,10 @@ export function securityError(cause: unknown, fallback: string): string {
   return fallback;
 }
 
-/**
- * Shared authenticated fetch for every `/api` call that needs the session gate.
- * It injects the logout/epoch AbortSignal, refuses to hand back responses that
- * belong to an older identity, and routes 401s to the app's unauthorized
- * handler. SSE (`EventSource`) and the terminal WebSocket do not go through
- * fetch, so they keep their own probe path in `checkStreamAuthentication`.
- */
-export async function authorizedFetch(
-  path: string,
-  init: RequestInit = {},
-  externalSignal?: AbortSignal,
-): Promise<Response> {
+export async function api<T>(path: string, method = "GET", body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
   const epoch = sessionEpoch();
   const controller = new AbortController();
-  const signals = [sessionSignal(), externalSignal, init.signal].filter(
-    (signal): signal is AbortSignal => Boolean(signal),
-  );
+  const signals = [sessionSignal(), options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
   const abort = () => controller.abort();
   signals.forEach((signal) => {
     if (signal.aborted) abort();
@@ -388,32 +428,14 @@ export async function authorizedFetch(
   });
   try {
     const response = await fetch("/api" + path, {
-      ...init,
-      signal: controller.signal,
-    });
-    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
-    if (!response.ok && response.status === 401 && path !== "/auth/login") onUnauthorized?.();
-    return response;
-  } catch (cause) {
-    if (isAbortError(cause) || controller.signal.aborted || !sessionCurrent(epoch)) {
-      throw new ApiError("请求已取消", 0);
-    }
-    throw cause;
-  } finally {
-    signals.forEach((signal) => signal.removeEventListener("abort", abort));
-  }
-}
-
-export async function api<T>(path: string, method = "GET", body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
-  const epoch = sessionEpoch();
-  const signal = options.signal;
-  try {
-    const response = await authorizedFetch(path, {
       method,
+      signal: controller.signal,
       headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
       body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
-    }, signal);
+    });
+    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
     if (!response.ok) {
+      if (response.status === 401 && path !== "/auth/login") onUnauthorized?.();
       const value = (await response.json().catch(() => ({}))) as ErrorBody;
       // Credential endpoints never reflect server-provided text (which may echo input).
       const sensitive = path.startsWith("/auth/") || path.includes("/pairing-tokens");
@@ -424,14 +446,16 @@ export async function api<T>(path: string, method = "GET", body?: unknown, optio
         response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined);
     }
     const value = await response.json() as T;
-    if (!sessionCurrent(epoch) || signal?.aborted) throw new ApiError("请求已取消", 0);
+    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
     return value;
   } catch (cause) {
     // The 401 handler invalidates the epoch itself; retain its HTTP status while
     // component generation guards prevent old-identity state from repainting.
-    if (cause instanceof ApiError) throw cause;
-    if (isAbortError(cause) || signal?.aborted || !sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
+    if (cause instanceof ApiError && cause.status === 401) throw cause;
+    if (isAbortError(cause) || controller.signal.aborted || !sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
     throw cause;
+  } finally {
+    signals.forEach((signal) => signal.removeEventListener("abort", abort));
   }
 }
 
@@ -509,44 +533,37 @@ export function checkStreamAuthentication(): Promise<boolean> {
   return promise;
 }
 
+/**
+ * liveItems pages one live kind of one lineage. The projection kind is
+ * history-only text; its `after` cursor is the last item seq the caller saw.
+ */
+export function liveItems(
+  lineageId: string,
+  kind: "projection" | "delta",
+  after: number,
+  limit = 128,
+): Promise<LivePage> {
+  const query = `after=${after}&limit=${limit}`;
+  return api<LivePage>(
+    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/${kind}?${query}`,
+  );
+}
+
+/** Search only stored history-only projection text, with a bounded hit limit. */
+export function liveSearch(
+  lineageId: string,
+  query: string,
+  limit = 32,
+): Promise<LiveSearch> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return api<LiveSearch>(
+    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/search?${params}`,
+  );
+}
+
 /** The same-origin SSE endpoint of one native transcript. */
 export function sessionStreamUrl(key: string): string {
   return `/api/sessions/${encodeURIComponent(key)}/stream`;
-}
-
-/** One browser's persisted choice to pause Hub backups while it controls a
- * session through its terminal. It is a preference, never a privilege. */
-export type ClientPolicy = { remoteOnly: boolean };
-
-async function policyError(response: Response): Promise<ApiError> {
-  const value = (await response.json().catch(() => ({}))) as ErrorBody;
-  return new ApiError(value.error ?? `HTTP ${response.status}`, response.status);
-}
-
-/** Read the controller's persisted remote-only preference. */
-export async function fetchClientPolicy(): Promise<ClientPolicy> {
-  const epoch = sessionEpoch();
-  const response = await authorizedFetch("/client-policy");
-  if (!response.ok) throw await policyError(response);
-  const value = (await response.json()) as ClientPolicy;
-  if (!sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
-  return { remoteOnly: Boolean(value.remoteOnly) };
-}
-
-/** Persist the controller's remote-only preference through the Hub cookie. */
-export async function updateClientPolicy(
-  remoteOnly: boolean,
-): Promise<ClientPolicy> {
-  const epoch = sessionEpoch();
-  const response = await authorizedFetch("/client-policy", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ remoteOnly }),
-  });
-  if (!response.ok) throw await policyError(response);
-  const value = (await response.json()) as ClientPolicy;
-  if (!sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
-  return { remoteOnly: Boolean(value.remoteOnly) };
 }
 
 export type TerminalInputKind = "prompt" | "interrupt";

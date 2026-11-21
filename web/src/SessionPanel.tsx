@@ -4,6 +4,7 @@ import { ApiError, api, agentName, type Launch, type Session } from "./api";
 import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
+import RemoteSession from "./RemoteSession";
 import {
   acknowledgeLaunch,
   fetchLaunch,
@@ -17,6 +18,8 @@ import {
 type Tab = "terminal" | "chat" | "history";
 
 type Props = {
+  remote?: boolean;
+  admin?: boolean;
   /** Catalog session; absent for a bare launch that has no row yet. */
   session?: Session;
   /** Bare launch from a new session or the recent-launch list. */
@@ -33,6 +36,8 @@ type Props = {
  * stays in the page layout and closing the panel never stops the launch.
  */
 export default function SessionPanel({
+  remote = false,
+  admin = false,
   session: selectedSession,
   launch: bare,
   launches,
@@ -63,7 +68,7 @@ export default function SessionPanel({
   // record. Resolve exactly that key; never infer a conversation from cwd.
   useEffect(() => {
     setBoundSession(undefined);
-    if (selectedSession || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
+    if (selectedSession || remote || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
     const controller = new AbortController();
     void api<{ sessions: Session[] }>(`/sessions?q=${encodeURIComponent(launch.nativeSessionId)}`, "GET", undefined,
       { signal: controller.signal }).then((result) => {
@@ -71,7 +76,7 @@ export default function SessionPanel({
           item.key === launch.key && item.id === launch.nativeSessionId));
       }).catch(() => { /* A later catalog refresh can retry discovery. */ });
     return () => controller.abort();
-  }, [selectedSession, launch?.key, launch?.nativeSessionId]);
+  }, [selectedSession, remote, launch?.key, launch?.nativeSessionId]);
 
   // A new target starts on the terminal tab; panel-local action state must not
   // leak from the previous session.
@@ -200,7 +205,7 @@ export default function SessionPanel({
         >
           终端直连视图 (PTY)
         </button>
-        {session && (
+        {session && !remote && (
           <button
             type="button"
             role="tab"
@@ -236,7 +241,7 @@ export default function SessionPanel({
         )}
       </div>
 
-      {session && chatMounted && (
+      {session && !remote && chatMounted && (
         <div
           className={tab === "chat" ? "panel-chat" : "panel-chat hidden"}
           id="panel-chat"
@@ -274,22 +279,21 @@ export default function SessionPanel({
         data-testid="panel-terminal"
         hidden={tab !== "terminal"}
       >
-          {launch && active ? (
+          {remote && session ? (
+            <RemoteSession key={session.key} session={session} admin={admin} />
+          ) : launch && active ? (
             // The key remounts the view once an opening launch reports running,
             // so a socket attempted before the worker published its endpoint is
             // retried instead of staying failed on the same launch id.
             <LiveTerminal
               key={`${launch.id}-${running ? "running" : "opening"}`}
               launchId={launch.id}
-              // The panel keeps the PTY mounted on 对话/历史, so tell the terminal
-              // it is hidden: it must not steal focus and must refresh on return.
-              hidden={tab !== "terminal"}
             />
           ) : (
             <div className="panel-launch" data-testid="panel-launch">
               <h3>继续这个会话</h3>
               <p className="panel-hint" data-testid="panel-hint">
-                关闭面板不会结束终端进程。
+                终端在网页中运行，不会弹出原生窗口；关闭面板不会结束终端进程。
               </p>
               <p
                 className={`launch-status ${launch?.status ?? ""}`}
@@ -331,6 +335,12 @@ export default function SessionPanel({
                   <ShieldCheck size={14} aria-hidden />
                   确认原终端已关闭并解除
                 </button>
+              )}
+              {launch && !session && (
+                <p className="panel-hint">
+                  这是新建会话的启动记录；Agent
+                  写入第一条原生记录后，刷新目录即可在左侧会话列表中继续查看。
+                </p>
               )}
               {error && (
                 <p

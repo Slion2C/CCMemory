@@ -13,19 +13,10 @@ import (
 	"unicode/utf8"
 )
 
-// TailnetTransport is the embedded-node transport description. The Hub serves a
-// second HTTPS listener inside the tailnet from the embedded node, so it needs no
-// certificate files and no same-host proxy trust.
-type TailnetTransport struct {
-	Enabled bool
-}
-
 // ValidateTransportConfig runs before opening the Hub database. It enforces
-// one explicit transport mode: loopback HTTP, native TLS, a same-host
-// HTTPS reverse proxy, or an embedded tailnet node. It never trusts arbitrary
-// forwarding headers.
-func ValidateTransportConfig(listenHost, certFile, keyFile string, trust bool, values []string, tailnet ...TailnetTransport) error {
-	tailnetMode := len(tailnet) > 0 && tailnet[0].Enabled
+// one explicit transport mode: loopback HTTP, native TLS, or a same-host
+// HTTPS reverse proxy. It never trusts arbitrary forwarding headers.
+func ValidateTransportConfig(listenHost, certFile, keyFile string, trust bool, values []string) error {
 	host := strings.TrimSpace(listenHost)
 	if host == "" {
 		host = "127.0.0.1"
@@ -42,27 +33,6 @@ func ValidateTransportConfig(listenHost, certFile, keyFile string, trust bool, v
 	origins, _, err := ParsePublicOrigins(values)
 	if err != nil {
 		return err
-	}
-
-	// The embedded node terminates TLS itself on the tailnet listener. Pairing it
-	// with file certificates or proxy trust would create two conflicting claims
-	// about who terminates HTTPS.
-	if tailnetMode {
-		if hasTLS {
-			return fmt.Errorf("--tailnet 与 --tls-cert/--tls-key 不能同时使用")
-		}
-		if trust {
-			return fmt.Errorf("--tailnet 与 --trust-same-host-proxy 不能同时使用")
-		}
-		if !loopback {
-			return fmt.Errorf("--tailnet 只能配合回环监听；tailnet 入口由内置节点单独提供")
-		}
-		for origin := range origins {
-			if u, err := url.Parse(origin); err != nil || u.Scheme != "https" || loopbackHost(u.Host) {
-				return fmt.Errorf("--tailnet 的 public-origin 只能是非回环 HTTPS 地址")
-			}
-		}
-		return nil
 	}
 
 	if trust && !loopback {

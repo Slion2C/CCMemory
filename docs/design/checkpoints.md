@@ -27,11 +27,8 @@ M2 的原生上传副本对可识别的凭据做文本脱敏。JSONL 保持记�
 - 历史检查点默认保留。在详情中手动清理旧版本后，源 Runner 对照 SHA 删除远程隐藏引用，并通知 Hub 解除对应的 CAS 引用。当前恢复点、受管工作区、运行证据和分支会话使用的版本受保护。对耗时或失败的远程操作，页面可持续显示待处理状态。
 - 旧版本留下的、已停止的隔离工作区可从会话详情请求安全清理。当前绑定的持久工作区不参与按运行清理。Runner 复核目录登记、Git 版本、工作区修改与忽略文件。清理被阻止后，用户可以再次确认丢弃该目录，确认有短时有效期。
 - 停止 Hub 后执行 `agentrepo verify --data-dir <Hub目录> --prune-unreferenced`，仅回收没有内容引用、检查点 pin 或上传任务的 CAS 对象。日常启动不自动按年龄清理 READY。
-- 停止 Hub 后执行 `agentrepo verify --data-dir <Hub目录> --compact`，裁剪旧版本积累的无界续期回执（每主体每动作只留最新 32 条）并执行 SQLite `VACUUM`，回收数据库文件空间；可与 `--prune-unreferenced` 同时使用，校验报告照常输出。
 - 执行 `agentrepo backup --data-dir <Hub目录> --out <备份文件>`。备份先固定 SQLite 快照，再按该数据库的对象表校验、复制 CAS。保管数据库及相邻的 `<备份文件>.objects` 目录。代码由 Git 远程独立保管，Git 管理员应将相应隐藏引用纳入远程备份。例如在镜像仓库中执行 `git bundle create checkpoints.bundle --glob='refs/agentrepo/checkpoints/*'`。
 - 将所需引用恢复到远程，以 `agentrepo restore --backup <备份文件> --data-dir <新Hub目录>` 恢复服务数据。恢复报告列出缺失或损坏的 CAS 摘要。依赖这些对象的版本不可恢复。其他代码检查点显示「Git 待核验」，有对应克隆的已配对 Runner 取回隐藏引用并核对 SHA，再由 Hub 复核原生对象和偏移。目标执行前还会再次取回并核验对应提交。
-- 恢复跨 DB 与资产树（对象、检查点摘要、提示词附件）不是单一文件系统事务。恢复开始时先原子写入 `hub/.restore-pending.json`（阶段、备份路径、旧资产回滚路径、旧 DB 停放路径），再换入资产、最后换入 SQLite；成功清标记后才算提交。Hub/verify/restore 启动在获取数据目录锁后、打开 SQLite 前检查该标记：完整的旧快照存在时自动幂等回滚到旧资产与旧 DB；标记残缺或快照缺失则拒绝启动并提示人工修复，不会以“资产已新、DB 尚旧”的状态提供服务。无标记时启动只做一次只读探测，不创建文件。
-
 
 ## 双设备验收（#42）
 

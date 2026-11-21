@@ -34,36 +34,6 @@
 
 可选字段：`codex_home`、`claude_home`、`codex_bin`、`claude_bin`，均使用明确的绝对路径；`path` 为 PATH 条目的绝对路径数组。禁止未知字段、任意 shell 片段及秘密字段。URL 不应含账号密码、查询、片段或部署子路径。
 
-可用 `session_policy` 为新建会话指定传输策略。省略时沿用 CLI 默认值 `sync`。填 `connect-only` 时，可通过网页遥控，但会话不会上传历史、投影、增量和检查点，后续无法凭这些未同步内容跨机接续。心跳、控制和观看时的终端流仍产生流量。已有会话保留原策略，正在运行的实例沿用启动时冻结的策略。参见[仅遥控协议](design/connect-only.md)。
-
-手动启动 Runner 时，实时同步的有效默认是规范历史正文防抖 5 秒、事件增量防抖 60 秒，且不开启 `--live-projection`：Hub 对话页直接消费约 5 秒防抖的规范历史，投影通道是可选项，只有需要 `/live/projection` 或投影搜索时才显式开启。`--canonical-interval` 留空表示使用引擎默认（会跟随更小的 `--delta-interval`），显式 0 或负数会被拒绝；`--delta-interval` 与 `--checkpoint-interval` 必须非负（0 表示关闭对应周期），`--delta-bytes-per-hour` 必须大于 0。关闭整个实时工作协程请用 `--delta-interval 0`（会同时停止 canonical、delta、基线与投影）。`--session-policy=connect-only` 只影响新建 lineage 的备份策略，已有会话需要管理员在静止状态下切换。`--agent-bin`/`--agent-home` 会完整传入 Runner 启动 Agent 的执行器，不再硬编码 codex/claude。
-
-需要让这台机器**不安装系统 Tailscale 客户端**也能连 Hub 时，增加 `"tailnet": true`；`"tailnet_hostname"` 给出本机在 tailnet 中的节点名，必须同时设置 `tailnet`，且是小写 DNS 标签。首次入网仍需一次性授权（交互登录或 auth key），节点状态保存在数据目录下的 `tailnet/`。Hub 侧对应的内置入口见[部署说明](deployment.md)，细节与待验证项见[内置 Tailscale 节点](design/tailnet-embedding.md)。
-
-Agent 需要经本机代理访问自己的后端时（例如在国内访问 Codex 的 `chatgpt.com`），增加 `"agent_proxy"`，需要额外直连的主机再用 `"agent_no_proxy"`：
-
-```json
-"agent_proxy": "http://127.0.0.1:7890",
-"agent_no_proxy": "10.0.0.0/8"
-```
-
-要点：
-
-- **必须显式配置。** 客户端的「系统代理」只对浏览器这类读 WinINET 的程序生效，Codex/Claude 这类 Agent 不读它；只设系统代理时 Agent 会连不上后端并很快退出（表现为 `Agent 进程退出：exit status 1`）。
-- 回环地址始终直连（`127.0.0.1`、`localhost`、`::1`），因此经本机 Hub 的回环连接不会绕进代理。
-- 代理地址会随启动登记写入数据目录，所以**禁止带用户名口令**、路径、查询或空白；这类配置会被安装工具直接拒绝。
-- 该配置同时用于首次配对和登录自启，重启机器后仍然生效。手动启动时对应 `--agent-proxy`、`--agent-no-proxy`。
-- 只改配置不会追溯影响已在运行的 Agent；需要重新启动该会话。
-
-安装后的自启链路（排障时按此顺序看）：
-
-| 项 | 位置/行为 |
-| --- | --- |
-| 任务 | `AgentRepo Runner-<SID>`，当前用户交互登录、最低权限；运行期间任务状态一直是 `Running`（0x41301），这是守护子进程仍在工作，不是卡住 |
-| 启动器 | 私有副本 `%LOCALAPPDATA%\AgentRepo\Runner\tools\runnerctl.ps1`，任务用 `-ExecutionPolicy Bypass` 运行它，不需要改系统执行策略 |
-| 日志 | `%LOCALAPPDATA%\AgentRepo\Runner\logs\runner.stderr.log` 实时写入 Runner 自己的输出 |
-| 归属 | `ownership.json` 与 `install-receipt.json` 必须一致；不一致时安装工具会拒绝继续，先 `-Action stop` 再处理 |
-
 配置、数据、工具目录不得使用符号链接或 Windows reparse point。POSIX 显式 PATH 条目也要求规范化真实路径；Ubuntu 的 `/bin` 常是符号链接，可使用真实的 `/usr/bin`。只对本工具自己的私有目录设置权限，不对用户原生 Agent home 或整个磁盘递归改权限。发现 `hub/agentrepo.db` 的目录不能当作 Runner 目录。
 
 配置文件的原始内容摘要与安装登记绑定，空白变化也可能触发变更保护。修改配置前先用当前配置执行 `stop`、`uninstall`，再编辑同一个配置路径并重新 `install`；不要先换数据目录让工具去停止另一个实例。若误改配置，停止仍基于安装收据中的旧二进制/目录快照，不用新路径冒充原实例。保留收据，配置路径变更须人工评估，工具不支持任意迁移归属。

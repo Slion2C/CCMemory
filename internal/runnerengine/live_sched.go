@@ -60,64 +60,24 @@ func (l *LiveSync) canonicalTaskExists(lineageID string) bool {
 }
 
 func (l *LiveSync) pendingDeltaTasks(lineageID string) bool {
-	pending, _, err := l.deltaFacts(lineageID)
-	// An unreadable task set must run and diagnose, never be treated as idle.
-	return err != nil || pending
+	tasks, err := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}.Load()
+	if err != nil {
+		return true
+	}
+	for _, task := range tasks {
+		if task.SourceKey == lineageID {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *LiveSync) flows() []liveFlow {
-	flows := []liveFlow{
+	return []liveFlow{
 		{channel: "canonical", backlog: l.canonicalBacklog, run: func(ctx context.Context, t *liveTurn) error { return l.stepCanonical(ctx, t, 1) }},
 		{channel: "delta", backlog: l.deltaBacklog, run: l.runDeltaUnit},
+		{channel: "projection", backlog: l.projectionBacklog, run: l.stepProjection},
 	}
-	// Projection is opt-in: the Hub conversation view reads canonical history, so
-	// a default Runner must not read, sanitize, upload or store a second copy.
-	if l.projectionEnabled {
-		flows = append(flows, liveFlow{channel: "projection", backlog: l.projectionBacklog, run: l.stepProjection})
-	}
-	return flows
-}
-
-// canonicalPending reports canonical record bodies that have not reached the Hub
-// yet. Delta planning and baselines wait for that tail.
-func (l *LiveSync) canonicalPending(t *liveTurn) bool {
-	return t.tr.canonMore || t.tr.canon.pending() || l.canonicalTaskExists(t.s.ID)
-}
-
-// canonicalDue reports canonical bodies that must be sent now: a bounded tail
-// left by an earlier unit, a persisted task, or the canonical quiet period.
-func (l *LiveSync) canonicalDue(t *liveTurn) bool {
-	return t.tr.canonMore || l.canonicalTaskExists(t.s.ID) || t.tr.canon.due(l.canonDB, t.now)
-}
-
-// canonicalBarrierDue forces canonical history before a due delta, so a new delta
-// plan never observes a Hub head that misses the canonical tail.
-func (l *LiveSync) canonicalBarrierDue(t *liveTurn) bool {
-	return !t.canonDone && t.tr.canon.pending() && t.tr.delta.due(l.deltaDB, t.now)
-}
-
-// deltaDebounceDue reports that the delta quiet period elapsed. Planning may
-// still wait for canonical, so the barrier is checked separately.
-func (l *LiveSync) deltaDebounceDue(t *liveTurn) bool {
-	return t.tr.delta.due(l.deltaDB, t.now)
-}
-
-// deltaPlanDue reports that a new delta plan may start: its own debounce expired
-// and canonical history has no unsent tail left.
-func (l *LiveSync) deltaPlanDue(t *liveTurn) bool {
-	return l.deltaDebounceDue(t) && (t.canonDone || !l.canonicalPending(t))
-}
-
-// projectionDue reports the opt-in projection debounce. The scheduling predicate
-// adds the persisted pending envelope, which may replay before any debounce.
-func (l *LiveSync) projectionDue(t *liveTurn) bool {
-	return l.projectionEnabled && t.tr.proj.due(l.projDB, t.now)
-}
-
-// canonicalWorkDue reports either canonical trigger: the channel's own debounce
-// task/tail, or a due delta that must not overtake unsent canonical records.
-func (l *LiveSync) canonicalWorkDue(t *liveTurn) bool {
-	return l.canonicalDue(t) || l.canonicalBarrierDue(t)
 }
 
 func (l *LiveSync) canonicalBacklog(t *liveTurn) bool {
@@ -127,39 +87,25 @@ func (l *LiveSync) canonicalBacklog(t *liveTurn) bool {
 	if l.legacyLiveOutbox(t.s.ID) {
 		return false
 	}
-	return l.canonicalWorkDue(t)
+	return t.tr.canonMore || l.canonicalTaskExists(t.s.ID) ||
+		(!t.canonDone && l.deltaDB.Due(t.now, t.tr.deltaChanged, t.tr.deltaDirty))
 }
 
 func (l *LiveSync) deltaBacklog(t *liveTurn) bool {
-	return l.pendingBaselineTask(t.s.ID) || l.pendingDeltaTasks(t.s.ID) || l.deltaPlanDue(t)
+	return l.pendingBaselineTask(t.s.ID) || l.pendingDeltaTasks(t.s.ID) ||
+		(t.canonDone && l.deltaDB.Due(t.now, t.tr.deltaChanged, t.tr.deltaDirty))
 }
 
 func (l *LiveSync) projectionBacklog(t *liveTurn) bool {
-	if !l.projectionEnabled {
-		return false
-	}
 	pending, err := (livesync.ProjectionStore{Dir: l.dir}).HasPending(t.s.ID)
-	return err != nil || pending || l.projectionDue(t)
+	return err != nil || pending || l.projDB.Due(t.now, t.tr.projChanged, t.tr.projDirty)
 }
 
 func (l *LiveSync) runDeltaUnit(ctx context.Context, t *liveTurn) error {
-	l.ensureDiagnostics(t)
 	if l.pendingBaselineTask(t.s.ID) {
 		err := l.captureBaseline(ctx, t.token, t.s, t.c, t.item)
 		t.failDelta(err)
-		if err != nil {
-			if errors.Is(err, errUnitYield) {
-				// The resumed task queued a background preparation. The wake that
-				// follows must re-enter the scheduler even though no debounce is due.
-				t.tr.deltaYielded = true
-			} else {
-				t.tr.deltaMore = true
-			}
-			return err
-		}
-		// A committed baseline owns the whole source now: no continuation is left.
-		t.tr.deltaMore, t.tr.deltaYielded = false, false
-		return nil
+		return err
 	}
 	if l.pendingDeltaTasks(t.s.ID) {
 		return l.stepDeltaReplay(ctx, t)
@@ -247,25 +193,6 @@ func (l *LiveSync) runRoundsWithFlows(ctx context.Context, turns []*liveTurn, fl
 	return ctx.Err()
 }
 
-// turnActive reports that this pass may do durable work. A turn with no new
-// native signature, no retry marker, no yielded preparation and no in-memory
-// debounce deadline is skipped before any flow runs, so a one-second idle tick
-// stays memory-only: no cursor or task file reads and no status rewrite. Persisted
-// tasks from an older process are discovered on the first pass, whose signature is
-// always new. A pass that queued a background preparation and yielded must stay
-// active even with the same signature and no due debounce: its preparation wake is
-// the only event that will consume the prepared work before a whole DeltaInterval.
-func (l *LiveSync) turnActive(t *liveTurn) bool {
-	tr := t.tr
-	if t.changed || tr.canonMore || tr.deltaMore || tr.projMore {
-		return true
-	}
-	if tr.canonYielded || tr.deltaYielded || tr.projYielded {
-		return true
-	}
-	return tr.canon.due(l.canonDB, t.now) || tr.delta.due(l.deltaDB, t.now) || l.projectionDue(t)
-}
-
 func (l *LiveSync) leasedStates(snap lineage.Snapshot) []lineage.State {
 	var states []lineage.State
 	for _, s := range snap.States {
@@ -278,12 +205,6 @@ func (l *LiveSync) leasedStates(snap lineage.Snapshot) []lineage.State {
 }
 
 func (l *LiveSync) tick(ctx context.Context) {
-	if l.tickHook != nil {
-		l.tickHook()
-	}
-	// Durable task facts belong to this pass only; a mutation below invalidates
-	// the affected lineage, and the next pass reloads the directory.
-	l.beginTaskTick()
 	offer := l.offer.Get()
 	if !offer.Valid || ctx.Err() != nil {
 		return
@@ -293,27 +214,18 @@ func (l *LiveSync) tick(ctx context.Context) {
 	states := l.leasedStates(snap)
 	turns := make([]*liveTurn, 0, len(states))
 	byLineage := make(map[string]*liveTurn, len(states))
-	// One source snapshot per pass, indexed by NativeKey: every leased copy is
-	// resolved from memory instead of re-walking the native homes and
-	// EvalSymlinks per lineage on every one-second tick.
-	var lookup *liveSourceLookup
-	if len(states) > 0 {
-		lookup = l.sourceLookup(ctx, snap.Runtime.DeviceID)
-	}
 	for _, s := range states {
 		if ctx.Err() != nil {
 			return
 		}
-		t, err := l.observeTurn(ctx, now, token, snap, s, lookup)
+		t, err := l.observeTurn(ctx, now, token, snap, s)
 		var sourceErr *liveSourceError
 		if errors.As(err, &sourceErr) {
 			log.Printf("live source unavailable (%s): %v", s.ID, sourceErr)
 		}
 		if t != nil {
+			turns = append(turns, t)
 			byLineage[s.ID] = t
-			if l.turnActive(t) {
-				turns = append(turns, t)
-			}
 		}
 	}
 	if err := l.runRoundsWithFlows(ctx, turns, l.flows()); err != nil {
@@ -321,10 +233,6 @@ func (l *LiveSync) tick(ctx context.Context) {
 	} else {
 		l.logResume("调度")
 	}
-	// Reclaim local artifacts before the diagnostic writes: the pass has already
-	// persisted this tick's tasks, so anything a scheduled unit saved is in the
-	// reference set.
-	l.collectLocalGarbage(ctx, now)
 	for _, s := range states {
 		if t := byLineage[s.ID]; t != nil {
 			l.finishTurn(t)
@@ -332,34 +240,5 @@ func (l *LiveSync) tick(ctx context.Context) {
 		reportCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		l.reportDiagnostic(reportCtx, now, token, s)
 		cancel()
-	}
-}
-
-// collectLocalGarbage reclaims local live artifacts that no pending work can
-// still use. It runs on the worker goroutine, so no scheduled unit is
-// concurrently reading the cursor or staged directories. The cadence is
-// deliberately much slower than a tick; a failure only pauses the pass, because
-// these are cache-like files and a missing reclaim never blocks an upload.
-func (l *LiveSync) collectLocalGarbage(ctx context.Context, now time.Time) {
-	if now.Before(l.gcNext) {
-		return
-	}
-	l.gcNext = now.Add(liveGCCadence)
-	if err := ctx.Err(); err != nil {
-		return
-	}
-	staged, err := (livesync.TaskStore{Dir: l.deltaTaskDir()}).CollectStagedDependencyObjects(ctx, now, liveGCStagedAge)
-	if err != nil {
-		log.Printf("live 依赖暂存回收暂缓：%v", err)
-	} else if staged > 0 {
-		log.Printf("live 已回收无引用依赖暂存：%d", staged)
-	}
-	cursors, err := (livesync.BlobCursorStore{Dir: filepath.Join(l.dir, "blob-cursors")}).CollectFinished(ctx, now)
-	if err != nil {
-		log.Printf("live 上传游标回收暂缓：%v", err)
-		return
-	}
-	if cursors.BlobCursors > 0 {
-		log.Printf("live 已回收完成/过期上传游标：%d（限流记录 %d）", cursors.BlobCursors, cursors.BlobRetryRecords)
 	}
 }

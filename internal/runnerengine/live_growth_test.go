@@ -78,9 +78,6 @@ type growthHub struct {
 	badReceipt    func(*lineage.LiveReceipt)
 	// checkpoints are the checkpoint IDs stored by checkpoint.put.
 	checkpoints map[string]bool
-	// batchErr makes canonical history.batch fail before applying, as a transient
-	// Hub rejection would. Tests clear it to observe recovery.
-	batchErr error
 }
 
 // ProtocolLivePublish stands in for the liveHub's live.publish. It refuses a batch that
@@ -183,9 +180,6 @@ func (h *growthHub) ProtocolAction(_ context.Context, _ string, q lineage.Reques
 		}
 	}
 	if q.Action == "history.batch" {
-		if h.batchErr != nil {
-			return lineage.Result{}, h.batchErr
-		}
 		h.batchIDs = append(h.batchIDs, q.BatchID)
 		// A batch already committed under this ID returns its receipt, as the liveHub
 		// does, and does not move the head or count bytes again.
@@ -258,7 +252,7 @@ func TestLiveGrowthUploadsOnlyNewBytesAcrossRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	// LiveBootstrap is explicit: the first full baseline is a visible, authorised step.
-	cfg := Config{DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}), DeltaInterval: livesync.DefaultDeltaInterval, CanonicalInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30, LiveBootstrap: true, LiveProjection: true}
+	cfg := Config{DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}), DeltaInterval: livesync.DefaultDeltaInterval, DeltaBytesPerHour: 1 << 30, LiveBootstrap: true}
 	src := fixedSource{items: []sessions.Session{item}}
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
 	p := runnerProtocol(cfg, src, nil, nil, adapters)

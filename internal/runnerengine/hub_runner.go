@@ -111,9 +111,13 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 		source.Remember(item)
 		return item, true, nil
 	}
-	p.PrepareStep = func(ctx context.Context, token string, p *runner.ProtocolRunner, snap lineage.Snapshot) error {
+	p.Prepare = func(ctx context.Context, token string, p *runner.ProtocolRunner) error {
 		rt := p.Runtime()
 		items, spaces, err := source.Snapshot(ctx, rt.DeviceID)
+		if err != nil {
+			return err
+		}
+		snap, err := transport.ProtocolSnapshot(ctx, token)
 		if err != nil {
 			return err
 		}

@@ -13,10 +13,12 @@ import (
 // lives in its state so there is no parallel session table.
 func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, error) {
 	out := []SessionView{}
-	var changed []State
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		if caller.Principal == "" {
 			return ErrForbidden
+		}
+		if _, err := migrateWorkspaceCatalog(tx, s.now().UTC()); err != nil {
+			return err
 		}
 		states, err := tx.States()
 		if err != nil {
@@ -34,25 +36,14 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 			if state.HiddenBranch() || !visible(caller, state.RepoKey) {
 				continue
 			}
-			// A display repair (fork metadata, expired lease) is sampled in
-			// memory; persistReadFences commits the states it actually changed
-			// after this read, so an idle list poll never touches the writer.
-			before, err := persistedStateKey(state)
-			if err != nil {
-				return err
-			}
 			if err = inheritForkMetadata(tx, &state); err != nil {
 				return err
 			}
 			if err = Expire(tx, &state, s.now().UTC()); err != nil {
 				return err
 			}
-			after, err := persistedStateKey(state)
-			if err != nil {
+			if err = tx.PutState(state); err != nil {
 				return err
-			}
-			if after != before {
-				changed = append(changed, state)
 			}
 			view := SessionView{Branches: branchViews(states, state.ID, s.now().UTC()), State: state, RepoKey: state.RepoKey, Workspace: workspaceFor(state, rows), Copies: []Copy{}}
 			view.ID = state.ID
@@ -73,16 +64,12 @@ func (s *Service) Sessions(ctx context.Context, caller Caller) ([]SessionView, e
 		})
 		return nil
 	})
-	if err == nil {
-		err = s.persistReadFences(ctx, changed, true)
-	}
 	return out, err
 }
 
 func (s *Service) Session(ctx context.Context, caller Caller, id string) (SessionView, error) {
 	var view SessionView
-	var changed []State
-	err := s.readTransaction(ctx, func(tx ReadTransaction) error {
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(id)
 		if err != nil {
 			return err
@@ -93,22 +80,14 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		if !visible(caller, state.RepoKey) {
 			return ErrForbidden
 		}
-		before, err := persistedStateKey(state)
-		if err != nil {
-			return err
-		}
 		if err = inheritForkMetadata(tx, &state); err != nil {
 			return err
 		}
 		if err = Expire(tx, &state, s.now().UTC()); err != nil {
 			return err
 		}
-		after, err := persistedStateKey(state)
-		if err != nil {
+		if err = tx.PutState(state); err != nil {
 			return err
-		}
-		if after != before {
-			changed = append(changed, state)
 		}
 		copies, err := tx.Copies()
 		if err != nil {
@@ -132,9 +111,6 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 		}
 		return nil
 	})
-	if err == nil {
-		err = s.persistReadFences(ctx, changed, true)
-	}
 	return view, err
 }
 
@@ -559,12 +535,6 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 		if err = Expire(tx, &state, now); err != nil {
 			return err
 		}
-		// A connect-only lineage never freezes a native package, so there is no
-		// cloud checkpoint to request. It is a terminal answer, not a retryable
-		// conflict: the operator must change the session policy first.
-		if state.ConnectOnly() {
-			return ErrTransportPolicy
-		}
 		if old := state.CheckpointRequest; old != nil {
 			if old.ID == requestID {
 				out = *old
@@ -683,7 +653,7 @@ type handoffSummaryCollector interface {
 // turns an arbitrary request into recovery authority.
 func (s *Service) ApprovedRecovery(ctx context.Context, caller Caller, q Request) bool {
 	approved := false
-	_ = s.readTransaction(ctx, func(tx ReadTransaction) error {
+	_ = s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
 		state, err := tx.State(q.LineageID)
 		if err != nil {
 			return err
@@ -707,11 +677,6 @@ func (s *Service) ForkSession(ctx context.Context, caller Caller, parent, id, ch
 		}
 		if state.HiddenBranch() {
 			return ErrConflict
-		}
-		// A fork is a cloud-side branch of a checkpoint that a connect-only
-		// lineage never uploaded; it must be refused before any child row exists.
-		if state.ConnectOnly() {
-			return ErrTransportPolicy
 		}
 		if old, e := tx.State(id); e == nil {
 			if old.Parent == nil || old.Parent.LineageID != parent || (checkpointID != "" && old.Parent.CheckpointID != checkpointID) {
@@ -840,7 +805,7 @@ func workspaceFor(state State, rows []Listening) *sessions.RepoWorkspace {
 
 // Older automatic forks omitted product metadata. Recover it from ancestry
 // before applying display defaults, and let the caller persist the repair.
-func inheritForkMetadata(tx ReadTransaction, state *State) error {
+func inheritForkMetadata(tx Transaction, state *State) error {
 	parent := state.Parent
 	seen := map[string]bool{state.ID: true}
 	for parent != nil && (state.Agent == "" || state.Title == "") {

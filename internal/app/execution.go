@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"agentrepo/internal/platform/processjob"
@@ -33,44 +32,15 @@ func agentTranscript(cfg Config, agent string) sessions.TranscriptAdapter {
 	return nil
 }
 
-// runnerTerminalManager builds the launch registry of a Runner. Every Agent
-// executable comes from the catalogue, which merged --agent-bin/--agent-home
-// over the legacy per-Agent flags; hard-coding codex/claude here used to drop
-// a generic --agent-bin mapping on the Runner process-launch path.
-func runnerTerminalManager(cfg Config) (*terminal.Manager, error) {
-	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
-	if err != nil {
-		return nil, err
-	}
-	agentEnv, err := agentEnvironment(cfg)
-	if err != nil {
-		return nil, err
-	}
-	manager.AgentEnv = agentEnv
-	// The Runner shares its native homes with Local mode on this machine, so the
-	// cross-instance fence must name this side as the Runner.
-	manager.SharedLockDir = cfg.SharedLockDir
-	manager.OwnerMode = terminal.OwnerModeRunner
-	cfg.configureTerminal(manager)
-	return manager, nil
-}
-
 func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubclient.ControlClient, workerExecutable string) (*runner.Executor, error) {
-	manager, err := runnerTerminalManager(cfg)
+	manager, err := terminal.New(cfg.DataDir, cfg.commandAdapters()...)
 	if err != nil {
 		return nil, err
 	}
 	if workerExecutable != "" {
 		manager.Self = workerExecutable
 	}
-	// The Manager's Open hook is a field on the shared launch registry. Runner
-	// starts are serialised by runner.Executor today, but installing the hook and
-	// calling Launch must be one critical section anyway: two concurrent starts
-	// would otherwise overwrite the closure that captures this start's process
-	// job and could launch the same session through another start's hook. The
-	// per-session reservation in Manager.Launch still refuses a second live
-	// worker for the same native copy.
-	var startMu sync.Mutex
+	cfg.configureTerminal(manager)
 	find := func(ctx context.Context, r sessions.RunView) (sessions.Session, error) {
 		if r.Home != "" {
 			catalog := cfg.agentCatalog()
@@ -122,7 +92,6 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 			var job *processjob.Job
 			var creationErr error
 			attempted := false
-			startMu.Lock()
 			manager.Open = func(self, path string) error {
 				attempted = true
 				env := []string{}
@@ -157,7 +126,6 @@ func runnerExecutor(cfg Config, source runner.WorkspaceSource, transport *hubcli
 				}
 			}
 			launch, err := manager.Launch(item.Key, item.Agent, item.ID, item.CWD, item.Home)
-			startMu.Unlock()
 			if err != nil {
 				if job != nil {
 					return nil, (runnerengine.NewProcess(job, manager, launch.ID)).StartFailure(err)

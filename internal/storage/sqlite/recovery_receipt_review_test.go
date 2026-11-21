@@ -43,14 +43,6 @@ func TestRecoveryReceiptHistoryAdvance(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if r.Summary != nil {
-				// A bounded history receipt carries no state snapshot at all, so it
-				// cannot advertise READY; replay rebuilds the state from the row.
-				if r.Summary.Result.State != nil || r.Result.State != nil {
-					t.Fatalf("summary receipt embeds a state snapshot: %+v", r)
-				}
-				continue
-			}
 			assertReceiptNotReady(t, r.Result)
 		}
 		return nil

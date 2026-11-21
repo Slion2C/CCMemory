@@ -46,10 +46,10 @@ func TestStateParseVersionAndAuth(t *testing.T) {
 }
 
 func TestStateExportRenderAndRestoreAcrossCWD(t *testing.T) {
-	srcHome := canonicalAgentDir(t, t.TempDir())
-	dstHome := canonicalAgentDir(t, t.TempDir())
-	srcCWD := canonicalAgentDir(t, filepath.Join(t.TempDir(), "repo-alpha"))
-	dstCWD := canonicalAgentDir(t, filepath.Join(t.TempDir(), "repo-beta"))
+	srcHome := t.TempDir()
+	dstHome := t.TempDir()
+	srcCWD := filepath.Join(t.TempDir(), "repo-alpha")
+	dstCWD := filepath.Join(t.TempDir(), "repo-beta")
 	if err := os.MkdirAll(srcCWD, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -166,18 +166,4 @@ func TestStateExportRenderAndRestoreAcrossCWD(t *testing.T) {
 	if err := engine.ApplyRestore(context.Background(), plan); err == nil {
 		t.Fatalf("expected conflict error when target DB differs")
 	}
-}
-
-// canonicalAgentDir creates a directory and resolves the short 8.3 path some
-// Windows CI temp directories use, so restored and expected paths compare equal.
-func canonicalAgentDir(t *testing.T, path string) string {
-	t.Helper()
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resolved
 }

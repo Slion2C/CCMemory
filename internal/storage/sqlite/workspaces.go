@@ -34,13 +34,33 @@ func (s *Store) ListActiveSessions(ctx context.Context) ([]sessions.Session, err
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, assembleActiveSession(item, id, name, role))
+		item = sessions.EnsureLocalSessionIdentity(id, item)
+		item.DeviceID = id
+		item.DeviceName = name
+		item.SyncKey = item.Key
+		if role != "local" {
+			item.Key = "device:" + id + ":" + item.Key
+		}
+		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	sortSessions(out)
 	return out, nil
+}
+
+func (s *Store) ActiveSession(ctx context.Context, key string) (sessions.Session, bool, error) {
+	items, err := s.ListActiveSessions(ctx)
+	if err != nil {
+		return sessions.Session{}, false, err
+	}
+	for _, item := range items {
+		if item.Key == key {
+			return item, true, nil
+		}
+	}
+	return sessions.Session{}, false, nil
 }
 
 // Workspaces exposes only active devices. observation_json has already been

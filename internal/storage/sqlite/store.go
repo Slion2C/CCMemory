@@ -83,12 +83,6 @@ func Open(path string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	// An upgraded database may carry every lease-renewal receipt its Runners ever
-	// sent. Bound them before serving, so the Hub stops growing on idle installs.
-	if err := s.PruneEphemeralReceipts(ctx); err != nil {
-		_ = s.Close()
-		return nil, err
-	}
 
 	readDSN, err := fileDSN(path, readerQuery())
 	if err != nil {

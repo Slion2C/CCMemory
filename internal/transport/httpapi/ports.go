@@ -111,14 +111,3 @@ type RepositoryDirectory interface {
 type SessionAuthorizer interface {
 	Authorize([]string, string) (sessions.Session, bool, error)
 }
-
-// SessionKeyAuthorizer is the exact-key optimization of SessionAuthorizer used
-// on hot paths (terminal keystrokes, viewer heartbeats, execution visibility).
-// It must answer for one session key without materializing the whole directory
-// snapshot, and it must apply the same repository boundary as the snapshot
-// path: admin/full-grant bypass, exact repo-key match, and legacy display-name
-// or project-path alias resolution. The composition root injects it; a Server
-// without one keeps the historical full-snapshot behaviour.
-type SessionKeyAuthorizer interface {
-	AuthorizeSessionKey(ctx context.Context, repos []string, key string) (sessions.Session, bool, error)
-}

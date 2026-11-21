@@ -221,7 +221,7 @@ func TestLiveQuotaStaysPendingUntilACKThenClears(t *testing.T) {
 	id := "quota-status"
 	now := time.Now()
 	throttled := &hubclient.BlobThrottleError{RetryAfter: time.Minute}
-	l.recordLiveStatus(id, liveStatusWrite{now: now, size: 100, errors: liveChannelErrors{delta: throttled}})
+	l.recordLiveStatus(id, now, 100, liveChannelStatus{}, liveChannelStatus{}, nil, throttled)
 	s := statusFor(t, l, id)
 	if s.Delta.Error != hubclient.ErrBlobThrottled.Error() || s.Delta.LastAck != nil {
 		t.Fatalf("throttle wait status = %+v", s.Delta)
@@ -230,7 +230,7 @@ func TestLiveQuotaStaysPendingUntilACKThenClears(t *testing.T) {
 		t.Fatalf("wire code = %q, want quota", got)
 	}
 
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(time.Minute), size: 100})
+	l.recordLiveStatus(id, now.Add(time.Minute), 100, liveChannelStatus{}, liveChannelStatus{}, nil, nil)
 	s = statusFor(t, l, id)
 	if s.Delta.Error != hubclient.ErrBlobThrottled.Error() {
 		t.Fatalf("successful request without ACK cleared quota: %+v", s.Delta)
@@ -239,7 +239,7 @@ func TestLiveQuotaStaysPendingUntilACKThenClears(t *testing.T) {
 	if err := (livesync.LedgerStore{Dir: l.dir}).Save(id, livesync.Ledger{Offset: 100, LivePublished: "new"}); err != nil {
 		t.Fatal(err)
 	}
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(2 * time.Minute), size: 100})
+	l.recordLiveStatus(id, now.Add(2*time.Minute), 100, liveChannelStatus{}, liveChannelStatus{}, nil, nil)
 	s = statusFor(t, l, id)
 	if s.Delta.Error != "" || s.Delta.LastAck == nil || diagnosticChannel(s.Delta).ErrorCode != "none" {
 		t.Fatalf("ACK did not clear quota: %+v", s.Delta)

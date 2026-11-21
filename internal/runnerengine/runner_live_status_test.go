@@ -32,7 +32,7 @@ func TestLiveChannelStatusDeltaBaselineAckCanRebaseToSmallerOffset(t *testing.T)
 	if err := (livesync.LedgerStore{Dir: l.dir}).Save(id, ledger); err != nil {
 		t.Fatal(err)
 	}
-	l.recordLiveStatus(id, liveStatusWrite{now: time.Now(), size: 100, beforeDelta: before})
+	l.recordLiveStatus(id, time.Now(), 100, liveChannelStatus{}, before, nil, nil)
 	s := statusFor(t, l, id)
 	if s.Delta.LastAck == nil || s.Delta.BaselineID != "new" || s.Delta.GenerationKnown || s.Delta.AckOffset != 100 {
 		t.Fatalf("rebase diagnostic: %+v", s.Delta)
@@ -139,77 +139,6 @@ func TestLiveChannelStatusDiagnosticWriteFailureDoesNotVetoAck(t *testing.T) {
 	state, err := (livesync.ProjectionStore{Dir: l.dir}).LoadState(f.hub.state.ID)
 	if err != nil || state.Offset != mustSize(t, f.file) {
 		t.Fatalf("ACK lost to diagnostic IO: %+v %v", state, err)
-	}
-}
-
-// A delta's own error is never cleared just because canonical recovered, even
-// when both happen to carry identical text.
-func TestLiveStatusDeltaOwnErrorSurvivesCanonicalRecovery(t *testing.T) {
-	l := &LiveSync{dir: t.TempDir()}
-	id := "prov-own-delta"
-	now := time.Now()
-	own := errors.New("connection reset")
-	l.recordLiveStatus(id, liveStatusWrite{now: now, size: 100, errors: liveChannelErrors{canonical: own, delta: own}})
-	s := statusFor(t, l, id)
-	if s.Delta.Error != own.Error() || s.Delta.ErrorOrigin != "" {
-		t.Fatalf("delta-owned error provenance = %+v", s.Delta)
-	}
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(time.Second), size: 100, canonicalSettled: true})
-	s = statusFor(t, l, id)
-	if s.Delta.Error != own.Error() || s.Delta.ErrorOrigin != "" {
-		t.Fatalf("canonical recovery cleared a delta-owned error: %+v", s.Delta)
-	}
-	if s.Canonical.Error != "" {
-		t.Fatalf("canonical row kept the stale error: %+v", s.Canonical)
-	}
-}
-
-// A canonical failure mirrored on the delta row is owned by canonical: only a
-// successful canonical step clears it, never an idle or preparation-yield pass.
-func TestLiveStatusCanonicalMirrorClearsOnlyAfterSettled(t *testing.T) {
-	l := &LiveSync{dir: t.TempDir()}
-	id := "prov-canonical"
-	now := time.Now()
-	blocking := errors.New("hub refused the canonical batch")
-	l.recordLiveStatus(id, liveStatusWrite{now: now, size: 100, errors: liveChannelErrors{canonical: blocking}})
-	s := statusFor(t, l, id)
-	if s.Canonical.Error != blocking.Error() {
-		t.Fatalf("canonical error missing: %+v", s.Canonical)
-	}
-	if s.Delta.Error != blocking.Error() || s.Delta.ErrorOrigin != livesync.ErrorOriginCanonical {
-		t.Fatalf("canonical mirror provenance = %+v", s.Delta)
-	}
-	// Idle/yield pass: canonical reported no error, but unsent work remains and
-	// canonical was not settled, so both rows keep the unresolved error.
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(time.Second), size: 100, canonicalPendingWork: true})
-	s = statusFor(t, l, id)
-	if s.Canonical.Error != blocking.Error() {
-		t.Fatalf("idle pass cleared an unresolved canonical error: %+v", s.Canonical)
-	}
-	if s.Delta.Error != blocking.Error() || s.Delta.ErrorOrigin != livesync.ErrorOriginCanonical {
-		t.Fatalf("idle pass cleared the canonical mirror: %+v", s.Delta)
-	}
-	// A successful canonical step clears canonical and its mirror.
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(2 * time.Second), size: 100, canonicalSettled: true})
-	s = statusFor(t, l, id)
-	if s.Canonical.Error != "" || s.Delta.Error != "" || s.Delta.ErrorOrigin != "" {
-		t.Fatalf("settled canonical did not clear both rows: canonical=%+v delta=%+v", s.Canonical, s.Delta)
-	}
-}
-
-// With no unsent canonical work left, an older canonical error is historical and
-// clears even without a settled step in this pass.
-func TestLiveStatusCanonicalErrorClearsWhenNoPendingWork(t *testing.T) {
-	l := &LiveSync{dir: t.TempDir()}
-	id := "prov-no-work"
-	now := time.Now()
-	l.recordLiveStatus(id, liveStatusWrite{now: now, size: 100, errors: liveChannelErrors{canonical: errors.New("budget exhausted")}})
-	if s := statusFor(t, l, id); s.Canonical.Error == "" {
-		t.Fatal("canonical error missing")
-	}
-	l.recordLiveStatus(id, liveStatusWrite{now: now.Add(time.Second), size: 100})
-	if s := statusFor(t, l, id); s.Canonical.Error != "" {
-		t.Fatalf("canonical error without pending work survived: %+v", s.Canonical)
 	}
 }
 

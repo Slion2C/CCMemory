@@ -19,8 +19,7 @@ Agent 自己上报这些事件，同时提供权威的 `sessionId` 绑定。
 
 ```
 worker 启动
-  └─ listenWorkerChannel → 控制面用 controlToken（/input、/checkpoint-gate、/pause、/terminal）
-  └─ POST /hook 只接受独立的 hookToken（回环 + 随机 Bearer）
+  └─ listenWorkerChannel → POST /hook（回环 + 随机 Bearer）
   └─ hookInjection(agent, endpoint)
        ├─ env: AGENTREPO_HOOK_ADDR / _TOKEN / _LAUNCH   （两种 Agent 都有）
        └─ claude: --settings <JSON>                      （进程级，仅本次启动）
@@ -32,11 +31,6 @@ Agent 触发 Hook
   └─ Hook 报告（15s 内）优先；否则 transcript 推断
   └─ Hook 给出的 sessionId 直接绑定（权威），否则用启动前快照排除法
 ```
-
-Hook Token 是**独立的最小权限密钥**：控制面（`/input`、`/checkpoint-gate`、`/pause`、`GET /terminal`）使用
-`.endpoint` 里的 controlToken，只有 `POST /hook` 接受通过 `AGENTREPO_HOOK_TOKEN` 注入 Agent 的
-hookToken。Agent 或 Hook 脚本读取环境变量只能上报活动，不能向自身 PTY 注入输入、读取终端输出或抢占
-checkpoint 锁。
 
 ## 事件与活动态
 

@@ -123,7 +123,8 @@ test("顶栏启动 Hub：表单校验、启动、打开链接与停止", async (
 test("数据目录可通过本机目录选择器填写", async ({ page }) => {
   await page.route("**/api/hub-launcher", (route) =>
     route.fulfill({ json: stopped }),
-  );  await page.route("**/api/pick-directory", (route) =>
+  );
+  await page.route("**/api/pick-directory", (route) =>
     route.request().method() === "POST"
       ? route.fulfill({ json: { id: "pick-hub", status: "pending" } })
       : route.fallback(),
@@ -140,55 +141,6 @@ test("数据目录可通过本机目录选择器填写", async ({ page }) => {
     "D:\\picked-hub",
   );
   await expect(page.getByTestId("hub-launcher-browse")).toBeEnabled();
-});
-
-test("异步到达的默认数据目录回填空输入框", async ({ page }) => {
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route("**/api/hub-launcher", async (route) => {
-    if (route.request().method() !== "GET") return route.fallback();
-    await gate;
-    await route.fulfill({
-      json: { ...stopped, defaultDataDir: "D:\\async-default-hub" },
-    });
-  });
-
-  await page.goto(server!.url);
-  await page.getByTestId("hub-launcher-open").click();
-  await page.getByTestId("hub-launcher-change").click();
-  // The status request is still in flight: the field starts empty.
-  await expect(page.getByTestId("hub-launcher-dir")).toHaveValue("");
-  release();
-  await expect(page.getByTestId("hub-launcher-dir")).toHaveValue(
-    "D:\\async-default-hub",
-  );
-});
-
-test("异步默认目录不覆盖用户已编辑的数据目录", async ({ page }) => {
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route("**/api/hub-launcher", async (route) => {
-    if (route.request().method() !== "GET") return route.fallback();
-    await gate;
-    await route.fulfill({
-      json: { ...stopped, defaultDataDir: "D:\\async-default-hub" },
-    });
-  });
-
-  await page.goto(server!.url);
-  await page.getByTestId("hub-launcher-open").click();
-  await page.getByTestId("hub-launcher-change").click();
-  await page.getByTestId("hub-launcher-dir").fill("D:\\typed-hub");
-  release();
-  // Give the late status response time to render before asserting it lost.
-  await page.waitForTimeout(300);
-  await expect(page.getByTestId("hub-launcher-dir")).toHaveValue(
-    "D:\\typed-hub",
-  );
 });
 
 test("检测到外部 Hub 时确认后可以关闭", async ({ page }) => {

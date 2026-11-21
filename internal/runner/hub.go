@@ -153,14 +153,8 @@ func (p *ProtocolRunner) Initialize(ctx context.Context, id, run, agent, home, c
 	return nil
 }
 func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) error {
-	// A reservation lasts a minute, so the initializing heartbeat is renewed on
-	// the same throttled schedule as a lease. Discovery still runs every pass.
-	key := initRenewalKey(r.Run.ID)
-	if p.renewalDue(key) {
-		if _, err := p.action(ctx, lineage.Request{Action: "init.heartbeat", LineageID: r.LineageID, RunID: r.Run.ID}); err != nil {
-			return err
-		}
-		p.noteRenewed(key)
+	if _, err := p.action(ctx, lineage.Request{Action: "init.heartbeat", LineageID: r.LineageID, RunID: r.Run.ID}); err != nil {
+		return err
 	}
 	item, found, err := p.DiscoverNew(ctx, r)
 	if err != nil {
@@ -205,7 +199,6 @@ func (p *ProtocolRunner) advanceInitial(ctx context.Context, r ProtocolReceipt) 
 	r.Copy = c
 	r.Run = res.State.Runs[r.Run.ID]
 	r.Claim = res.State.Lease.Claim
-	p.noteLeaseState(*res.State)
 	r.Phase = "running"
 	if err = p.save(r); err != nil {
 		return err
@@ -248,13 +241,6 @@ func (p *ProtocolRunner) CanResumeLocal(ctx context.Context, item sessions.Sessi
 		return false, err
 	}
 	if len(win.Transcript.Lines) == 0 && !win.More {
-		// An empty window at a non-empty Hub head is only a valid local resume when
-		// the native file actually reaches that head. A shorter local copy (for
-		// example a fresh handoff target that has not restored yet) must not be
-		// treated as current merely because the window contains no lines.
-		if s.HistoryHead.Records > 0 && win.ObservedSize < s.HistoryHead.Offset {
-			return false, nil
-		}
 		return true, nil
 	}
 	return s.Lease == nil || (s.Lease.Runtime == p.runtime && s.Lease.CopyID == c.ID), nil

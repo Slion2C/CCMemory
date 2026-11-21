@@ -436,13 +436,6 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // a time, so open and close it for each group instead of expecting it to be
     // permanently visible in the sidebar.
     for (const group of await groups.all()) {
-      // The project heading itself carries the local-only badge; the details
-      // panel repeats it, so assert the visible one rather than a strict count.
-      await expect(group.locator(".repo-local-only:visible")).toHaveText(
-        "仅限本机",
-      );
-      // Open the details panel as well and assert the badge it renders, then
-      // close it so the next group starts from the same state.
       await group.locator("summary[aria-label='项目选项：app']").click();
       await group.getByRole("button", { name: "项目详情" }).click();
       await expect(group.getByTestId("repo-local-only")).toBeVisible();

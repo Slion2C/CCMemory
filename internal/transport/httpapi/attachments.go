@@ -11,11 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"agentrepo/internal/devices"
-	"agentrepo/internal/promptattachments"
 )
 
 const (
@@ -41,10 +39,26 @@ func imageMIME(data []byte) string {
 }
 
 func cleanAttachmentName(name string) string {
-	// The store owns the rule so Hub-side names and Runner-side file names can
-	// never diverge. It rejects empty/dot/dot-dot names and path separators and
-	// truncates on rune boundaries.
-	return promptattachments.CleanName(name)
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, "\\", "/")
+	if index := strings.LastIndex(name, "/"); index >= 0 {
+		name = name[index+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`<>:"|?*`, r) {
+			return '-'
+		}
+		return r
+	}, name)
+	name = strings.TrimRight(name, ". ")
+	if len(name) > 128 {
+		ext := ""
+		if index := strings.LastIndex(name, "."); index >= 0 {
+			ext = name[index:]
+		}
+		name = name[:128-len(ext)] + ext
+	}
+	return name
 }
 
 func randomRequestID() string {
@@ -111,21 +125,12 @@ func (s *Server) promptAttachmentDownload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer reader.Close()
-	seekable, ok := reader.(io.ReadSeeker)
-	if !ok {
-		fail(w, http.StatusInternalServerError, "附件不可读取")
-		return
-	}
-	// A download is a long-lived response. Route it through the shared
-	// authenticated-content helper: it clears the server write deadline, keeps
-	// revalidating the caller (a revoked session or device token interrupts the
-	// transfer) and streams the file instead of buffering it. The old handler
-	// copied the body without either safeguard.
 	w.Header().Set("Content-Type", attachment.MIME)
+	w.Header().Set("Content-Length", fmt.Sprint(attachment.Size))
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+strings.ReplaceAll(attachment.Name, "\"", "")+"\"")
-	w.Header().Set("X-Content-SHA256", attachment.SHA256)
-	w.Header().Set("Accept-Ranges", "bytes")
-	s.serveAuthenticatedContent(w, r, attachment.Name, attachment.CreatedAt, seekable, func() { _ = reader.Close() })
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, reader)
 }
 
 func (s *Server) promptAttachmentMaterialize(w http.ResponseWriter, r *http.Request) {
@@ -204,80 +209,21 @@ func (s *Server) unregisterPromptCommands(deviceID string, commands chan devices
 	}
 }
 
-// pendingAttachment records which device a materialize request was sent to.
-// A callback for the same RequestID arriving on another Runner's control
-// connection must not resolve it: RequestIDs are guessable enough to let one
-// paired Runner hijack another device's pending attachment.
-type pendingAttachment struct {
-	DeviceID string
-}
-
-type pendingAttachmentKey struct {
-	server    *Server
-	requestID string
-}
-
-// pendingAttachments maps a pending request to its owner. It is package-level
-// because Server is owned by another part of this package; entries are removed
-// when the request resolves, fails or times out, so it does not grow unbounded.
-var pendingAttachments = struct {
-	sync.Mutex
-	items map[pendingAttachmentKey]pendingAttachment
-}{items: map[pendingAttachmentKey]pendingAttachment{}}
-
-func rememberPendingAttachment(server *Server, requestID, deviceID string) {
-	pendingAttachments.Lock()
-	pendingAttachments.items[pendingAttachmentKey{server: server, requestID: requestID}] = pendingAttachment{DeviceID: deviceID}
-	pendingAttachments.Unlock()
-}
-
-func takePendingAttachment(server *Server, requestID string) (pendingAttachment, bool) {
-	key := pendingAttachmentKey{server: server, requestID: requestID}
-	pendingAttachments.Lock()
-	pending, ok := pendingAttachments.items[key]
-	delete(pendingAttachments.items, key)
-	pendingAttachments.Unlock()
-	return pending, ok
-}
-
-func forgetPendingAttachment(server *Server, requestID string) {
-	key := pendingAttachmentKey{server: server, requestID: requestID}
-	pendingAttachments.Lock()
-	delete(pendingAttachments.items, key)
-	pendingAttachments.Unlock()
-}
-
-// resolvePromptAttachment resolves one attachment.result callback. The optional
-// authenticated device ID is the identity of the Runner control channel that
-// delivered the callback (server.runnerSocket's device.ID). A callback without a
-// verified identity, or one whose identity is not the pending request's target
-// device, is dropped. Failing closed lets the legitimate request time out
-// instead of letting a forged callback win.
-func (s *Server) resolvePromptAttachment(result devices.PromptAttachment, authenticatedDeviceID ...string) {
-	pending, pendingOK := takePendingAttachment(s, result.RequestID)
+func (s *Server) resolvePromptAttachment(result devices.PromptAttachment) {
 	s.promptCommandMu.Lock()
 	waiter := s.promptWaiters[result.RequestID]
 	delete(s.promptWaiters, result.RequestID)
 	s.promptCommandMu.Unlock()
-	if !pendingOK || waiter == nil {
-		return
-	}
-	var sender string
-	if len(authenticatedDeviceID) > 0 {
-		sender = authenticatedDeviceID[0]
-	}
-	if pending.DeviceID == "" || sender == "" || pending.DeviceID != sender {
-		return
-	}
-	select {
-	case waiter <- result:
-	default:
+	if waiter != nil {
+		select {
+		case waiter <- result:
+		default:
+		}
 	}
 }
 
 func (s *Server) materializePromptAttachment(ctx context.Context, deviceID string, attachment devices.PromptAttachment) (devices.PromptAttachment, error) {
 	waiter := make(chan devices.PromptAttachment, 1)
-	rememberPendingAttachment(s, attachment.RequestID, deviceID)
 	s.promptCommandMu.Lock()
 	if s.promptWaiters == nil {
 		s.promptWaiters = map[string]chan devices.PromptAttachment{}
@@ -286,7 +232,6 @@ func (s *Server) materializePromptAttachment(ctx context.Context, deviceID strin
 	commands := s.promptCommands[deviceID]
 	s.promptCommandMu.Unlock()
 	defer func() {
-		forgetPendingAttachment(s, attachment.RequestID)
 		s.promptCommandMu.Lock()
 		if s.promptWaiters[attachment.RequestID] == waiter {
 			delete(s.promptWaiters, attachment.RequestID)
