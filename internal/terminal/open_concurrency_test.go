@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,13 @@ func TestConcurrentLaunchForOneSessionOpensOneWorker(t *testing.T) {
 	home := t.TempDir()
 	cwd := t.TempDir()
 	m, err := New(dir, claude.Transcript{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CI images may not have a claude binary on PATH. The test exercises launch
+	// coordination, not the Agent executable, so use this test binary as the
+	// injected executable and let the Open hook stand in for the worker.
+	m.Executables[claude.Agent], err = os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
