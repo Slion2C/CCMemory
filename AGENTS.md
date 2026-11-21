@@ -46,6 +46,13 @@ Target module boundaries (capability modules + read models) are recorded in `doc
 
 `web/src`: React 19 + TypeScript + xterm.js + Lucide. `api.ts` is the HTTP client, `protocol.ts` mirrors `internal/protocol/terminal`, `LiveTerminal.tsx` owns the WebSocket PTY view (read-only until input is enabled). Follow `DESIGN.md` for UI.
 
+## Bug-fix verification
+
+- After fixing a bug, run the frontend Playwright end-to-end tests (`make e2e`, or `cd web && npx playwright test`) before reporting completion. If `web/src` was modified, rebuild `web/dist` (`make web-build`) first when running against the embedded Go binary.
+- For Agent-related bugs (native transcript or state, launch/terminal, native-session discovery, checkpoints, live projection/delta, handoff), use the `test-agent-integration` skill (`.claude/skills/test-agent-integration/SKILL.md`) after fixing each bug point, before moving to the next one. At minimum run catalogue conformance plus the adapter/state tests; run the real Hub + Runner harness (`driver.sh start`, `status`, `stop`) whenever the fix touches launch, terminal input, discovery binding, checkpoint upload/restore or live reporting. Unit tests alone do not prove an Agent fix.
+- Continue investigating, fixing, and re-running E2E tests until no bugs remain; only pause to report to the user when all relevant E2E checks pass or when a technical decision requires user input.
+- When reporting a bug fix, summarize the root cause(s) of the issues encountered during investigation and fixing, along with the corresponding solution(s).
+
 ## Commit messages
 
 Use the standard Conventional Commits shape: `<type>(<scope>): <summary>`.
