@@ -432,8 +432,14 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     await expect(claudeCard(page).locator(".session-agent")).toHaveText("Claude Code");
 
     // These non-Git fixtures remain separate, device-scoped local repositories.
+    // The badge lives in the project details panel, which opens one project at
+    // a time, so open and close it for each group instead of expecting it to be
+    // permanently visible in the sidebar.
     for (const group of await groups.all()) {
-      await expect(group.getByText("仅限本机", { exact: true })).toBeVisible();
+      await group.locator("summary[aria-label='项目选项：app']").click();
+      await group.getByRole("button", { name: "项目详情" }).click();
+      await expect(group.getByTestId("repo-local-only")).toBeVisible();
+      await group.getByRole("button", { name: "关闭项目详情" }).click();
     }
     await expect(page.getByTestId("grouping-note")).toContainText("Git 远程身份");
     await expect(page.getByTestId("grouping-note")).toContainText("仅限本机");
