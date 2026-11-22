@@ -110,19 +110,19 @@ func TestHandoffBuildsOneRegistryForEveryDescriptor(t *testing.T) {
 			return handoff.SummaryContent{}, nil
 		},
 	})
-	if !registry.Supported("claude") || !registry.Supported("codex") || !registry.Supported("opencode") || !registry.Supported("pi") {
+	if !registry.Supported("claude") || !registry.Supported("codex") || !registry.Supported("opencode") || !registry.Supported("pi") || !registry.Supported("grok") {
 		t.Fatal("handoff registry lost an Agent")
 	}
-	if registry.Display("claude") != "Claude" || registry.Display("opencode") != "OpenCode" || registry.Display("pi") != "Pi" {
+	if registry.Display("claude") != "Claude" || registry.Display("opencode") != "OpenCode" || registry.Display("pi") != "Pi" || registry.Display("grok") != "Grok" {
 		t.Fatal("handoff display drifted")
 	}
 	hubAgents := catalog.HandoffAgents()
-	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || !hubAgents.Supported("opencode") || !hubAgents.Supported("pi") {
-		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v pi=%v",
-			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"), hubAgents.Supported("pi"))
+	if !hubAgents.Supported("claude") || !hubAgents.Supported("codex") || !hubAgents.Supported("opencode") || !hubAgents.Supported("pi") || !hubAgents.Supported("grok") {
+		t.Fatalf("HandoffAgents supported flags unexpected: claude=%v codex=%v opencode=%v pi=%v grok=%v",
+			hubAgents.Supported("claude"), hubAgents.Supported("codex"), hubAgents.Supported("opencode"), hubAgents.Supported("pi"), hubAgents.Supported("grok"))
 	}
-	if hubAgents.Display("opencode") != "OpenCode" || hubAgents.Display("pi") != "Pi" {
-		t.Fatalf("HandoffAgents display = %q / %q, want OpenCode / Pi", hubAgents.Display("opencode"), hubAgents.Display("pi"))
+	if hubAgents.Display("opencode") != "OpenCode" || hubAgents.Display("pi") != "Pi" || hubAgents.Display("grok") != "Grok" {
+		t.Fatalf("HandoffAgents display = %q / %q / %q, want OpenCode / Pi / Grok", hubAgents.Display("opencode"), hubAgents.Display("pi"), hubAgents.Display("grok"))
 	}
 
 	// An Agent descriptor returning nil for both handoff roles remains excluded.
