@@ -308,6 +308,7 @@ export default function HubWorkspace({
     [query, setQuery] = useState(""),
     [candidateQuery, setCandidateQuery] = useState("");
   const [error, setError] = useState(""),
+    [loadError, setLoadError] = useState(""),
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
     [drawer, setDrawer] = useState(false),
@@ -376,9 +377,11 @@ export default function HubWorkspace({
             workspaces: projects.workspaces ?? {},
           });
         }
-        setError("");
+        setLoadError("");
       } catch (e) {
-        if (current()) setError(failure(e));
+        // Keep action errors visible: a background refresh must not erase the
+        // message an operator still needs to act on.
+        if (current()) setLoadError(failure(e));
       } finally {
         if (current()) setLoading(false);
       }
@@ -579,15 +582,18 @@ export default function HubWorkspace({
       await reload(() => true);
       return true;
     } catch (e) {
-      const message = failure(e);
-      setError(message);
+      const raw = e instanceof Error ? e.message : String(e);
+      setError(failure(e));
       // Older stop_unknown runs still require the explicit recovery decision,
       // even when the current run is stopped. Open the one-shot dialog instead
       // of leaving a permanent warning on screen.
-      if (message.includes("recovery_confirmation_required")) {
+      if (raw.includes("recovery_confirmation_required")) {
         setConfirm(false);
         setRecoveryOpen(true);
       }
+      // A fenced start after a Runner restart is resolved in the device drawer
+      // by confirming the pending runtime replacement, not by refreshing.
+      if (raw.includes("fenced")) setDrawer(true);
       return false;
     } finally {
       setBusy(false);
@@ -1099,9 +1105,9 @@ export default function HubWorkspace({
               {scanNotice}
             </p>
           )}
-          {error && (
+          {(error || loadError) && (
             <p className="banner error" role="alert">
-              {error}
+              {error || loadError}
             </p>
           )}
           {section === "candidates" ? (
