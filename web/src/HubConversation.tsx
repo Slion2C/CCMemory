@@ -416,7 +416,12 @@ export default function HubConversation({
                 </button>
               </>
             ) : (
-              <p>暂无已同步对话。</p>
+              <>
+                <p>目前尚无信息，请输入开始。</p>
+                <p className="hub-conversation-empty-hint">
+                  在下方输入第一句话即可开始，无需先打开终端或手动获取输入锁。
+                </p>
+              </>
             )}
           </div>
         )}
@@ -427,6 +432,7 @@ export default function HubConversation({
           api={inputApi ?? null}
           sessionId={id}
           runId={runId}
+          empty={!turns.length && !pendingMessages.length}
           onOpenTerminal={onOpenTerminal}
           onSendStart={handleSendStart}
           onSendResult={handleSendResult}

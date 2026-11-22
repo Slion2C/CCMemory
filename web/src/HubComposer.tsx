@@ -50,6 +50,7 @@ export default function HubComposer({
   api,
   sessionId,
   runId,
+  empty = false,
   onOpenTerminal,
   onSendStart,
   onSendResult,
@@ -58,6 +59,8 @@ export default function HubComposer({
   api: TerminalInputApi | null;
   sessionId: string;
   runId?: string;
+  /** No canonical history or pending echo yet: invite the first sentence. */
+  empty?: boolean;
   onOpenTerminal: () => void;
   /** Fired synchronously on send, so the conversation page can echo the message
    * before the write reaches the PTY. */
@@ -421,7 +424,11 @@ export default function HubComposer({
           data-testid="hub-composer-input"
           rows={2}
           value={text}
-          placeholder="输入到运行中的终端，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+          placeholder={
+            empty
+              ? "输入第一句话开始会话，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+              : "输入到运行中的终端，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+          }
           disabled={busy}
           onChange={(event) => setText(event.target.value)}
           onPaste={(event) => {

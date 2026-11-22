@@ -325,11 +325,15 @@ test("规范历史默认折叠长文本和工具调用", async ({ page }) => {
 });
 
 test("没有规范历史时显示空态", async ({ page }) => {
-  await mockHub(page, { messages: [], count: 0 });
+  await mockHub(page, { messages: [], count: 0, running: true });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
   const conversation = page.getByRole("region", { name: "对话" });
-  await expect(conversation).toContainText("暂无已同步对话");
+  await expect(conversation).toContainText("目前尚无信息，请输入开始");
+  await expect(conversation).toContainText("无需先打开终端");
+  await expect(
+    page.getByPlaceholder("输入第一句话开始会话，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"),
+  ).toBeVisible();
 });
 
 test("启动卡位于页签上方，历史区内部不重复启动选项", async ({ page }) => {
