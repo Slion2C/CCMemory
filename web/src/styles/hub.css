@@ -596,7 +596,8 @@
 }
 
 .hub-content.fullscreen .hub-conversation-scroll {
-  max-height: calc(100dvh - 300px);
+  height: calc(100dvh - 300px);
+  max-height: none;
 }
 
 .hub-content.fullscreen .hub-turn-body,
@@ -900,7 +901,9 @@
   display: flex;
   flex-direction: column;
   gap: 20px;
-  max-height: min(68vh, 820px);
+  /* Fixed viewport: the composer must not move or resize when the number of
+     messages changes. It scrolls independently. */
+  height: min(68vh, 820px);
   padding: 4px 4px 12px 2px;
   overflow: auto;
 }
@@ -1372,8 +1375,11 @@
 .hub-composer-row textarea {
   flex: 1;
   min-width: 0;
-  min-height: 40px;
-  max-height: 160px;
+  /* Fixed input surface: typing more lines scrolls inside the textarea instead
+     of growing the composer and moving the rest of the page. */
+  height: 64px;
+  min-height: 64px;
+  max-height: 64px;
   padding: 2px 0;
   border: 0;
   background: transparent;
@@ -1381,7 +1387,8 @@
   font: inherit;
   font-size: 13px;
   line-height: 1.6;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
 }
 
 .hub-composer-row textarea:focus {
@@ -2158,9 +2165,10 @@
     min-height: 240px;
   }
 .hub-conversation-scroll {
-    flex: 1 1 auto;
+    flex: none;
     min-height: 0;
-    max-height: 58dvh;
+    height: 58dvh;
+    max-height: none;
     overflow-y: auto;
   }
 .hub-turn.user {

@@ -470,6 +470,7 @@ test("390px 对话有界内滚动到底，侧栏折叠且状态栏不横向溢�
   const metrics = await scroll.evaluate((el) => {
     const style = getComputedStyle(el);
     return {
+      height: style.height,
       maxHeight: style.maxHeight,
       overflowY: style.overflowY,
       scrollHeight: el.scrollHeight,
@@ -477,7 +478,10 @@ test("390px 对话有界内滚动到底，侧栏折叠且状态栏不横向溢�
       scrollTop: el.scrollTop,
     };
   });
-  expect(metrics.maxHeight).not.toBe("none");
+  // The conversation viewport is explicitly sized (not max-height only), so the
+  // composer below it keeps the same position regardless of message count.
+  expect(metrics.height).not.toBe("auto");
+  expect(metrics.maxHeight).toBe("none");
   expect(metrics.overflowY).toBe("auto");
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
   expect(metrics.scrollTop).toBeGreaterThan(0);
