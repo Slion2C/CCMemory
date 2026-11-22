@@ -1,11 +1,15 @@
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   Folder,
   FolderGit2,
   MessageSquare,
   Monitor,
+  MoreHorizontal,
   PanelLeft,
+  Play,
   Plus,
+  Square,
 } from "lucide-react";
 import { agentName, type DeviceInfo } from "./api";
 import {
@@ -46,11 +50,14 @@ type Props = {
   section: "sessions" | "candidates" | "projects";
   selected: string;
   admin: boolean;
+  busy: boolean;
   query: string;
   collapsed: Set<string>;
   setQuery: (value: string) => void;
   setCollapsed: (update: (previous: Set<string>) => Set<string>) => void;
   setSelected: (id: string) => void;
+  onStartInPlace: (view: View) => void;
+  onStop: (view: View) => void;
   setSection: (section: "sessions" | "candidates" | "projects") => void;
   setProjectId: (id: string) => void;
   setCreating: (creating: boolean) => void;
@@ -59,6 +66,154 @@ type Props = {
   setMobileNavCollapsed: (collapsed: boolean) => void;
   deviceName: (id?: string) => string;
 };
+
+function SessionCard({
+  v,
+  selected,
+  admin,
+  busy,
+  viewsById,
+  forkCountByParent,
+  deviceName,
+  onSelect,
+  onStartInPlace,
+  onStop,
+}: {
+  v: View;
+  selected: boolean;
+  admin: boolean;
+  busy: boolean;
+  viewsById: ReadonlyMap<string, View>;
+  forkCountByParent: ReadonlyMap<string, number>;
+  deviceName: (id?: string) => string;
+  onSelect: () => void;
+  onStartInPlace: () => void;
+  onStop: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const run = v.state.runs[v.state.currentRun ?? ""];
+  const live = run?.state === "running" || run?.state === "initializing";
+  const unknown = run?.state === "stop_unknown";
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [open]);
+  return (
+    <div
+      className={`hub-session-card${selected ? " selected" : ""}`}
+      data-testid="hub-session-card"
+    >
+      <button
+        type="button"
+        className={`hub-session-button lease-${leaseMode(v.state.lease)}${selected ? " selected" : ""}`}
+        data-lease-mode={leaseMode(v.state.lease)}
+        onClick={onSelect}
+      >
+        <strong>{sessionTitle(v)}</strong>
+        {!!v.branches?.length && (
+          <small>{v.branches.length} 个检查点分支待处理</small>
+        )}
+        {v.state.parent ? (
+          <small
+            className="hub-session-relation"
+            title={
+              viewsById.get(v.state.parent.lineageId)?.title ??
+              v.state.parent.lineageId
+            }
+          >
+            {parentKindLabel(v.state.parent)}自：
+            {viewsById.get(v.state.parent.lineageId)?.title ??
+              v.state.parent.lineageId}
+          </small>
+        ) : forkCountByParent.has(v.id) ? (
+          <small>原会话 · {forkCountByParent.get(v.id)} 个分支</small>
+        ) : null}
+        <LeaseBadge
+          lease={v.state.lease}
+          holder={deviceName(v.state.lease?.runtime.deviceId)}
+        />
+        <small>
+          {agentName(v.agent)} ·{" "}
+          {states[v.state.runs[v.state.currentRun ?? ""]?.state] ?? "未运行"}
+        </small>
+      </button>
+      {admin && (
+        <div className="hub-session-menu-wrap" ref={menuRef}>
+          <button
+            type="button"
+            className="hub-session-menu-trigger"
+            aria-label="会话操作"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            data-testid="hub-session-menu-trigger"
+            onClick={(event) => {
+              event.stopPropagation();
+              setOpen((value) => !value);
+            }}
+          >
+            <MoreHorizontal size={16} aria-hidden />
+          </button>
+          {open && (
+            <div
+              className="hub-session-menu"
+              role="menu"
+              data-testid="hub-session-menu"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy || live || unknown}
+                title={
+                  unknown
+                    ? "停止状态未知，需先确认异常恢复"
+                    : live
+                      ? "会话正在运行"
+                      : "用上次记录的原工作区直接启动"
+                }
+                onClick={() => {
+                  setOpen(false);
+                  onStartInPlace();
+                }}
+              >
+                <Play size={14} aria-hidden />
+                原位置启动
+              </button>
+              {live && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={busy}
+                  onClick={() => {
+                    setOpen(false);
+                    onStop();
+                  }}
+                >
+                  <Square size={14} aria-hidden />
+                  停止运行
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onSelect();
+                }}
+              >
+                打开会话
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** The Hub catalog column: navigation, status strip, search and the grouped
  * session list. Pure props: no workspace state lives here. */
@@ -74,11 +229,14 @@ export default function HubSidebar({
   section,
   selected,
   admin,
+  busy,
   query,
   collapsed,
   setQuery,
   setCollapsed,
   setSelected,
+  onStartInPlace,
+  onStop,
   setSection,
   setProjectId,
   setCreating,
@@ -282,52 +440,24 @@ export default function HubSidebar({
                     )}
                     {!folded &&
                       items.map((v) => (
-                        <button
-                          type="button"
-                          className={`hub-session-button lease-${leaseMode(v.state.lease)}${selected === v.id ? " selected" : ""}`}
-                          data-lease-mode={leaseMode(v.state.lease)}
+                        <SessionCard
                           key={v.id}
-                          onClick={() => {
+                          v={v}
+                          selected={selected === v.id}
+                          admin={admin}
+                          busy={busy}
+                          viewsById={viewsById}
+                          forkCountByParent={forkCountByParent}
+                          deviceName={deviceName}
+                          onSelect={() => {
                             setSection("sessions");
                             setSelected(v.id);
                             setProjectId("");
                             setCreating(false);
                           }}
-                        >
-                          <strong>{sessionTitle(v)}</strong>
-                          {!!v.branches?.length && (
-                            <small>
-                              {v.branches.length} 个检查点分支待处理
-                            </small>
-                          )}
-                          {v.state.parent ? (
-                            <small
-                              className="hub-session-relation"
-                              title={
-                                viewsById.get(v.state.parent.lineageId)?.title ??
-                                v.state.parent.lineageId
-                              }
-                            >
-                              {parentKindLabel(v.state.parent)}自：
-                              {viewsById.get(v.state.parent.lineageId)?.title ??
-                                v.state.parent.lineageId}
-                            </small>
-                          ) : forkCountByParent.has(v.id) ? (
-                            <small>
-                              原会话 · {forkCountByParent.get(v.id)} 个分支
-                            </small>
-                          ) : null}
-                          <LeaseBadge
-                            lease={v.state.lease}
-                            holder={deviceName(v.state.lease?.runtime.deviceId)}
-                          />
-                          <small>
-                            {agentName(v.agent)} ·{" "}
-                            {states[
-                              v.state.runs[v.state.currentRun ?? ""]?.state
-                            ] ?? "未运行"}
-                          </small>
-                        </button>
+                          onStartInPlace={() => onStartInPlace(v)}
+                          onStop={() => onStop(v)}
+                        />
                       ))}
                   </section>
                 );

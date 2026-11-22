@@ -336,6 +336,17 @@ test("没有规范历史时显示空态", async ({ page }) => {
   ).toBeVisible();
 });
 
+test("会话卡片三点菜单提供原位置启动", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0 });
+  await page.goto(server.url);
+  const card = page.getByTestId("hub-session-card").first();
+  await card.getByTestId("hub-session-menu-trigger").click();
+  const menu = page.getByTestId("hub-session-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "原位置启动" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "打开会话" })).toBeVisible();
+});
+
 test("启动卡位于页签上方，历史区内部不重复启动选项", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);

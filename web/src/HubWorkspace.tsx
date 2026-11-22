@@ -433,6 +433,73 @@ export default function HubWorkspace({
       setBusy(false);
     }
   };
+  const originalWorkspace = (view: View) => {
+    const run = view.state.runs[view.state.currentRun ?? ""];
+    const device =
+      view.state.lease?.runtime.deviceId ||
+      run?.runtime.deviceId ||
+      Object.keys(view.state.deviceWorkspaces ?? {})[0] ||
+      view.workspace?.deviceId ||
+      "";
+    const workspaceId = view.state.workspaceBindings?.[device] ?? "";
+    const path =
+      view.state.deviceWorkspaces?.[device] ||
+      (workspaceId ? catalog.workspaces[workspaceId]?.path : "") ||
+      view.workspace?.cwd ||
+      candidates.find(
+        (candidate) =>
+          candidate.lineageId === view.id &&
+          (!device || candidate.deviceId === device) &&
+          candidate.present,
+      )?.cwd ||
+      "";
+    return { device, workspaceId, path };
+  };
+  const startInPlace = async (view: View) => {
+    const { device, workspaceId, path } = originalWorkspace(view);
+    if (!device || (!workspaceId && !path)) {
+      setSelected(view.id);
+      setError("没有记录可用的原工作区，请在会话操作中选择启动位置。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await sendHubSessionCommand(view.id, {
+        action: "start",
+        deviceId: device,
+        requestId: crypto.randomUUID(),
+        createWorkspace: false,
+        recoveryConfirmed: false,
+        ...(workspaceId
+          ? { workspaceId, workspaceMode: "existing" }
+          : { workspacePath: path }),
+      });
+      setSelected(view.id);
+      await guardedReload();
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const stopFromCard = async (view: View) => {
+    const { device } = originalWorkspace(view);
+    setBusy(true);
+    setError("");
+    try {
+      await sendHubSessionCommand(view.id, {
+        action: "stop",
+        deviceId: device,
+        requestId: crypto.randomUUID(),
+      });
+      await guardedReload();
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const remove = async () => {
     if (!v) return;
     setBusy(true);
@@ -693,11 +760,14 @@ export default function HubWorkspace({
         section={section}
         selected={selected}
         admin={admin}
+        busy={busy}
         query={query}
         collapsed={collapsed}
         setQuery={setQuery}
         setCollapsed={setCollapsed}
         setSelected={setSelected}
+        onStartInPlace={(view) => void startInPlace(view)}
+        onStop={(view) => void stopFromCard(view)}
         setSection={setSection}
         setProjectId={setProjectId}
         setCreating={setCreating}

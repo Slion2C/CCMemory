@@ -510,6 +510,76 @@
   overflow-wrap: anywhere;
 }
 
+.hub-session-card {
+  position: relative;
+  min-width: 0;
+}
+
+.hub-session-card .hub-session-button {
+  width: 100%;
+  padding-right: 32px;
+}
+
+.hub-session-menu-wrap {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.hub-session-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.hub-session-menu-trigger:hover,
+.hub-session-menu-trigger[aria-expanded="true"] {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hub-session-menu {
+  position: absolute;
+  top: 26px;
+  right: 0;
+  z-index: 20;
+  display: grid;
+  min-width: 156px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.hub-session-menu button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.hub-session-menu button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hub-session-menu button:disabled {
+  color: var(--muted);
+  opacity: 0.55;
+}
+
 .hub-list-empty {
   margin: 0;
   color: var(--muted);
