@@ -560,7 +560,9 @@ test("进入终端自动按可见视口调整一次，页内视口变化不重�
   await page.setViewportSize({ width: 900, height: 760 });
   await mockHub(page);
   await openSession(page);
-  await emitMode(page, { writable: true, writer: true });
+  // A read-only viewer also fits on entry; resizing does not require the input
+  // lock.
+  await emitMode(page, { writable: false, writer: false });
   await emitSize(page, 100, 30);
   const sizeFrames = async () =>
     (await sentFrames(page))

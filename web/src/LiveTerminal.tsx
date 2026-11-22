@@ -557,7 +557,6 @@ export default function LiveTerminal({
   // that stays an explicit action.
   useEffect(() => {
     if (hidden || connection !== "connected") return;
-    if (remotePath && !(writable && writer)) return;
     if (autoFitDoneRef.current) return;
     window.clearTimeout(autoFitTimer.current);
     const timer = window.setTimeout(() => {
@@ -566,7 +565,7 @@ export default function LiveTerminal({
     }, 120);
     autoFitTimer.current = timer;
     return () => window.clearTimeout(timer);
-  }, [hidden, connection, writable, writer, remotePath, applySize]);
+  }, [hidden, connection, applySize]);
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const interactive = connection === "connected" && writable && writer;
@@ -660,19 +659,13 @@ export default function LiveTerminal({
             data-testid="resize-terminal"
             data-cols={size?.cols}
             data-rows={size?.rows}
-            disabled={
-              connection !== "connected" || Boolean(remotePath && !interactive)
-            }
+            disabled={connection !== "connected"}
             onClick={applySize}
-            title={
-              remotePath && !interactive
-                ? "调整共享 PTY 尺寸需要先获取输入锁：共享尺寸属于整条运行中的终端，只有持有输入权的窗口才能修改。获取后按当前网页面板尺寸调整。"
-                : `${size ? `共享 PTY：${size.cols} 列 × ${size.rows} 行。` : ""}${
-                    viewportMismatch && viewportSize
-                      ? `当前可见视口约 ${viewportSize.cols}×${viewportSize.rows} 列/行，`
-                      : ""
-                  }按当前网页面板尺寸调整共享 PTY`
-            }
+            title={`${size ? `共享 PTY：${size.cols} 列 × ${size.rows} 行。` : ""}${
+              viewportMismatch && viewportSize
+                ? `当前可见视口约 ${viewportSize.cols}×${viewportSize.rows} 列/行，`
+                : ""
+            }按当前网页面板尺寸调整共享 PTY`}
           >
             调整尺寸
           </button>
