@@ -646,6 +646,18 @@ func (s *Server) remoteTerminal(w http.ResponseWriter, r *http.Request) {
 		// mirror before forwarding the keyboard bytes. The network write runs
 		// outside SQLite: a stalled Runner websocket blocks only this terminal,
 		// never the shared writer transaction every other API call needs.
+		//
+		// Size is a viewport control, not input: it must cross even for a
+		// read-only viewer so entering the terminal can fit the shared PTY.
+		if kind == websocket.MessageText && wire.ControlType(data) == wire.FrameSize {
+			rr.upWriteMu.Lock()
+			err = remoteWrite(ctx, rr.up, remoteFrame{kind, data})
+			rr.upWriteMu.Unlock()
+			if err != nil {
+				return
+			}
+			continue
+		}
 		rr.upWriteMu.Lock()
 		holder, version := rr.inputHolder, rr.inputVersion
 		rr.upWriteMu.Unlock()
