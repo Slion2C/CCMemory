@@ -554,29 +554,44 @@ test("待同步气泡不会跨会话串台或误消", async ({ page }) => {
   );
 });
 
-test("切页与视口变化不擅自修改本地 xterm 尺寸", async ({ page }) => {
+test("进入终端自动按可见视口调整一次，页内视口变化不重复调整", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 760 });
   await mockHub(page);
   await openSession(page);
+  await emitMode(page, { writable: true, writer: true });
   await emitSize(page, 100, 30);
+  const sizeFrames = async () =>
+    (await sentFrames(page))
+      .map((frame) => {
+        try {
+          return JSON.parse(frame) as { type?: string; cols?: number };
+        } catch {
+          return {};
+        }
+      })
+      .filter((frame) => frame.type === "size");
+
   await page.getByRole("button", { name: "终端", exact: true }).click();
-  const host = page.getByTestId("terminal-host");
-  await expect(host).toHaveAttribute("data-local-cols", "100");
-  await expect(host).toHaveAttribute("data-local-rows", "30");
+  await expect.poll(async () => (await sizeFrames()).length).toBeGreaterThan(0);
+  const autoFitted = (await sizeFrames()).at(-1)!;
+  expect(autoFitted.cols).toBeDefined();
+  expect(autoFitted.cols!).toBeLessThan(100);
 
+  // Resizing the browser while the terminal stays open must not keep changing
+  // the shared PTY; only entering the terminal triggers the automatic fit.
+  const fittedCount = (await sizeFrames()).length;
   await page.setViewportSize({ width: 700, height: 720 });
-  await page.waitForTimeout(200);
-  await expect(host).toHaveAttribute("data-local-cols", "100");
-  await expect(host).toHaveAttribute("data-local-rows", "30");
+  await page.waitForTimeout(400);
+  expect((await sizeFrames()).length).toBe(fittedCount);
 
+  // Leaving and re-entering the terminal fits again.
   await page.getByRole("button", { name: "对话", exact: true }).click();
   await page.getByRole("button", { name: "终端", exact: true }).click();
-  await page.waitForTimeout(200);
-  await expect(host).toHaveAttribute("data-local-cols", "100");
-  await expect(host).toHaveAttribute("data-local-rows", "30");
-  await expect(page.getByTestId("resize-terminal")).toHaveAttribute(
-    "data-cols",
-    "100",
-  );
+  await expect
+    .poll(async () => (await sizeFrames()).length)
+    .toBeGreaterThan(fittedCount);
 });
 
 test("窄视口下终端可滚动且页面不横向溢出", async ({ page }) => {

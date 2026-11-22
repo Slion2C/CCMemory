@@ -92,8 +92,8 @@ function measureFitSize(
 // LiveTerminal is the browser view of the worker-owned PTY. Keyboard and paste
 // bytes are forwarded unchanged (chunked under the WebSocket limit), input is
 // only accepted after the worker's explicit mode frame and only by the single
-// browser holding the writer lease, and the shared PTY size changes only when
-// the user asks for it.
+// browser holding the writer lease, and the shared PTY is fitted once whenever
+// the user enters the terminal; later viewport changes stay explicit.
 export default function LiveTerminal({
   launchId,
   remotePath,
@@ -123,6 +123,11 @@ export default function LiveTerminal({
   // A release must never satisfy a later acquire, so acquire logic checks this.
   const modePendingTargetRef = useRef<boolean | null>(null);
   const wasHiddenRef = useRef(hidden);
+  // The shared PTY is fitted once per terminal entry (mount, tab re-entry, or
+  // first gaining the writer lease), not on every viewport change: a resize
+  // changes the console for every attached window.
+  const autoFitDoneRef = useRef(false);
+  const autoFitTimer = useRef<number | undefined>(undefined);
   const modeWaiters = useRef<Array<(ok: boolean) => void>>([]);
   // Serializes sendInput calls: a caller that already holds the input lock must
   // finish writing before another caller may write to the same PTY.
@@ -143,6 +148,7 @@ export default function LiveTerminal({
 
   useEffect(() => {
     hiddenRef.current = hidden;
+    if (hidden) autoFitDoneRef.current = false;
   }, [hidden]);
 
   // A terminal built while hidden sits at left:-10000px. When its tab becomes
@@ -152,12 +158,18 @@ export default function LiveTerminal({
     const becameVisible = wasHiddenRef.current && !hidden;
     wasHiddenRef.current = hidden;
     if (!becameVisible) return;
+    autoFitDoneRef.current = false;
     const frame = window.requestAnimationFrame(() => {
       const term = termRef.current;
       if (term) term.refresh(0, term.rows - 1);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [hidden]);
+
+  useEffect(() => {
+    autoFitDoneRef.current = false;
+    window.clearTimeout(autoFitTimer.current);
+  }, [attempt]);
 
   const settleMode = useCallback((ok: boolean) => {
     window.clearTimeout(modeTimer.current);
@@ -538,6 +550,23 @@ export default function LiveTerminal({
     ws.send(JSON.stringify(sizeRequest(target.cols, target.rows)));
     term.focus();
   }, []);
+
+  // Fit the shared PTY once when the user enters the terminal: on mount, when
+  // its tab becomes visible again, and when this window first obtains the writer
+  // lease. A later viewport change alone must not resize every attached console;
+  // that stays an explicit action.
+  useEffect(() => {
+    if (hidden || connection !== "connected") return;
+    if (remotePath && !(writable && writer)) return;
+    if (autoFitDoneRef.current) return;
+    window.clearTimeout(autoFitTimer.current);
+    const timer = window.setTimeout(() => {
+      autoFitDoneRef.current = true;
+      if (!hiddenRef.current) applySize();
+    }, 120);
+    autoFitTimer.current = timer;
+    return () => window.clearTimeout(timer);
+  }, [hidden, connection, writable, writer, remotePath, applySize]);
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const interactive = connection === "connected" && writable && writer;
