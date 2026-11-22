@@ -139,6 +139,12 @@ func TestTranscriptMaterializeInspectDecodeAndTurnState(t *testing.T) {
 	if endedCount != 1 {
 		t.Fatalf("TurnEnded count = %d, want 1", endedCount)
 	}
+	if !TurnEnded([]byte(`{"kind":"record","record":{"step_index":2,"type":"PLANNER_RESPONSE","status":"ERROR","error":"boom"}}`)) {
+		t.Fatal("TurnEnded should treat PLANNER_RESPONSE ERROR without tool_calls as ended")
+	}
+	if !TurnEnded([]byte(`{"kind":"record","record":{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error":"boom"}}`)) {
+		t.Fatal("TurnEnded should treat ERROR_MESSAGE as ended")
+	}
 	if len(allMsgs) != 5 {
 		t.Fatalf("decoded %d messages, want 5: %+v", len(allMsgs), allMsgs)
 	}
