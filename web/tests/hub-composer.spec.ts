@@ -390,7 +390,7 @@ test("输入锁被拒绝时显示原因且不发送输入", async ({ page }) => 
   await expect(page.getByTestId("hub-composer-input")).toHaveValue("blocked");
 });
 
-test("未运行的会话不显示输入框", async ({ page }) => {
+test("未运行的会话显示首句启动输入框", async ({ page }) => {
   await mockHub(page);
   await page.route("**/api/hub/sessions", (route) =>
     route.fulfill({
@@ -409,6 +409,10 @@ test("未运行的会话不显示输入框", async ({ page }) => {
   await page.goto(server.url);
   await page.getByRole("button", { name: /输入验收会话/ }).click();
   await expect(page.getByTestId("hub-composer")).toHaveCount(0);
+  await expect(page.getByTestId("hub-first-prompt")).toBeVisible();
+  await expect(
+    page.getByPlaceholder("输入第一句话，发送后启动会话"),
+  ).toBeVisible();
 });
 
 test("发送后立刻显示待同步气泡，规范历史到达后平滑替换且不重复", async ({

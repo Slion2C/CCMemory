@@ -38,6 +38,7 @@ type SessionTabsProps = {
   setTab: (tab: Tab) => void;
   pendingMessages: PendingHubMessage[];
   updatePendingMessages: (update: PendingMessagesUpdate) => void;
+  onStart: () => void;
 };
 
 /** The conversation/terminal/history tab strip. It owns the live terminal input
@@ -53,6 +54,7 @@ function SessionTabs({
   setTab,
   pendingMessages,
   updatePendingMessages,
+  onStart,
 }: SessionTabsProps) {
   const terminalLive = !!run && ["running", "initializing"].includes(run.state);
   const terminalIdle = tab === "terminal" && !terminalLive;
@@ -134,6 +136,7 @@ function SessionTabs({
             inputState={terminalInputState}
             inputApi={terminalInputApi}
             onOpenTerminal={() => setTab("terminal")}
+            onStart={onStart}
             pending={pendingMessages}
             onPendingChange={updatePendingMessages}
           />
@@ -386,6 +389,7 @@ export default function HubSessionDetail({
         setTab={setTab}
         pendingMessages={pendingMessages}
         updatePendingMessages={updatePendingMessages}
+        onStart={() => void act("start")}
       />
       <HubSessionTools
         view={v}

@@ -113,6 +113,7 @@ export default function HubConversation({
   inputState,
   inputApi,
   onOpenTerminal,
+  onStart,
   connectOnly = false,
   pending,
   onPendingChange,
@@ -127,6 +128,9 @@ export default function HubConversation({
   inputState?: TerminalInputState;
   inputApi?: TerminalInputApi | null;
   onOpenTerminal: () => void;
+  /** Start a stopped session; the first prompt is queued and written once its
+   * terminal reports an input API. */
+  onStart?: () => void;
   /** Local echoes of messages written to the terminal but not yet in canonical
    * history. Owned by the workspace so a tab switch keeps them. */
   pending?: PendingHubMessage[];
@@ -135,6 +139,9 @@ export default function HubConversation({
   const [messages, setMessages] = useState<Message[]>([]),
     [error, setError] = useState(""),
     [limit, setLimit] = useState(128);
+  const [firstPrompt, setFirstPrompt] = useState("");
+  const [queuedFirst, setQueuedFirst] = useState("");
+  const firstSend = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const windowRef = useRef<HubHistoryWindow>(emptyHubHistory(id));
   // Follow new content only while the reader is already near the bottom.
@@ -168,6 +175,30 @@ export default function HubConversation({
   useEffect(() => {
     if (followRef.current) scrollToBottom();
   }, [tailKey, pendingMessages.length, scrollToBottom]);
+
+  // A stopped session accepts its first prompt before it has a terminal. Once
+  // start brings the terminal input API up, write that queued sentence exactly
+  // once (send itself acquires the input lock).
+  useEffect(() => {
+    if (!running || !inputApi || !queuedFirst || firstSend.current) return;
+    firstSend.current = true;
+    void (async () => {
+      try {
+        const acquired = await inputApi.acquire();
+        if (!acquired) return;
+        const result = await inputApi.send(queuedFirst);
+        if (result.ok) {
+          setQueuedFirst("");
+          setFirstPrompt("");
+        } else {
+          setQueuedFirst("");
+          setError(result.error || "发送失败");
+        }
+      } finally {
+        firstSend.current = false;
+      }
+    })();
+  }, [running, inputApi, queuedFirst]);
 
   const handleSendStart = useCallback(
     (entry: PendingSendStart) => {
@@ -205,6 +236,14 @@ export default function HubConversation({
     },
     [updatePending],
   );
+
+  const submitFirstPrompt = useCallback(() => {
+    const text = firstPrompt.trim();
+    if (!text || !onStart) return;
+    setError("");
+    setQueuedFirst(text);
+    onStart();
+  }, [firstPrompt, onStart]);
 
   // Canonical history is the only authority: once a matching record arrives the
   // local echo is dropped, never kept beside a duplicate bubble.
@@ -426,7 +465,7 @@ export default function HubConversation({
           </div>
         )}
       </div>
-      {running && inputState && (
+      {running && inputState ? (
         <HubComposer
           state={inputState}
           api={inputApi ?? null}
@@ -437,7 +476,36 @@ export default function HubConversation({
           onSendStart={handleSendStart}
           onSendResult={handleSendResult}
         />
-      )}
+      ) : !connectOnly && onStart ? (
+        <div className="hub-composer" data-testid="hub-first-prompt">
+          <div className="hub-composer-row">
+            <textarea
+              rows={2}
+              value={firstPrompt}
+              placeholder="输入第一句话，发送后启动会话"
+              onChange={(event) => setFirstPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  submitFirstPrompt();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="primary hub-composer-send"
+              data-testid="hub-first-prompt-send"
+              disabled={!firstPrompt.trim()}
+              onClick={submitFirstPrompt}
+            >
+              启动并发送
+            </button>
+          </div>
+          <p className="hub-composer-hint">
+            会话未运行；发送会启动会话并把这句话写入终端。
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }
