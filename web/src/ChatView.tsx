@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ShieldAlert, Terminal } from "lucide-react";
+import { ArrowDown, ShieldAlert } from "lucide-react";
 import {
   checkStreamAuthentication,
   sessionStreamUrl,
@@ -252,15 +252,17 @@ export default function ChatView({
       >
         {notice && <p className="chat-notice">{notice}</p>}
         {items.length === 0 ? (
-          <div className="chat-empty" data-testid="chat-empty">
-            <strong>
-              {connected ? "开始与 Agent 对话" : "正在连接会话流…"}
-            </strong>
-            <span>
-              {connected
-                ? "Agent 的输出会按回合显示在这里，工具调用折叠在对应回合内。"
-                : "正在读取这个会话的实时记录。"}
-            </span>
+          <div className="hub-conversation-empty" data-testid="chat-empty">
+            {connected ? (
+              <>
+                <p>目前尚无信息，请输入开始。</p>
+                <p className="hub-conversation-empty-hint">
+                  在下方输入第一句话即可开始。
+                </p>
+              </>
+            ) : (
+              <p>正在连接会话流…</p>
+            )}
           </div>
         ) : (
           aggregateTurns(items, (item) =>
@@ -274,7 +276,7 @@ export default function ChatView({
               return (
                 <p
                   key={`notice-${index}`}
-                  className="chat-divider"
+                  className="hub-conversation-notice"
                   data-testid="chat-notice"
                 >
                   {block.text}
@@ -283,27 +285,29 @@ export default function ChatView({
             }
             const turn = block;
             if (turn.role === "user") {
+              const first = turn.items.find(
+                (item): item is TextItem => item.kind === "text",
+              );
               return (
-                <div className="chat-turn user" key={`user-${index}`}>
-                  {turn.items.map((item, itemIndex) => {
-                    if (item.kind !== "text") return null;
-                    return (
-                      <article
-                        className="chat-message user"
-                        data-testid="chat-message"
-                        aria-label="我"
-                        key={itemIndex}
-                        title={item.time}
-                      >
-                        <p className="chat-text">{item.text}</p>
-                        {item.time && (
-                          <time className="chat-time" dateTime={item.time}>
-                            {item.time.slice(11, 16)}
-                          </time>
-                        )}
-                      </article>
-                    );
-                  })}
+                <div className="hub-turn user" key={`user-${index}`}>
+                  <div className="hub-turn-bubble">
+                    {turn.items.map((item, itemIndex) =>
+                      item.kind === "text" ? (
+                        <p
+                          className="chat-text"
+                          data-testid="chat-message"
+                          aria-label="我"
+                          key={itemIndex}
+                        >
+                          {item.text}
+                        </p>
+                      ) : null,
+                    )}
+                  </div>
+                  <span className="hub-turn-meta">
+                    你 ·{" "}
+                    {first?.time ? first.time.slice(11, 16) : ""}
+                  </span>
                 </div>
               );
             }
@@ -311,20 +315,18 @@ export default function ChatView({
               (item): item is TextItem => item.kind === "text",
             );
             return (
-              <div className="chat-turn agent" key={`agent-${index}`}>
-                <span className="chat-avatar" aria-hidden>
-                  <Terminal size={13} />
-                </span>
-                <div className="chat-turn-main">
-                  <div className="chat-turn-head">
+              <div className="hub-turn agent" key={`agent-${index}`}>
+                <div className="hub-turn-avatar" aria-hidden>
+                  A
+                </div>
+                <div className="hub-turn-main">
+                  <div className="hub-turn-head">
                     <strong>Agent</strong>
-                    {firstText?.time && (
-                      <time className="chat-time" dateTime={firstText.time}>
-                        {firstText.time.slice(11, 16)}
-                      </time>
-                    )}
+                    <span className="hub-turn-meta">
+                      {firstText?.time ? firstText.time.slice(11, 16) : ""}
+                    </span>
                   </div>
-                  <div className="chat-turn-body">
+                  <div className="hub-turn-body">
                     {turn.items.map((item, itemIndex) => {
                       if (item.kind === "tool") {
                         return (
@@ -337,14 +339,14 @@ export default function ChatView({
                         );
                       }
                       return (
-                        <article
-                          className="chat-message assistant"
+                        <p
+                          className="chat-text"
                           data-testid="chat-message"
                           aria-label="Agent"
                           key={itemIndex}
                         >
-                          <p className="chat-text">{item.text}</p>
-                        </article>
+                          {item.text}
+                        </p>
                       );
                     })}
                   </div>
