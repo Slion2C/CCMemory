@@ -147,6 +147,7 @@ export default function SessionPanel({
       aria-label="会话面板"
       data-testid="session-panel"
     >
+      <div className="panel-topbar">
       <header className="panel-head">
         <div className="panel-identity">
           <div className="panel-title-row">
@@ -236,6 +237,7 @@ export default function SessionPanel({
         <X size={16} aria-hidden />
         关闭
       </button>
+      </div>
 
       {session && chatMounted && (
         <div
@@ -348,3 +350,4 @@ export default function SessionPanel({
     </aside>
   );
 }
+

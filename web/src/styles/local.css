@@ -2459,35 +2459,37 @@
 }
 
 .app .session-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  grid-template-rows: auto minmax(0, 1fr);
   background: #09090b;
 }
 
-.app .session-panel .panel-head {
-  grid-column: 1;
-  grid-row: 1;
+.app .session-panel .panel-topbar {
+  flex: none;
+  display: flex;
   align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid #27272a;
   background: #0c0c0f;
 }
 
+.app .session-panel .panel-head {
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
 .app .session-panel .panel-tabs {
-  grid-column: 2;
-  grid-row: 1;
-  align-self: center;
+  flex: none;
   width: auto;
   max-width: none;
-  margin: 0 8px 0 0;
+  margin: 0;
 }
 
 .app .session-panel .panel-close {
-  grid-column: 3;
-  grid-row: 1;
-  align-self: center;
-  margin-right: 12px;
+  flex: none;
   padding: 7px 9px;
   border: 1px solid #27272a;
   border-radius: 7px;
@@ -2497,13 +2499,6 @@
 .app .session-panel .panel-close:hover {
   color: var(--ink);
   background: #1c1c21;
-}
-
-.app .session-panel .panel-terminal,
-.app .session-panel .panel-chat,
-.app .session-panel .panel-history {
-  grid-column: 1 / -1;
-  grid-row: 2;
 }
 
 @media (max-width: 1100px) {
@@ -2531,25 +2526,23 @@
     font-size: 0;
     gap: 0;
   }
-.app .session-panel {
-    grid-template-columns: minmax(0, 1fr) auto;
+.app .session-panel .panel-topbar {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+.app .session-panel .panel-head {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
   }
 .app .session-panel .panel-close {
-    grid-column: 2;
-    grid-row: 1;
-    margin-right: 8px;
+    order: 2;
+    margin-left: auto;
   }
 .app .session-panel .panel-tabs {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    margin: 0 8px;
-  }
-.app .session-panel .panel-terminal,
-  .app .session-panel .panel-chat,
-  .app .session-panel .panel-history {
-    grid-row: 3;
-  }
-.app .session-panel {
-    grid-template-rows: auto auto minmax(0, 1fr);
+    order: 3;
+    flex: 1 1 100%;
+    margin: 0;
+    overflow-x: auto;
   }
 }
