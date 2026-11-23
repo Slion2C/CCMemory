@@ -13,7 +13,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -810,26 +809,9 @@ func (p *ProtocolRunner) captureDue(ctx context.Context, snap lineage.Snapshot) 
 			if request != nil {
 				id = request.ID
 			}
-			detail := "本机保存未完成，等待安全采集边界或连接恢复。"
-			if errors.Is(err, lineage.ErrConflict) {
-				detail = "检查点保存发生协议冲突，请重试；持续出现时请检查 Runner 日志。"
-			}
-			msg := strings.TrimPrefix(err.Error(), "采集阶段：")
-			msg = strings.TrimPrefix(msg, "上传历史阶段：")
-			if strings.HasPrefix(msg, "源文件在导出期间发生变化") {
-				detail = "原生会话在采集期间发生变化，请稍后重试。"
-			}
-			// Git may include credential-bearing URLs in its stderr. Only surface
-			// the locally defined preflight diagnostics to the browser.
-			for _, prefix := range []string{"检查点暂不支持", "等待受管", "等待 Agent", "原生文件编码", "未配置检查点", "原生记录脱敏"} {
-				if strings.HasPrefix(msg, prefix) {
-					detail = msg
-					break
-				}
-			}
-			if len(detail) > 1024 {
-				detail = "文件未通过检查点预检。"
-			}
+			// Git may include credential-bearing URLs in its stderr. Only the
+			// classified, path-free detail reaches the browser.
+			detail := checkpointFailureDetail(err)
 			progress := s.CheckpointSync
 			if request != nil {
 				progress = request

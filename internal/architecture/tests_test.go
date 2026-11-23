@@ -153,7 +153,10 @@ func TestProductionDependencies(t *testing.T) {
 				}
 				if business {
 					bad = bad || dep == "internal/app" || peripheral(dep) || strings.HasPrefix(dep, "internal/terminal/worker")
-					bad = bad || (strings.HasPrefix(dep, "internal/agents") && dep != "internal/agents/command")
+					// agentstate is a core package, not an Agent implementation.
+					// A bare "internal/agents" prefix also matches it, so the
+					// ban names the directory exactly.
+					bad = bad || ((dep == "internal/agents" || strings.HasPrefix(dep, "internal/agents/")) && dep != "internal/agents/command")
 					bad = bad || imp == "database/sql" || strings.HasPrefix(imp, "net/http") || strings.Contains(imp, "websocket") || strings.Contains(imp, "sqlite")
 				}
 				// Wire types and low-level file/lock helpers cannot assemble services.
