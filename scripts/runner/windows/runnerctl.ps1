@@ -72,6 +72,54 @@ function Assert-NoReparse([string]$Path) {
         $cursor = $parent
     }
 }
+# Assert-AttachmentConfig validates the opt-in native attachment closure. Every
+# root must be an existing local directory that is narrower than the user
+# profile and disjoint from Runner state and Agent native homes; the Go engine
+# applies the same rules again before it reads anything.
+function Assert-AttachmentConfig([object]$Raw, [object]$Normal, [string]$Data, [string[]]$NativeRoots) {
+    $names = @('attachment_roots', 'attachment_max_count', 'attachment_total_bytes', 'attachment_file_bytes', 'attachment_depth')
+    $enabledProperty = $Raw.PSObject.Properties['native_attachments_enabled']
+    $enabled = $false
+    if ($null -ne $enabledProperty) {
+        if ($enabledProperty.Value -isnot [bool]) { Fail 'native_attachments_enabled must be a boolean.' }
+        $enabled = [bool]$enabledProperty.Value
+    }
+    if (-not $enabled) {
+        foreach ($name in $names) {
+            if ($null -ne $Raw.PSObject.Properties[$name]) { Fail ($name + ' requires native_attachments_enabled: true.') }
+        }
+        return
+    }
+    $Normal['native_attachments_enabled'] = $true
+    $rootsProperty = $Raw.PSObject.Properties['attachment_roots']
+    if ($null -eq $rootsProperty) { Fail 'attachment_roots is required when native_attachments_enabled is true.' }
+    $entries = $rootsProperty.Value
+    if ($entries -isnot [Array] -or $entries.Count -eq 0) { Fail 'attachment_roots must be a nonempty array of absolute directories.' }
+    $roots = @()
+    foreach ($entry in $entries) {
+        $root = Get-FullLocalPath $entry 'attachment_roots entry'
+        if (-not [IO.Directory]::Exists($root)) { Fail 'Each attachment root must be an existing directory.' }
+        if (-not [string]::IsNullOrEmpty($env:USERPROFILE) -and (Same-Path $root $env:USERPROFILE)) { Fail 'An attachment root must be narrower than the user profile.' }
+        if ((Path-IsWithin $Data $root) -or (Path-IsWithin $root $Data)) { Fail 'Attachment roots must not overlap Runner data.' }
+        if ((Path-IsWithin $root $script:ToolsDir) -or (Path-IsWithin $root $script:LogsDir) -or (Path-IsWithin $root $script:ManagedRoot) -or (Path-IsWithin $root $script:ConfigPath)) { Fail 'Attachment roots must not contain managed Runner tools, logs, configuration or state.' }
+        foreach ($native in $NativeRoots) {
+            if ((Path-IsWithin $root $native) -or (Path-IsWithin $native $root)) { Fail 'Attachment roots must not overlap an Agent native home.' }
+        }
+        $roots += $root
+    }
+    $Normal['attachment_roots'] = $roots
+    foreach ($entry in @(@('attachment_max_count', [int64]64), @('attachment_total_bytes', [int64]67108864), @('attachment_file_bytes', [int64]16777216), @('attachment_depth', [int64]16))) {
+        $property = $Raw.PSObject.Properties[$entry[0]]
+        $value = $entry[1]
+        if ($null -ne $property) {
+            $raw = $property.Value
+            if (($raw -isnot [int] -and $raw -isnot [long]) -or [int64]$raw -le 0) { Fail ($entry[0] + ' must be a positive integer.') }
+            $value = [int64]$raw
+        }
+        $Normal[$entry[0]] = $value
+    }
+    if ($Normal['attachment_file_bytes'] -gt $Normal['attachment_total_bytes']) { Fail 'attachment_file_bytes cannot exceed attachment_total_bytes.' }
+}
 function Get-Hash([byte[]]$Bytes) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
@@ -97,7 +145,7 @@ function Assert-String([object]$Value, [string]$Name) {
     }
 }
 function Validate-Config([object]$Raw) {
-    $allowed = @('schema_version', 'binary', 'data_dir', 'hub_url', 'device_name', 'codex_home', 'claude_home', 'codex_bin', 'claude_bin', 'path', 'session_policy', 'tailnet', 'tailnet_hostname', 'agent_proxy', 'agent_no_proxy')
+    $allowed = @('schema_version', 'binary', 'data_dir', 'hub_url', 'device_name', 'codex_home', 'claude_home', 'codex_bin', 'claude_bin', 'path', 'session_policy', 'tailnet', 'tailnet_hostname', 'agent_proxy', 'agent_no_proxy', 'native_attachments_enabled', 'attachment_roots', 'attachment_max_count', 'attachment_total_bytes', 'attachment_file_bytes', 'attachment_depth')
     foreach ($property in $Raw.PSObject.Properties) {
         if ($allowed -cnotcontains $property.Name) { Fail 'Configuration contains an unknown or forbidden field.' }
     }
@@ -188,6 +236,7 @@ function Validate-Config([object]$Raw) {
     foreach ($native in $nativeRoots) {
         if ((Path-IsWithin $data $native) -or (Path-IsWithin $native $data)) { Fail 'Runner data must not overlap an Agent native home.' }
     }
+    Assert-AttachmentConfig $Raw $normal $data $nativeRoots
     if ((Path-IsWithin $script:ManagedRoot $data) -or (Path-IsWithin $data $script:ToolsDir) -or (Path-IsWithin $data $script:LogsDir) -or (Path-IsWithin $script:ConfigPath $data)) { Fail 'Runner data must be separate from managed tools, manager logs and the config file.' }
     if (Test-Path -LiteralPath (Join-Path $data 'hub\agentrepo.db')) { Fail 'Runner data_dir belongs to Hub/local mode; use a different directory.' }
     if ((Test-Path -LiteralPath (Join-Path $data '.git')) -or (Test-Path -LiteralPath (Join-Path $data 'AGENTS.md'))) { Fail 'Do not use a source checkout as data_dir.' }
@@ -405,6 +454,14 @@ function Runner-Arguments([object]$Cfg) {
     if ((Field $Cfg 'tailnet') -eq $true) { $arguments += '--tailnet' }
     $tailnetHostname = Field $Cfg 'tailnet_hostname'
     if ($null -ne $tailnetHostname) { $arguments += @('--tailnet-hostname', $tailnetHostname) }
+    if ((Field $Cfg 'native_attachments_enabled') -eq $true) {
+        $arguments += '--native-attachments-enabled'
+        foreach ($root in @(Field $Cfg 'attachment_roots')) { $arguments += @('--attachment-root', [string]$root) }
+        foreach ($entry in @(@('attachment_max_count', '--attachment-max-count'), @('attachment_total_bytes', '--attachment-total-bytes'), @('attachment_file_bytes', '--attachment-file-bytes'), @('attachment_depth', '--attachment-depth'))) {
+            $value = Field $Cfg $entry[0]
+            if ($null -ne $value) { $arguments += @($entry[1], [string]$value) }
+        }
+    }
     return $arguments
 }
 function New-NativeStartInfo([object]$Cfg, [string[]]$Arguments) {

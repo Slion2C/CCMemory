@@ -257,7 +257,11 @@ function Read-Credential {
 }
 
 function Start-HubChild([string]$Secret) {
-    $arguments = @('hub', '--port', "$Port", '--data-dir', $DataDir, '--public-origin', $Origin, '--trust-same-host-proxy')
+    # The Hub advertises the native attachment closure so a Runner may archive a
+    # session that references a local image or audio file. Hub mode forces the
+    # policy read-only with no allowed roots, so this grants the Hub no access to
+    # this machine's files; it only lets the Hub accept and verify a v2 package.
+    $arguments = @('hub', '--port', "$Port", '--data-dir', $DataDir, '--public-origin', $Origin, '--trust-same-host-proxy', '--native-attachments-enabled')
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $Exe
     $info.Arguments = ($arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
