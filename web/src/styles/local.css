@@ -1037,6 +1037,20 @@
   margin: 3px 2px 0;
   border: 0;
   color: var(--muted);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.session-card:hover .session-options,
+.session-card:focus-within .session-options,
+.session-options[aria-expanded="true"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .session-options {
+    opacity: 1;
+  }
 }
 
 .session-options[aria-expanded="true"] {
@@ -1684,6 +1698,20 @@
 .project-menu {
   position: relative;
   flex: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.project-header:hover .project-menu,
+.project-header:focus-within .project-menu,
+.project-menu[open] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .project-menu {
+    opacity: 1;
+  }
 }
 
 .project-menu > summary {
