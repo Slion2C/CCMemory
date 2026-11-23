@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Page } from "@playwright/test";
 
 // Shared Playwright bootstrap for the M1.0 specs.
 //
@@ -390,4 +391,14 @@ export async function waitForLaunchesToFinish(
     const pause = Math.min(100, deadline - performance.now());
     if (pause > 0) await delay(pause);
   }
+}
+
+/** Open a catalog session's history through the card kebab menu. */
+export async function openSessionHistory(page: Page): Promise<void> {
+  const card = page.locator(".session-card.selected").first();
+  const trigger = card.getByTestId("session-options");
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+    await trigger.click();
+  }
+  await card.getByTestId("session-history").click();
 }

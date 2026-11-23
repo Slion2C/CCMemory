@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   buildServerBinary,
   createWorkspace,
+  openSessionHistory,
   removeWorkspace,
   spawnWorker,
   startServer,
@@ -442,7 +443,7 @@ test("Local 切到历史再切回终端会标记隐藏态并保持 PTY 内容", 
 
   // The panel keeps the PTY mounted on other tabs; the live view must be told it
   // is hidden (no focus stealing) and refresh when it becomes visible again.
-  await page.getByTestId("panel-tab-history").click();
+  await openSessionHistory(page);
   await expect(page.getByTestId("live-terminal")).toHaveAttribute(
     "data-hidden",
     "true",
@@ -460,4 +461,6 @@ test("Local 切到历史再切回终端会标记隐藏态并保持 PTY 内容", 
     "网页输入已开启",
   );
 });
+
+
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildServerBinary,
   createWorkspace,
+  openSessionHistory,
   removeWorkspace,
   startServer,
   stopServer,
@@ -183,18 +184,11 @@ test("点击会话在右侧面板打开终端且不启动进程；继续后在�
   });
 });
 
-test("面板的“历史”标签仍先开最新页并向前分页；Escape 关闭面板", async ({ page }) => {
+test("历史从卡片菜单打开并向前分页；Escape 关闭面板", async ({ page }) => {
   await page.goto(url);
   await page.getByTestId("session-card").locator(".session-select").click();
-  await expect(page.getByTestId("panel-tab-history")).toHaveAttribute(
-    "aria-selected",
-    "false",
-  );
-  await page.getByTestId("panel-tab-history").click();
-  await expect(page.getByTestId("panel-tab-history")).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
+  await expect(page.getByTestId("panel-tab-history")).toHaveCount(0);
+  await openSessionHistory(page);
 
   const history = page.getByTestId("history-panel");
   await expect(history).toBeVisible();
@@ -206,7 +200,6 @@ test("面板的“历史”标签仍先开最新页并向前分页；Escape 关�
   ).toBeVisible();
 
   // Escape collapses the panel when focus is not inside the xterm input.
-  await page.getByTestId("panel-tab-history").click();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("session-panel")).toHaveCount(0);
 });
@@ -248,3 +241,4 @@ test("新建会话的终端在右侧面板中打开，标题显示工作目录",
   await page.getByTestId("panel-close").click();
   await expect(page.getByTestId("session-panel")).toHaveCount(0);
 });
+

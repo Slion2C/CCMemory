@@ -44,6 +44,7 @@ type Props = {
   hiddenMatches?: number;
   selectedKey?: string;
   onSelect?: (session: Session) => void;
+  onViewHistory?: (session: Session) => void;
   launches: Launch[];
   onViewTerminal?: (session: Session) => void;
   hiddenView: boolean;
@@ -60,6 +61,7 @@ export default function SessionList({
   hiddenMatches = 0,
   selectedKey,
   onSelect,
+  onViewHistory,
   launches,
   onViewTerminal,
   hiddenView,
@@ -426,6 +428,19 @@ export default function SessionList({
                               </dd>
                             </div>
                           </dl>
+                          {onViewHistory && (
+                            <button
+                              type="button"
+                              className="session-history-action"
+                              data-testid="session-history"
+                              onClick={() => {
+                                setMenuKey("");
+                                onViewHistory(session);
+                              }}
+                            >
+                              查看历史
+                            </button>
+                          )}
                           <SessionActions
                             session={session}
                             onSaved={onSaved}

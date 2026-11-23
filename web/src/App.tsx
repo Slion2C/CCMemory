@@ -86,6 +86,9 @@ export default function App() {
     () => window.matchMedia("(max-width: 760px)").matches,
   );
   const [selectedSession, setSelectedSession] = useState<Session>();
+  const [panelTab, setPanelTab] = useState<"terminal" | "chat" | "history">(
+    "terminal",
+  );
   const sidebarRef = useRef<HTMLElement>(null);
   const navToggleRef = useRef<HTMLButtonElement>(null);
   const restoreNavFocusRef = useRef(false);
@@ -533,6 +536,15 @@ export default function App() {
     setPanelLaunch(undefined);
     setSelectedKey(session.key);
     setSelectedSession(session);
+    setPanelTab("terminal");
+    setMobileOpen(false);
+  }, []);
+
+  const viewSessionHistory = useCallback((session: Session) => {
+    setPanelLaunch(undefined);
+    setSelectedKey(session.key);
+    setSelectedSession(session);
+    setPanelTab("history");
     setMobileOpen(false);
   }, []);
 
@@ -540,6 +552,7 @@ export default function App() {
     setSelectedKey("");
     setSelectedSession(undefined);
     setPanelLaunch(launch);
+    setPanelTab("terminal");
     setMobileOpen(false);
   }, []);
 
@@ -794,6 +807,7 @@ export default function App() {
                   hiddenMatches={hiddenMatches}
                   selectedKey={selectedKey}
                   onSelect={selectSession}
+                  onViewHistory={viewSessionHistory}
                   launches={launches}
                   onViewTerminal={selectSession}
                   hiddenView={view === "hidden"}
@@ -913,6 +927,7 @@ export default function App() {
               session={panelSession}
               launch={panelLaunch}
               launches={launches}
+              initialTab={panelTab}
               onClose={closePanel}
             />
           ) : (

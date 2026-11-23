@@ -24,6 +24,7 @@ type Props = {
   /** Polled /api/status view; the App owns the single poll loop. */
   launches: Launch[];
   onClose: () => void;
+  initialTab?: Tab;
 };
 
 /**
@@ -37,8 +38,9 @@ export default function SessionPanel({
   launch: bare,
   launches,
   onClose,
+  initialTab = "terminal",
 }: Props) {
-  const [tab, setTab] = useState<Tab>("terminal");
+  const [tab, setTab] = useState<Tab>(initialTab);
   // The chat pane is mounted on first use and then kept alive, so a panel that
   // never opens it costs no transcript stream and no duplicate DOM.
   const [chatMounted, setChatMounted] = useState(false);
@@ -73,15 +75,15 @@ export default function SessionPanel({
     return () => controller.abort();
   }, [selectedSession, launch?.key, launch?.nativeSessionId]);
 
-  // A new target starts on the terminal tab; panel-local action state must not
+  // A new target starts on its requested tab; panel-local action state must not
   // leak from the previous session.
   useEffect(() => {
-    setTab("terminal");
-    setChatMounted(false);
-    setHistoryMounted(false);
+    setTab(initialTab);
+    setChatMounted(initialTab === "chat");
+    setHistoryMounted(initialTab === "history");
     setLocal(undefined);
     setError("");
-  }, [target]);
+  }, [target, initialTab]);
 
   // Escape collapses the panel, but xterm owns Escape while focus is inside the
   // terminal (and a modal dialog owns it while one is open).
@@ -206,23 +208,6 @@ export default function SessionPanel({
             }}
           >
             会话推理视图
-          </button>
-        )}
-        {session && (
-          <button
-            type="button"
-            role="tab"
-            id="panel-tab-history"
-            aria-selected={tab === "history"}
-            aria-controls="panel-history"
-            data-testid="panel-tab-history"
-            aria-label="历史"
-            onClick={() => {
-              setHistoryMounted(true);
-              setTab("history");
-            }}
-          >
-            历史
           </button>
         )}
       </div>
