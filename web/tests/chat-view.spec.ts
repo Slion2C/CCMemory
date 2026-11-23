@@ -183,8 +183,11 @@ test("对话视图渲染消息、工具卡片与任务清单，终端保持连�
   await expect(page.getByTestId("chat-plan")).toContainText("跑测试");
   await expect(page.getByTestId("chat-plan")).toContainText("进行中");
 
-  // Without a managed launch the composer is read-only and points at the terminal.
-  await expect(page.getByTestId("chat-composer-readonly")).toBeVisible();
+  // Without a managed launch the chat composer offers the first prompt and
+  // starts the session when it is sent; it no longer sends the user away.
+  await expect(page.getByTestId("chat-composer-start")).toBeVisible();
+  await expect(page.getByTestId("chat-input")).toBeVisible();
+  await expect(page.getByTestId("chat-start-send")).toBeVisible();
   await expect(page.getByTestId("chat-composer")).toHaveCount(0);
 });
 

@@ -538,6 +538,18 @@
   margin: 0;
 }
 
+.chat-start-hint {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+
+.chat-start-hint .chat-prompt {
+  line-height: 1.5;
+}
+
 .chat-composer-status {
   display: flex;
   align-items: center;
@@ -612,8 +624,9 @@
 .chat-input-row textarea {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
-  max-height: 160px;
+  height: 64px;
+  min-height: 64px;
+  max-height: 64px;
   padding: 2px 0;
   border: 0;
   background: transparent;
@@ -622,6 +635,7 @@
   font-size: 13px;
   line-height: 1.6;
   resize: none;
+  overflow-y: auto;
 }
 
 .chat-input-row textarea:focus-visible {

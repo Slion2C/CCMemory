@@ -27,6 +27,8 @@ type Props = {
   activity?: TurnState;
   active?: boolean;
   onSwitchToTerminal: () => void;
+  /** Start the catalog session's terminal from the chat page. */
+  onStart?: () => Promise<unknown> | void;
 };
 
 type ChatItem =
@@ -130,6 +132,7 @@ export default function ChatView({
   activity,
   active = true,
   onSwitchToTerminal,
+  onStart,
 }: Props) {
   const [messages, setMessages] = useState<StreamMessage[]>([]);
   const [turnState, setTurnState] = useState<TurnState | undefined>();
@@ -406,6 +409,7 @@ export default function ChatView({
         sessionKey={session.key}
         activity={effectiveActivity}
         onSwitchToTerminal={onSwitchToTerminal}
+        onStart={onStart}
       />
     </div>
   );

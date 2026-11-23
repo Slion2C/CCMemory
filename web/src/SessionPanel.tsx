@@ -253,6 +253,7 @@ export default function SessionPanel({
             activity={chatLaunch?.activity}
             active={tab === "chat"}
             onSwitchToTerminal={() => setTab("terminal")}
+            onStart={open}
           />
         </div>
       )}
