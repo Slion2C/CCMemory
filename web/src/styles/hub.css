@@ -529,7 +529,7 @@
 }
 
 .hub-session-card:hover .hub-session-menu-wrap,
-.hub-session-card:focus-within .hub-session-menu-wrap,
+.hub-session-menu-wrap:focus-within,
 .hub-session-card:has(.hub-session-menu-trigger[aria-expanded="true"])
   .hub-session-menu-wrap {
   opacity: 1;

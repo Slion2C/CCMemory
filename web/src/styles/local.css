@@ -1061,8 +1061,8 @@
 }
 
 .session-card:hover .session-options,
-.session-card:focus-within .session-options,
-.session-options[aria-expanded="true"] {
+.session-options[aria-expanded="true"],
+.session-options:focus-visible {
   opacity: 1;
 }
 
@@ -1722,8 +1722,8 @@
 }
 
 .project-header:hover .project-menu,
-.project-header:focus-within .project-menu,
-.project-menu[open] {
+.project-menu[open],
+.project-menu > summary:focus-visible {
   opacity: 1;
 }
 
