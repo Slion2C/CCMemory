@@ -59,6 +59,7 @@ var knownCodexWriterVersions = map[string]bool{
 	"0.163.0-alpha.11":   true,
 	"0.165.0-alpha.1.2":  true,
 	"0.166.0-alpha.5.1":  true,
+	"0.169.0":            true,
 }
 
 func (State) ParseVersion(text string) (agentstate.Version, bool) {
@@ -73,6 +74,12 @@ func (State) ParseVersion(text string) (agentstate.Version, bool) {
 	}
 	v, ok := agentstate.ParseVersion(text)
 	return v, ok && (v.String() == text || knownCodexWriterVersions[text])
+}
+
+// AcceptWriterVersion lets manifest validation accept an exact build outside the
+// numeric range. Only versions explicitly listed above qualify.
+func (State) AcceptWriterVersion(raw string) bool {
+	return knownCodexWriterVersions[strings.TrimSpace(raw)]
 }
 
 func (State) ParseAuth(text string) (agentstate.AuthStatus, error) {

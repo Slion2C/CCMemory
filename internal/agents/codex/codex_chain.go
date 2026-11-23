@@ -319,7 +319,7 @@ func DecodeCodexPackage(raw json.RawMessage) (codexPackage, error) {
 		paths[n.Path] = true
 		seen[id] = true
 		v, ok := (State{}).ParseVersion(n.Version)
-		if !ok || !agentstate.VersionInRange(State{}, v) {
+		if !ok || (!agentstate.VersionInRange(State{}, v) && !(State{}).AcceptWriterVersion(n.Version)) {
 			return pkg, fmt.Errorf("%w：Codex %s", agentstate.ErrCLIVersionUnsupported, n.Version)
 		}
 		if i == 0 {

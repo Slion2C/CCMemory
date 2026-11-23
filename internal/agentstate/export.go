@@ -130,7 +130,15 @@ func (e *Engine) Export(ctx context.Context, session sessions.Session, upload Up
 		return result, fmt.Errorf("%w：记录中没有版本信息", ErrCLIVersionUnsupported)
 	}
 	if !VersionInRange(adapter, version) {
-		return result, fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, version)
+		accepted := false
+		if acceptor, ok := adapter.(interface {
+			AcceptWriterVersion(string) bool
+		}); ok {
+			accepted = acceptor.AcceptWriterVersion(version.String())
+		}
+		if !accepted {
+			return result, fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, version)
+		}
 	}
 	var sourceCWD string
 	if len(refs) > 0 {
