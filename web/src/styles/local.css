@@ -330,6 +330,11 @@
 
 .chat-scroll > * {
   width: 100%;
+  max-width: none;
+  margin-inline: 0;
+}
+
+.chat-scroll > .hub-conversation-empty {
   max-width: 860px;
   margin-inline: auto;
 }
