@@ -175,16 +175,6 @@ export default function SessionPanel({
             )}
           </p>
         </div>
-        <button
-          type="button"
-          className="panel-close"
-          data-testid="panel-close"
-          aria-label="关闭会话面板"
-          onClick={onClose}
-        >
-          <X size={16} aria-hidden />
-          关闭
-        </button>
       </header>
 
       <div className="panel-tabs" role="tablist" aria-label="会话内容">
@@ -235,6 +225,17 @@ export default function SessionPanel({
           </button>
         )}
       </div>
+      <button
+        type="button"
+        className="panel-close"
+        data-testid="panel-close"
+        aria-label="关闭会话面板"
+        title="关闭会话面板"
+        onClick={onClose}
+      >
+        <X size={16} aria-hidden />
+        关闭
+      </button>
 
       {session && chatMounted && (
         <div

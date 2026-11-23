@@ -2460,7 +2460,7 @@
 
 .app .session-panel {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   grid-template-rows: auto minmax(0, 1fr);
   background: #09090b;
 }
@@ -2480,7 +2480,23 @@
   align-self: center;
   width: auto;
   max-width: none;
-  margin: 0 12px 0 0;
+  margin: 0 8px 0 0;
+}
+
+.app .session-panel .panel-close {
+  grid-column: 3;
+  grid-row: 1;
+  align-self: center;
+  margin-right: 12px;
+  padding: 7px 9px;
+  border: 1px solid #27272a;
+  border-radius: 7px;
+  background: #121215;
+}
+
+.app .session-panel .panel-close:hover {
+  color: var(--ink);
+  background: #1c1c21;
 }
 
 .app .session-panel .panel-terminal,
@@ -2516,10 +2532,15 @@
     gap: 0;
   }
 .app .session-panel {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+.app .session-panel .panel-close {
+    grid-column: 2;
+    grid-row: 1;
+    margin-right: 8px;
   }
 .app .session-panel .panel-tabs {
-    grid-column: 1;
+    grid-column: 1 / -1;
     grid-row: 2;
     margin: 0 8px;
   }
