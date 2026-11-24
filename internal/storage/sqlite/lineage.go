@@ -497,6 +497,13 @@ func (t *protocolTx) Pin(state lineage.State, copy lineage.Copy, cp lineage.Chec
 	if cp.Code != nil {
 		objects = append(objects, cp.Code.ManifestSHA256, cp.Code.BundleSHA256)
 	}
+	// Hub-stored workspace supplements are pinned like any other closure object,
+	// so reclamation cannot drop an asset the checkpoint still declares.
+	if cp.Workspace != nil {
+		for _, item := range cp.Workspace.Supplements {
+			objects = append(objects, item.SHA256)
+		}
+	}
 	if len(objects) > 4096 {
 		return lineage.ErrConflict
 	}

@@ -87,6 +87,11 @@ func verifyCheckpointEvidence(ctx context.Context, dataDir string, engine *agent
 	if !ok {
 		return lineage.ErrUnsupported
 	}
+	if manifest.Workspace != nil {
+		if err := verifyWorkspaceSupplements(ctx, dataDir, manifest.Workspace.Supplements); err != nil {
+			return err
+		}
+	}
 	transcript := transcriptFor(manifest.Agent)
 	expected := map[string]bool{}
 	for _, digest := range cp.Objects {
@@ -117,6 +122,45 @@ func verifyCheckpointEvidence(ctx context.Context, dataDir string, engine *agent
 	}
 	if len(expected) != len(closure) {
 		return lineage.ErrConflict
+	}
+	return nil
+}
+
+// verifyWorkspaceSupplements proves every declared Hub-stored worktree asset is
+// present, has the recorded size and hashes to the recorded digest. The
+// declaration crossed a machine boundary, so it is untrusted input: a path must
+// be a portable, non-excluded worktree path, and a duplicate or oversized object
+// is refused before any byte is streamed.
+func verifyWorkspaceSupplements(ctx context.Context, dataDir string, items []sessions.WorkspaceSupplement) error {
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !lineage.ValidHash(item.SHA256) || item.Size <= 0 || item.Size > content.MaxObjectSize {
+			return lineage.ErrConflict
+		}
+		reason, err := codecheckpoint.ExcludedReason(item.Path)
+		if err != nil || reason != "" {
+			return lineage.ErrConflict
+		}
+		if seen[item.Path] {
+			return lineage.ErrConflict
+		}
+		seen[item.Path] = true
+		obj, err := openCAS(dataDir, item.SHA256)
+		if err != nil {
+			return err
+		}
+		if obj.size != item.Size {
+			obj.close()
+			return lineage.ErrConflict
+		}
+		err = obj.stream(ctx, func(io.Reader) error { return nil })
+		obj.close()
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

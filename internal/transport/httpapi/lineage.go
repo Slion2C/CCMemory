@@ -19,6 +19,11 @@ import (
 // manifest, never a silent downgrade.
 const CapabilityNativeAttachmentsV2 = "native-attachments/v2"
 
+// CapabilityWorkspaceSupplementsV1 is advertised by every Hub. It tells a Runner
+// that a checkpoint may name worktree assets stored in the content store instead
+// of the code remote, and that the Hub verifier will check and pin them.
+const CapabilityWorkspaceSupplementsV1 = "workspace-supplements/v1"
+
 func protocolCaller(r *http.Request) lineage.Caller {
 	p, _ := auth.PrincipalFrom(r.Context())
 	if !p.Authenticated {

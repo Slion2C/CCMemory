@@ -383,7 +383,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		agentCatalog := cfg.agentCatalog()
 		app.Protocol = lineage.New(svc.db, lineage.Options{
 			VerifyCheckpoint:  hubCheckpointVerifierWithEngine(cfg.DataDir, engine),
-			ExtraCapabilities: nativeStateCapabilities(engine),
+			ExtraCapabilities: hubCapabilities(engine),
 			RemoteControl:     app.RemoteControlActive,
 			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
 			HandoffAgents:     agentCatalog,
@@ -400,7 +400,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			Redactor:  handoffRedactor{},
 		})
 		app.StateEngine = engine
-		app.NativeStateCapabilities = nativeStateCapabilities(engine)
+		app.NativeStateCapabilities = hubCapabilities(engine)
 		// Recovery verification is wired only for the Hub. local, runner and
 		// verify never construct a RecoveryService, and only the hub command
 		// accepts the enabling flag. The service is always present so an

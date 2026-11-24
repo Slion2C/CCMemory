@@ -168,6 +168,21 @@ func exclusionReason(rel string, extra []string) string {
 	return ""
 }
 
+// ExcludedReason reports why a worktree-relative path must not be copied into a
+// checkpoint, or "" when it may be. It applies only the built-in rules; a
+// caller with its own policy adds them on top. A path that is not a clean,
+// relative, portable path returns an error instead of a reason, so a caller
+// cannot mistake "unusable" for "allowed".
+//
+// It exists for the Hub workspace supplements, which copy bytes outside Git and
+// must apply the same credential and cache refusals the Git side already applies.
+func ExcludedReason(rel string) (string, error) {
+	if err := validateRelPath(rel); err != nil {
+		return "", err
+	}
+	return exclusionReason(rel, nil), nil
+}
+
 func matchUserPattern(pat, rel, base string) bool {
 	if strings.HasSuffix(pat, "/") {
 		return strings.HasPrefix(rel, pat) || strings.Contains("/"+rel, "/"+pat)

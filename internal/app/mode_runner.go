@@ -81,6 +81,8 @@ func runRunner(ctx context.Context, cfg Config) error {
 		Snapshots:        transport,
 		WorkspaceRef:     runnerengine.WorkspaceRef,
 		PublishWorkspace: gitcheckpoint.Publish,
+		PublishLFS:       gitcheckpoint.PushLFS,
+		WorkspacePolicy:  cfg.WorkspacePolicy,
 		TestUpload:       testCheckpointUploadHook,
 	})
 	handoffStop := &runnerengine.HandoffBridge{}

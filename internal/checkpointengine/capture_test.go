@@ -41,7 +41,7 @@ func (w *captureWorkspaces) Probe(_ context.Context, _, cwd string) WorkspaceInf
 }
 func (w *captureWorkspaces) HasRepository(context.Context, string) bool { return true }
 func (w *captureWorkspaces) HasRemote(context.Context, string) bool     { return true }
-func (w *captureWorkspaces) Capture(context.Context, string) (WorkspaceCapture, error) {
+func (w *captureWorkspaces) Capture(_ context.Context, _ string, _ WorkspaceOptions) (WorkspaceCapture, error) {
 	w.calls++
 	// The production capture reads Git before the native freeze and once again
 	// after it; a mutation on the second read is a genuine concurrent rewrite.

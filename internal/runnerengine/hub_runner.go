@@ -408,6 +408,11 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		if err != nil {
 			return err
 		}
+		// Declared Hub-stored assets are written before the worktree is reported
+		// restored, so a failed download can never look like a complete restore.
+		if err := materializeSupplements(ctx, CheckpointDownloader(cfg.DataDir, cfg.HubURL, token, state.ID), cwd, w.Supplements); err != nil {
+			return err
+		}
 		_, err = t.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "workspace.integration", Runtime: run.Runtime, LineageID: state.ID, RunID: run.ID, RequestID: fmt.Sprintf("integration-%s-%d", run.ID, run.PreparationAttempt), Integration: &sessions.CodeIntegration{Status: integration.Status, Message: integration.Message, Before: integration.Before, Target: integration.Target, Result: integration.Result, Conflicts: integration.Conflicts, At: integration.At}})
 		if err != nil {
 			return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -45,6 +46,11 @@ type Options struct {
 	Snapshots        SnapshotSource
 	WorkspaceRef     func(lineageID, checkpointID string) string
 	PublishWorkspace func(ctx context.Context, cwd, remote, ref, commit string) error
+	// PublishLFS sends the Git LFS objects a snapshot's pointers name. It is
+	// required only when WorkspacePolicy.AllowLFS is set.
+	PublishLFS func(ctx context.Context, cwd, remote, commit string) error
+	// WorkspacePolicy bounds the code-side capture.
+	WorkspacePolicy WorkspacePolicy
 	// TestUpload replaces the blob uploader. handled=true means the callback
 	// consumed the upload; it exists only for app integration tests.
 	TestUpload func(hash, kind string) (handled bool, err error)
@@ -95,6 +101,16 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 			return fmt.Errorf("检查点引擎缺少 Git workspace 发布能力")
 		}
 		ref := e.opts.WorkspaceRef(r.LineageID, r.Checkpoint.ID)
+		// LFS objects travel before the ref, so a fetched checkpoint ref never
+		// names an object the remote does not hold.
+		if w.LFSUsed {
+			if e.opts.PublishLFS == nil {
+				return fmt.Errorf("检查点引擎缺少 Git LFS 发布能力")
+			}
+			if err := e.opts.PublishLFS(ctx, manifest.SourceCWD, w.Remote, w.Commit); err != nil {
+				return err
+			}
+		}
 		if err := e.opts.PublishWorkspace(ctx, manifest.SourceCWD, w.Remote, ref, w.Commit); err != nil {
 			return err
 		}
@@ -131,6 +147,27 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 			return err
 		}
 	}
+	// Declared workspace supplements are Hub objects, not Git blobs. They travel
+	// with the checkpoint so the Hub can verify and pin them in the same
+	// transaction; the Git commit deliberately does not contain them.
+	if w := manifest.Workspace; w != nil && len(w.Supplements) > 0 {
+		if err := requireWorkspaceSupplementsV1(ctx, e.opts.Snapshots, token); err != nil {
+			return err
+		}
+		for i, item := range w.Supplements {
+			info, statErr := os.Stat(objectPath(item.SHA256))
+			if statErr != nil || info.Size() != item.Size {
+				return fmt.Errorf("工作区补充包对象缺失或大小不符：%s", item.Path)
+			}
+			if err = upload(item.SHA256, "supplement"); err != nil {
+				return err
+			}
+			if e.opts.Transport != nil && (i == 0 || time.Since(lastReport) >= time.Second) {
+				lastReport = time.Now()
+				_, _ = e.opts.Transport.ProtocolAction(ctx, token, lineage.Request{Version: lineage.Version, Action: "checkpoint.progress", LineageID: r.LineageID, Runtime: r.Claim.Runtime, Copy: r.Copy, Claim: r.Claim, CheckpointID: r.Checkpoint.ID, CheckpointRequestID: r.CheckpointRequestID, Stage: "UPLOADING", Detail: fmt.Sprintf("已上传 %d/%d 个工作区补充文件", i+1, len(w.Supplements)), RequestID: fmt.Sprintf("supplement-%d", lastReport.UnixNano())})
+			}
+		}
+	}
 	// Code objects travel with the checkpoint. The Hub pins them in the same
 	// transaction as the checkpoint and checks them against the binding. A code
 	// upload failure never costs the native checkpoint.
@@ -148,6 +185,31 @@ func (e *Engine) Publish(ctx context.Context, token string, r runner.ProtocolRec
 		}
 	}
 	return upload(r.Checkpoint.Manifest, agentstate.KindManifest)
+}
+
+// workspaceSupplementsV1Capability is the wire name of the Hub workspace
+// supplement support. It aliases the HTTP constant instead of defining a second
+// spelling, so the Hub handler, the Runner and the baseline gate agree.
+const workspaceSupplementsV1Capability = httpapi.CapabilityWorkspaceSupplementsV1
+
+// requireWorkspaceSupplementsV1 checks the authenticated Hub snapshot before a
+// checkpoint that names supplements may cross the network. A missing capability
+// is the typed lineage.ErrUnsupported, so a caller can distinguish an old Hub
+// from a storage or transport failure, and it never uploads an unverified asset.
+func requireWorkspaceSupplementsV1(ctx context.Context, source SnapshotSource, token string) error {
+	if source == nil {
+		return fmt.Errorf("%w：没有可用的 Hub 认证快照，无法确认 %s", lineage.ErrUnsupported, workspaceSupplementsV1Capability)
+	}
+	snap, err := source.ProtocolSnapshot(ctx, token)
+	if err != nil {
+		return err
+	}
+	for _, capability := range snap.Capabilities {
+		if capability == workspaceSupplementsV1Capability {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w：Hub 未声明 %s", lineage.ErrUnsupported, workspaceSupplementsV1Capability)
 }
 
 // nativeAttachmentsV2Capability is the wire name of the native-state v2

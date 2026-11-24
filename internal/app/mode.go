@@ -23,6 +23,15 @@ import (
 	"agentrepo/internal/transport/httpapi"
 )
 
+// Workspace capture defaults exposed to the CLI, which may not import the
+// orchestration engine that owns the canonical values.
+const (
+	DefaultGitMaxBlobBytes         = checkpointengine.DefaultGitMaxBlobBytes
+	DefaultSupplementMaxFileBytes  = checkpointengine.DefaultSupplementMaxFileBytes
+	DefaultSupplementMaxTotalBytes = checkpointengine.DefaultSupplementMaxTotalBytes
+	DefaultSupplementMaxFiles      = checkpointengine.DefaultSupplementMaxFiles
+)
+
 // Kind selects one process mode.
 type Kind string
 
@@ -183,6 +192,11 @@ type Config struct {
 	// source roots.
 	AttachmentPolicy *agentstate.AttachmentPolicy
 
+	// WorkspacePolicy bounds the code-side checkpoint capture. The zero value
+	// keeps the historical behaviour: no Git LFS, no blob ceiling and no Hub
+	// workspace supplements. Only runner mode captures a workspace.
+	WorkspacePolicy checkpointengine.WorkspacePolicy
+
 	// PruneObjects and CompactDB are only used by verify. CompactDB bounds the
 	// transient receipt rows and rewrites the SQLite file, so it needs the same
 	// stopped-Hub data lock that verify already takes.
@@ -269,6 +283,13 @@ func (c Config) buildRecoveryEngine() (*agentstate.Engine, error) {
 		return nil, errors.New("单文件附件上限不能超过总量上限")
 	}
 	return c.agentCatalog().StateEngineWithAttachments(policy)
+}
+
+// hubCapabilities is the optional capability list a Hub advertises. Workspace
+// supplements need only the existing content store and verifier, so every Hub
+// advertises them; the native attachment closure depends on the built engine.
+func hubCapabilities(engine *agentstate.Engine) []string {
+	return append([]string{httpapi.CapabilityWorkspaceSupplementsV1}, nativeStateCapabilities(engine)...)
 }
 
 // nativeStateCapabilities names the native-state behavior this process actually

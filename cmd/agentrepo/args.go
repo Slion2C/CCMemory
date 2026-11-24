@@ -149,6 +149,29 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 		fs.Var(decimalInt64Value{&attachmentFileBytes}, "attachment-file-bytes", "单个附件对象上限，十进制字节数（默认 16777216，即 16MiB）")
 		fs.Var(decimalIntValue{&attachmentDepth}, "attachment-depth", "附件相对允许根目录的最大层级（默认 16）")
 	}
+	// Workspace capture policy. Only runner mode captures a workspace, so the
+	// flags exist there and are undefined (and therefore rejected) everywhere
+	// else.
+	var workspacePolicy struct {
+		gitMaxBlobBytes int64
+		gitLFS          bool
+		supplements     bool
+		supplementFile  int64
+		supplementTotal int64
+		supplementCount int
+	}
+	if kind == app.Runner {
+		workspacePolicy.gitMaxBlobBytes = app.DefaultGitMaxBlobBytes
+		workspacePolicy.supplementFile = app.DefaultSupplementMaxFileBytes
+		workspacePolicy.supplementTotal = app.DefaultSupplementMaxTotalBytes
+		workspacePolicy.supplementCount = app.DefaultSupplementMaxFiles
+		fs.Var(decimalInt64Value{&workspacePolicy.gitMaxBlobBytes}, "git-max-blob-bytes", "代码快照单文件上限，十进制字节数（默认 99614720，即 95MiB）；0 表示不检查")
+		fs.BoolVar(&workspacePolicy.gitLFS, "git-lfs-enabled", false, "允许代码快照包含 Git LFS 指针，并先推送 LFS 对象（默认关闭）")
+		fs.BoolVar(&workspacePolicy.supplements, "workspace-supplements-enabled", false, "启用 Hub 工作区补充包：按 .agentrepo/supplements.json 将大文件存入 Hub 而非 Git（默认关闭）")
+		fs.Var(decimalInt64Value{&workspacePolicy.supplementFile}, "supplement-max-file-bytes", "单个工作区补充包上限，十进制字节数（默认 536870912，即 512MiB）")
+		fs.Var(decimalInt64Value{&workspacePolicy.supplementTotal}, "supplement-max-total-bytes", "全部工作区补充包总量上限，十进制字节数（默认 2147483648，即 2GiB）")
+		fs.Var(decimalIntValue{&workspacePolicy.supplementCount}, "supplement-max-files", "工作区补充包条目数量上限，十进制（默认 64）")
+	}
 	// Upload retention flags exist only where the Hub stores uploads. Other
 	// modes reject them as undefined flags, like the other mode-specific flags.
 	var policy content.UploadPolicy
@@ -325,6 +348,26 @@ func parseArgsOutput(args []string, output io.Writer) (app.Config, error) {
 	}
 	cfg.HiddenTerminal = hidden
 	cfg.Kind = kind
+	if kind == app.Runner {
+		seen := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+		supplementChanged := seen["supplement-max-file-bytes"] || seen["supplement-max-total-bytes"] || seen["supplement-max-files"]
+		if !workspacePolicy.supplements && supplementChanged {
+			return app.Config{}, fmt.Errorf("补充包上限需要同时启用 --workspace-supplements-enabled")
+		}
+		if workspacePolicy.gitMaxBlobBytes < 0 || workspacePolicy.supplementFile <= 0 || workspacePolicy.supplementTotal <= 0 || workspacePolicy.supplementCount <= 0 {
+			return app.Config{}, fmt.Errorf("代码快照与补充包上限必须为正数（--git-max-blob-bytes 可用 0 关闭检查）")
+		}
+		if workspacePolicy.supplementFile > workspacePolicy.supplementTotal {
+			return app.Config{}, fmt.Errorf("--supplement-max-file-bytes 不能超过 --supplement-max-total-bytes")
+		}
+		cfg.WorkspacePolicy.AllowLFS = workspacePolicy.gitLFS
+		cfg.WorkspacePolicy.MaxBlobBytes = workspacePolicy.gitMaxBlobBytes
+		cfg.WorkspacePolicy.SupplementsEnabled = workspacePolicy.supplements
+		cfg.WorkspacePolicy.SupplementMaxFileBytes = workspacePolicy.supplementFile
+		cfg.WorkspacePolicy.SupplementMaxTotalBytes = workspacePolicy.supplementTotal
+		cfg.WorkspacePolicy.SupplementMaxFiles = workspacePolicy.supplementCount
+	}
 	// Local and Runner share native homes on one machine. The default fence lives
 	// here rather than in app.Run so a Config built by a test stays isolated.
 	if (kind == app.Local || kind == app.Runner) && cfg.SharedLockDir == "" {

@@ -85,6 +85,15 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	if !w.IsGit && ws.HasRepository(ctx, item.CWD) {
 		return lineage.Checkpoint{}, fmt.Errorf("Git 仓库探测未完成")
 	}
+	// Declared supplements are excluded from the Git tree and frozen into the
+	// checkpoint CAS instead. The declaration is read before the first capture
+	// so an invalid one fails before any byte is copied.
+	plans, err := e.planSupplements(ctx, w)
+	if err != nil {
+		return lineage.Checkpoint{}, err
+	}
+	policy := e.opts.WorkspacePolicy.normalized()
+	captureOpts := WorkspaceOptions{AllowLFS: policy.AllowLFS, MaxBlobBytes: policy.MaxBlobBytes, ExcludePaths: supplementPlanPaths(plans)}
 	// Observers can freeze a consistent native package, but cannot certify an
 	// external Agent's process tree for a published workspace checkpoint.
 	observedManual := r.ManualCheckpoint && req.Mode == "live" && r.Run.ID == ""
@@ -100,7 +109,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 			ctx = gateCtx
 			defer release()
 		}
-		before, err := ws.Capture(ctx, item.CWD)
+		before, err := ws.Capture(ctx, item.CWD, captureOpts)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
@@ -116,7 +125,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		if sessions.NormalizeRemoteURL(identityURL) != w.RepoKey {
 			identityURL = w.RemoteURL
 		}
-		workspace = &sessions.WorkspaceCheckpoint{RemoteURL: ws.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
+		workspace = &sessions.WorkspaceCheckpoint{RemoteURL: ws.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded, LFSUsed: before.LFSUsed}
 	}
 	result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 		dir := filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects")
@@ -164,11 +173,20 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		}
 	}
 	if workspace != nil {
-		after, err := ws.Capture(ctx, item.CWD)
+		// Declared supplements are frozen while the same idle window still holds
+		// the tree, so a large asset cannot change between capture and copy.
+		frozen, err := e.freezeSupplements(ctx, plans)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		if after.Commit != workspace.Commit || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+		after, err := ws.Capture(ctx, item.CWD, captureOpts)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		if after.Commit != workspace.Commit || after.LFSUsed != workspace.LFSUsed || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+		}
+		if err := recheckSupplements(frozen); err != nil {
 			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
 		}
 		if req.Mode == "live" {
@@ -180,6 +198,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
+		workspace.Supplements = supplementEntries(frozen)
 		result.Manifest.Workspace = workspace
 	}
 	// A repeated capture of unchanged files must not differ only because Export
