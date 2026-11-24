@@ -4,9 +4,9 @@
 
 ## 保存和恢复
 
-Hub 会话中的「保存检查点」请求由持有该会话写租约的 Runner 处理。Git 工作区使用代码内容恢复模式。Runner 用 Git 当前索引条目建立临时索引，在其中按 Git 的跟踪、忽略与属性规则添加当前工作区内容。影子提交以源 HEAD 为父提交，包含未推送历史和选定文件的磁盘内容。已被跟踪的文件即使后来被忽略，也按 Git 规则保存。未忽略的 `.env` 同样会进入 Git 远程（这与[独立代码包](code-checkpoint.md)排除 `.env` 不同）。平台没有附加扩展名排除规则和文件大小配额。
+Hub 会话中的「保存检查点」请求由持有该会话写租约的 Runner 处理。Git 工作区使用代码内容恢复模式。Runner 用 Git 当前索引条目建立临时索引，在其中按 Git 的跟踪、忽略与属性规则添加当前工作区内容。影子提交以源 HEAD 为父提交，包含未推送历史和选定文件的磁盘内容。已被跟踪的文件即使后来被忽略，也按 Git 规则保存。未忽略的 `.env` 同样会进入 Git 远程（这与[独立代码包](code-checkpoint.md)排除 `.env` 不同）。平台不附加扩展名排除规则；单文件大小由 `--git-max-blob-bytes`（默认 95 MiB，`0` 关闭）在推送前拦截，以免代码托管服务在推送阶段给出难以理解的拒绝。
 
-Runner 依次读取当前分支的 `pushRemote`、`remote.pushDefault`、当前分支的 `remote`，最后尝试 `origin`。需要命名的可写远程，且该远程的读取地址应能取回推送的对象。保存只使用 `refs/agentrepo/checkpoints/<lineage>/<checkpoint>`。隐藏引用的可见性仍由仓库托管服务决定。Git LFS、子模块和特殊索引状态会阻止采集。
+Runner 依次读取当前分支的 `pushRemote`、`remote.pushDefault`、当前分支的 `remote`，最后尝试 `origin`。需要命名的可写远程，且该远程的读取地址应能取回推送的对象。保存只使用 `refs/agentrepo/checkpoints/<lineage>/<checkpoint>`。隐藏引用的可见性仍由仓库托管服务决定。子模块和特殊索引状态会阻止采集；Git LFS 默认阻止，用 `--git-lfs-enabled` 显式开启（先推送 LFS 对象，见[代码环境与会话内容分离](workspace-supplements.md)）。
 
 Runner 在导出原生包前后比较代码提交和路径清单，复核原生记录边界。受管运行中的保存需要识别回合结束、确认监督树空闲，并短暂持有 PTY 输入锁。后台定时保存默认关闭，用 `--checkpoint-interval` 开启。外部自启进程、无法识别的回合结尾和无法证明静止的子进程树会使采集等待。进程已确认停止的 Hub 运行可以保存最终检查点。M1 干净仓库交接仍有单独的原生包路径。
 
