@@ -63,6 +63,16 @@ export type Checkpoint = {
     remote: string;
     included?: string[];
     excluded?: string[];
+    /** True when the published Git snapshot carries LFS pointers, so a restore
+     * must fetch the LFS objects before it can check the tree out. */
+    lfsUsed?: boolean;
+    /** Worktree assets stored in the Hub content store instead of Git. */
+    supplements?: {
+      path: string;
+      sha256: string;
+      size: number;
+      mode?: number;
+    }[];
   };
   coversThrough: HistoryPosition;
   recoverability: string;

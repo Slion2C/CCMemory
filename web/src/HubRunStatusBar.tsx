@@ -64,7 +64,11 @@ export function RemoteOnlyToggle({
           <span />
         </span>
       </button>
-      <span className="hub-policy-toggle-status" role="status" aria-live="polite">
+      <span
+        className="hub-policy-toggle-status"
+        role="status"
+        aria-live="polite"
+      >
         {status}
       </span>
     </div>
@@ -187,8 +191,8 @@ export default function HubRunStatusBar({
         >
           {checkpointFailed
             ? `检查点保存失败：${checkpointRequest.detail ?? "未知原因"}`
-            : checkpointRequest.stage === "UPLOADING"
-              ? "正在上传检查点。"
+            : checkpointRequest.detail
+              ? checkpointRequest.detail
               : `已请求保存，等待 ${
                   checkpointRequest.deviceId
                     ? deviceName(checkpointRequest.deviceId)
