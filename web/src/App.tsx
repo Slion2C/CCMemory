@@ -751,8 +751,8 @@ export default function App() {
                 className={view === "visible" ? "selected" : ""}
                 onClick={() => selectView("visible")}
               >
-                <MessagesSquare size={15} aria-hidden />
-                <span>全部会话</span>
+                <MessagesSquare size={14} aria-hidden />
+                <span>全部</span>
                 <small>{sessions.length - hiddenCount}</small>
               </button>
               <button
@@ -762,7 +762,7 @@ export default function App() {
                 className={view === "favorites" ? "selected" : ""}
                 onClick={() => selectView("favorites")}
               >
-                <Star size={15} aria-hidden />
+                <Star size={14} aria-hidden />
                 <span>收藏</span>
                 <small>
                   {sessions.filter((s) => s.favorite && !s.hidden).length}
@@ -775,7 +775,7 @@ export default function App() {
                 data-testid="hidden-nav"
                 onClick={() => selectView("hidden")}
               >
-                <EyeOff size={15} aria-hidden />
+                <EyeOff size={14} aria-hidden />
                 <span>已隐藏</span>
                 <small>{hiddenCount}</small>
               </button>

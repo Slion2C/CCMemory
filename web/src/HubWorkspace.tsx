@@ -220,9 +220,9 @@ export default function HubWorkspace({
     });
   }, []);
   const v = useMemo(
-    () => views.find((item) => item.id === selected),
-    [views, selected],
-  ),
+      () => views.find((item) => item.id === selected),
+      [views, selected],
+    ),
     run = v?.state.runs[v.state.currentRun ?? ""],
     lease = v?.state.lease;
   // After switching sessions the picker is cleared, but "retry start" must still
@@ -663,11 +663,19 @@ export default function HubWorkspace({
         const key = p?.id ?? repoGroupKey(item.repoKey);
         const g = groups.get(key);
         if (g) g.items.push(item);
-        else
+        else {
+          const rawName = p?.name?.trim() || "";
+          const friendly =
+            rawName &&
+            !rawName.startsWith("local:") &&
+            !rawName.startsWith("git:")
+              ? rawName
+              : repoLabel(rawName || item.repoKey);
           groups.set(key, {
-            label: p?.name ?? repoLabel(item.repoKey),
+            label: friendly,
             items: [item],
           });
+        }
       }
     } else {
       for (const [key, group] of repositoryGroups(views))
@@ -696,9 +704,7 @@ export default function HubWorkspace({
     [catalog.projects],
   );
   return (
-    <div
-      className={`hub-app${mobileNavCollapsed ? " hub-nav-collapsed" : ""}`}
-    >
+    <div className={`hub-app${mobileNavCollapsed ? " hub-nav-collapsed" : ""}`}>
       <header className="hub-topbar">
         <div className="brand">
           <FolderGit2 size={18} aria-hidden />

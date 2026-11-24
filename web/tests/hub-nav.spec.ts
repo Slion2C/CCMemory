@@ -139,9 +139,15 @@ test.afterAll(async () => {
 test("侧栏按会话、项目、管理分组，状态摘要与视图切换正确", async ({ page }) => {
   await mockHub(page);
   await page.goto(server.url);
-  await expect(page.getByText("会话", { exact: true }).first()).toBeVisible();
-  await expect(page.getByText("项目", { exact: true }).first()).toBeVisible();
-  await expect(page.getByText("管理", { exact: true }).first()).toBeVisible();
+  await expect(
+    page.getByRole("navigation", { name: "Hub 导航" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "设备", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "访问令牌", exact: true }),
+  ).toBeVisible();
 
   const sessions = page.getByRole("button", { name: "全部会话", exact: true });
   const candidates = page.getByRole("button", {
@@ -186,7 +192,12 @@ test("非管理员只看到会话与项目，新建会话禁用", async ({ page 
   await expect(
     page.getByRole("button", { name: "Runner 本地会话" }),
   ).toHaveCount(0);
-  await expect(page.getByText("管理", { exact: true })).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "设备", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "访问令牌", exact: true }),
+  ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "新建会话" })).toBeDisabled();
 });
 

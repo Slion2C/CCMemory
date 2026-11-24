@@ -3,13 +3,17 @@ import {
   ChevronDown,
   Folder,
   FolderGit2,
+  KeyRound,
   MessageSquare,
   Monitor,
   MoreHorizontal,
   PanelLeft,
   Play,
   Plus,
+  Search,
+  Server,
   Square,
+  X,
 } from "lucide-react";
 import { agentName, type DeviceInfo } from "./api";
 import {
@@ -26,14 +30,21 @@ import {
 function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
   const mode = leaseMode(lease);
   return (
-    <span className={`lease-badge lease-${mode}`}>
+    <span
+      className={`lease-badge lease-${mode}`}
+      title={
+        mode === "managed"
+          ? `执行租约${holder ? ` · ${holder}` : ""}`
+          : mode === "observed"
+            ? `观察租约${holder ? ` · ${holder}` : ""}`
+            : "无有效租约"
+      }
+    >
       <span className="lease-dot" aria-hidden />
-      {mode === "managed"
-        ? "执行租约"
-        : mode === "observed"
-          ? "观察租约"
-          : "无有效租约"}
-      {holder && mode !== "none" ? ` · ${holder}` : ""}
+      <span className="lease-text">
+        {mode === "managed" ? "执行" : mode === "observed" ? "观察" : "无租约"}
+        {holder && mode !== "none" ? ` · ${holder}` : ""}
+      </span>
     </span>
   );
 }
@@ -114,9 +125,21 @@ function SessionCard({
         data-lease-mode={leaseMode(v.state.lease)}
         onClick={onSelect}
       >
-        <strong>{sessionTitle(v)}</strong>
+        <strong className="hub-session-title">{sessionTitle(v)}</strong>
+        <div className="hub-session-meta">
+          <small className="hub-session-state">
+            {agentName(v.agent)} ·{" "}
+            {states[v.state.runs[v.state.currentRun ?? ""]?.state] ?? "未运行"}
+          </small>
+          <LeaseBadge
+            lease={v.state.lease}
+            holder={deviceName(v.state.lease?.runtime.deviceId)}
+          />
+        </div>
         {!!v.branches?.length && (
-          <small>{v.branches.length} 个检查点分支待处理</small>
+          <small className="hub-session-sub">
+            {v.branches.length} 个检查点分支待处理
+          </small>
         )}
         {v.state.parent ? (
           <small
@@ -131,16 +154,10 @@ function SessionCard({
               v.state.parent.lineageId}
           </small>
         ) : forkCountByParent.has(v.id) ? (
-          <small>原会话 · {forkCountByParent.get(v.id)} 个分支</small>
+          <small className="hub-session-sub">
+            原会话 · {forkCountByParent.get(v.id)} 个分支
+          </small>
         ) : null}
-        <LeaseBadge
-          lease={v.state.lease}
-          holder={deviceName(v.state.lease?.runtime.deviceId)}
-        />
-        <small>
-          {agentName(v.agent)} ·{" "}
-          {states[v.state.runs[v.state.currentRun ?? ""]?.state] ?? "未运行"}
-        </small>
       </button>
       {admin && (
         <div className="hub-session-menu-wrap" ref={menuRef}>
@@ -246,7 +263,8 @@ export default function HubSidebar({
   deviceName,
 }: Props) {
   return (
-      <aside className="hub-sidebar">
+    <aside className="hub-sidebar">
+      <div className="hub-sidebar-top">
         <button
           type="button"
           className="hub-mobile-nav-collapse"
@@ -257,214 +275,243 @@ export default function HubSidebar({
           <PanelLeft size={14} aria-hidden />
           收起会话导航
         </button>
-        <nav aria-label="Hub 导航">
-          <div className="hub-nav-group">
-            <p className="hub-nav-label">会话</p>
+        <nav
+          className={`hub-nav-tabs${admin ? "" : " two-col"}`}
+          aria-label="Hub 导航"
+        >
+          <button
+            type="button"
+            className={section === "sessions" ? "selected" : ""}
+            aria-current={section === "sessions" ? "page" : undefined}
+            aria-label="全部会话"
+            title="全部会话"
+            onClick={() => {
+              setSection("sessions");
+              setSelected("");
+              setProjectId("");
+              setCreating(false);
+            }}
+          >
+            <MessageSquare size={14} aria-hidden />
+            <span className="hub-nav-text">会话</span>
+            <span className="hub-nav-badge" aria-hidden="true">
+              {sessionCount}
+            </span>
+          </button>
+          {admin && (
             <button
-              className={section === "sessions" ? "selected" : ""}
-              aria-current={section === "sessions" ? "page" : undefined}
-              aria-label="全部会话"
+              type="button"
+              className={section === "candidates" ? "selected" : ""}
+              aria-current={section === "candidates" ? "page" : undefined}
+              aria-label="Runner 本地会话"
+              title="Runner 本地会话"
               onClick={() => {
-                setSection("sessions");
+                setSection("candidates");
                 setSelected("");
                 setProjectId("");
                 setCreating(false);
               }}
             >
-              <MessageSquare size={17} />
-              <span className="hub-nav-text">全部会话</span>
+              <Monitor size={14} aria-hidden />
+              <span className="hub-nav-text">本地</span>
               <span className="hub-nav-badge" aria-hidden="true">
-                {sessionCount}
+                {pendingCandidates}
               </span>
             </button>
-            {admin && (
-              <button
-                className={section === "candidates" ? "selected" : ""}
-                aria-current={section === "candidates" ? "page" : undefined}
-                aria-label="Runner 本地会话"
-                onClick={() => {
-                  setSection("candidates");
-                  setSelected("");
-                  setProjectId("");
-                  setCreating(false);
-                }}
-              >
-                <Monitor size={17} />
-                <span className="hub-nav-text">Runner 本地会话</span>
-                <span className="hub-nav-badge" aria-hidden="true">
-                  {pendingCandidates}
-                </span>
-              </button>
-            )}
-          </div>
-          <div className="hub-nav-group">
-            <p className="hub-nav-label">项目</p>
-            <button
-              className={section === "projects" ? "selected" : ""}
-              aria-current={section === "projects" ? "page" : undefined}
-              aria-label="项目与工作区"
-              onClick={() => {
-                setSection("projects");
-                setProjectId("");
-                setSelected("");
-                setCreating(false);
-              }}
-            >
-              <FolderGit2 size={17} />
-              <span className="hub-nav-text">项目与工作区</span>
-            </button>
-          </div>
-          {admin && (
-            <div className="hub-nav-group">
-              <p className="hub-nav-label">管理</p>
-              <button
-                aria-label="设备"
-                aria-haspopup="dialog"
-                onClick={() => {
-                  setTokensOpen(false);
-                  setDrawer(true);
-                }}
-              >
-                <span className="hub-nav-text">设备</span>
-                <span className="hub-nav-badge" aria-hidden="true">
-                  {onlineDevices}/{devices.length}
-                </span>
-              </button>
-              <button
-                aria-label="访问令牌"
-                aria-haspopup="dialog"
-                onClick={() => {
-                  setDrawer(false);
-                  setTokensOpen(true);
-                }}
-              >
-                <span className="hub-nav-text">访问令牌</span>
-              </button>
-            </div>
           )}
+          <button
+            type="button"
+            className={section === "projects" ? "selected" : ""}
+            aria-current={section === "projects" ? "page" : undefined}
+            aria-label="项目与工作区"
+            title="项目与工作区"
+            onClick={() => {
+              setSection("projects");
+              setProjectId("");
+              setSelected("");
+              setCreating(false);
+            }}
+          >
+            <FolderGit2 size={14} aria-hidden />
+            <span className="hub-nav-text">项目</span>
+          </button>
         </nav>
         {section === "sessions" && (
-          <>
-            <div className="hub-status-strip" aria-label="Hub 状态">
-              <button
-                type="button"
-                onClick={() => {
-                  setTokensOpen(false);
-                  setDrawer(true);
-                }}
-                disabled={!admin}
-              >
-                在线 Runner <strong>{onlineDevices}</strong>
-              </button>
-              {admin && (
-                <button type="button" onClick={() => setSection("candidates")}>
-                  待导入 <strong>{pendingCandidates}</strong>
+          <div className="hub-toolbar-row">
+            <label className="hub-search-field">
+              <Search size={14} aria-hidden />
+              <input
+                aria-label="搜索会话"
+                data-testid="hub-session-search"
+                placeholder="搜索标题或会话 ID"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="hub-search-clear"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                >
+                  <X size={13} aria-hidden />
                 </button>
               )}
-              <span>
-                Hub 会话 <strong>{sessionCount}</strong>
-              </span>
-            </div>
-            <div className="hub-list-head">
-              <button
-                className="primary"
-                onClick={() => setCreating(true)}
-                disabled={!admin}
-                title={admin ? undefined : "需要管理员权限"}
+            </label>
+            <button
+              type="button"
+              className="primary hub-new-button"
+              aria-label="新建会话"
+              onClick={() => setCreating(true)}
+              disabled={!admin}
+              title={admin ? "新建会话" : "需要管理员权限"}
+            >
+              <Plus size={15} aria-hidden />
+              <span>新建</span>
+            </button>
+          </div>
+        )}
+      </div>
+      {section === "sessions" && (
+        <div className="hub-session-list">
+          {viewGroups.size === 0 && (
+            <p className="hub-list-empty">没有匹配的会话。</p>
+          )}
+          {[...viewGroups.entries()].map(([key, { label, items }]) => {
+            const folded = !query && collapsed.has(key);
+            const hint = key === "hub:new" ? label : key || label;
+            const git = key.startsWith("git:");
+            return (
+              <section
+                className="hub-project-group"
+                key={key}
+                aria-label={`仓库 ${label}`}
               >
-                <Plus size={16} />
-                新建会话
-              </button>
-            </div>
-            <input
-              aria-label="搜索会话"
-              data-testid="hub-session-search"
-              placeholder="搜索标题或会话 ID"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div className="hub-session-list">
-              {viewGroups.size === 0 && (
-                <p className="hub-list-empty">没有匹配的会话。</p>
-              )}
-              {[...viewGroups.entries()].map(([key, { label, items }]) => {
-                const folded = !query && collapsed.has(key);
-                const hint = key === "hub:new" ? label : key || label;
-                const git = key.startsWith("git:");
-                return (
-                  <section
-                    className="hub-project-group"
-                    key={key}
-                    aria-label={`仓库 ${label}`}
+                <div className="hub-project-header">
+                  <button
+                    type="button"
+                    className="hub-project-heading"
+                    aria-expanded={!folded}
+                    aria-label={`${folded ? "展开" : "折叠"}仓库 ${label}`}
+                    title={hint}
+                    onClick={() =>
+                      setCollapsed((previous) => {
+                        const next = new Set(previous);
+                        if (next.has(key)) next.delete(key);
+                        else next.add(key);
+                        return next;
+                      })
+                    }
                   >
+                    <ChevronDown
+                      size={13}
+                      className={folded ? "folded" : ""}
+                      aria-hidden
+                    />
+                    {git ? (
+                      <FolderGit2 size={14} aria-hidden />
+                    ) : (
+                      <Folder size={14} aria-hidden />
+                    )}
+                    <span className="hub-project-name">{label}</span>
+                    <span className="hub-project-count">{items.length}</span>
+                  </button>
+                  {projectIds.has(key) && (
                     <button
                       type="button"
-                      className="hub-project-heading"
-                      aria-expanded={!folded}
-                      aria-label={`${folded ? "展开" : "折叠"}仓库 ${label}`}
-                      title={hint}
-                      onClick={() =>
-                        setCollapsed((previous) => {
-                          const next = new Set(previous);
-                          if (next.has(key)) next.delete(key);
-                          else next.add(key);
-                          return next;
-                        })
-                      }
+                      className="hub-project-overview-link"
+                      aria-label="项目概览与工作区"
+                      title="项目概览与工作区"
+                      onClick={() => {
+                        setSection("projects");
+                        setProjectId(key);
+                        setSelected("");
+                        setCreating(false);
+                      }}
                     >
-                      <ChevronDown
-                        size={13}
-                        className={folded ? "folded" : ""}
-                        aria-hidden
-                      />
-                      {git ? (
-                        <FolderGit2 size={14} aria-hidden />
-                      ) : (
-                        <Folder size={14} aria-hidden />
-                      )}
-                      <span className="hub-project-name">{label}</span>
-                      <span className="hub-project-count">{items.length}</span>
+                      概览
                     </button>
-                    {projectIds.has(key) && (
-                      <button
-                        className="hub-project-overview-link"
-                        onClick={() => {
-                          setSection("projects");
-                          setProjectId(key);
-                          setSelected("");
-                          setCreating(false);
-                        }}
-                      >
-                        项目概览与工作区
-                      </button>
-                    )}
-                    {!folded &&
-                      items.map((v) => (
-                        <SessionCard
-                          key={v.id}
-                          v={v}
-                          selected={selected === v.id}
-                          admin={admin}
-                          busy={busy}
-                          viewsById={viewsById}
-                          forkCountByParent={forkCountByParent}
-                          deviceName={deviceName}
-                          onSelect={() => {
-                            setSection("sessions");
-                            setSelected(v.id);
-                            setProjectId("");
-                            setCreating(false);
-                          }}
-                          onStartInPlace={() => onStartInPlace(v)}
-                          onStop={() => onStop(v)}
-                        />
-                      ))}
-                  </section>
-                );
-              })}
-            </div>
-          </>
+                  )}
+                </div>
+                {!folded &&
+                  items.map((v) => (
+                    <SessionCard
+                      key={v.id}
+                      v={v}
+                      selected={selected === v.id}
+                      admin={admin}
+                      busy={busy}
+                      viewsById={viewsById}
+                      forkCountByParent={forkCountByParent}
+                      deviceName={deviceName}
+                      onSelect={() => {
+                        setSection("sessions");
+                        setSelected(v.id);
+                        setProjectId("");
+                        setCreating(false);
+                      }}
+                      onStartInPlace={() => onStartInPlace(v)}
+                      onStop={() => onStop(v)}
+                    />
+                  ))}
+              </section>
+            );
+          })}
+        </div>
+      )}
+      <footer className="hub-sidebar-foot">
+        {admin && (
+          <div className="hub-admin-actions" aria-label="管理">
+            <button
+              type="button"
+              aria-label="设备"
+              aria-haspopup="dialog"
+              onClick={() => {
+                setTokensOpen(false);
+                setDrawer(true);
+              }}
+            >
+              <Server size={13} aria-hidden />
+              <span className="hub-nav-text">设备</span>
+              <span className="hub-nav-badge" aria-hidden="true">
+                {onlineDevices}/{devices.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              aria-label="访问令牌"
+              aria-haspopup="dialog"
+              onClick={() => {
+                setDrawer(false);
+                setTokensOpen(true);
+              }}
+            >
+              <KeyRound size={13} aria-hidden />
+              <span className="hub-nav-text">访问令牌</span>
+            </button>
+          </div>
         )}
-      </aside>
+        <div className="hub-status-strip" aria-label="Hub 状态">
+          <button
+            type="button"
+            onClick={() => {
+              setTokensOpen(false);
+              setDrawer(true);
+            }}
+            disabled={!admin}
+          >
+            在线 Runner <strong>{onlineDevices}</strong>
+          </button>
+          {admin && (
+            <button type="button" onClick={() => setSection("candidates")}>
+              待导入 <strong>{pendingCandidates}</strong>
+            </button>
+          )}
+          <span>
+            Hub 会话 <strong>{sessionCount}</strong>
+          </span>
+        </div>
+      </footer>
+    </aside>
   );
 }
