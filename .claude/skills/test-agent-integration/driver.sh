@@ -212,6 +212,17 @@ cmd_ui() {
 }
 
 cmd_stop() {
+  # Prefer a graceful Runner stop: it reports stop evidence, releases the
+  # runtime and writes stopped-runtime.json, so the next start registers a
+  # fresh runtime without an administrator replacement confirmation.
+  if running "--hub-url $HUB_URL" && [ -x "$BIN" ]; then
+    log "stopping Runner gracefully"
+    "$BIN" runner-stop --data-dir "$RUNNER_DATA_DIR" >/dev/null 2>&1 || true
+    for _ in $(seq 1 40); do
+      running "--hub-url $HUB_URL" || break
+      sleep 0.5
+    done
+  fi
   stop_matching "--hub-url $HUB_URL"
   stop_matching "--port $PORT"
   log "stopped"

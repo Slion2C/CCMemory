@@ -9,7 +9,7 @@ export function failure(e: unknown): string {
       : text.includes("recovery_confirmation_required")
         ? "旧运行尚无停止证明，需要显式确认异常恢复。"
         : text.includes("fenced")
-          ? "运行实例或租约已变化，请刷新后重新选择 Runner。"
+          ? "运行实例或租约已变化：请在「设备」页确认待替换的运行实例，确认后刷新并重试。"
           : text.includes("protocol_conflict")
             ? "会话状态已变化，或存在运行、预留及租约冲突，请刷新后重试。"
             : text;

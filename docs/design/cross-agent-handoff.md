@@ -1,10 +1,10 @@
 # 跨 Agent 会话交接
 
-状态：已实现（#74–#81），Claude ↔ Codex 双向；Claude → Codex 已做真实验收，Codex → Claude 尚未。OpenCode、Antigravity 与 Pi 已通过同一适配接口接入，端到端验收仍以 Claude ↔ Codex 为准。决策与被否决方案见 [ADR-0006](../adr/0006-cross-agent-handoff.md)；本文描述现行流程、数据与接口。
+状态：已实现（#74–#81），Claude ↔ Codex 双向；Claude → Codex 已做真实验收，Codex → Claude 尚未。OpenCode、Antigravity、Pi 与 Grok 已通过同一适配接口接入，端到端验收仍以 Claude ↔ Codex 为准。决策与被否决方案见 [ADR-0006](../adr/0006-cross-agent-handoff.md)；本文描述现行流程、数据与接口。
 
 ## 范围
 
-仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（适配器已覆盖 Claude、Codex、OpenCode、Antigravity 与 Pi；真实验收仍以 Claude ↔ Codex 为准）。目标设备可以与源设备相同。local 模式不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
+仅支持 Hub 模式下已绑定 Lineage 的受管会话，源与目标 Agent 必须不同（适配器已覆盖 Claude、Codex、OpenCode、Antigravity、Pi 与 Grok；真实验收仍以 Claude ↔ Codex 为准）。目标设备可以与源设备相同。local 模式不在当前范围内；新增 Agent 通过 source/target 适配器扩展。
 
 跨 Agent 交接不迁移原生状态，也不走同 Agent 接力的检查点恢复路径，只复用其停止证明。它产生一条新的 Lineage，并通过 `Parent.Kind = handoff` 记录来源。
 
