@@ -104,6 +104,9 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 		}
 		return states[i].ID < states[j].ID
 	})
+	// The loop below only updates its copy of each state, so collect the
+	// projects that a session keeps alive while the mapping is decided.
+	referenced := make(map[string]bool, len(states))
 	for _, st := range states {
 		// The before/after encodings decide whether PutState is needed. A marshal
 		// failure is a migration bug, not a reason to skip the write silently.
@@ -127,6 +130,7 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 			}
 		}
 		c.Projects[p.ID] = p
+		referenced[p.ID] = true
 		st.ProjectID = p.ID
 		if st.WorkspaceBindings == nil {
 			st.WorkspaceBindings = map[string]string{}
@@ -180,6 +184,13 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 	if err := coalesceProjects(tx, &c); err != nil {
 		return c, err
 	}
+	// Historical catalogs accumulated one project per deleted Hub-created
+	// session. A project that neither a session nor a registered workspace
+	// references cannot be reached from the UI, so dropping it keeps the
+	// catalog from growing without changing any live binding. Coalescing only
+	// ever rewrites states towards a surviving project id, and every surviving
+	// target was referenced before the merge, so this set stays conservative.
+	pruneOrphanProjects(&c, referenced)
 	after, err := persistedCatalogKey(c)
 	if err != nil {
 		return c, err
@@ -270,6 +281,27 @@ func coalesceProjects(tx Transaction, c *WorkspaceCatalog) error {
 		}
 	}
 	return coalesceProjects(tx, c)
+}
+
+// pruneOrphanProjects drops catalog projects that no session and no registered
+// workspace references any more. A project with a workspace survives even when
+// its last session is gone: deleting a session must not silently delete the
+// operator's registered directory. It reports whether the catalog changed.
+func pruneOrphanProjects(c *WorkspaceCatalog, referenced map[string]bool) bool {
+	for _, w := range c.Workspaces {
+		if w.ProjectID != "" {
+			referenced[w.ProjectID] = true
+		}
+	}
+	changed := false
+	for id := range c.Projects {
+		if referenced[id] {
+			continue
+		}
+		delete(c.Projects, id)
+		changed = true
+	}
+	return changed
 }
 func projectVisible(caller Caller, p Project) bool {
 	for _, key := range p.RepoKeys {

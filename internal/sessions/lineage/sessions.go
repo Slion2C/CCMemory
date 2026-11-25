@@ -662,7 +662,30 @@ func (s *Service) DeleteSession(ctx context.Context, caller Caller, id string) e
 				return err
 			}
 		}
-		return tx.DeleteState(id)
+		if err = tx.DeleteState(id); err != nil {
+			return err
+		}
+		// Deleting the last session of a Hub-created project leaves an
+		// unreachable catalog row behind. Prune it in the same transaction so a
+		// deleted session never keeps showing as an empty project.
+		catalog, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return err
+		}
+		remaining, err := tx.States()
+		if err != nil {
+			return err
+		}
+		referenced := make(map[string]bool, len(remaining))
+		for _, st := range remaining {
+			if st.ProjectID != "" {
+				referenced[st.ProjectID] = true
+			}
+		}
+		if pruneOrphanProjects(&catalog, referenced) {
+			return tx.PutWorkspaceCatalog(catalog)
+		}
+		return nil
 	})
 	if err != nil {
 		return err

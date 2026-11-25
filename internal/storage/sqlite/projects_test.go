@@ -6,7 +6,116 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
+
+// A Hub-created session owns a private project. Once its last session is
+// deleted that project cannot be reached from the UI, so the deletion must not
+// leave an empty catalog row behind.
+func TestDeletingLastSessionPrunesItsProject(t *testing.T) {
+	f := newProtocolFixture(t)
+	ctx := context.Background()
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	c, err := f.svc.Projects(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Projects) != 1 {
+		t.Fatalf("projects=%+v", c.Projects)
+	}
+	if err := f.svc.DeleteSession(ctx, admin, "x0"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = f.svc.Projects(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Projects) != 0 || len(c.Workspaces) != 0 {
+		t.Fatalf("orphan catalog row kept: %+v", c)
+	}
+}
+
+// A registered workspace is an operator-visible binding, not session data:
+// deleting the session must keep the project so the directory stays reachable.
+func TestDeletingSessionKeepsProjectWithRegisteredWorkspace(t *testing.T) {
+	f := newProtocolFixture(t)
+	ctx := context.Background()
+	admin := lineage.Caller{Principal: "admin", Admin: true}
+	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		s, e := tx.State("x0")
+		if e != nil {
+			return e
+		}
+		s.DeviceWorkspaces = map[string]string{"a": "C:/keep"}
+		return tx.PutState(s)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.svc.Projects(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Projects) != 1 || len(c.Workspaces) != 1 {
+		t.Fatalf("catalog=%+v", c)
+	}
+	if err := f.svc.DeleteSession(ctx, admin, "x0"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = f.svc.Projects(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Projects) != 1 || len(c.Workspaces) != 1 {
+		t.Fatalf("registered workspace project pruned: %+v", c)
+	}
+}
+
+// Historical catalogs may already contain projects whose session is gone. The
+// idempotent migration removes them without touching an owned project.
+func TestCatalogMigrationPrunesProjectWithoutOwners(t *testing.T) {
+	f := newProtocolFixture(t)
+	ctx := context.Background()
+	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		c, e := tx.WorkspaceCatalog()
+		if e != nil {
+			return e
+		}
+		if c.Projects == nil {
+			c.Projects = map[string]lineage.Project{}
+		}
+		if c.Workspaces == nil {
+			c.Workspaces = map[string]lineage.ProjectWorkspace{}
+		}
+		c.Projects["project-orphan"] = lineage.Project{
+			ID:       "project-orphan",
+			Name:     "local:hub:gone",
+			RepoKeys: []string{"local:hub:gone"},
+			Defaults: map[string]string{},
+		}
+		return tx.PutWorkspaceCatalog(c)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lineage.MigrateWorkspaceCatalog(ctx, f.store, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	kept := map[string]bool{}
+	if err := f.store.ProtocolTransaction(ctx, func(tx lineage.Transaction) error {
+		c, e := tx.WorkspaceCatalog()
+		if e != nil {
+			return e
+		}
+		for id := range c.Projects {
+			kept[id] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if kept["project-orphan"] || len(kept) != 1 {
+		t.Fatalf("kept=%v", kept)
+	}
+}
 
 func TestProjectDefaultSharedBySessionsAndScopedPerProject(t *testing.T) {
 	f := newProtocolFixture(t)
