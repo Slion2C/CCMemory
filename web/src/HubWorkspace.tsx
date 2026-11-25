@@ -33,18 +33,20 @@ import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
 import {
   candidateKey,
   candidateStatus,
+  buildSessionGroups,
   forkCountsByParent,
   indexViewsById,
-  orderSessionFamily,
-  repoGroupKey,
-  repoLabel,
-  repositoryGroups,
+  isSessionActive,
+  sessionGroupFolded,
   sessionTitle,
+  summarizeProjects,
   type Candidate,
   type ClientPolicyState,
+  type SessionFilter,
   type View,
   type WorkspaceChoice,
 } from "./hubWorkspaceModel";
+import HubProjectsBoard from "./HubProjectsBoard";
 
 export default function HubWorkspace({
   admin,
@@ -92,7 +94,10 @@ export default function HubWorkspace({
     [replacementOpen, setReplacementOpen] = useState(false),
     [replacement, setReplacement] = useState<ReplacementRequest | null>(null),
     [confirm, setConfirm] = useState(false),
-    [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+    [sessionFilter, setSessionFilter] = useState<SessionFilter>("all"),
+    [collapseOverrides, setCollapseOverrides] = useState<
+      Record<string, boolean>
+    >({});
   const startRef = useRef<HTMLElement | null>(null);
   const opsRef = useRef<HTMLDetailsElement | null>(null);
   const setOpsPanelOpen = useCallback((open: boolean) => {
@@ -653,46 +658,68 @@ export default function HubWorkspace({
     });
   }, [scopedCandidates, candidateFilter, candidateQuery, deviceName]);
   // Resolve names before search so a fork-only result keeps its project name.
-  // Decide the grouping source first, then build once: the old path always built
-  // the derived repository map and discarded it when the catalog knew projects.
-  const viewGroups = useMemo(() => {
-    const groups = new Map<string, { label: string; items: View[] }>();
-    if (Object.keys(catalog.projects).length) {
-      for (const item of views) {
-        const p = catalog.projects[item.state.projectId ?? ""];
-        const key = p?.id ?? repoGroupKey(item.repoKey);
-        const g = groups.get(key);
-        if (g) g.items.push(item);
-        else {
-          const rawName = p?.name?.trim() || "";
-          const friendly =
-            rawName &&
-            !rawName.startsWith("local:") &&
-            !rawName.startsWith("git:")
-              ? rawName
-              : repoLabel(rawName || item.repoKey);
-          groups.set(key, {
-            label: friendly,
-            items: [item],
-          });
-        }
-      }
-    } else {
-      for (const [key, group] of repositoryGroups(views))
-        groups.set(key, group);
-    }
-    const needle = query.toLowerCase();
-    for (const [key, group] of groups) {
-      const items = group.items.filter((v) =>
-        `${group.label} ${key} ${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
-          .toLowerCase()
-          .includes(needle),
+  // Hub-created sessions share one `Hub 新建会话` group instead of one group per
+  // private `local:hub:<id>` project, and a crowded list folds inactive history.
+  const sessionGroups = useMemo(
+    () =>
+      buildSessionGroups(
+        views,
+        catalog.projects,
+        query,
+        sessionFilter,
+        deviceName,
+      ),
+    [views, catalog.projects, query, sessionFilter, deviceName],
+  );
+  const activeSessionCount = useMemo(
+    () => views.filter(isSessionActive).length,
+    [views],
+  );
+  const foldedGroups = useMemo(() => {
+    const folded = new Set<string>();
+    const options = {
+      totalSessions: views.length,
+      query,
+      filter: sessionFilter,
+      selected,
+      overrides: collapseOverrides,
+    };
+    for (const group of sessionGroups)
+      if (sessionGroupFolded(group, options)) folded.add(group.key);
+    return folded;
+  }, [
+    sessionGroups,
+    views.length,
+    query,
+    sessionFilter,
+    selected,
+    collapseOverrides,
+  ]);
+  const setGroupFolded = useCallback((key: string, folded: boolean) => {
+    setCollapseOverrides((previous) => ({ ...previous, [key]: folded }));
+  }, []);
+  const setAllGroupsFolded = useCallback(
+    (folded: boolean) => {
+      setCollapseOverrides(
+        Object.fromEntries(sessionGroups.map((group) => [group.key, folded])),
       );
-      if (items.length === 0) groups.delete(key);
-      else group.items = orderSessionFamily(items);
-    }
-    return groups;
-  }, [views, catalog.projects, query, deviceName]);
+    },
+    [sessionGroups],
+  );
+  // Navigating to a session (from the local list, a project or a reload) must
+  // never leave its group folded out of sight.
+  useEffect(() => {
+    if (!selected) return;
+    setCollapseOverrides((previous) => {
+      const group = sessionGroups.find((item) =>
+        item.items.some((v) => v.id === selected),
+      );
+      if (!group || previous[group.key] !== true) return previous;
+      const next = { ...previous };
+      delete next[group.key];
+      return next;
+    });
+  }, [selected, sessionGroups]);
   // Prebuilt lookup tables consumed by the sidebar and the session detail, so a
   // render never re-scans all sessions per row.
   const viewsById = useMemo(() => indexViewsById(views), [views]);
@@ -702,6 +729,10 @@ export default function HubWorkspace({
   const projectIds = useMemo(
     () => new Set(Object.keys(catalog.projects)),
     [catalog.projects],
+  );
+  const projectSummaries = useMemo(
+    () => summarizeProjects(catalog, views, devices),
+    [catalog, views, devices],
   );
   return (
     <div className={`hub-app${mobileNavCollapsed ? " hub-nav-collapsed" : ""}`}>
@@ -755,11 +786,14 @@ export default function HubWorkspace({
         </button>
       )}
       <HubSidebar
-        viewGroups={viewGroups}
+        sessionGroups={sessionGroups}
+        foldedGroups={foldedGroups}
         viewsById={viewsById}
         forkCountByParent={forkCountByParent}
         projectIds={projectIds}
+        projectCount={projectSummaries.effective.length}
         sessionCount={views.length}
+        activeSessionCount={activeSessionCount}
         onlineDevices={onlineDevices}
         pendingCandidates={pendingCandidates}
         devices={devices}
@@ -768,9 +802,11 @@ export default function HubWorkspace({
         admin={admin}
         busy={busy}
         query={query}
-        collapsed={collapsed}
+        sessionFilter={sessionFilter}
+        setSessionFilter={setSessionFilter}
         setQuery={setQuery}
-        setCollapsed={setCollapsed}
+        setGroupFolded={setGroupFolded}
+        setAllGroupsFolded={setAllGroupsFolded}
         setSelected={setSelected}
         onStartInPlace={(view) => void startInPlace(view)}
         onStop={(view) => void stopFromCard(view)}
@@ -868,32 +904,22 @@ export default function HubWorkspace({
                 setSelected(id);
                 setProjectId("");
               }}
+              onBack={() => {
+                setSection("projects");
+                setProjectId("");
+              }}
               onChanged={() => guardedReload()}
             />
           ) : section === "projects" ? (
-            <section className="project-board" aria-label="项目与工作区">
-              <h2>项目与工作区</h2>
-              {Object.values(catalog.projects).length === 0 && (
-                <p className="panel-hint">还没有可查看的项目。</p>
-              )}
-              {Object.values(catalog.projects).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setProjectId(item.id)}
-                >
-                  <span>{item.name}</span>
-                  <small>
-                    {
-                      Object.values(catalog.workspaces).filter(
-                        (workspace) => workspace.projectId === item.id,
-                      ).length
-                    }{" "}
-                    个工作区
-                  </small>
-                </button>
-              ))}
-            </section>
+            <HubProjectsBoard
+              summaries={projectSummaries}
+              onOpen={(id) => {
+                setSection("projects");
+                setProjectId(id);
+                setSelected("");
+                setCreating(false);
+              }}
+            />
           ) : v ? (
             <HubSessionDetail
               key={v.id}

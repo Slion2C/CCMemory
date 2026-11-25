@@ -22,6 +22,8 @@ import {
   sessionTitle,
   states,
   type Lease,
+  type SessionFilter,
+  type SessionGroup,
   type View,
 } from "./hubWorkspaceModel";
 
@@ -42,7 +44,11 @@ function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
     >
       <span className="lease-dot" aria-hidden />
       <span className="lease-text">
-        {mode === "managed" ? "执行租约" : mode === "observed" ? "观察租约" : "无有效租约"}
+        {mode === "managed"
+          ? "执行租约"
+          : mode === "observed"
+            ? "观察租约"
+            : "无有效租约"}
         {holder && mode !== "none" ? ` · ${holder}` : ""}
       </span>
     </span>
@@ -50,11 +56,14 @@ function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
 }
 
 type Props = {
-  viewGroups: Map<string, { label: string; items: View[] }>;
+  sessionGroups: SessionGroup[];
+  foldedGroups: ReadonlySet<string>;
   viewsById: ReadonlyMap<string, View>;
   forkCountByParent: ReadonlyMap<string, number>;
   projectIds: ReadonlySet<string>;
+  projectCount: number;
   sessionCount: number;
+  activeSessionCount: number;
   onlineDevices: number;
   pendingCandidates: number;
   devices: DeviceInfo[];
@@ -63,9 +72,11 @@ type Props = {
   admin: boolean;
   busy: boolean;
   query: string;
-  collapsed: Set<string>;
+  sessionFilter: SessionFilter;
+  setSessionFilter: (filter: SessionFilter) => void;
   setQuery: (value: string) => void;
-  setCollapsed: (update: (previous: Set<string>) => Set<string>) => void;
+  setGroupFolded: (key: string, folded: boolean) => void;
+  setAllGroupsFolded: (folded: boolean) => void;
   setSelected: (id: string) => void;
   onStartInPlace: (view: View) => void;
   onStop: (view: View) => void;
@@ -235,11 +246,14 @@ function SessionCard({
 /** The Hub catalog column: navigation, status strip, search and the grouped
  * session list. Pure props: no workspace state lives here. */
 export default function HubSidebar({
-  viewGroups,
+  sessionGroups,
+  foldedGroups,
   viewsById,
   forkCountByParent,
   projectIds,
+  projectCount,
   sessionCount,
+  activeSessionCount,
   onlineDevices,
   pendingCandidates,
   devices,
@@ -248,9 +262,11 @@ export default function HubSidebar({
   admin,
   busy,
   query,
-  collapsed,
+  sessionFilter,
+  setSessionFilter,
   setQuery,
-  setCollapsed,
+  setGroupFolded,
+  setAllGroupsFolded,
   setSelected,
   onStartInPlace,
   onStop,
@@ -262,6 +278,9 @@ export default function HubSidebar({
   setMobileNavCollapsed,
   deviceName,
 }: Props) {
+  const allFolded =
+    sessionGroups.length > 0 &&
+    sessionGroups.every((group) => foldedGroups.has(group.key));
   return (
     <aside className="hub-sidebar">
       <div className="hub-sidebar-top">
@@ -334,6 +353,11 @@ export default function HubSidebar({
           >
             <FolderGit2 size={14} aria-hidden />
             <span className="hub-nav-text">项目</span>
+            {projectCount > 0 && (
+              <span className="hub-nav-badge" aria-hidden="true">
+                {projectCount}
+              </span>
+            )}
           </button>
         </nav>
         {section === "sessions" && (
@@ -371,52 +395,91 @@ export default function HubSidebar({
             </button>
           </div>
         )}
+        {section === "sessions" && (
+          <div className="hub-session-controls">
+            <div
+              className="hub-session-filters"
+              role="group"
+              aria-label="会话状态筛选"
+            >
+              <button
+                type="button"
+                aria-pressed={sessionFilter === "all"}
+                onClick={() => setSessionFilter("all")}
+              >
+                全部 <small>{sessionCount}</small>
+              </button>
+              <button
+                type="button"
+                aria-pressed={sessionFilter === "active"}
+                onClick={() => setSessionFilter("active")}
+              >
+                运行中 <small>{activeSessionCount}</small>
+              </button>
+            </div>
+            {sessionGroups.length > 0 && (
+              <button
+                type="button"
+                className="hub-fold-toggle"
+                aria-label={allFolded ? "全部展开会话分组" : "全部折叠会话分组"}
+                onClick={() => setAllGroupsFolded(!allFolded)}
+              >
+                {allFolded ? "全部展开" : "全部折叠"}
+              </button>
+            )}
+          </div>
+        )}
       </div>
       {section === "sessions" && (
         <div className="hub-session-list">
-          {viewGroups.size === 0 && (
-            <p className="hub-list-empty">没有匹配的会话。</p>
+          {sessionGroups.length === 0 && (
+            <p className="hub-list-empty">
+              {sessionFilter === "active"
+                ? "当前没有运行中的会话。"
+                : "没有匹配的会话。"}
+            </p>
           )}
-          {[...viewGroups.entries()].map(([key, { label, items }]) => {
-            const folded = !query && collapsed.has(key);
-            const hint = key === "hub:new" ? label : key || label;
-            const git = key.startsWith("git:");
+          {sessionGroups.map((group) => {
+            const folded = foldedGroups.has(group.key);
+            const hint =
+              group.key === "hub:new" ? group.label : group.key || group.label;
             return (
               <section
                 className="hub-project-group"
-                key={key}
-                aria-label={`仓库 ${label}`}
+                key={group.key}
+                aria-label={`仓库 ${group.label}`}
               >
                 <div className="hub-project-header">
                   <button
                     type="button"
                     className="hub-project-heading"
                     aria-expanded={!folded}
-                    aria-label={`${folded ? "展开" : "折叠"}仓库 ${label}`}
+                    aria-label={`${folded ? "展开" : "折叠"}仓库 ${group.label}`}
                     title={hint}
-                    onClick={() =>
-                      setCollapsed((previous) => {
-                        const next = new Set(previous);
-                        if (next.has(key)) next.delete(key);
-                        else next.add(key);
-                        return next;
-                      })
-                    }
+                    onClick={() => setGroupFolded(group.key, !folded)}
                   >
                     <ChevronDown
                       size={13}
                       className={folded ? "folded" : ""}
                       aria-hidden
                     />
-                    {git ? (
+                    {group.isGit ? (
                       <FolderGit2 size={14} aria-hidden />
                     ) : (
                       <Folder size={14} aria-hidden />
                     )}
-                    <span className="hub-project-name">{label}</span>
-                    <span className="hub-project-count">{items.length}</span>
+                    <span className="hub-project-name">{group.label}</span>
+                    {group.activeCount > 0 && (
+                      <span
+                        className="hub-project-active"
+                        title={`${group.activeCount} 个运行中`}
+                      />
+                    )}
+                    <span className="hub-project-count">
+                      {group.items.length}
+                    </span>
                   </button>
-                  {projectIds.has(key) && (
+                  {group.isCatalogProject && projectIds.has(group.key) && (
                     <button
                       type="button"
                       className="hub-project-overview-link"
@@ -424,7 +487,7 @@ export default function HubSidebar({
                       title="项目概览与工作区"
                       onClick={() => {
                         setSection("projects");
-                        setProjectId(key);
+                        setProjectId(group.key);
                         setSelected("");
                         setCreating(false);
                       }}
@@ -434,7 +497,7 @@ export default function HubSidebar({
                   )}
                 </div>
                 {!folded &&
-                  items.map((v) => (
+                  group.items.map((v) => (
                     <SessionCard
                       key={v.id}
                       v={v}

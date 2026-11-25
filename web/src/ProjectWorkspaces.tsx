@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, type DeviceInfo } from "./api";
+import { friendlyProjectName } from "./hubWorkspaceModel";
 
 const activeRun = (r: { state: string }) =>
   [
@@ -65,6 +66,7 @@ export function ProjectWorkspaces({
   sessions,
   admin,
   onSession,
+  onBack,
   onChanged,
 }: {
   project: Project;
@@ -73,6 +75,7 @@ export function ProjectWorkspaces({
   sessions: ProjectSession[];
   admin: boolean;
   onSession: (id: string) => void;
+  onBack?: () => void;
   onChanged: () => Promise<void>;
 }) {
   const [tab, setTab] = useState("workspaces"),
@@ -116,7 +119,12 @@ export function ProjectWorkspaces({
   ];
   return (
     <section className="project-overview">
-      <h2>{project.name}</h2>
+      {onBack && (
+        <button type="button" className="project-back" onClick={onBack}>
+          ← 返回项目列表
+        </button>
+      )}
+      <h2>{friendlyProjectName(project, workspaces)}</h2>
       <div className="panel-tabs">
         <button
           aria-pressed={tab === "sessions"}

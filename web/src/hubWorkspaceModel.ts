@@ -1,5 +1,5 @@
 import type { Agent, DeviceInfo, RepoWorkspace } from "./api";
-import type { Catalog } from "./ProjectWorkspaces";
+import type { Catalog, Project, Workspace } from "./ProjectWorkspaces";
 import type {
   Checkpoint,
   CheckpointStatus,
@@ -16,8 +16,16 @@ import type {
  * orchestration and lets every pane derive its view without re-scanning.
  */
 
-export type Runtime = { deviceId: string; runtimeId: string; generation: number };
-export type Failure = { reason: string; processState: string; message?: string };
+export type Runtime = {
+  deviceId: string;
+  runtimeId: string;
+  generation: number;
+};
+export type Failure = {
+  reason: string;
+  processState: string;
+  message?: string;
+};
 export type Run = {
   abortIntegration?: string;
   abortMessage?: string;
@@ -141,6 +149,61 @@ export const candidateStatusNames = {
 export function candidateDir(cwd: string): string {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
 }
+export function pathBase(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+}
+/** A Runner keeps managed copies of Hub sessions below its own data directory.
+ * Those directories are implementation detail, not the operator's projects, so
+ * the candidate page groups them apart from real working directories. */
+const RUNNER_MANAGED_PATH =
+  /(?:^|[\\/])runner[\\/](?:workspaces|worktrees|project-worktrees|repositories)(?:[\\/]|$)/i;
+export function isRunnerManagedPath(path: string): boolean {
+  return RUNNER_MANAGED_PATH.test(path ?? "");
+}
+const ACTIVE_RUN_STATES = [
+  "pending",
+  "starting",
+  "initializing",
+  "running",
+  "stopping",
+  "stop_unknown",
+];
+/** A session counts as active while its current run is in flight or a lease is
+ * still valid. History-only sessions are inactive and can be folded away. */
+export function isSessionActive(v: View): boolean {
+  const run = v.state.runs[v.state.currentRun ?? ""];
+  if (run && ACTIVE_RUN_STATES.includes(run.state)) return true;
+  return leaseMode(v.state.lease) !== "none";
+}
+/** A Hub-created session owns a private `local:hub:<id>` repository identity.
+ * Once a checkpoint links it to a real Git repository the project is no longer
+ * a placeholder. Kept tolerant of minimal project payloads. */
+export function isEphemeralHubProject(
+  project?: { name?: string; repoKeys?: string[] } | null,
+  fallbackRepoKey?: string,
+): boolean {
+  const keys = (project?.repoKeys ?? []).filter(Boolean);
+  if (keys.length) return keys.every((key) => key.startsWith("local:hub:"));
+  if (project?.name?.startsWith("local:hub:")) return true;
+  return !!fallbackRepoKey?.startsWith("local:hub:");
+}
+/** Operator-facing project title: never the raw `local:hub:<id>` identity. */
+export function friendlyProjectName(
+  project: { name?: string; repoKeys?: string[] },
+  workspaces: { path: string }[] = [],
+  fallbackRepoKey = "",
+): string {
+  const gitKey = (project.repoKeys ?? []).find((key) => key.startsWith("git:"));
+  if (gitKey) return repoLabel(gitKey);
+  const name = (project.name ?? "").trim();
+  if (name && !name.startsWith("local:") && !name.startsWith("git:"))
+    return name;
+  const path = workspaces[0]?.path || fallbackRepoKey;
+  if (path.startsWith("git:")) return repoLabel(path);
+  if (path && !path.startsWith("local:")) return pathBase(path);
+  if (name) return repoLabel(name);
+  return "本地项目";
+}
 export function leaseMode(lease?: Lease): "observed" | "managed" | "none" {
   if (!lease || Date.parse(lease.expiresAt) <= Date.now()) return "none";
   return lease.mode === "managed"
@@ -195,7 +258,10 @@ export function orderSessionFamily(items: View[]) {
     for (const child of children.get(v.id) ?? []) visit(child);
   };
   for (const v of items)
-    if (!ids.has(v.state.parent?.lineageId ?? "") || !isForkParent(v.state.parent))
+    if (
+      !ids.has(v.state.parent?.lineageId ?? "") ||
+      !isForkParent(v.state.parent)
+    )
       visit(v);
   for (const v of items) visit(v);
   return ordered;
@@ -259,6 +325,190 @@ export function repoLabel(key: string) {
   }
   return key || "未归属仓库";
 }
+
+/** One sidebar session group: a catalog project, a Git repository or the
+ * collapsed `Hub 新建会话` bucket. */
+export type SessionGroup = {
+  key: string;
+  label: string;
+  items: View[];
+  activeCount: number;
+  isGit: boolean;
+  isCatalogProject: boolean;
+};
+
+export type SessionFilter = "all" | "active";
+
+function groupLatest(group: SessionGroup): string {
+  let latest = "";
+  for (const v of group.items)
+    if ((v.updatedAt ?? "") > latest) latest = v.updatedAt ?? "";
+  return latest;
+}
+
+/** Keep a parent directly before its forks while moving families that are
+ * running to the top of their group. */
+function orderFamiliesActiveFirst(items: View[]): View[] {
+  const ordered = orderSessionFamily(items);
+  const present = new Set(ordered.map((v) => v.id));
+  const families: View[][] = [];
+  for (const v of ordered) {
+    const root =
+      !isForkParent(v.state.parent) ||
+      !present.has(v.state.parent?.lineageId ?? "");
+    if (root || !families.length) families.push([v]);
+    else families[families.length - 1].push(v);
+  }
+  return families
+    .map((family) => ({
+      family,
+      active: family.some(isSessionActive) ? 1 : 0,
+    }))
+    .sort((a, b) => b.active - a.active)
+    .flatMap((entry) => entry.family);
+}
+
+/** Group the session list for the sidebar.
+ *
+ * Catalog projects own their group, but a bare `local:hub:<id>` project is the
+ * private identity of one Hub-created session: showing one group per session
+ * buried the real repositories under a dozen one-line groups. Those collapse
+ * into the single `Hub 新建会话` bucket the fallback grouping already used.
+ * Without a catalog the repository grouping (remote identity, same-directory
+ * aliases) stays authoritative. */
+export function buildSessionGroups(
+  views: View[],
+  projects: Record<string, Project>,
+  query: string,
+  filter: SessionFilter,
+  deviceName: (id?: string) => string,
+): SessionGroup[] {
+  const groups = new Map<string, SessionGroup>();
+  const push = (
+    key: string,
+    label: string,
+    item: View,
+    opts: { isGit?: boolean; isCatalogProject?: boolean } = {},
+  ) => {
+    const group = groups.get(key);
+    if (group) {
+      group.items.push(item);
+      return;
+    }
+    groups.set(key, {
+      key,
+      label,
+      items: [item],
+      activeCount: 0,
+      isGit: opts.isGit ?? key.startsWith("git:"),
+      isCatalogProject: opts.isCatalogProject ?? false,
+    });
+  };
+  if (Object.keys(projects).length) {
+    for (const v of views) {
+      const project = projects[v.state.projectId ?? ""];
+      if (project && !isEphemeralHubProject(project, v.repoKey)) {
+        push(
+          project.id,
+          friendlyProjectName(
+            project,
+            v.workspace?.cwd ? [{ path: v.workspace.cwd }] : [],
+            v.repoKey,
+          ),
+          v,
+          {
+            isCatalogProject: true,
+            isGit: (project.repoKeys ?? []).some((key) =>
+              key.startsWith("git:"),
+            ),
+          },
+        );
+      } else if (
+        v.repoKey.startsWith("local:hub:") ||
+        (project && isEphemeralHubProject(project, v.repoKey))
+      ) {
+        push("hub:new", repoLabel("hub:new"), v);
+      } else {
+        const key = repoGroupKey(v.repoKey);
+        push(key, repoLabel(key), v);
+      }
+    }
+  } else {
+    for (const [key, group] of repositoryGroups(views))
+      groups.set(key, {
+        key,
+        label: group.label,
+        items: group.items,
+        activeCount: 0,
+        isGit: key.startsWith("git:"),
+        isCatalogProject: false,
+      });
+  }
+  // Two real projects may legitimately share a directory name; the repository
+  // path is the shortest unambiguous title.
+  const labelCounts = new Map<string, number>();
+  for (const group of groups.values())
+    labelCounts.set(group.label, (labelCounts.get(group.label) ?? 0) + 1);
+  for (const group of groups.values()) {
+    if ((labelCounts.get(group.label) ?? 0) <= 1) continue;
+    const gitKey = (projects[group.key]?.repoKeys ?? []).find((key) =>
+      key.startsWith("git:"),
+    );
+    if (gitKey) group.label = gitKey.slice(4).replace(/\.git$/i, "");
+  }
+  const needle = query.toLowerCase();
+  const result: SessionGroup[] = [];
+  for (const group of groups.values()) {
+    const items = group.items.filter((v) => {
+      if (filter === "active" && !isSessionActive(v)) return false;
+      return `${group.label} ${group.key} ${v.title} ${v.id} ${v.repoKey} ${v.workspace?.cwd ?? ""} ${deviceName(v.workspace?.deviceId)}`
+        .toLowerCase()
+        .includes(needle);
+    });
+    if (!items.length) continue;
+    group.items = orderFamiliesActiveFirst(items);
+    group.activeCount = group.items.filter(isSessionActive).length;
+    result.push(group);
+  }
+  return result.sort((a, b) => {
+    const active = Number(b.activeCount > 0) - Number(a.activeCount > 0);
+    if (active) return active;
+    const hubNew = Number(a.key === "hub:new") - Number(b.key === "hub:new");
+    if (hubNew) return hubNew;
+    const project = Number(b.isCatalogProject) - Number(a.isCatalogProject);
+    if (project) return project;
+    const git = Number(b.isGit) - Number(a.isGit);
+    if (git) return git;
+    const updated = groupLatest(b).localeCompare(groupLatest(a));
+    if (updated) return updated;
+    return a.label.localeCompare(b.label, "zh-Hans-CN");
+  });
+}
+
+export type SessionFoldOptions = {
+  totalSessions: number;
+  query: string;
+  filter: SessionFilter;
+  selected: string;
+  overrides: Record<string, boolean>;
+};
+
+/** A crowded list folds inactive history groups by default, while a search, the
+ * running filter, an active group and the selected session always stay open.
+ * An explicit operator toggle always wins. */
+export function sessionGroupFolded(
+  group: SessionGroup,
+  opts: SessionFoldOptions,
+): boolean {
+  if (opts.query.trim() || opts.filter === "active") return false;
+  const override = opts.overrides[group.key];
+  if (override !== undefined) return override;
+  if (opts.totalSessions <= 8) return false;
+  if (group.activeCount > 0) return false;
+  if (opts.selected && group.items.some((v) => v.id === opts.selected))
+    return false;
+  return true;
+}
 // lineage.State serializes `TransportPolicyConnectOnly` as "connect-only"; a
 // few pre-normalization records used the CLI spelling. Treat both as connect-only.
 export function connectOnlyState(state?: {
@@ -267,7 +517,6 @@ export function connectOnlyState(state?: {
   const policy = state?.transportPolicy ?? "";
   return policy === "connect-only" || policy === "connect_only";
 }
-
 
 /** Lifecycle of the browser's remote-only preference switch. */
 export type ClientPolicyState = "loading" | "ready" | "saving" | "error";
@@ -302,4 +551,175 @@ export function forkCountsByParent(views: View[]): Map<string, number> {
     counts.set(parentId, (counts.get(parentId) ?? 0) + 1);
   }
   return counts;
+}
+
+/** One collapsible directory section of the Runner-local candidate page. */
+export type CandidateGroup = {
+  key: string;
+  label: string;
+  fullPath?: string;
+  managed: boolean;
+  items: Candidate[];
+  listeningCount: number;
+};
+
+const CANDIDATE_STATUS_RANK = { listening: 0, stopped: 1, new: 2 } as const;
+
+function candidateDirectoryKey(cwd: string): string {
+  return (cwd || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .replace(/^([A-Za-z]):/, (_, drive: string) => `${drive.toLowerCase()}:`)
+    .toLowerCase();
+}
+
+/** Group Runner-local candidates by working directory. Runner-managed copies
+ * collect into one trailing section so real projects stay scannable. */
+export function groupCandidatesByDirectory(
+  candidates: Candidate[],
+): CandidateGroup[] {
+  const groups = new Map<string, CandidateGroup>();
+  for (const c of candidates) {
+    const managed = isRunnerManagedPath(c.cwd);
+    const key = managed
+      ? "runner:managed"
+      : `dir:${candidateDirectoryKey(c.cwd)}`;
+    const group = groups.get(key);
+    if (group) {
+      group.items.push(c);
+      continue;
+    }
+    groups.set(key, {
+      key,
+      label: managed
+        ? "Runner 托管工作目录"
+        : candidateDir(c.cwd) || c.cwd || "未知目录",
+      fullPath: managed ? undefined : c.cwd,
+      managed,
+      items: [c],
+      listeningCount: 0,
+    });
+  }
+  for (const group of groups.values()) {
+    group.items.sort((a, b) => {
+      const rank = CANDIDATE_STATUS_RANK[candidateStatus(a)];
+      const other = CANDIDATE_STATUS_RANK[candidateStatus(b)];
+      if (rank !== other) return rank - other;
+      const updated = (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+      if (updated) return updated;
+      return (a.title || a.nativeKey).localeCompare(
+        b.title || b.nativeKey,
+        "zh-Hans-CN",
+      );
+    });
+    group.listeningCount = group.items.filter(
+      (c) => candidateStatus(c) === "listening",
+    ).length;
+  }
+  return [...groups.values()].sort((a, b) => {
+    const managed = Number(a.managed) - Number(b.managed);
+    if (managed) return managed;
+    const listening =
+      Number(b.listeningCount > 0) - Number(a.listeningCount > 0);
+    if (listening) return listening;
+    const size = b.items.length - a.items.length;
+    if (size) return size;
+    return a.label.localeCompare(b.label, "zh-Hans-CN");
+  });
+}
+
+/** Runner-managed sections start folded whenever a real directory section
+ * exists; a search always opens them so matches are never hidden. */
+export function candidateGroupFolded(
+  group: CandidateGroup,
+  overrides: Record<string, boolean>,
+  searching: boolean,
+  hasRealGroups: boolean,
+): boolean {
+  if (searching) return false;
+  const override = overrides[group.key];
+  if (override !== undefined) return override;
+  return group.managed && hasRealGroups;
+}
+
+/** Display aggregate of one catalog project for the project overview. */
+export type ProjectSummary = {
+  id: string;
+  name: string;
+  subtitle: string;
+  workspaceCount: number;
+  availableWorkspaceCount: number;
+  sessionCount: number;
+  activeSessionCount: number;
+  onlineRunners: number;
+  totalRunners: number;
+  isEphemeral: boolean;
+  isPlaceholder: boolean;
+};
+
+/** Summarize projects for the overview board. Placeholder rows (empty or
+ * Hub-created private projects) stay out of the default list so the board shows
+ * real projects first. */
+export function summarizeProjects(
+  catalog: Catalog,
+  views: View[],
+  devices: DeviceInfo[],
+): { effective: ProjectSummary[]; placeholders: ProjectSummary[] } {
+  const sessionsByProject = new Map<string, View[]>();
+  for (const v of views) {
+    const id = v.state.projectId;
+    if (!id) continue;
+    const list = sessionsByProject.get(id);
+    if (list) list.push(v);
+    else sessionsByProject.set(id, [v]);
+  }
+  const workspacesByProject = new Map<string, Workspace[]>();
+  for (const w of Object.values(catalog.workspaces ?? {})) {
+    const list = workspacesByProject.get(w.projectId);
+    if (list) list.push(w);
+    else workspacesByProject.set(w.projectId, [w]);
+  }
+  const online = new Set(devices.filter((d) => d.online).map((d) => d.id));
+  const summaries: ProjectSummary[] = [];
+  for (const project of Object.values(catalog.projects ?? {})) {
+    const workspaces = [...(workspacesByProject.get(project.id) ?? [])].sort(
+      (a, b) => a.path.localeCompare(b.path),
+    );
+    const sessions = sessionsByProject.get(project.id) ?? [];
+    const isEphemeral = isEphemeralHubProject(project, sessions[0]?.repoKey);
+    const runnerIds = new Set(workspaces.map((w) => w.deviceId));
+    const gitKey = (project.repoKeys ?? []).find((key) =>
+      key.startsWith("git:"),
+    );
+    summaries.push({
+      id: project.id,
+      name: isEphemeral
+        ? sessions[0]
+          ? sessionTitle(sessions[0])
+          : "临时会话"
+        : friendlyProjectName(project, workspaces, sessions[0]?.repoKey),
+      subtitle: gitKey
+        ? gitKey.slice(4).replace(/\.git$/i, "")
+        : (workspaces[0]?.path ?? ""),
+      workspaceCount: workspaces.length,
+      availableWorkspaceCount: workspaces.filter(
+        (w) => w.status === "available",
+      ).length,
+      sessionCount: sessions.length,
+      activeSessionCount: sessions.filter(isSessionActive).length,
+      onlineRunners: [...runnerIds].filter((id) => online.has(id)).length,
+      totalRunners: runnerIds.size,
+      isEphemeral,
+      isPlaceholder: isEphemeral || (!workspaces.length && !sessions.length),
+    });
+  }
+  const rank = (a: ProjectSummary, b: ProjectSummary) =>
+    b.activeSessionCount - a.activeSessionCount ||
+    b.workspaceCount - a.workspaceCount ||
+    b.sessionCount - a.sessionCount ||
+    a.name.localeCompare(b.name, "zh-Hans-CN");
+  return {
+    effective: summaries.filter((s) => !s.isPlaceholder).sort(rank),
+    placeholders: summaries.filter((s) => s.isPlaceholder).sort(rank),
+  };
 }

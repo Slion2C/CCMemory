@@ -1,10 +1,15 @@
+import { useMemo, useState } from "react";
+import { ChevronDown, Folder } from "lucide-react";
 import { agentName, type DeviceInfo } from "./api";
 import { candidateTitle } from "./candidateTitle";
 import {
   candidateDir,
+  candidateGroupFolded,
   candidateKey,
   candidateStatus,
   candidateStatusNames,
+  groupCandidatesByDirectory,
+  isRunnerManagedPath,
   type Candidate,
 } from "./hubWorkspaceModel";
 
@@ -30,7 +35,12 @@ type Props = {
 };
 
 /** The Runner-local candidate page: status filters, Runner filter, search and
- * one primary action per row (extra operations live in the row menu). */
+ * one primary action per card (extra operations live in the card menu).
+ *
+ * Candidates are grouped by working directory so the page reads as a set of
+ * projects instead of one long list. Runner-managed directories hold private
+ * copies of Hub sessions; they collect into their own section, which starts
+ * folded whenever a real working directory is present. */
 export default function HubCandidatesView({
   candidates,
   devices,
@@ -51,199 +61,260 @@ export default function HubCandidatesView({
   openCandidate,
   deviceName,
 }: Props) {
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
+  const groups = useMemo(
+    () => groupCandidatesByDirectory(filteredCandidates),
+    [filteredCandidates],
+  );
+  const searching = candidateQuery.trim() !== "";
+  const hasRealGroups = groups.some((group) => !group.managed);
+  const isFolded = (group: (typeof groups)[number]) =>
+    candidateGroupFolded(group, folded, searching, hasRealGroups);
+  const allFolded = groups.length > 0 && groups.every(isFolded);
+
+  const renderCandidate = (c: Candidate) => {
+    const key = candidateKey(c);
+    const status = candidateStatus(c);
+    const pending = toggleKey === key;
+    const title = candidateTitle(c.title, c.nativeKey);
+    const offline = devices.find((d) => d.id === c.deviceId)?.online === false;
+    const managed = isRunnerManagedPath(c.cwd);
+    return (
+      <article
+        key={key}
+        className="candidate-row candidate-card"
+        data-candidate-state={status}
+      >
+        <div className="candidate-card-head">
+          <strong className="candidate-title" title={title}>
+            {title}
+          </strong>
+          <span className={`candidate-badge ${status}`}>
+            {candidateStatusNames[status]}
+          </span>
+        </div>
+        <p className="candidate-meta">
+          <span>{agentName(c.agent)}</span>
+          <span>{deviceName(c.deviceId)}</span>
+          {managed && <code title={c.cwd}>{candidateDir(c.cwd)}</code>}
+          {status === "listening" && <em>已同步 {c.syncedRecords ?? 0} 条</em>}
+          {!c.present && <em className="candidate-warning">本地暂未发现</em>}
+          {offline && <em className="candidate-warning">Runner 离线</em>}
+        </p>
+        <div className="candidate-actions">
+          {status === "listening" ? (
+            <button className="primary" onClick={() => openCandidate(c)}>
+              查看会话
+            </button>
+          ) : status === "stopped" ? (
+            <button
+              className="primary"
+              disabled={pending}
+              onClick={() => void toggle(c)}
+            >
+              {pending ? "处理中…" : "恢复监听"}
+            </button>
+          ) : (
+            <button
+              className="primary"
+              disabled={pending || !c.present}
+              onClick={() => void toggle(c)}
+            >
+              {pending ? "导入中…" : "导入并监听"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="candidate-more-button"
+            aria-label={`更多操作：${title}`}
+            aria-expanded={candidateMenu === key}
+            title="更多操作"
+            onClick={() =>
+              setCandidateMenu((open) => (open === key ? "" : key))
+            }
+          >
+            ⋯
+          </button>
+        </div>
+        {candidateMenu === key && (
+          <div
+            className="candidate-menu"
+            role="group"
+            aria-label={`更多操作：${title}`}
+          >
+            {status === "listening" && (
+              <button disabled={pending} onClick={() => void toggle(c)}>
+                停止监听
+              </button>
+            )}
+            {status !== "listening" && c.lineageId && (
+              <button onClick={() => openCandidate(c)}>查看会话</button>
+            )}
+            <dl>
+              <div>
+                <dt>路径</dt>
+                <dd>
+                  <code>{c.cwd}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>会话 ID</dt>
+                <dd>
+                  <code>{c.id}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>原生键</dt>
+                <dd>
+                  <code>{c.nativeKey}</code>
+                </dd>
+              </div>
+            </dl>
+          </div>
+        )}
+        {rowErrors[key] && (
+          <p className="banner error candidate-row-error" role="alert">
+            {rowErrors[key]}
+          </p>
+        )}
+      </article>
+    );
+  };
+
   return (
-            <>
-              <h2>Runner 本地会话</h2>
-              <div className="candidate-toolbar">
-                <div
-                  className="candidate-filters"
-                  role="group"
-                  aria-label="候选筛选"
+    <>
+      <h2>Runner 本地会话</h2>
+      <div className="candidate-toolbar">
+        <div className="candidate-filters" role="group" aria-label="候选筛选">
+          <button
+            type="button"
+            aria-pressed={candidateFilter === "all"}
+            onClick={() => setCandidateFilter("all")}
+          >
+            全部 <small>{candidateCounts.all}</small>
+          </button>
+          <button
+            type="button"
+            aria-pressed={candidateFilter === "listening"}
+            onClick={() => setCandidateFilter("listening")}
+          >
+            监听中 <small>{candidateCounts.listening}</small>
+          </button>
+          <button
+            type="button"
+            aria-pressed={candidateFilter === "unimported"}
+            onClick={() => setCandidateFilter("unimported")}
+          >
+            未导入 <small>{candidateCounts.unimported}</small>
+          </button>
+        </div>
+        <input
+          className="candidate-search"
+          type="search"
+          aria-label="搜索本地会话"
+          placeholder="搜索标题、路径或会话 ID"
+          value={candidateQuery}
+          onChange={(e) => setCandidateQuery(e.target.value)}
+        />
+        <select
+          className="candidate-device"
+          aria-label="按 Runner 筛选"
+          value={device}
+          onChange={(e) => setDevice(e.target.value)}
+        >
+          <option value="">全部 Runner</option>
+          {devices.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name || d.id}
+              {d.online ? " · 在线" : " · 离线"}
+            </option>
+          ))}
+        </select>
+        {groups.length > 1 && (
+          <button
+            type="button"
+            className="candidate-fold-toggle"
+            aria-label={allFolded ? "展开全部目录" : "折叠全部目录"}
+            onClick={() =>
+              setFolded(
+                Object.fromEntries(
+                  groups.map((group) => [group.key, !allFolded]),
+                ),
+              )
+            }
+          >
+            {allFolded ? "展开目录" : "折叠目录"}
+          </button>
+        )}
+      </div>
+      <div className="hub-candidates">
+        {groups.map((group) => {
+          const hidden = isFolded(group);
+          return (
+            <section
+              className="candidate-group"
+              key={group.key}
+              aria-label={`目录 ${group.label}`}
+            >
+              <div className="candidate-group-header">
+                <button
+                  type="button"
+                  className="candidate-group-heading"
+                  aria-expanded={!hidden}
+                  aria-label={`${hidden ? "展开" : "折叠"}目录 ${group.label}`}
+                  title={group.fullPath ?? group.label}
+                  onClick={() =>
+                    setFolded((previous) => ({
+                      ...previous,
+                      [group.key]: !hidden,
+                    }))
+                  }
                 >
-                  <button
-                    type="button"
-                    aria-pressed={candidateFilter === "all"}
-                    onClick={() => setCandidateFilter("all")}
-                  >
-                    全部 <small>{candidateCounts.all}</small>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={candidateFilter === "listening"}
-                    onClick={() => setCandidateFilter("listening")}
-                  >
-                    监听中 <small>{candidateCounts.listening}</small>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={candidateFilter === "unimported"}
-                    onClick={() => setCandidateFilter("unimported")}
-                  >
-                    未导入 <small>{candidateCounts.unimported}</small>
-                  </button>
+                  <ChevronDown
+                    size={13}
+                    className={hidden ? "folded" : ""}
+                    aria-hidden
+                  />
+                  <Folder size={14} aria-hidden />
+                  <span className="candidate-group-name">{group.label}</span>
+                  {group.managed && (
+                    <span className="candidate-group-tag">
+                      Hub/Runner 自动目录
+                    </span>
+                  )}
+                  {group.listeningCount > 0 && (
+                    <span
+                      className="candidate-group-active"
+                      title={`${group.listeningCount} 个监听中`}
+                    />
+                  )}
+                  <span className="candidate-group-count">
+                    {group.items.length}
+                  </span>
+                </button>
+                {group.fullPath && (
+                  <code className="candidate-group-path" title={group.fullPath}>
+                    {group.fullPath}
+                  </code>
+                )}
+              </div>
+              {!hidden && (
+                <div className="candidate-grid">
+                  {group.items.map(renderCandidate)}
                 </div>
-                <input
-                  className="candidate-search"
-                  type="search"
-                  aria-label="搜索本地会话"
-                  placeholder="搜索标题、路径或会话 ID"
-                  value={candidateQuery}
-                  onChange={(e) => setCandidateQuery(e.target.value)}
-                />
-                <select
-                  className="candidate-device"
-                  aria-label="按 Runner 筛选"
-                  value={device}
-                  onChange={(e) => setDevice(e.target.value)}
-                >
-                  <option value="">全部 Runner</option>
-                  {devices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name || d.id}
-                      {d.online ? " · 在线" : " · 离线"}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="hub-candidates">
-                {filteredCandidates.map((c) => {
-                  const key = candidateKey(c);
-                  const status = candidateStatus(c);
-                  const pending = toggleKey === key;
-                  const title = candidateTitle(c.title, c.nativeKey);
-                  const offline =
-                    devices.find((d) => d.id === c.deviceId)?.online === false;
-                  return (
-                    <article
-                      key={key}
-                      className="candidate-row"
-                      data-candidate-state={status}
-                    >
-                      <div className="candidate-main">
-                        <strong className="candidate-title" title={title}>
-                          {title}
-                        </strong>
-                        <p className="candidate-meta">
-                          <span>{agentName(c.agent)}</span>
-                          <span>{deviceName(c.deviceId)}</span>
-                          <code title={c.cwd}>{candidateDir(c.cwd)}</code>
-                          {status === "listening" && (
-                            <em>已同步 {c.syncedRecords ?? 0} 条</em>
-                          )}
-                          {!c.present && (
-                            <em className="candidate-warning">本地暂未发现</em>
-                          )}
-                          {offline && (
-                            <em className="candidate-warning">Runner 离线</em>
-                          )}
-                        </p>
-                      </div>
-                      <span className={`candidate-badge ${status}`}>
-                        {candidateStatusNames[status]}
-                      </span>
-                      <div className="candidate-actions">
-                        {status === "listening" ? (
-                          <button
-                            className="primary"
-                            onClick={() => openCandidate(c)}
-                          >
-                            查看会话
-                          </button>
-                        ) : status === "stopped" ? (
-                          <button
-                            className="primary"
-                            disabled={pending}
-                            onClick={() => void toggle(c)}
-                          >
-                            {pending ? "处理中…" : "恢复监听"}
-                          </button>
-                        ) : (
-                          <button
-                            className="primary"
-                            disabled={pending || !c.present}
-                            onClick={() => void toggle(c)}
-                          >
-                            {pending ? "导入中…" : "导入并监听"}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="candidate-more-button"
-                          aria-label={`更多操作：${title}`}
-                          aria-expanded={candidateMenu === key}
-                          title="更多操作"
-                          onClick={() =>
-                            setCandidateMenu((open) =>
-                              open === key ? "" : key,
-                            )
-                          }
-                        >
-                          ⋯
-                        </button>
-                      </div>
-                      {candidateMenu === key && (
-                        <div
-                          className="candidate-menu"
-                          role="group"
-                          aria-label={`更多操作：${title}`}
-                        >
-                          {status === "listening" && (
-                            <button
-                              disabled={pending}
-                              onClick={() => void toggle(c)}
-                            >
-                              停止监听
-                            </button>
-                          )}
-                          {status !== "listening" && c.lineageId && (
-                            <button onClick={() => openCandidate(c)}>
-                              查看会话
-                            </button>
-                          )}
-                          <dl>
-                            <div>
-                              <dt>路径</dt>
-                              <dd>
-                                <code>{c.cwd}</code>
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>会话 ID</dt>
-                              <dd>
-                                <code>{c.id}</code>
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>原生键</dt>
-                              <dd>
-                                <code>{c.nativeKey}</code>
-                              </dd>
-                            </div>
-                          </dl>
-                        </div>
-                      )}
-                      {rowErrors[key] && (
-                        <p
-                          className="banner error candidate-row-error"
-                          role="alert"
-                        >
-                          {rowErrors[key]}
-                        </p>
-                      )}
-                    </article>
-                  );
-                })}
-                {!candidates.length && (
-                  <p className="panel-hint">未发现本地会话。</p>
-                )}
-                {candidates.length > 0 && !filteredCandidates.length && (
-                  <p className="panel-hint">
-                    {candidateText
-                      ? "没有匹配的本地会话。"
-                      : "当前筛选下没有本地会话。"}
-                  </p>
-                )}
-              </div>
-            </>
+              )}
+            </section>
+          );
+        })}
+        {!candidates.length && <p className="panel-hint">未发现本地会话。</p>}
+        {candidates.length > 0 && !filteredCandidates.length && (
+          <p className="panel-hint">
+            {candidateText
+              ? "没有匹配的本地会话。"
+              : "当前筛选下没有本地会话。"}
+          </p>
+        )}
+      </div>
+    </>
   );
 }
