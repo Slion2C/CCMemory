@@ -168,8 +168,9 @@ export default function HubCheckpointSection({
                             {cp.workspace.included?.join("、") || "无"}
                           </p>
                           <p>
-                            Git 忽略（未上传）：
+                            Git 忽略：
                             {cp.workspace.excluded?.join("、") || "无"}
+                            {cp.workspace.excluded?.length ? "（未上传）" : ""}
                           </p>
                         </details>
                       )}

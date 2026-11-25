@@ -42,7 +42,7 @@ function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
     >
       <span className="lease-dot" aria-hidden />
       <span className="lease-text">
-        {mode === "managed" ? "执行" : mode === "observed" ? "观察" : "无租约"}
+        {mode === "managed" ? "执行租约" : mode === "observed" ? "观察租约" : "无有效租约"}
         {holder && mode !== "none" ? ` · ${holder}` : ""}
       </span>
     </span>
