@@ -69,6 +69,7 @@ internal/
 │   ├── sessionfs/        从本机原生目录读取会话与历史；只读导入旧版 metadata.json
 │   ├── contentfs/        数据目录下的对象、上传分片与临时文件
 │   ├── gitmeta/          只读探测 Git 元数据与本地路径，调用 sessions 的仓库身份规则
+│   ├── gitworktree/      Local 模式本机 Git 工作树：列举、提交图、创建与删除
 │   └── gitcheckpoint/    采集代码、推送和校验隐藏引用、按收据合并代码、安全撤销与创建 worktree
 │
 ├── transport/

@@ -5,9 +5,13 @@ import {
   SCM_PADDING,
   SCM_ROW_HEIGHT,
   addBranch,
+  assignCommitLanes,
+  laneClass,
   layoutScm,
   mergeBranch,
   scmEdgePath,
+  slugifyWorktree,
+  suggestWorktreePath,
   type ScmNode,
 } from "./scmGraph.ts";
 
@@ -213,3 +217,86 @@ test("rejects malformed graphs", () => {
     /cycle/,
   );
 });
+
+// --- Real Git graphs: assignCommitLanes places commits from a repository read.
+
+const realGraph = [
+  { sha: "m1", short: "m1", parents: ["t1", "h1"], summary: "merge: topic", refs: [{ kind: "head" as const, name: "HEAD" }, { kind: "branch" as const, name: "main" }] },
+  { sha: "t1", short: "t1", parents: ["b1"], summary: "feat: topic", refs: [{ kind: "branch" as const, name: "feat/topic" }] },
+  { sha: "h1", short: "h1", parents: ["b1"], summary: "feat: main work", refs: [] },
+  { sha: "b1", short: "b1", parents: [], summary: "chore: base", refs: [{ kind: "tag" as const, name: "v1" }] },
+];
+
+test("assignCommitLanes hands the first parent its lane and forks a merge", () => {
+  const nodes = assignCommitLanes(realGraph);
+  const laneOf = new Map(nodes.map((node) => [node.id, node.lane]));
+  assert.equal(laneOf.get("m1"), 0);
+  assert.equal(laneOf.get("t1"), 0);
+  assert.equal(laneOf.get("h1"), 1);
+  assert.equal(laneOf.get("b1"), 0);
+  assert.deepEqual(nodes[0].parents, ["t1", "h1"]);
+  assert.deepEqual(nodes[0].refs, [
+    { kind: "head", name: "HEAD" },
+    { kind: "branch", name: "main" },
+  ]);
+  // A tag is carried through so the row can show it.
+  assert.deepEqual(nodes[3].refs, [{ kind: "tag", name: "v1" }]);
+
+  // The result is directly drawable: layoutScm must not see a missing parent.
+  const layout = layoutScm(nodes);
+  assert.equal(layout.rows.length, 4);
+  assert.equal(layout.visibleRows[0].node.id, "m1");
+  assert.equal(layout.visibleRows.at(-1)?.node.id, "b1");
+  assert.deepEqual(
+    layout.edges.filter((edge) => edge.childId === "m1").map((edge) => edge.parentId).sort(),
+    ["h1", "t1"],
+  );
+});
+
+test("assignCommitLanes drops parents outside the fetched window", () => {
+  const truncated = [
+    { sha: "c3", short: "c3", parents: ["c2"], summary: "third", refs: [] },
+    { sha: "c2", short: "c2", parents: ["c1-missing"], summary: "second", refs: [] },
+  ];
+  const nodes = assignCommitLanes(truncated);
+  assert.deepEqual(nodes[1].parents, []);
+  assert.deepEqual(nodes[0].parents, ["c2"]);
+  const layout = layoutScm(nodes);
+  assert.equal(layout.rows.length, 2);
+  assert.equal(layout.edges.length, 1);
+});
+
+test("assignCommitLanes keeps a single commit at lane zero", () => {
+  const nodes = assignCommitLanes([
+    { sha: "only", short: "only", parents: [], summary: "only", refs: [{ kind: "head", name: "HEAD" }] },
+  ]);
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].lane, 0);
+  assert.deepEqual(layoutScm(nodes).edges, []);
+});
+
+test("laneClass folds a deep lane onto the styled palette", () => {
+  assert.equal(laneClass(0), "lane-0");
+  assert.equal(laneClass(3), "lane-3");
+  assert.equal(laneClass(6), "lane-0");
+  assert.equal(laneClass(7), "lane-1");
+});
+
+test("slugifyWorktree mirrors the server directory rule", () => {
+  assert.equal(slugifyWorktree("feat/runner-worktree"), "feat-runner-worktree");
+  assert.equal(slugifyWorktree("  spaced  "), "spaced");
+  assert.equal(slugifyWorktree("a//b"), "a-b");
+  assert.equal(slugifyWorktree("..dots.."), "dots");
+  assert.equal(slugifyWorktree(""), "");
+  assert.equal(slugifyWorktree("wt\\bad*name"), "wt-bad-name");
+});
+
+test("suggestWorktreePath joins the default parent with the branch slug", () => {
+  assert.equal(
+    suggestWorktreePath("D:\\work\\demo-worktrees", "feat/x"),
+    "D:\\work\\demo-worktrees\\feat-x",
+  );
+  assert.equal(suggestWorktreePath("/work/demo-worktrees/", "feat/x"), "/work/demo-worktrees/feat-x");
+  assert.equal(suggestWorktreePath("/work/demo-worktrees", ""), "/work/demo-worktrees/worktree");
+});
+

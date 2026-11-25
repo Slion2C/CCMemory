@@ -346,6 +346,10 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 		// The proxy split edits files under this Windows user's own config
 		// directories, so it is assembled only for Local mode.
 		app.TailscaleProxy = newTailscaleProxy()
+		// Ordinary Git worktrees are a Local-mode capability: the Hub owns no
+		// repository on this machine and a remote browser must never be able to
+		// create or delete host directories.
+		app.LocalWorktrees = newLocalWorktrees()
 	}
 	if terminals != nil {
 		terminals.SnapshotNative = func() ([]sessions.Session, error) {

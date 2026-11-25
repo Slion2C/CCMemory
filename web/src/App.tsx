@@ -10,7 +10,7 @@ import {
   Star,
   MessagesSquare,
 } from "lucide-react";
-import { ScmGraph } from "./WorktreeGraph";
+import LocalWorktrees from "./LocalWorktrees";
 import { WorkbenchTopbar } from "./DesignChrome";
 import HubLauncherDialog, {
   emptyHubStatus,
@@ -77,9 +77,11 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
   const [newOpen, setNewOpen] = useState(false);
+  // The worktree panel can prefill the new-session dialog with its directory.
+  const [newSessionCwd, setNewSessionCwd] = useState<string | undefined>(undefined);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [lane, setLane] = useState<"graph" | "sessions">("sessions");
+  const [lane, setLane] = useState<"worktrees" | "sessions">("sessions");
   const [hubStatus, setHubStatus] = useState<HubLaunchStatus>(emptyHubStatus);
   const [hubLauncherOpen, setHubLauncherOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(
@@ -646,8 +648,16 @@ export default function App() {
 
   const showNew = () => {
     setMobileOpen(false);
+    setNewSessionCwd(undefined);
     setNewOpen(true);
   };
+  // A new session started from the worktree panel opens the same dialog with
+  // that directory prefilled; it is still the ordinary /api/new path.
+  const showNewIn = useCallback((cwd: string) => {
+    setMobileOpen(false);
+    setNewSessionCwd(cwd);
+    setNewOpen(true);
+  }, []);
   const toggleSidebar = () => {
     if (window.matchMedia("(max-width: 760px)").matches)
       setMobileOpen((open) => !open);
@@ -723,12 +733,12 @@ export default function App() {
             <div className="lane-switch" role="group" aria-label="左侧视图">
               <button
                 type="button"
-                aria-pressed={lane === "graph"}
-                className={lane === "graph" ? "selected" : ""}
-                onClick={() => setLane("graph")}
+                aria-pressed={lane === "worktrees"}
+                className={lane === "worktrees" ? "selected" : ""}
+                onClick={() => setLane("worktrees")}
               >
                 <GitBranch size={14} aria-hidden />
-                示例拓扑
+                工作树
               </button>
               <button
                 type="button"
@@ -856,8 +866,15 @@ export default function App() {
               </section>
             </div>
           </div>
-          {lane === "graph" && <ScmGraph onCreate={showNew} />}
-          <footer className="sidebar-foot" hidden={lane === "graph"}>
+          {lane === "worktrees" && (
+            <LocalWorktrees
+              repositories={repositories}
+              project={activeProject}
+              selectedCwd={panelSession?.cwd}
+              onNewSession={showNewIn}
+            />
+          )}
+          <footer className="sidebar-foot" hidden={lane === "worktrees"}>
             <div className="sidebar-status">
               <span className="local-indicator" aria-hidden />
               <span>本机服务</span>
@@ -948,6 +965,8 @@ export default function App() {
         <NewSessionDialog
           projects={projectPaths}
           agents={agents}
+          repositories={repositories}
+          initialCwd={newSessionCwd}
           onClose={() => setNewOpen(false)}
           onViewTerminal={(launch) => {
             setNewOpen(false);

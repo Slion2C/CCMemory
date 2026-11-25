@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   buildServerBinary,
@@ -21,7 +22,18 @@ let workspace: Workspace;
 let cwd = "";
 let terminalCWD = "";
 let listCWD = "";
+let wtRepo = "";
 let url = "";
+
+// Runs one real Git command for the worktree-mode test.
+function git(dir: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+  }).trim();
+}
 
 // The fake Agent is a tiny Node script, so no real Codex/Claude install, login
 // or model call is involved. It prints a ready marker and echoes lines, so the
@@ -44,6 +56,20 @@ test.beforeAll(async () => {
   cwd = path.join(workspace.root, "临时工作区");
   terminalCWD = path.join(workspace.root, "终端工作区");
   listCWD = path.join(workspace.root, "列表工作区");
+  // A real repository keeps the worktree-mode test on the production path: the
+  // server creates a linked worktree with the Git CLI and launches in it.
+  wtRepo = path.join(workspace.root, "工作树仓库");
+  mkdirSync(wtRepo, { recursive: true });
+  git(wtRepo, "init", "-b", "main");
+  git(wtRepo, "config", "user.email", "agentrepo@example.invalid");
+  git(wtRepo, "config", "user.name", "AgentRepo Test");
+  git(wtRepo, "config", "commit.gpgsign", "false");
+  writeFileSync(path.join(wtRepo, "a.txt"), "one\n");
+  git(wtRepo, "add", "--", "a.txt");
+  git(wtRepo, "commit", "-m", "chore: first");
+  // No transcript is written for this repository: this spec asserts that a new
+  // launch creates no catalog row, so discovery must stay empty. The worktree
+  // mode takes the repository path directly from the input.
   for (const dir of [cwd, terminalCWD, listCWD]) {
     mkdirSync(dir, { recursive: true });
   }
@@ -326,4 +352,51 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
     timeout: 20000,
   });
+});
+
+test("新建会话可直接创建真实 Git 工作树并在其中启动终端", async ({ page, request }) => {
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  const dialog = page.getByTestId("new-session-dialog");
+  await expect(dialog).toBeVisible();
+
+  // The default remains the existing-directory form; the worktree mode is an
+  // explicit switch.
+  await expect(page.getByTestId("new-session-mode-existing")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("new-session-mode-worktree").click();
+  await expect(page.getByTestId("new-session-mode-worktree")).toHaveAttribute("aria-pressed", "true");
+
+  await page.getByTestId("new-session-base-repo").fill(wtRepo);
+  await expect(page.getByTestId("new-session-base-summary")).toContainText("工作树仓库");
+  await page.getByTestId("new-session-branch").fill("wt/e2e-session");
+
+  const expected = path.join(
+    path.dirname(wtRepo),
+    path.basename(wtRepo) + "-worktrees",
+    "wt-e2e-session",
+  );
+  await expect(page.getByTestId("new-session-wt-path")).toHaveValue(expected);
+
+  await page.getByTestId("new-session-submit").click();
+  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
+    timeout: 20000,
+  });
+
+  // The worktree is real: the committed file is checked out and the launch runs
+  // in that directory rather than in the base repository.
+  expect(existsSync(path.join(expected, "a.txt"))).toBe(true);
+  const status = (await (await request.get(url + "/api/status")).json()) as {
+    launches: Array<{ cwd: string; status: string; agent: string }>;
+  };
+  const launch = status.launches.find((item) => path.normalize(item.cwd) === path.normalize(expected));
+  expect(launch).toBeTruthy();
+  expect(launch!.status).toBe("running");
+  expect(launch!.agent).toBe("codex");
+
+  // The main worktree is untouched: its HEAD is still on main.
+  expect(git(wtRepo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+  expect(git(wtRepo, "rev-parse", "--abbrev-ref", "wt/e2e-session")).toBe("wt/e2e-session");
+
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 });

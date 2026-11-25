@@ -85,6 +85,9 @@ type Server struct {
 	// TailscaleProxy configures a proxy client's bypass list so the Tailscale
 	// MagicDNS origin stays reachable. Local mode sets it; hub and runner leave it nil.
 	TailscaleProxy TailscaleProxy
+	// LocalWorktrees manages ordinary Git worktrees on this machine. Local mode
+	// sets it; hub and runner leave it nil so the routes stay unavailable.
+	LocalWorktrees LocalWorktreeService
 	// Handoffs is the administrator capability for cross-agent handoff
 	// records. Hub mode sets it; local and verify leave it nil.
 	Handoffs HandoffService
@@ -376,6 +379,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/local/tailscale-proxy", s.tailscaleProxyStatus)
 	mux.HandleFunc("POST /api/local/tailscale-proxy/apply", s.tailscaleProxyApply)
 	mux.HandleFunc("POST /api/local/tailscale-proxy/rollback", s.tailscaleProxyRollback)
+	mux.HandleFunc("GET /api/local/worktrees", s.localWorktrees)
+	mux.HandleFunc("POST /api/local/worktrees", s.localWorktreeCreate)
+	mux.HandleFunc("POST /api/local/worktrees/remove", s.localWorktreeRemove)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("PATCH /api/sessions/{key}", s.annotate)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)

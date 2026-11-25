@@ -95,6 +95,33 @@
   gap: 6px;
 }
 
+/* Workspace source switch: an existing directory or a fresh Git worktree. */
+.new-session-modes {
+  display: flex;
+  gap: 6px;
+}
+
+.new-session-modes button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #111114;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.new-session-modes button[aria-pressed="true"] {
+  border-color: #a78bfa;
+  background: #1e1b2e;
+  color: #fafafa;
+}
+
 .path-field > label {
   color: var(--muted);
   font-size: 13px;

@@ -1,4 +1,4 @@
-export type ScmRefKind = "branch" | "head";
+export type ScmRefKind = "branch" | "head" | "tag";
 
 export type ScmRef = {
   kind: ScmRefKind;
@@ -234,4 +234,86 @@ export function scmEdgePath(edge: ScmEdge): string {
     `${edge.to.x} ${edge.to.y + bend}`,
     `${edge.to.x} ${edge.to.y}`,
   ].join(" ");
+}
+
+/** One commit as the Local graph endpoint reports it. Declared structurally so
+ * this module stays free of HTTP types. */
+export type GraphCommit = {
+  sha: string;
+  short: string;
+  parents: string[];
+  summary: string;
+  refs: Array<{ kind: ScmRefKind; name: string }>;
+};
+
+/**
+ * Places real Git commits on lanes. Commits arrive newest first; a lane is
+ * claimed by a commit and handed to its first parent, while extra merge parents
+ * take the lowest free lane. A parent outside the fetched window is dropped,
+ * because a graph cannot draw an edge to a row that is not there.
+ */
+export function assignCommitLanes(commits: GraphCommit[]): ScmNode[] {
+  const inWindow = new Set(commits.map((commit) => commit.sha));
+  const laneBySha = new Map<string, number>();
+  // pending[lane] holds the commit that lane is still waiting to draw.
+  const pending: Array<string | undefined> = [];
+  const allocate = (): number => {
+    const free = pending.findIndex((value) => value === undefined);
+    if (free >= 0) return free;
+    pending.push(undefined);
+    return pending.length - 1;
+  };
+
+  for (const commit of commits) {
+    let lane = laneBySha.get(commit.sha);
+    if (lane === undefined) {
+      lane = allocate();
+      laneBySha.set(commit.sha, lane);
+    }
+    pending[lane] = undefined;
+    const parents = commit.parents.filter((parent) => inWindow.has(parent));
+    parents.forEach((parent, index) => {
+      if (laneBySha.has(parent)) return;
+      const parentLane = index === 0 ? lane : allocate();
+      laneBySha.set(parent, parentLane);
+      pending[parentLane] = parent;
+    });
+  }
+
+  return commits.map((commit) => ({
+    id: commit.sha,
+    parents: commit.parents.filter((parent) => inWindow.has(parent)),
+    lane: laneBySha.get(commit.sha) ?? 0,
+    sha: commit.short,
+    summary: commit.summary,
+    refs: commit.refs.map((ref) => ({ kind: ref.kind, name: ref.name })),
+  }));
+}
+
+/** Number of distinct rail colours the stylesheet defines. */
+export const SCM_LANE_COLOURS = 6;
+
+/** Keeps an arbitrarily deep lane inside the styled palette. */
+export function laneClass(lane: number): string {
+  return `lane-${((lane % SCM_LANE_COLOURS) + SCM_LANE_COLOURS) % SCM_LANE_COLOURS}`;
+}
+
+/**
+ * Mirrors the server's directory slug rule so the form can preview the path the
+ * server will pick: only letters, digits, dot, dash and underscore survive.
+ */
+export function slugifyWorktree(value: string): string {
+  const cleaned = value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "");
+  return cleaned;
+}
+
+/** Suggests the worktree directory below `defaultParent`, matching the server. */
+export function suggestWorktreePath(defaultParent: string, branchOrSlug: string): string {
+  const slug = slugifyWorktree(branchOrSlug) || "worktree";
+  const separator = defaultParent.includes("\\") ? "\\" : "/";
+  return `${defaultParent.replace(/[\\/]+$/, "")}${separator}${slug}`;
 }

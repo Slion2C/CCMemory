@@ -329,24 +329,28 @@ export type PairingCode = {
 
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. A blocked open also carries the existing
- * launch, so the UI can offer "查看实时终端" instead of restarting it. */
+ * launch, so the UI can offer "查看实时终端" instead of restarting it. Local
+ * capabilities add a machine-readable `code` (for example `worktree_dirty`) so
+ * the UI can offer the exact next step instead of parsing Chinese text. */
 export class ApiError extends Error {
   readonly status: number;
   readonly launchId?: string;
   readonly launchStatus?: string;
   readonly retryAfter?: number;
+  readonly code?: string;
 
-  constructor(message: string, status: number, launchId?: string, launchStatus?: string, retryAfter?: number) {
+  constructor(message: string, status: number, launchId?: string, launchStatus?: string, retryAfter?: number, code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.launchId = launchId;
     this.launchStatus = launchStatus;
     this.retryAfter = retryAfter;
+    this.code = code;
   }
 }
 
-type ErrorBody = { error?: string; launchId?: string; status?: string };
+type ErrorBody = { error?: string; launchId?: string; status?: string; code?: string };
 
 /** Only delta-seconds Retry-After is accepted; dates/overflow are not trusted. */
 export function retryAfterSeconds(value: string | null): number | undefined {
@@ -421,7 +425,8 @@ export async function api<T>(path: string, method = "GET", body?: unknown, optio
         : sensitive ? (response.status === 401 ? "登录失败，请检查登录方式与凭据。" : "凭据管理操作失败。")
         : value.error ?? `HTTP ${response.status}`;
       throw new ApiError(message, response.status, value.launchId, value.status,
-        response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined);
+        response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined,
+        value.code);
     }
     const value = await response.json() as T;
     if (!sessionCurrent(epoch) || signal?.aborted) throw new ApiError("请求已取消", 0);
