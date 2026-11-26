@@ -44,17 +44,26 @@ export type Workspace = {
   agyHome: string;
   /** Isolated Pi native home. */
   piHome: string;
+  /** Isolated Grok native home; otherwise local mode scans the real one. */
+  grokHome: string;
   data: string;
 };
 
 export type ServerBuildExecutor = (
   command: string,
   args: string[],
-  options: { cwd: string; stdio: "inherit"; timeout: number; killSignal: "SIGKILL" },
+  options: {
+    cwd: string;
+    stdio: "inherit";
+    timeout: number;
+    killSignal: "SIGKILL";
+  },
 ) => unknown;
 
 /** Build afresh per spec; bound the native call as JS hook timers cannot preempt it. */
-export function buildServerBinary(execute: ServerBuildExecutor = execFileSync): void {
+export function buildServerBinary(
+  execute: ServerBuildExecutor = execFileSync,
+): void {
   const started = performance.now();
   let succeeded = false;
   console.info("[e2e build] start go build");
@@ -69,7 +78,9 @@ export function buildServerBinary(execute: ServerBuildExecutor = execFileSync): 
     succeeded = true;
   } finally {
     const elapsed = Math.round(performance.now() - started);
-    console.info(`[e2e build] ${succeeded ? "finished" : "failed"} elapsed=${elapsed}ms`);
+    console.info(
+      `[e2e build] ${succeeded ? "finished" : "failed"} elapsed=${elapsed}ms`,
+    );
   }
 }
 
@@ -90,9 +101,19 @@ export function createWorkspace(
     opencodeHome: path.join(root, "opencode"),
     agyHome: path.join(root, "agy"),
     piHome: path.join(root, "pi"),
+    grokHome: path.join(root, "grok"),
     data: path.join(root, "data"),
   };
-  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.opencodeHome, workspace.agyHome, workspace.piHome, workspace.data, ...directories]) {
+  for (const dir of [
+    workspace.codexHome,
+    workspace.claudeHome,
+    workspace.opencodeHome,
+    workspace.agyHome,
+    workspace.piHome,
+    workspace.grokHome,
+    workspace.data,
+    ...directories,
+  ]) {
     mkdirSync(dir, { recursive: true });
   }
   return workspace;
@@ -145,6 +166,8 @@ export async function startServer(
       `agy=${workspace.agyHome}`,
       "--agent-home",
       `pi=${workspace.piHome}`,
+      "--agent-home",
+      `grok=${workspace.grokHome}`,
       ...args,
     ],
     {
@@ -194,9 +217,15 @@ export async function stopServer(
     // Register before kill: even an immediate exit must not be lost.
     child.once("exit", onExit);
     child.once("error", onError);
-    timer = setTimeout(() => finish(new Error(
-      `service child ${child.pid ?? "unknown"} did not exit within ${timeoutMs}ms`,
-    )), Math.max(0, timeoutMs));
+    timer = setTimeout(
+      () =>
+        finish(
+          new Error(
+            `service child ${child.pid ?? "unknown"} did not exit within ${timeoutMs}ms`,
+          ),
+        ),
+      Math.max(0, timeoutMs),
+    );
     if (exited()) {
       finish();
       return;
@@ -232,7 +261,10 @@ export function writeJSONL(
   records: Array<Record<string, unknown>>,
 ): void {
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  writeFileSync(
+    file,
+    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+  );
 }
 
 /** Codex (and generic) transcript writer used by the specs. */
@@ -257,7 +289,10 @@ export type WorkerHandle = {
  * Production hidden workers get the null device; AGENTREPO_WORKER_STDIO=1 is
  * the worker's own headless seam and also mirrors its log to this pipe.
  */
-export function spawnWorker(launchSpec: string, nativeLog: string): WorkerHandle {
+export function spawnWorker(
+  launchSpec: string,
+  nativeLog: string,
+): WorkerHandle {
   const output = createWriteStream(nativeLog);
   const child = spawn(binary, ["__terminal", launchSpec], {
     windowsHide: true,
@@ -320,7 +355,9 @@ export async function waitForWorkerReady(
   for (let i = 0; i < 300; i++) {
     if (existsSync(endpoint) && existsSync(state)) {
       try {
-        const parsed = JSON.parse(readFileSync(state, "utf8")) as { status?: string };
+        const parsed = JSON.parse(readFileSync(state, "utf8")) as {
+          status?: string;
+        };
         if (parsed.status === "running" && readLog().includes(marker)) return;
       } catch {
         // The worker may still be replacing the state file; retry.
@@ -332,7 +369,9 @@ export async function waitForWorkerReady(
 }
 
 /** Stop one headless worker, asking it to quit first. */
-export async function stopWorker(worker: WorkerHandle | undefined): Promise<void> {
+export async function stopWorker(
+  worker: WorkerHandle | undefined,
+): Promise<void> {
   if (!worker || worker.process.exitCode !== null) return;
   try {
     worker.process.stdin?.write("quit\r");
@@ -371,9 +410,14 @@ export async function waitForLaunchesToFinish(
   while (performance.now() < deadline) {
     const remaining = deadline - performance.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.min(1000, remaining));
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(1000, remaining),
+    );
     try {
-      const response = await fetch(url + "/api/status", { signal: controller.signal });
+      const response = await fetch(url + "/api/status", {
+        signal: controller.signal,
+      });
       const body = (await response.json()) as {
         launches?: Array<{ status?: string }>;
       };

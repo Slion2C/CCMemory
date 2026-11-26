@@ -50,5 +50,8 @@ test("占用类失败在缺少服务端消息时也有可读文案", () => {
   // Older Hub rows recorded the reason without a message; the UI must still
   // tell the operator which terminal to close.
   assert.match(failure(new Error("native_busy")), /另一个 AgentRepo 实例/);
-  assert.match(failure(new Error("native_probe_unknown")), /无法确认会话是否已被占用/);
+  assert.match(
+    failure(new Error("native_probe_unknown")),
+    /无法确认会话是否已被占用/,
+  );
 });
