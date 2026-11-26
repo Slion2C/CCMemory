@@ -20,6 +20,7 @@ import {
 import {
   canAutoConfirmRecovery,
   isSameDeviceReplacement,
+  previousRunDevice,
 } from "./recoveryPolicy";
 import HubCandidatesView from "./HubCandidatesView";
 import HubSessionDetail from "./HubSessionDetail";
@@ -244,6 +245,28 @@ export default function HubWorkspace({
   // After switching sessions the picker is cleared, but "retry start" must still
   // target the Runner that owns the failed run instead of sending an empty id.
   const effectiveTarget = target || run?.runtime.deviceId || "";
+  // If the recovery dialog opens before the device list has loaded (or the
+  // opener did not preselect), pick the old device once it is available and
+  // pre-acknowledge the same-device risk. Another device stays manual.
+  const recoveryAutoPick = useRef(false);
+  useEffect(() => {
+    if (!recoveryOpen) {
+      recoveryAutoPick.current = false;
+      return;
+    }
+    if (recoveryAutoPick.current || target) return;
+    const previous = previousRunDevice(v);
+    const usable = devices.some(
+      (device) =>
+        device.id === previous &&
+        device.online !== false &&
+        device.status !== "revoked",
+    );
+    if (!usable || !previous) return;
+    recoveryAutoPick.current = true;
+    setTarget(previous);
+    setConfirm(true);
+  }, [devices, recoveryOpen, target, v]);
   useEffect(() => {
     setTarget("");
     setConfirm(false);

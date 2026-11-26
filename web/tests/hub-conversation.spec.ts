@@ -794,3 +794,30 @@ test("停止状态未知时重新尝试启动禁用并引导异常恢复", async
     "停止状态未知",
   );
 });
+
+test("同设备异常恢复弹窗默认选中旧设备并预勾风险确认", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0, unknown: true });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByRole("button", { name: "去确认异常恢复" }).click();
+  const dialog = page.getByRole("dialog", { name: "异常恢复" });
+  await expect(dialog.getByLabel("恢复目标 Runner")).toHaveValue("dev-a");
+  await expect(
+    dialog.getByRole("checkbox", {
+      name: /我确认接受旧执行者可能仍存在/,
+    }),
+  ).toBeChecked();
+  await expect(
+    dialog.getByRole("button", { name: "确认恢复到所选 Runner" }),
+  ).toBeEnabled();
+  const command = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/commands") && request.method() === "POST",
+  );
+  await dialog.getByRole("button", { name: "确认恢复到所选 Runner" }).click();
+  expect((await command).postDataJSON()).toMatchObject({
+    action: "start",
+    deviceId: "dev-a",
+    recoveryConfirmed: true,
+  });
+});

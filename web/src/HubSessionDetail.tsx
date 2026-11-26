@@ -370,7 +370,20 @@ export default function HubSessionDetail({
           <button
             type="button"
             onClick={() => {
-              setConfirm(false);
+              // Same-device recovery is the common case: preselect the device
+              // that owns the old run and pre-acknowledge the risk so the
+              // operator only confirms once. Another device stays a deliberate
+              // cross-device choice with an unchecked acknowledgement.
+              const previous =
+                run?.runtime.deviceId || v.state.lease?.runtime.deviceId || "";
+              const usable = devices.find(
+                (device) =>
+                  device.id === previous &&
+                  device.online !== false &&
+                  device.status !== "revoked",
+              );
+              if (!target && usable) setTarget(previous);
+              setConfirm(Boolean(usable));
               setError("");
               setRecoveryOpen(true);
             }}
