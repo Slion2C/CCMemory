@@ -16,11 +16,11 @@ export {
 import type { Agent, AgentInfo } from "./agentCatalog";
 
 export type Session = {
-	deviceId?: string;
-	deviceName?: string;
-	repoKey?: string;
-	repoName?: string;
-	localOnly?: boolean;
+  deviceId?: string;
+  deviceName?: string;
+  repoKey?: string;
+  repoName?: string;
+  localOnly?: boolean;
   key: string;
   id: string;
   agent: Agent;
@@ -87,7 +87,11 @@ export type DiffFileSummary = {
 
 export type PlanStep = { step: string; status: string };
 
-export type QuestionItem = { header?: string; prompt: string; options?: string[] };
+export type QuestionItem = {
+  header?: string;
+  prompt: string;
+  options?: string[];
+};
 
 /**
  * StructuredMeta is the GUI view of one decoded block: correlation id, tool
@@ -131,11 +135,7 @@ export type StreamFrame = {
 
 /** Turn activity derived from the transcript when no hook reported one. */
 export type TurnState =
-  | "idle"
-  | "thinking"
-  | "running_tool"
-  | "awaiting_approval"
-  | "awaiting_input";
+  "idle" | "thinking" | "running_tool" | "awaiting_approval" | "awaiting_input";
 
 export type WarningDetail = { kind: string; message: string };
 
@@ -158,7 +158,8 @@ export type SyncState = {
   syncedAt?: string;
 };
 
-export type LaunchStatus = "opening" | "running" | "exited" | "failed" | "unknown";
+export type LaunchStatus =
+  "opening" | "running" | "exited" | "failed" | "unknown";
 
 export type Launch = {
   id: string;
@@ -297,6 +298,9 @@ export type DeviceInfo = {
   capabilities: { agents: AgentCapability[] };
   online: boolean;
   lastSeenAt?: string;
+  createdAt?: string;
+  revokedAt?: string;
+  allowedRepos?: string[];
 };
 
 export { isAbortError };
@@ -317,7 +321,10 @@ export type AccessTokenMetadata = {
   revokedAt?: string;
   status: "active" | "revoked" | "expired";
 };
-export type AccessTokenPage = { tokens: AccessTokenMetadata[]; nextCursor?: string };
+export type AccessTokenPage = {
+  tokens: AccessTokenMetadata[];
+  nextCursor?: string;
+};
 export type CreatedAccessToken = AccessTokenMetadata & { token: string };
 
 export type PairingCode = {
@@ -339,7 +346,14 @@ export class ApiError extends Error {
   readonly retryAfter?: number;
   readonly code?: string;
 
-  constructor(message: string, status: number, launchId?: string, launchStatus?: string, retryAfter?: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    launchId?: string,
+    launchStatus?: string,
+    retryAfter?: number,
+    code?: string,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -350,21 +364,32 @@ export class ApiError extends Error {
   }
 }
 
-type ErrorBody = { error?: string; launchId?: string; status?: string; code?: string };
+type ErrorBody = {
+  error?: string;
+  launchId?: string;
+  status?: string;
+  code?: string;
+};
 
 /** Only delta-seconds Retry-After is accepted; dates/overflow are not trusted. */
 export function retryAfterSeconds(value: string | null): number | undefined {
   if (!value || !/^[0-9]{1,10}$/.test(value)) return undefined;
   const seconds = Number(value);
-  return Number.isFinite(seconds) ? Math.max(1, Math.min(seconds, 3600)) : undefined;
+  return Number.isFinite(seconds)
+    ? Math.max(1, Math.min(seconds, 3600))
+    : undefined;
 }
 
 export function securityError(cause: unknown, fallback: string): string {
   if (cause instanceof ApiError && cause.status === 429) {
-    return cause.retryAfter ? `操作过于频繁，请等待 ${cause.retryAfter} 秒后重试。` : "操作过于频繁，请稍后重试。";
+    return cause.retryAfter
+      ? `操作过于频繁，请等待 ${cause.retryAfter} 秒后重试。`
+      : "操作过于频繁，请稍后重试。";
   }
-  if (cause instanceof ApiError && cause.status === 403) return "没有执行此操作的权限。";
-  if (cause instanceof ApiError && cause.status === 400) return "请求无效，请检查名称和仓库授权范围。";
+  if (cause instanceof ApiError && cause.status === 403)
+    return "没有执行此操作的权限。";
+  if (cause instanceof ApiError && cause.status === 400)
+    return "请求无效，请检查名称和仓库授权范围。";
   return fallback;
 }
 
@@ -395,11 +420,17 @@ export async function authorizedFetch(
       ...init,
       signal: controller.signal,
     });
-    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
-    if (!response.ok && response.status === 401 && path !== "/auth/login") onUnauthorized?.();
+    if (!sessionCurrent(epoch) || controller.signal.aborted)
+      throw new ApiError("请求已取消", 0);
+    if (!response.ok && response.status === 401 && path !== "/auth/login")
+      onUnauthorized?.();
     return response;
   } catch (cause) {
-    if (isAbortError(cause) || controller.signal.aborted || !sessionCurrent(epoch)) {
+    if (
+      isAbortError(cause) ||
+      controller.signal.aborted ||
+      !sessionCurrent(epoch)
+    ) {
       throw new ApiError("请求已取消", 0);
     }
     throw cause;
@@ -408,34 +439,64 @@ export async function authorizedFetch(
   }
 }
 
-export async function api<T>(path: string, method = "GET", body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
+export async function api<T>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+  options: { signal?: AbortSignal } = {},
+): Promise<T> {
   const epoch = sessionEpoch();
   const signal = options.signal;
   try {
-    const response = await authorizedFetch(path, {
-      method,
-      headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
-      body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
-    }, signal);
+    const response = await authorizedFetch(
+      path,
+      {
+        method,
+        headers:
+          method === "GET" || method === "HEAD"
+            ? {}
+            : { "Content-Type": "application/json" },
+        body:
+          method === "GET" || method === "HEAD"
+            ? undefined
+            : JSON.stringify(body ?? {}),
+      },
+      signal,
+    );
     if (!response.ok) {
       const value = (await response.json().catch(() => ({}))) as ErrorBody;
       // Credential endpoints never reflect server-provided text (which may echo input).
-      const sensitive = path.startsWith("/auth/") || path.includes("/pairing-tokens");
-      const message = response.status === 429 ? "操作过于频繁，请稍后重试。"
-        : sensitive ? (response.status === 401 ? "登录失败，请检查登录方式与凭据。" : "凭据管理操作失败。")
-        : value.error ?? `HTTP ${response.status}`;
-      throw new ApiError(message, response.status, value.launchId, value.status,
-        response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined,
-        value.code);
+      const sensitive =
+        path.startsWith("/auth/") || path.includes("/pairing-tokens");
+      const message =
+        response.status === 429
+          ? "操作过于频繁，请稍后重试。"
+          : sensitive
+            ? response.status === 401
+              ? "登录失败，请检查登录方式与凭据。"
+              : "凭据管理操作失败。"
+            : (value.error ?? `HTTP ${response.status}`);
+      throw new ApiError(
+        message,
+        response.status,
+        value.launchId,
+        value.status,
+        response.status === 429
+          ? retryAfterSeconds(response.headers.get("Retry-After"))
+          : undefined,
+        value.code,
+      );
     }
-    const value = await response.json() as T;
-    if (!sessionCurrent(epoch) || signal?.aborted) throw new ApiError("请求已取消", 0);
+    const value = (await response.json()) as T;
+    if (!sessionCurrent(epoch) || signal?.aborted)
+      throw new ApiError("请求已取消", 0);
     return value;
   } catch (cause) {
     // The 401 handler invalidates the epoch itself; retain its HTTP status while
     // component generation guards prevent old-identity state from repainting.
     if (cause instanceof ApiError) throw cause;
-    if (isAbortError(cause) || signal?.aborted || !sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
+    if (isAbortError(cause) || signal?.aborted || !sessionCurrent(epoch))
+      throw new ApiError("请求已取消", 0);
     throw cause;
   }
 }
@@ -466,9 +527,7 @@ export function cancelHandoff(id: string): Promise<Handoff> {
 
 /** Read the stored summary body and metadata. Administrator only in this slice. */
 export function fetchHandoffSummary(id: string): Promise<HandoffSummary> {
-  return api<HandoffSummary>(
-    `/hub/handoffs/${encodeURIComponent(id)}/summary`,
-  );
+  return api<HandoffSummary>(`/hub/handoffs/${encodeURIComponent(id)}/summary`);
 }
 
 /** Re-run the summary at the same source cut after summary_ready. */
@@ -497,19 +556,26 @@ let streamAuthProbe: { epoch: number; promise: Promise<boolean> } | undefined;
 export function checkStreamAuthentication(): Promise<boolean> {
   const epoch = sessionEpoch();
   if (streamAuthProbe?.epoch === epoch) return streamAuthProbe.promise;
-  const promise: Promise<boolean> = api<AuthStatus>("/auth/status").then((status) => {
-    if (!sessionCurrent(epoch)) return false;
-    if (status.mode === "hub" && !status.authenticated) {
-      onUnauthorized?.();
-      return false;
-    }
-    return true;
-  }).catch((cause) => {
-    if (cause instanceof ApiError && (cause.status === 0 || cause.status === 401)) return false;
-    throw cause;
-  }).finally(() => {
-    if (streamAuthProbe?.promise === promise) streamAuthProbe = undefined;
-  });
+  const promise: Promise<boolean> = api<AuthStatus>("/auth/status")
+    .then((status) => {
+      if (!sessionCurrent(epoch)) return false;
+      if (status.mode === "hub" && !status.authenticated) {
+        onUnauthorized?.();
+        return false;
+      }
+      return true;
+    })
+    .catch((cause) => {
+      if (
+        cause instanceof ApiError &&
+        (cause.status === 0 || cause.status === 401)
+      )
+        return false;
+      throw cause;
+    })
+    .finally(() => {
+      if (streamAuthProbe?.promise === promise) streamAuthProbe = undefined;
+    });
   streamAuthProbe = { epoch, promise };
   return promise;
 }
@@ -525,7 +591,10 @@ export type ClientPolicy = { remoteOnly: boolean };
 
 async function policyError(response: Response): Promise<ApiError> {
   const value = (await response.json().catch(() => ({}))) as ErrorBody;
-  return new ApiError(value.error ?? `HTTP ${response.status}`, response.status);
+  return new ApiError(
+    value.error ?? `HTTP ${response.status}`,
+    response.status,
+  );
 }
 
 /** Read the controller's persisted remote-only preference. */
