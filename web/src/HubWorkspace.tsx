@@ -17,6 +17,10 @@ import {
   requiresRecoveryConfirmation,
   requiresRuntimeReplacement,
 } from "./hubFailure";
+import {
+  canAutoConfirmRecovery,
+  isSameDeviceReplacement,
+} from "./recoveryPolicy";
 import HubCandidatesView from "./HubCandidatesView";
 import HubSessionDetail from "./HubSessionDetail";
 import { RemoteOnlyToggle } from "./HubRunStatusBar";
@@ -137,6 +141,13 @@ export default function HubWorkspace({
     },
     [],
   );
+  // Short-lived operator feedback for automatic decisions (same-device
+  // recovery/replacement) that would otherwise look like an unexplained start.
+  const showNotice = useCallback((text: string, ms = 8000) => {
+    setScanNotice(text);
+    if (scanNoticeTimer.current) window.clearTimeout(scanNoticeTimer.current);
+    scanNoticeTimer.current = window.setTimeout(() => setScanNotice(""), ms);
+  }, []);
   const guardedReload = useCallback(
     async (isLiveCurrent?: () => boolean) => {
       // Monotonic request sequence + mount/identity/session guards: a stale
@@ -342,29 +353,49 @@ export default function HubWorkspace({
   }, [workspaceMode, recordedPath, projectDefault]);
   const missingPath = manualWorkspace && !workspacePath.trim();
   const createID = useRef(`hub-${crypto.randomUUID()}`);
-  const openPendingReplacement = useCallback(async (): Promise<boolean> => {
-    try {
-      const snapshot = await api<{ replacements?: ReplacementRequest[] }>(
-        "/hub/protocol/snapshot",
-        "GET",
-      );
-      const pending = (snapshot.replacements ?? []).find(
-        (item) => !item.usedAt,
-      );
-      if (!pending) return false;
-      setReplacement(pending);
-      setReplacementOpen(true);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  // A fenced start may carry a pending runtime replacement. Same-device
+  // replacements are confirmed automatically; a cross-device pair (or a
+  // background discovery) still requires the manual review card.
+  const resolveReplacement = useCallback(
+    async (autoConfirm: boolean): Promise<"auto" | "manual" | "none"> => {
+      try {
+        const snapshot = await api<{ replacements?: ReplacementRequest[] }>(
+          "/hub/protocol/snapshot",
+          "GET",
+        );
+        const pending = (snapshot.replacements ?? []).find(
+          (item) => !item.usedAt,
+        );
+        if (!pending) return "none";
+        if (autoConfirm && isSameDeviceReplacement(pending)) {
+          await api("/hub/protocol/actions", "POST", {
+            version: 1,
+            action: "runtime.replacement.confirm",
+            requestId: `replacement-${pending.id}`,
+            replacement: {
+              id: pending.id,
+              oldRuntime: pending.oldRuntime,
+              newRuntime: pending.newRuntime,
+            },
+          });
+          return "auto";
+        }
+        setReplacement(pending);
+        setReplacementOpen(true);
+        return "manual";
+      } catch {
+        return "none";
+      }
+    },
+    [],
+  );
   const act = async (
     action: string,
     recovery = false,
     checkpointId?: string,
     runId?: string,
     extra: Record<string, unknown> = {},
+    autoConfirm = true,
   ): Promise<boolean> => {
     if (!v) return false;
     setBusy(true);
@@ -421,17 +452,35 @@ export default function HubWorkspace({
     } catch (e) {
       const message = failure(e);
       setError(message);
-      // Older stop_unknown runs still require the explicit recovery decision,
-      // even when the current run is stopped. Inspect the raw server code:
-      // failure() has already translated it to operator-facing copy.
+      // Older stop_unknown runs still require confirmation when the start
+      // moves to another device. On the device that owns the old runtime the
+      // operator is already acting there, so the recovery is confirmed once
+      // automatically and the notice records it.
       if (requiresRecoveryConfirmation(e)) {
+        const actionTarget = action === "start" ? effectiveTarget : target;
+        if (
+          autoConfirm &&
+          action === "start" &&
+          canAutoConfirmRecovery(v, actionTarget)
+        ) {
+          showNotice(
+            "已在同一设备自动确认异常恢复并继续启动；跨设备启动仍需人工确认。",
+          );
+          return await act(action, true, checkpointId, runId, extra, false);
+        }
         setConfirm(false);
         setRecoveryOpen(true);
       } else if (requiresRuntimeReplacement(e)) {
         // The fenced response is also used when a pending runtime replacement
-        // is waiting; show that exact request instead of asking for a generic
-        // refresh.
-        void openPendingReplacement();
+        // is waiting; auto-confirm the same-device pair, otherwise show the
+        // exact request instead of asking for a generic refresh.
+        const resolved = await resolveReplacement(
+          autoConfirm && action === "start",
+        );
+        if (resolved === "auto") {
+          showNotice("已自动确认同一设备的运行实例替换并继续启动。");
+          return await act(action, recovery, checkpointId, runId, extra, false);
+        }
       }
       return false;
     } finally {

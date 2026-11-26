@@ -18,7 +18,7 @@ Runner 在 `<data-dir>/runner/workspaces/<lineageId>` 管理新工作目录，�
 
 旧执行视图产生的接力目标也是 pending Run，但它由接力流程准备，不带 Hub 启动标记。Runner 只为 Hub 启动意图走目录/恢复准备，避免与接力导入互相覆盖。
 
-恢复严格要求完整检查点覆盖 Hub 历史头。`checkpoint_lag` 可等待，或显式从最新可恢复包创建带 `historyGap` 的独立 lineage；不能以旧包续写原会话。`stop_unknown` 仅在用户确认风险后走异常恢复，管理员确认被绑定到确切的 lineage、pending Run 和 runtime，不把设备凭据升级成通用管理员权限。
+恢复严格要求完整检查点覆盖 Hub 历史头。`checkpoint_lag` 可等待，或显式从最新可恢复包创建带 `historyGap` 的独立 lineage；不能以旧包续写原会话。`stop_unknown` 的异常恢复确认被绑定到确切的 lineage、pending Run 和 runtime，不把设备凭据升级成通用管理员权限。界面策略：当启动目标与旧运行属于同一设备时，管理员显式点击启动即视为接受该风险，客户端自动携带一次恢复确认并提示；跨设备启动仍弹出显式确认。同一设备的运行实例替换同样自动确认；跨设备或后台发现的替换请求保留人工核对。
 
 普通 stop 的停止事实、最终历史与冻结检查点分开推进；材料未齐备显示不可恢复，不能据租约过期宣称进程停止。协议细节见 ADR-0003。
 

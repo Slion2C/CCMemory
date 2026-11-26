@@ -27,6 +27,8 @@ async function mount(
   let recoveryFailure = "";
   let commandFailure = "";
   let replacement: Record<string, unknown> | null = null;
+  let commandFailureOnce = "";
+  const actions: Record<string, unknown>[] = [];
   let copies = [{ copyId: "copy-a", deviceId: "a", nativeKey: "native" }];
   let deviceCopies: Record<string, string> | undefined;
   let projectViews: unknown[] | undefined;
@@ -329,11 +331,18 @@ async function mount(
       });
       return;
     }
+    if (path === "/api/hub/protocol/actions") {
+      actions.push(route.request().postDataJSON());
+      await route.fulfill({ json: {} });
+      return;
+    }
     if (path.endsWith("/commands")) {
       const body = route.request().postDataJSON();
       commands.push(body);
-      if (commandFailure) {
-        await route.fulfill({ status: 409, json: { error: commandFailure } });
+      if (commandFailure || commandFailureOnce) {
+        const failure = commandFailure || commandFailureOnce;
+        commandFailureOnce = "";
+        await route.fulfill({ status: 409, json: { error: failure } });
         return;
       }
       if (body.action === "checkpoint") {
@@ -365,6 +374,7 @@ async function mount(
   return {
     counts,
     commands,
+    actions,
     setCatalog: (next: unknown) => {
       catalog = next;
     },
@@ -399,6 +409,9 @@ async function mount(
     },
     failCommand: (message: string) => {
       commandFailure = message;
+    },
+    failCommandOnce: (message: string) => {
+      commandFailureOnce = message;
     },
     setReplacement: (value: Record<string, unknown>) => {
       replacement = value;
@@ -1379,21 +1392,43 @@ test("观察租约手动保存原生检查点，失败后显示原因并可立�
   expect(f.commands.filter((c) => c.action === "checkpoint")).toHaveLength(2);
 });
 
-test("启动返回 recovery_confirmation_required 时自动打开异常恢复", async ({
+test("跨设备启动返回 recovery_confirmation_required 时仍要求人工异常恢复", async ({
   page,
 }) => {
   const f = await mount(page);
   f.failCommand("recovery_confirmation_required");
-  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
+  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
   await page
     .getByRole("button", { name: "在所选 Runner 启动", exact: true })
     .click();
   await expect(page.getByRole("dialog", { name: "异常恢复" })).toBeVisible();
 });
 
-test("启动返回 fenced 时弹出对应的运行实例替换", async ({ page }) => {
+test("同设备启动自动确认异常恢复并继续启动", async ({ page }) => {
   const f = await mount(page);
-  f.failCommand("fenced");
+  f.failCommandOnce("recovery_confirmation_required");
+  await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
+  await page
+    .getByRole("button", { name: "在所选 Runner 启动", exact: true })
+    .click();
+  await expect.poll(() => f.commands.length).toBe(2);
+  expect(f.commands[0]).toMatchObject({
+    action: "start",
+    deviceId: "a",
+    recoveryConfirmed: false,
+  });
+  expect(f.commands[1]).toMatchObject({
+    action: "start",
+    deviceId: "a",
+    recoveryConfirmed: true,
+  });
+  await expect(page.getByRole("dialog", { name: "异常恢复" })).toHaveCount(0);
+  await expect(page.getByText(/已在同一设备自动确认异常恢复/)).toBeVisible();
+});
+
+test("同设备 fenced 自动确认运行实例替换并继续启动", async ({ page }) => {
+  const f = await mount(page);
+  f.failCommandOnce("fenced");
   f.setReplacement({
     id: "replacement-1",
     oldRuntime: {
@@ -1415,18 +1450,16 @@ test("启动返回 fenced 时弹出对应的运行实例替换", async ({ page }
   await page
     .getByRole("button", { name: "在所选 Runner 启动", exact: true })
     .click();
-  const dialog = page.getByRole("dialog", { name: "运行实例替换" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("rt-old");
-  await expect(dialog).toContainText("rt-new");
-  await dialog.getByRole("checkbox").check();
-  const request = page.waitForRequest(
-    (r) =>
-      r.url().endsWith("/api/hub/protocol/actions") &&
-      r.postDataJSON()?.action === "runtime.replacement.confirm",
+  await expect.poll(() => f.actions.length).toBe(1);
+  expect(f.actions[0]).toMatchObject({
+    action: "runtime.replacement.confirm",
+    replacement: { id: "replacement-1" },
+  });
+  await expect.poll(() => f.commands.length).toBe(2);
+  await expect(page.getByRole("dialog", { name: "运行实例替换" })).toHaveCount(
+    0,
   );
-  await dialog.getByRole("button", { name: "确认替换失联运行实例" }).click();
-  expect((await request).postDataJSON().replacement.id).toBe("replacement-1");
+  await expect(page.getByText(/自动确认同一设备的运行实例替换/)).toBeVisible();
 });
 
 for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {
