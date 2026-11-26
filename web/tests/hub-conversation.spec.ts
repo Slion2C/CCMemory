@@ -98,7 +98,9 @@ function splitRecords(messages: HistoryMessage[], count: number): string[] {
   const records: string[] = [];
   for (let index = 0; index < count; index++) {
     records.push(
-      JSON.stringify({ messages: messages.slice(index * per, (index + 1) * per) }),
+      JSON.stringify({
+        messages: messages.slice(index * per, (index + 1) * per),
+      }),
     );
   }
   return records;
@@ -332,7 +334,9 @@ test("没有规范历史时显示空态", async ({ page }) => {
   await expect(conversation).toContainText("目前尚无信息，请输入开始");
   await expect(conversation).toContainText("无需先打开终端");
   await expect(
-    page.getByPlaceholder("输入第一句话开始会话，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"),
+    page.getByPlaceholder(
+      "输入第一句话开始会话，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片",
+    ),
   ).toBeVisible();
 });
 
@@ -343,7 +347,9 @@ test("会话卡片三点菜单提供原位置启动", async ({ page }) => {
   await card.getByTestId("hub-session-menu-trigger").click();
   const menu = page.getByTestId("hub-session-menu");
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole("menuitem", { name: "原位置启动" })).toBeVisible();
+  await expect(
+    menu.getByRole("menuitem", { name: "原位置启动" }),
+  ).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "打开会话" })).toBeVisible();
 });
 
@@ -540,7 +546,6 @@ test("390px 对话有界内滚动到底，侧栏折叠且状态栏不横向溢�
   ).toBe(true);
 });
 
-
 async function signalHistory(page: Page) {
   await page.evaluate(() =>
     window.dispatchEvent(
@@ -611,9 +616,15 @@ test("历史增量只拉取新增尾部记录，不重复不重排", async ({ pa
   // Only the records after the loaded cursor are requested; the window is
   // appended instead of being re-read in full.
   await expect.poll(() => cursorRequests).toEqual([0, 2]);
-  await expect(conversation.getByText("第一条", { exact: true })).toHaveCount(1);
-  await expect(conversation.getByText("第二条", { exact: true })).toHaveCount(1);
-  await expect(conversation.getByText("第三条", { exact: true })).toHaveCount(1);
+  await expect(conversation.getByText("第一条", { exact: true })).toHaveCount(
+    1,
+  );
+  await expect(conversation.getByText("第二条", { exact: true })).toHaveCount(
+    1,
+  );
+  await expect(conversation.getByText("第三条", { exact: true })).toHaveCount(
+    1,
+  );
 });
 
 test("后台历史同步不会折叠用户正在操作的面板", async ({ page }) => {
@@ -641,13 +652,14 @@ test("后台历史同步不会折叠用户正在操作的面板", async ({ page 
   );
   await signalHistory(page);
   await expect(
-    page.getByRole("region", { name: "对话" }).getByText("第三条", { exact: true }),
+    page
+      .getByRole("region", { name: "对话" })
+      .getByText("第三条", { exact: true }),
   ).toBeVisible();
   // A background record-count update must leave the open panel untouched.
   await expect(ops).toHaveAttribute("open", "");
   await expect(page.getByTestId("hub-start-panel")).toBeVisible();
 });
-
 
 test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状态", async ({
   page,
@@ -728,9 +740,7 @@ test("重新尝试启动回退到原运行 Runner 而不是发送空设备", asy
   });
 });
 
-test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", async ({
-  page,
-}) => {
+test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   const base = view({ messages: [], count: 0, stopped: true });
   const noTarget = {
@@ -756,6 +766,23 @@ test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", 
   await expect(hint).toContainText("暂无可用执行 Runner");
   await hint.getByRole("button", { name: "展开启动设置" }).click();
   await expect(page.getByTestId("hub-start-panel")).toBeVisible();
+});
+
+test("新会话打开时不预选 Runner，选择前无法启动", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0 });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
+  const runner = page.getByRole("combobox", { name: "执行 Runner" });
+  await expect(runner).toHaveValue("");
+  const start = page.getByRole("button", { name: "在所选 Runner 启动" });
+  await expect(start).toBeDisabled();
+  await expect(page.getByTestId("hub-start-hint")).toContainText(
+    "请先选择执行 Runner",
+  );
+  await runner.selectOption("dev-a");
+  await expect(start).toBeEnabled();
+  await expect(page.getByTestId("hub-start-hint")).toHaveCount(0);
 });
 
 test("停止状态未知时重新尝试启动禁用并引导异常恢复", async ({ page }) => {

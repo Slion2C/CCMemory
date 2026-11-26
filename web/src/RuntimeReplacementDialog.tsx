@@ -10,11 +10,13 @@ export default function RuntimeReplacementDialog({
   request,
   onClose,
   onConfirmed,
+  onOpenSession,
 }: {
   open: boolean;
   request: ReplacementRequest | null;
   onClose: () => void;
   onConfirmed: () => Promise<void>;
+  onOpenSession?: (lineageId: string) => void;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -53,6 +55,14 @@ export default function RuntimeReplacementDialog({
         </p>
         <RuntimeReplacement
           request={request}
+          onOpenSession={
+            onOpenSession
+              ? (lineageId) => {
+                  onOpenSession(lineageId);
+                  onClose();
+                }
+              : undefined
+          }
           onConfirmed={async () => {
             await onConfirmed();
             onClose();

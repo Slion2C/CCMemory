@@ -58,6 +58,16 @@ export default function HubStartPanel({
   deviceName: (id?: string) => string;
   candidates: StartCandidate[];
 }) {
+  const selected = devices.find((device) => device.id === target);
+  const targetBlocked =
+    !!selected && (selected.online === false || selected.status === "revoked");
+  // Starting is never implicit: an empty or unusable target must be chosen
+  // again, even when the only Runner is the obvious one.
+  const startHint = !target
+    ? "请先选择执行 Runner，选择后才能启动。"
+    : targetBlocked
+      ? "所选 Runner 已离线或被撤销，请重新选择。"
+      : "";
   return (
     <div className="hub-start" data-testid="hub-start-panel">
       <div className="hub-start-controls">
@@ -92,13 +102,22 @@ export default function HubStartPanel({
         </label>
         <button
           className="primary hub-start-action"
-          disabled={busy || !target || unknown || missingPath}
+          disabled={busy || !target || targetBlocked || unknown || missingPath}
           onClick={onStart}
         >
           <Play size={15} />
           {unknown ? "需先确认异常恢复" : "在所选 Runner 启动"}
         </button>
       </div>
+      {startHint && !unknown && (
+        <p
+          className="panel-hint hub-start-hint"
+          role="status"
+          data-testid="hub-start-hint"
+        >
+          {startHint}
+        </p>
+      )}
       {target ? (
         <>
           <label className="sr-only">

@@ -34,7 +34,10 @@ import {
   type DeviceFilter,
 } from "./adminDrawerModel";
 
-type Props = { onClose: () => void };
+type Props = {
+  onClose: () => void;
+  onOpenSession?: (lineageId: string) => void;
+};
 
 const statusLabels = {
   online: "在线",
@@ -45,7 +48,7 @@ const statusLabels = {
 /** Admin device management modal: two-column layout pairing the live Runner
  * list (with filters, capability/scope chips and replacement alerts) beside
  * one-time pairing code creation. */
-export default function DeviceDrawer({ onClose }: Props) {
+export default function DeviceDrawer({ onClose, onOpenSession }: Props) {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [replacements, setReplacements] = useState<ReplacementRequest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -301,6 +304,7 @@ export default function DeviceDrawer({ onClose }: Props) {
                   <RuntimeReplacement
                     key={request.id}
                     request={request}
+                    onOpenSession={onOpenSession}
                     onConfirmed={() => load()}
                   />
                 ))}

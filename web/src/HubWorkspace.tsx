@@ -570,6 +570,17 @@ export default function HubWorkspace({
     setProjectId("");
     setCreating(false);
   };
+  // Admin dialogs can jump straight to a session affected by a replacement.
+  const openSessionFromAdmin = useCallback((id: string) => {
+    setDrawer(false);
+    setTokensOpen(false);
+    setReplacementOpen(false);
+    setReplacement(null);
+    setSection("sessions");
+    setSelected(id);
+    setProjectId("");
+    setCreating(false);
+  }, []);
   const refresh = async () => {
     setBusy(true);
     setScanNotice("");
@@ -1014,12 +1025,18 @@ export default function HubWorkspace({
           setReplacementOpen(false);
           setReplacement(null);
         }}
+        onOpenSession={openSessionFromAdmin}
         onConfirmed={async () => {
           await guardedReload();
           setReplacement(null);
         }}
       />
-      {admin && drawer && <DeviceDrawer onClose={() => setDrawer(false)} />}
+      {admin && drawer && (
+        <DeviceDrawer
+          onClose={() => setDrawer(false)}
+          onOpenSession={openSessionFromAdmin}
+        />
+      )}
       {admin && tokensOpen && (
         <TokenDrawer onClose={() => setTokensOpen(false)} />
       )}

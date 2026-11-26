@@ -2147,6 +2147,17 @@
   margin-left: auto;
 }
 
+.hub-start-hint {
+  margin: 0;
+  padding: 6px 9px;
+  border-left: 2px solid #594114;
+  border-radius: 0 6px 6px 0;
+  background: #1a140b;
+  color: #fcd34d;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 .hub-run .panel-hint,
 .hub-start label {
   max-width: 100%;

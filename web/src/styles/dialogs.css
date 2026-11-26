@@ -576,6 +576,56 @@
   color: #fde68a;
 }
 
+.replacement-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.replacement-head strong {
+  color: #fde68a;
+  font-size: 13px;
+}
+
+.replacement-badge {
+  padding: 1px 7px;
+  border: 1px solid #6b4714;
+  border-radius: 999px;
+  background: #241a0b;
+  color: #fcd34d;
+  font-size: 10.5px;
+}
+
+.replacement-open-session {
+  margin-top: 4px;
+  padding: 2px 8px;
+  border: 1px solid #3f3466;
+  border-radius: 6px;
+  background: #1a1628;
+  color: #ddd6fe;
+  font-size: 11px;
+}
+
+.replacement-open-session:hover {
+  border-color: #7c6cf0;
+  color: #ffffff;
+}
+
+.device-card ul[aria-label="受影响会话"] {
+  margin: 6px 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.device-card ul[aria-label="受影响会话"] li {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+
 .admin-filter-bar {
   display: flex;
   align-items: center;
