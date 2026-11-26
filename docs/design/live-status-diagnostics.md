@@ -24,6 +24,20 @@ restart do not invent a historical timestamp. An idle successful tick does not
 clear a prior channel error or log recovery. A channel recovery is logged only
 when its ACK advances and that channel has no current error. Missing delta
 baseline reports only delta pending; it never labels projection as paused.
+When the opt-in projection channel is disabled (the default), its report stays
+`pending: none`, `hasMore: false` and its outbox is not read: a leftover envelope
+from an older run must not describe work this Runner will not do. A stale
+projection error and `lastAck` from before the channel was switched off are
+dropped on the next pass for the same reason.
+
+The local `status-*.json` document also keeps a `canonical` row (pending,
+`hasMore`, error, `errorOrigin`). It never reaches the wire, so `live-status/v1`
+stays compatible. A canonical failure that blocks delta planning is mirrored on
+the delta row for operator visibility, but it is marked with
+`errorOrigin: "canonical"`: only a successful canonical step (or “nothing left to
+send”) clears it, and a delta's own error with the same text is never cleared by
+canonical recovery. Idle and preparation-yield passes leave an unresolved
+canonical error in place, and they do not rewrite the status document at all.
 
 Diagnostic read/write errors are logged separately and never veto or roll back a
 successful sender ACK. Pre-source lookup/stat failures are logged per lineage as

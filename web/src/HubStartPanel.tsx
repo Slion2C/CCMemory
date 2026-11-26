@@ -41,7 +41,6 @@ export default function HubStartPanel({
   onWorkspacePath,
   deviceName,
   candidates,
-  project,
 }: {
   devices: StartDevice[];
   target: string;
@@ -58,7 +57,6 @@ export default function HubStartPanel({
   onWorkspacePath: (value: string) => void;
   deviceName: (id?: string) => string;
   candidates: StartCandidate[];
-  project: unknown;
 }) {
   return (
     <div className="hub-start" data-testid="hub-start-panel">
@@ -138,11 +136,6 @@ export default function HubStartPanel({
                   <legend>
                     {group === "continue" ? "继续这条会话" : "换一个目录"}
                   </legend>
-                  {group === "other" && (
-                    <p className="workspace-group-hint">
-                      以下位置都在 {deviceName(target)} 上，不会移动原目录。
-                    </p>
-                  )}
                   {choices.map((choice) => (
                     <label
                       key={choice.value}
@@ -215,15 +208,7 @@ export default function HubStartPanel({
             </p>
           </div>
         </>
-      ) : (
-        <p className="hub-start-hint">先选择执行 Runner，再选择工作区。</p>
-      )}
-      {project !== null && project !== undefined && project !== false && (
-        <p className="panel-hint">
-          默认值仅适用于此项目与 Runner。
-          允许共享目录，但不推荐多个会话同时使用，建议独立 worktree。
-        </p>
-      )}
+      ) : null}
     </div>
   );
 }

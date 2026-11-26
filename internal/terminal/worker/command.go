@@ -40,6 +40,9 @@ func Command(spec terminal.Spec) (*exec.Cmd, error) {
 	}
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = spec.CWD
-	cmd.Env = command.Environment(spec.CLI, spec.Home, os.Environ())
+	// spec.Env is the launch-scoped Agent environment (for example a proxy);
+	// the native home variable is still forced below so it can never be
+	// duplicated or overridden by a stale value.
+	cmd.Env = command.Environment(spec.CLI, spec.Home, terminal.MergeAgentEnv(os.Environ(), spec.Env))
 	return cmd, nil
 }

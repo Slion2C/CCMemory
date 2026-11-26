@@ -60,6 +60,18 @@ func catalogProject(c WorkspaceCatalog, st State) Project {
 	return Project{ID: stableID("project-", st.RepoKey), Name: name, RepoKeys: keys, Defaults: map[string]string{}}
 }
 
+// MigrateWorkspaceCatalog applies the idempotent project/workspace migration
+// once at storage initialization. Historically every snapshot/session poll ran
+// it, which scanned all lineages on the single writer connection on each tick.
+// The write paths that create or bind sessions still call the same function
+// inside their own transaction when they need the catalog.
+func MigrateWorkspaceCatalog(ctx context.Context, store Store, now time.Time) error {
+	return store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		_, err := migrateWorkspaceCatalog(tx, now)
+		return err
+	})
+}
+
 // migrateWorkspaceCatalog is idempotent. It does not move files or alter Git.
 func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, error) {
 	c, err := tx.WorkspaceCatalog()
@@ -71,6 +83,12 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 	}
 	if c.Workspaces == nil {
 		c.Workspaces = map[string]ProjectWorkspace{}
+	}
+	// A read-only poll must not rewrite the catalog row when the migration has
+	// nothing to add. Compare the stored bytes before and after.
+	before, err := persistedCatalogKey(c)
+	if err != nil {
+		return c, err
 	}
 	states, err := tx.States()
 	if err != nil {
@@ -87,7 +105,12 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 		return states[i].ID < states[j].ID
 	})
 	for _, st := range states {
-		original, _ := json.Marshal(st)
+		// The before/after encodings decide whether PutState is needed. A marshal
+		// failure is a migration bug, not a reason to skip the write silently.
+		original, err := json.Marshal(st)
+		if err != nil {
+			return c, err
+		}
 		p := catalogProject(c, st)
 		if p.Defaults == nil {
 			p.Defaults = map[string]string{}
@@ -144,7 +167,10 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 				c.Projects[p.ID] = pp
 			}
 		}
-		updated, _ := json.Marshal(st)
+		updated, err := json.Marshal(st)
+		if err != nil {
+			return c, err
+		}
 		if string(original) != string(updated) {
 			if err = tx.PutState(st); err != nil {
 				return c, err
@@ -153,6 +179,13 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 	}
 	if err := coalesceProjects(tx, &c); err != nil {
 		return c, err
+	}
+	after, err := persistedCatalogKey(c)
+	if err != nil {
+		return c, err
+	}
+	if after == before {
+		return c, nil
 	}
 	return c, tx.PutWorkspaceCatalog(c)
 }

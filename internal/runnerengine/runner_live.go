@@ -20,6 +20,7 @@ import (
 	"agentrepo/internal/live"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/fileidentity"
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
@@ -37,9 +38,21 @@ const (
 	maxCompanionBytes int64 = 64 << 20
 	// maxDependencyUpdatesPerDelta bounds the companion updates in one delta manifest.
 	maxDependencyUpdatesPerDelta = 256
-	// liveTick is how often the worker looks at leases. Projection is due after
-	// its own quiet period, so this only bounds reaction time.
-	liveTick = livesync.DefaultProjectionQuiet
+	// liveTick is how often the worker looks at leases. An idle pass only reads
+	// the in-memory snapshot and stats each leased native file: no transcript
+	// parse, directory scan or network request. Dependency polling keeps its own
+	// 30s cadence and diagnostics their own 30s cadence, so a one-second tick
+	// shortens observation latency without adding background traffic.
+	liveTick = 1 * time.Second
+	// liveGCCadence is the local artifact collection period. It deliberately uses
+	// the dependency poll's low-frequency scale: a one-second idle tick must not
+	// scan directories, and staged/cursor files only become collectable after a
+	// task is removed or an upload finishes.
+	liveGCCadence = 5 * time.Minute
+	// liveGCStagedAge keeps a staged dependency copy for a while even when no task
+	// references it yet. Preparation writes the copy before the worker saves its
+	// task, and the worker's tick is the only place that can load that task.
+	liveGCStagedAge = time.Hour
 	// liveBudgetWindow is the window of the persisted upload budget.
 	liveBudgetWindow = time.Hour
 )
@@ -89,8 +102,17 @@ type LiveSync struct {
 	// scanCache holds, per native file, the cut of the last transcript read and the
 	// canonical head at that cut. The next read extends from there.
 	scanCache map[string]canonicalScanCache
+	// prefixDigests is shared with the protocol runner's observation pool: one
+	// append rehashes the acknowledged prefix once, not once per channel.
+	prefixDigests *livesync.PrefixDigestCache
+	// tasks memoizes durable delta/baseline task facts for one worker pass.
+	tasksMu sync.Mutex
+	tasks   *liveTaskCache
 	// scanHook is a test seam, run between the prefix proof and the parse of a transcript read.
-	scanHook  func()
+	scanHook func()
+	// tickHook is a test seam run at each tick start, so tests can prove which loop
+	// event (ticker vs preparation wake) started a pass.
+	tickHook  func()
 	hubURL    string
 	adapters  map[string]sessions.TranscriptAdapter
 	agents    AgentCapabilities
@@ -102,8 +124,13 @@ type LiveSync struct {
 	objectDir string
 	budgetMax int64
 	bootstrap bool
-	deltaDB   livesync.Debounce
-	projDB    livesync.Debounce
+	// projectionEnabled is the opt-in history-projection channel. Canonical
+	// history is what the Hub conversation view renders, so projection stays off
+	// by default and never consumes budget unless an operator enables it.
+	projectionEnabled bool
+	canonDB           livesync.Debounce
+	deltaDB           livesync.Debounce
+	projDB            livesync.Debounce
 
 	// store overrides the blob uploader. Only tests set it.
 	store livesync.ObjectStore
@@ -118,6 +145,10 @@ type LiveSync struct {
 	prepareMu             sync.Mutex
 	preparations          *livePreparations
 	preparationCloseError error
+	// prepReady wakes Run when a background preparation completes successfully,
+	// so the prepared snapshot is consumed on the next tick instead of waiting for
+	// the ticker. Capacity one coalesces bursts; only Run reads it.
+	prepReady chan struct{}
 
 	mu    sync.Mutex
 	offer livesync.OfferStore
@@ -128,25 +159,76 @@ type LiveSync struct {
 	// the same reason stays quiet so a persistent condition does not bury the log.
 	lastPause   map[string]string
 	lastPauseMu sync.Mutex
+	// gcNext schedules the local artifact collection pass. Only the worker
+	// goroutine reads or writes it, so a one-second idle tick stays in memory.
+	gcNext time.Time
 }
 
 // sourceTrack holds the change observations of one lineage. dirty times reset
 // only after a successful commit, so a busy source still reaches MaxWait.
 type sourceTrack struct {
-	sig                      string
-	deltaChanged, deltaDirty time.Time
-	projChanged, projDirty   time.Time
+	sig                string
+	canon, delta, proj changeTracking
 	// deltaMore and projMore report that the last pass left work for the next tick:
 	// a truncated scope, chunked dependencies, or a partial projection batch.
 	deltaMore, projMore bool
 	// canonMore reports that a bounded canonical flush left record bodies behind.
 	// Delta planning and baselines wait for the tail to reach the Hub.
 	canonMore bool
+	// canonYielded, deltaYielded and projYielded record that the channel's last
+	// scheduled unit queued a background preparation and returned errUnitYield.
+	// PrepReady wakes the worker as soon as that preparation finishes; the scheduler
+	// must re-enter for it even when the native signature is unchanged and the
+	// in-memory debounce is not due, or a restart's persisted task waits a whole
+	// DeltaInterval. A flag clears only when a completed unit consumed its result.
+	canonYielded, deltaYielded, projYielded bool
 	// Dependency discovery is independent of the main transcript signature.
 	// Its low-frequency metadata-only sample never wakes projection/canonical.
 	dependencyNext        time.Time
 	dependencyFingerprint string
 	dependencySampled     bool
+	// nextReportAt throttles live-status reports in memory. Without it an idle
+	// one-second tick would read the status and outbox files just to discover the
+	// 30s rate limit.
+	nextReportAt time.Time
+}
+
+// changeTracking is one channel's last-change and first-unsent markers. Both
+// clear only after a successful commit, so a busy source still reaches MaxWait.
+// changed drives the quiet period; dirty is the age of the oldest unsent change.
+type changeTracking struct {
+	changed time.Time
+	dirty   time.Time
+}
+
+// mark records an observed change. dirty survives until a commit, so continuous
+// writes do not postpone the MaxWait fallback.
+func (c *changeTracking) mark(now time.Time) {
+	c.changed = now
+	if c.dirty.IsZero() {
+		c.dirty = now
+	}
+}
+
+// commit records a successful batch. The dirty marker always resets; the change
+// marker survives only while the channel still has a bounded tail.
+func (c *changeTracking) commit(more bool) {
+	c.dirty = time.Time{}
+	if !more {
+		c.changed = time.Time{}
+	}
+}
+
+// clear drops both markers after a channel fully drained.
+func (c *changeTracking) clear() {
+	c.changed, c.dirty = time.Time{}, time.Time{}
+}
+
+// pending reports unsent work observed in memory (a persisted task is separate).
+func (c *changeTracking) pending() bool { return !c.changed.IsZero() }
+
+func (c *changeTracking) due(db livesync.Debounce, now time.Time) bool {
+	return db.Due(now, c.changed, c.dirty)
 }
 
 // NewLiveSync wires the worker to the protocol runner's capture and publish hooks.
@@ -155,24 +237,56 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 	if engine == nil && cfg.Agents != nil {
 		engine = cfg.Agents.StateEngine()
 	}
-	return &LiveSync{
-		dir:       filepath.Join(cfg.DataDir, "runner", "live"),
-		hubURL:    cfg.HubURL,
-		adapters:  adapters,
-		agents:    cfg.Agents,
-		engine:    engine,
-		source:    source,
-		snapshots: hub,
-		publisher: hub,
-		protocol:  p,
-		objectDir: filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
-		budgetMax: cfg.DeltaBytesPerHour,
-		bootstrap: cfg.LiveBootstrap,
-		deltaDB:   livesync.NewDebounce(cfg.DeltaInterval),
-		projDB:    livesync.NewDebounce(livesync.DefaultProjectionQuiet),
-		track:     map[string]*sourceTrack{},
-		done:      make(chan struct{}),
+	prefixDigests := (*livesync.PrefixDigestCache)(nil)
+	if p != nil {
+		prefixDigests = p.PrefixDigests
 	}
+	if prefixDigests == nil {
+		prefixDigests = livesync.NewPrefixDigestCache()
+	}
+	l := &LiveSync{
+		dir:               filepath.Join(cfg.DataDir, "runner", "live"),
+		hubURL:            cfg.HubURL,
+		adapters:          adapters,
+		agents:            cfg.Agents,
+		engine:            engine,
+		prefixDigests:     prefixDigests,
+		source:            source,
+		snapshots:         hub,
+		publisher:         hub,
+		protocol:          p,
+		objectDir:         filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
+		budgetMax:         cfg.DeltaBytesPerHour,
+		bootstrap:         cfg.LiveBootstrap,
+		canonDB:           livesync.NewDebounce(canonicalInterval(cfg)),
+		deltaDB:           livesync.NewDebounce(cfg.DeltaInterval),
+		projDB:            livesync.NewDebounce(livesync.DefaultProjectionQuiet),
+		projectionEnabled: cfg.LiveProjection,
+		prepReady:         make(chan struct{}, 1),
+		track:             map[string]*sourceTrack{},
+		done:              make(chan struct{}),
+	}
+	// Create the durable state directories once, so a one-second idle tick never
+	// performs file-system setup. Write failures remain visible where they happen.
+	if err := os.MkdirAll(filepath.Join(l.dir, "deltas"), 0o700); err != nil {
+		log.Printf("live state directory unavailable (%s): %v", l.dir, err)
+	}
+	return l
+}
+
+// canonicalInterval resolves the canonical quiet period. It is normally shorter
+// than the delta interval: canonical history is what the Hub conversation view
+// renders. A delta interval below the canonical default wins, so an operator
+// that asked for faster deltas never gets a slower canonical flush.
+func canonicalInterval(cfg Options) time.Duration {
+	interval := cfg.CanonicalInterval
+	if interval <= 0 {
+		interval = livesync.DefaultCanonicalQuiet
+		if cfg.DeltaInterval > 0 && cfg.DeltaInterval < interval {
+			interval = cfg.DeltaInterval
+		}
+	}
+	return interval
 }
 
 // Offer records the latest snapshot. It never blocks.
@@ -199,6 +313,11 @@ func (l *LiveSync) Dir() string { return l.dir }
 // Options sets the initial value.
 func (l *LiveSync) SetBootstrap(v bool) { l.bootstrap = v }
 
+// SetProjectionEnabled enables or disables the opt-in projection channel at
+// runtime. Options sets the initial value. Call it before Run starts, or from the
+// worker goroutine; it intentionally carries no lock.
+func (l *LiveSync) SetProjectionEnabled(v bool) { l.projectionEnabled = v }
+
 // SyncLease runs one lease pass at an explicit time for callers that drive a
 // specific Hub state instead of waiting for the worker ticker.
 func (l *LiveSync) SyncLease(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State) error {
@@ -220,11 +339,20 @@ func (l *LiveSync) Run(ctx context.Context) {
 	}()
 	ticker := time.NewTicker(liveTick)
 	defer ticker.Stop()
+	l.runLoop(ctx, ticker.C)
+}
+
+// runLoop is the Run select loop. It is separate so a test can prove the
+// preparation wake path without waiting for the production ticker.
+func (l *LiveSync) runLoop(ctx context.Context, ticks <-chan time.Time) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
+			l.tick(ctx)
+		case <-l.prepReady:
+			// A local read finished; consume it now instead of waiting up to one tick.
 			l.tick(ctx)
 		}
 	}
@@ -499,6 +627,11 @@ func (l *LiveSync) saveCanonicalTask(lineageID string, q lineage.Request) error 
 func (l *LiveSync) trackOf(lineageID string) *sourceTrack {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.track == nil {
+		// Tests construct LiveSync directly; production initializes the map in
+		// NewLiveSync.
+		l.track = map[string]*sourceTrack{}
+	}
 	tr := l.track[lineageID]
 	if tr == nil {
 		tr = &sourceTrack{}
@@ -507,19 +640,66 @@ func (l *LiveSync) trackOf(lineageID string) *sourceTrack {
 	return tr
 }
 
-// findSource returns the native file that backs a copy on this Runner.
-func (l *LiveSync) findSource(ctx context.Context, device string, c lineage.Copy) (sessions.Session, error) {
+// liveSourceLookup is one source snapshot grouped by native key for a single
+// worker pass. Building it once removes the per-copy Snapshot + EvalSymlinks
+// storm from the one-second tick.
+type liveSourceLookup struct {
+	index map[string][]sessions.Session
+	err   error
+}
+
+func (v *liveSourceLookup) find(c lineage.Copy) (sessions.Session, error) {
+	if v == nil {
+		return sessions.Session{}, errors.New("原生会话源索引缺失")
+	}
+	if v.err != nil {
+		return sessions.Session{}, v.err
+	}
+	return findSourceIn(v.index, c)
+}
+
+// sourceIndex groups already discovered sessions by catalog key. The key is the
+// exact join condition; the home identity is only verified for matching keys.
+func sourceIndex(items []sessions.Session) map[string][]sessions.Session {
+	out := make(map[string][]sessions.Session, len(items))
+	for _, item := range items {
+		out[item.Key] = append(out[item.Key], item)
+	}
+	return out
+}
+
+// sourceLookup snapshots the source once and indexes it for every lease in this
+// pass. A snapshot failure is kept in the lookup, so each turn reports it like
+// the per-turn read used to.
+func (l *LiveSync) sourceLookup(ctx context.Context, device string) *liveSourceLookup {
 	items, _, err := l.source.Snapshot(ctx, device)
 	if err != nil {
-		return sessions.Session{}, err
+		return &liveSourceLookup{err: err}
 	}
-	for _, item := range items {
-		home, _ := filepath.EvalSymlinks(item.Home)
-		if item.Key == c.NativeKey && home == c.HomeID {
+	return &liveSourceLookup{index: sourceIndex(items)}
+}
+
+// findSourceIn returns the native file that backs a copy on this Runner. It
+// first requires the exact catalog key, then compares filesystem identity with
+// pathidentity.SameExisting: Windows drive-letter casing and symlinked homes
+// match without resolving every session's home on each tick.
+func findSourceIn(index map[string][]sessions.Session, c lineage.Copy) (sessions.Session, error) {
+	for _, item := range index[c.NativeKey] {
+		if item.Key != c.NativeKey {
+			continue
+		}
+		if c.HomeID == "" || pathidentity.SameExisting(item.Home, c.HomeID) {
 			return item, nil
 		}
 	}
 	return sessions.Session{}, errors.New("原生会话文件不可用")
+}
+
+// findSource returns the native file that backs a copy on this Runner. Direct
+// callers (syncLease, tests) take one snapshot and reuse the same matcher.
+func (l *LiveSync) findSource(ctx context.Context, device string, c lineage.Copy) (sessions.Session, error) {
+	lookup := l.sourceLookup(ctx, device)
+	return lookup.find(c)
 }
 
 func fenceOf(s lineage.State) livesync.Fence {
@@ -811,6 +991,9 @@ func projectionSourceOK(ctx context.Context, path string, state livesync.Project
 // replayDeltas uploads and commits every pending delta of this lineage. A task
 // bound to an older lease, epoch, head or cursor is discarded, never replayed.
 func (l *LiveSync) replayDeltas(ctx context.Context, store livesync.ObjectStore, token string, s lineage.State, nativePath string) error {
+	// Replay saves task state and removes committed tasks; cached facts must be
+	// reloaded by the next scheduler question in this same pass.
+	defer l.invalidateDeltaTasks(s.ID)
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
 	ls := livesync.LedgerStore{Dir: l.dir}
 	tasks, err := ts.Load()
@@ -924,7 +1107,7 @@ func (l *LiveSync) closureChangesContext(ctx context.Context, item sessions.Sess
 		if info.Size() > maxCompanionBytes {
 			return nil, nil, fmt.Errorf("依赖文件超过上限：%s", f.Logical)
 		}
-		proofs, err := livesync.PrefixDigestsForFile(ctx, f.NativePath, []int64{info.Size()}, maxCompanionBytes)
+		proofs, err := l.prefixDigests.ProofsForFile(ctx, f.NativePath, []int64{info.Size()}, maxCompanionBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -980,11 +1163,30 @@ func (l *LiveSync) uploadDependencies(ctx context.Context, store livesync.Object
 	return out, nil
 }
 
-// sendDelta plans one byte-range delta from the acknowledged cursor, together
-// with any changed companions. Without a committed baseline, or when the planner
-// needs a new one, nothing automatic happens unless the operator enabled
-// bootstrap. Dependency-only changes move the closure without moving the cursor.
+// sendDelta plans one delta unit. It owns the continuation marker: a unit that
+// queues a background preparation and yields keeps the marker that was already
+// there, because only a unit that consumed the prepared result may clear it.
+// Clearing it before the asynchronous preparation would make the prepReady wake
+// look idle. A unit that reaches a decision publishes whatever it planned.
 func (l *LiveSync) sendDelta(ctx context.Context, token string, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	tr := l.trackOf(s.ID)
+	previousMore := tr.deltaMore
+	tr.deltaMore = false
+	err := l.sendDeltaUnit(ctx, token, store, s, c, item)
+	if errors.Is(err, errUnitYield) {
+		tr.deltaMore = tr.deltaMore || previousMore
+	}
+	return err
+}
+
+// sendDeltaUnit plans one delta from the acknowledged cursor, together with any
+// changed companions. Without a committed baseline, or when the planner needs a
+// new one, nothing automatic happens unless the operator enabled bootstrap.
+// Dependency-only changes move the closure without moving the cursor.
+func (l *LiveSync) sendDeltaUnit(ctx context.Context, token string, store livesync.ObjectStore, s lineage.State, c lineage.Copy, item sessions.Session) error {
+	// This unit may persist, advance or remove a delta task; the cached task facts
+	// must be reloaded on the next question, not just at the next tick.
+	defer l.invalidateDeltaTasks(s.ID)
 	// The fence and expected head are read from the Hub now, after any canonical
 	// flush in this tick, so they match what the Hub will compare.
 	cur, err := l.currentLease(ctx, token, s, c)
@@ -999,18 +1201,11 @@ func (l *LiveSync) sendDelta(ctx context.Context, token string, store livesync.O
 	}
 	planned := fenceOf(s)
 	tr := l.trackOf(s.ID)
-	tr.deltaMore = false
 	ts := livesync.TaskStore{Dir: filepath.Join(l.dir, "deltas")}
 	// Never replan over an old pending request, including one that was accepted
 	// by the Hub but lost its ACK. syncLease replays these before new planning.
-	pending, err := ts.Load()
-	if err != nil {
-		return err
-	}
-	for _, task := range pending {
-		if task.SourceKey == s.ID {
-			return errDeltaPending
-		}
+	if l.pendingDeltaTasks(s.ID) {
+		return errDeltaPending
 	}
 	ls := livesync.LedgerStore{Dir: l.dir}
 	ledger, ok, err := ls.Load(s.ID)
@@ -1160,7 +1355,7 @@ func (l *LiveSync) deltaInput(ctx context.Context, item sessions.Session, ledger
 	if ledger.Offset <= info.Size() {
 		cuts = append(cuts, ledger.Offset)
 	}
-	proofs, err := livesync.PrefixDigestsForFile(ctx, item.File, cuts, maxPrefixVerifyBytes)
+	proofs, err := l.prefixDigests.ProofsForFile(ctx, item.File, cuts, maxPrefixVerifyBytes)
 	if err != nil {
 		return livesync.DeltaInput{}, fmt.Errorf("已确认前缀无法校验：%w", err)
 	}

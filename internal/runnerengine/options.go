@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"agentrepo/internal/agentstate"
+	"agentrepo/internal/live"
 	"agentrepo/internal/runner"
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
@@ -54,11 +55,19 @@ type AgentCapabilities interface {
 type Options struct {
 	DataDir string
 	HubURL  string
+	// SharedLockDir is the cross-instance native-session fence shared with Local
+	// mode on the same machine.
+	SharedLockDir string
 
 	Agents AgentCapabilities
 
 	PairToken  string
 	DeviceName string
+
+	// SessionPolicy is the transport policy stamped on lineages this Runner
+	// creates. Empty means the historical sync policy; app passes
+	// cfg.SessionPolicy from --session-policy.
+	SessionPolicy string
 
 	RefreshInterval    time.Duration
 	CheckpointInterval time.Duration
@@ -74,11 +83,26 @@ type Options struct {
 	Quiescence         func(runner.ProtocolReceipt) Quiescence
 	SessionAcquisition func(context.Context, sessions.RunView, runner.ManagedProcess) (string, error)
 
-	State             *agentstate.Engine
-	ResumeProbe       agentstate.ResumeProbe
+	State       *agentstate.Engine
+	ResumeProbe agentstate.ResumeProbe
+	// DeltaInterval is the delta quiet period. It doubles as the live worker
+	// master switch: zero disables canonical history flushing, delta uploads,
+	// dependency polling, baselines and projection together.
 	DeltaInterval     time.Duration
 	DeltaBytesPerHour int64
 	LiveBootstrap     bool
+	// CanonicalInterval is the quiet period before deferred canonical history is
+	// flushed. Zero selects livesync.DefaultCanonicalQuiet, or the delta interval
+	// when that is even shorter.
+	CanonicalInterval time.Duration
+	// LiveProjection enables the opt-in history-projection channel. The Hub
+	// conversation view renders canonical history, so projection is off unless an
+	// operator specifically needs /live/projection or projection search.
+	LiveProjection bool
+	// PrefixDigests optionally supplies the verified-prefix cache shared by the
+	// protocol runner and the live worker. Nil makes NewProtocolRunner create one.
+	// Tests that drive either side directly may inject their own instance.
+	PrefixDigests *livesync.PrefixDigestCache
 
 	// Handoff is populated by app and bound to this runner's ProtocolRunner
 	// for the duration of Run. The handoff engine calls it to stop a managed

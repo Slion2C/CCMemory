@@ -57,7 +57,7 @@ func (c *ControlClient) executionRequest(ctx context.Context, token, method, pat
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := controlClient.Do(req)
+	res, err := hubHTTP(controlClient).Do(req)
 	if err != nil {
 		return err
 	}

@@ -32,6 +32,12 @@ func (s *Server) clientPolicy(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusForbidden, "请求来源不匹配")
 			return
 		}
+		// A plain GET is the read-only view of this browser's persisted choice; it
+		// lets the UI render the switch without guessing from a local mirror.
+		if r.URL.Query().Get("remoteOnly") == "" {
+			response(w, map[string]any{"remoteOnly": remoteOnlyClient(r)})
+			return
+		}
 		switch r.URL.Query().Get("remoteOnly") {
 		case "1", "true", "yes":
 			remoteOnly = true
@@ -66,7 +72,9 @@ func (s *Server) clientPolicy(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int((365 * 24 * time.Hour).Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		// Match the login session cookie: a request through the explicitly
+		// trusted same-host HTTPS proxy is as secure as direct TLS.
+		Secure: s.secureSessionCookie(r),
 	})
 	response(w, map[string]any{"remoteOnly": remoteOnly})
 }

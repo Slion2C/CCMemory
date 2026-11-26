@@ -19,7 +19,16 @@ type ChannelStatus struct {
 	BaselineID      string     `json:"baselineId,omitempty"`
 	HasMore         bool       `json:"hasMore"`
 	Error           string     `json:"error,omitempty"`
+	// ErrorOrigin names the channel that owns Error when this row mirrors another
+	// channel's blocking failure. Empty means the error belongs to this channel.
+	// It is local-only: DiagnosticChannel never forwards it.
+	ErrorOrigin string `json:"errorOrigin,omitempty"`
 }
+
+// ErrorOriginCanonical marks a delta row error that was mirrored from canonical
+// history blocking delta planning. Only such an error may clear when canonical
+// recovers, without a delta ACK.
+const ErrorOriginCanonical = "canonical"
 
 // Status is the versioned diagnostic document for one lineage.
 type Status struct {
@@ -27,6 +36,10 @@ type Status struct {
 	Lineage    string        `json:"lineage"`
 	Projection ChannelStatus `json:"projection"`
 	Delta      ChannelStatus `json:"delta"`
+	// Canonical carries the local canonical-history state. It is persisted for
+	// operators and for the delta row's provenance; the live-status/v1 wire report
+	// still exposes only projection and delta, so old Hubs stay compatible.
+	Canonical ChannelStatus `json:"canonical,omitempty"`
 }
 
 // DiagnosticChannel projects a channel's local status onto the wire. classify

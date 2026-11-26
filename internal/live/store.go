@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions/lineage"
@@ -300,4 +302,163 @@ func SendProjection(ctx context.Context, store ObjectStore, fence func(context.C
 		return state, err
 	}
 	return next, ps.ClearPending(b.SourceKey)
+}
+
+// LocalGCResult reports the local artifacts one collection pass removed.
+type LocalGCResult struct {
+	// StagedDependencyObjects counts dependency-objects/*.staged files.
+	StagedDependencyObjects int
+	// BlobCursors counts finished or expired upload cursor files.
+	BlobCursors int
+	// BlobRetryRecords counts throttle records removed beside those cursors.
+	BlobRetryRecords int
+}
+
+// CollectStagedDependencyObjects removes sanitized dependency copies that no
+// pending delta task references any more.
+//
+// A staged object is shared: CommitDelta deliberately leaves it because another
+// pending task may still name it. Only the persisted task set can prove that no
+// task does. Any unreadable or invalid task stops the pass, because deleting
+// files without a complete reference set would corrupt pending work. Files
+// younger than minAge are kept regardless: a preparation in another goroutine
+// writes the staged object before the worker saves its task, so age is the
+// second guard against deleting an object that is about to be referenced.
+func (s TaskStore) CollectStagedDependencyObjects(ctx context.Context, now time.Time, minAge time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	objectsDir := filepath.Join(s.Dir, "dependency-objects")
+	entries, err := os.ReadDir(objectsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	// The task set is the only reference authority. A partial set is unusable.
+	tasks, err := s.Load()
+	if err != nil {
+		return 0, err
+	}
+	referenced := map[string]bool{}
+	for _, task := range tasks {
+		for _, object := range task.DependencyObjects {
+			if object.Path == "" {
+				continue
+			}
+			abs, err := filepath.Abs(object.Path)
+			if err != nil {
+				return 0, err
+			}
+			referenced[filepath.Clean(abs)] = true
+		}
+	}
+	removed := 0
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".staged") {
+			continue
+		}
+		path := filepath.Join(objectsDir, entry.Name())
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return removed, err
+		}
+		if referenced[filepath.Clean(abs)] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return removed, err
+		}
+		if !info.Mode().IsRegular() || now.Sub(info.ModTime()) < minAge {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// BlobCursorStore keeps the durable step cursors of scheduled Blob uploads. Each
+// cursor is content-addressed JSON with a sibling *.retry.json throttle record.
+type BlobCursorStore struct{ Dir string }
+
+// blobCursorHeader is the part of hubclient.BlobUploadCursor this package needs
+// to decide whether a cursor can still advance an upload. The JSON field names
+// mirror that durable format; a malformed or unknown-shaped file is retained
+// because it may still belong to a running upload.
+type blobCursorHeader struct {
+	Phase     string    `json:"phase"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// CollectFinished removes upload cursors that can no longer advance: one whose
+// upload is already done, or one whose Hub expiry has passed. A cursor that is
+// still active, malformed, symlinked or unreadable is retained. Removing a
+// finished cursor costs at most a dedupe init on the next attempt and never
+// resends object bytes. The sibling throttle record is removed with its cursor;
+// an orphan record alone is left for the operator because this pass only proves
+// the cursor file's state.
+func (s BlobCursorStore) CollectFinished(ctx context.Context, now time.Time) (LocalGCResult, error) {
+	var result LocalGCResult
+	entries, err := os.ReadDir(s.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return result, nil
+	}
+	if err != nil {
+		return result, err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		base := strings.TrimSuffix(name, ".json")
+		// Cursor files are named by the object digest. The *.retry.json siblings
+		// and any unknown files do not match a content hash.
+		if !lineage.ValidHash(base) {
+			continue
+		}
+		path := filepath.Join(s.Dir, name)
+		info, err := entry.Info()
+		if err != nil {
+			return result, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return result, err
+		}
+		var cursor blobCursorHeader
+		if err := json.Unmarshal(raw, &cursor); err != nil {
+			// Unknown format: never guess that it is safe to delete.
+			continue
+		}
+		finished := cursor.Phase == "done" || (!cursor.ExpiresAt.IsZero() && !now.Before(cursor.ExpiresAt))
+		if !finished {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return result, err
+		}
+		result.BlobCursors++
+		retryPath := strings.TrimSuffix(path, ".json") + ".retry.json"
+		if err := os.Remove(retryPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return result, err
+		} else if err == nil {
+			result.BlobRetryRecords++
+		}
+	}
+	return result, nil
 }

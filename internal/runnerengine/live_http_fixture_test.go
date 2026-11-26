@@ -72,7 +72,7 @@ func newLiveHTTPFixture(t *testing.T) *liveHTTPFixture {
 	}
 	c := lineage.Copy{ID: "live-http-copy", DeviceID: runtime.DeviceID, HomeID: home, FileInstanceID: identity, NativeKey: item.Key, LineageID: "live-http-lineage"}
 	f := &liveHTTPFixture{t: t, ctx: ctx, hubDir: hub.DataDir, item: item, copy: c, runtime: runtime, client: client, token: token,
-		cfg: Config{DataDir: t.TempDir(), HubURL: hub.URL, State: agentstate.New(claude.State{}, codex.State{}), DeltaInterval: time.Minute, DeltaBytesPerHour: 32 << 20}}
+		cfg: Config{DataDir: t.TempDir(), HubURL: hub.URL, State: agentstate.New(claude.State{}, codex.State{}), DeltaInterval: time.Minute, CanonicalInterval: time.Minute, DeltaBytesPerHour: 32 << 20, LiveProjection: true}}
 	result := f.action("runtime.register", nil)
 	if result.Runtime == nil {
 		t.Fatal("runtime.register did not return a runtime")

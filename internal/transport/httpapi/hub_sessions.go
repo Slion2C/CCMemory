@@ -343,6 +343,10 @@ func (s *Server) hubSessionPackage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "文件不存在")
 		return
 	}
+	if s.Blobs == nil {
+		fail(w, 404, "接口不存在")
+		return
+	}
 	f, _, err := s.Blobs.OpenObject(r.Context(), sha)
 	if err != nil {
 		fail(w, 404, "文件不存在")

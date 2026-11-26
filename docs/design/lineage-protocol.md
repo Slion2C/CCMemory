@@ -26,6 +26,8 @@ Hub 与生产 Runner 已切换到新协议：Runner 注册 runtime generation、
 
 租约过期和 runtime 替换均只把旧 Run 标成 `stop_unknown`。读取或后续操作时计算过期状态，epoch 永不回退。请求重试返回首次结果快照，不延长原租约；调用方必须检查 `expiresAt`，失效后重新协调。心跳必须使用新 requestId。
 
+租约期限仍是 60 秒，但 Runner 的生产续期周期是 20 秒（`DefaultHeartbeatInterval`）：空闲 Step 不再每次（5 秒）都续租，只在到期前按周期或 `expiresAt` 临近时发送。续期类回执（`observer.heartbeat`、`init.heartbeat`）是幂等可重放的，因此每 `(principal, action)` 只保留最新 32 条；其他动作的回执永久保留，用于证明已接受的规范历史或生命周期转换。旧版本积累的无界续期回执在 Hub 启动时自动裁剪，物理文件空间用停止状态的 `verify --compact` 回收。
+
 ## 代码边界
 
 - `internal/sessions/lineage`：纯领域规则、消息类型、记录链、存储与检查点验证接口；不依赖 SQLite、HTTP 或具体 Agent。
@@ -45,7 +47,7 @@ Hub 与生产 Runner 已切换到新协议：Runner 注册 runtime generation、
 | 接口 | 返回 |
 | --- | --- |
 | `POST /api/hub/protocol/actions` | `Result`，包含状态及本次 content/authority 等结果 |
-| `GET /api/hub/protocol/snapshot` | 当前设备 runtime、授权范围内的 lineage 与 copy |
+| `GET /api/hub/protocol/snapshot` | 当前设备 runtime、授权范围内的 lineage 与 copy；带 `ETag`，可用 `If-None-Match` 得到 304 空响应（标签绑定调用方身份） |
 | `GET /api/hub/protocol/lineages/{id}` | 当前 State |
 | `GET /api/hub/protocol/lineages/{id}/history?after=0` | From / Through / Head 和完整 JSONL lines；after 是已读记录数，每页最多 128 条、4 MiB |
 

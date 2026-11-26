@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/sessions"
@@ -50,6 +51,55 @@ const (
 // It is a variable only so tests can lower it. Production code never changes it.
 var nativeWindowRawLimit int64 = 16 << 20
 
+// NativeWindowStore.Read may be called concurrently for one (Dir, FormatID, key): the ProtocolRunner
+// observation pool and the LiveSync preparation pool share the same anchor directory. Each index
+// file is therefore guarded by a process-wide keyed lock.
+//
+// The table is reference counted, so a long-lived runner does not retain one mutex per native
+// session forever. The count includes waiters: an entry is removed only when no goroutine holds or
+// waits for its mutex, so a release never races a lookup onto a second mutex for the same index.
+var (
+	nativeWindowLocksMu sync.Mutex
+	nativeWindowLocks   = map[string]*nativeWindowLockEntry{}
+)
+
+// nativeWindowLockEntry is the mutex for one anchor index plus the number of goroutines using it.
+type nativeWindowLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// nativeWindowLockID names one anchor index. Directories that clean to the same path share a lock;
+// different files or formats never wait on each other, so parsing a large transcript does not
+// serialize unrelated sessions.
+func nativeWindowLockID(dir, format, key string) string {
+	return filepath.Clean(dir) + "\x00" + format + "\x00" + key
+}
+
+// lockNativeWindow returns the release func for the anchor index of (dir, format, key) and blocks
+// until that index is free. The returned func must be called exactly once.
+func lockNativeWindow(dir, format, key string) func() {
+	id := nativeWindowLockID(dir, format, key)
+	nativeWindowLocksMu.Lock()
+	entry := nativeWindowLocks[id]
+	if entry == nil {
+		entry = &nativeWindowLockEntry{}
+		nativeWindowLocks[id] = entry
+	}
+	entry.refs++
+	nativeWindowLocksMu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		nativeWindowLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(nativeWindowLocks, id)
+		}
+		nativeWindowLocksMu.Unlock()
+	}
+}
+
 // NativeWindowStore reads bounded windows of a native transcript after a Hub head.
 //
 // Dir is a private directory holding one anchor index per (FormatID, key). FormatID names the
@@ -64,6 +114,11 @@ type NativeWindowStore struct {
 	// about to be read. It returns a release func that is called after that read, or an
 	// error that aborts Read. Nil means reads are not arbitrated.
 	ReadPermit func(ctx context.Context, n int64) (release func(), err error)
+	// PrefixDigests, when set, shares verified prefix proofs between the protocol
+	// observation path and the live worker. The strict anchor check still runs for
+	// every read; the cache only avoids rehashing bytes whose file metadata is
+	// unchanged since they were verified. Nil keeps the uncached behaviour.
+	PrefixDigests *PrefixDigestCache
 }
 
 // NativeWindow is one bounded window that follows the Hub head.
@@ -84,16 +139,25 @@ type NativeWindow struct {
 // stored SHA-256 and hash state. Without a usable anchor, it parses from the start. Records before
 // hub are parsed and discarded, never retained. Any error returns the zero NativeWindow and leaves
 // the stored index unchanged. A hub that the file does not reproduce returns ErrNativeCanonicalConflict.
+//
+// Concurrent Read calls for one (Dir, FormatID, key) are safe. The stored index is read under the
+// keyed lock, the parse and prefix hash run with the lock released, and the save takes the lock
+// again to reload the freshest index and merge the anchors this read verified. Different files
+// therefore never serialize behind each other's computation.
 func (s NativeWindowStore) Read(ctx context.Context, key, path string, adapter sessions.TranscriptAdapter, hub lineage.Head) (NativeWindow, error) {
 	if err := s.validate(key, adapter, hub); err != nil {
 		return NativeWindow{}, err
 	}
-	src, err := openNativeSource(ctx, path, s.maxSource(), s.ReadPermit)
+	idx, err := s.loadForRead(key)
+	if err != nil {
+		return NativeWindow{}, err
+	}
+	src, err := openNativeSource(ctx, path, s.maxSource(), s.ReadPermit, s.PrefixDigests)
 	if err != nil {
 		return NativeWindow{}, err
 	}
 	defer src.f.Close()
-	win, idx, err := s.read(ctx, src, key, adapter, hub)
+	win, idx, stale, err := s.read(ctx, src, idx, adapter, hub)
 	if err == nil {
 		// Global completeness is the observed final byte. The window helper's Complete also
 		// reflects the raw section cap, so it is not used.
@@ -108,47 +172,73 @@ func (s NativeWindowStore) Read(ctx context.Context, key, path string, adapter s
 	if err := ctx.Err(); err != nil {
 		return NativeWindow{}, err
 	}
-	if err := s.save(key, idx); err != nil {
+	if err := s.mergeAndSave(key, idx, stale); err != nil {
 		return NativeWindow{}, err
 	}
 	return win, nil
 }
 
-// read parses the window after hub. It returns the window and the index with the anchors this
-// read verified. It writes nothing. Read applies the race guard before any save.
-func (s NativeWindowStore) read(ctx context.Context, src *nativeSource, key string, adapter sessions.TranscriptAdapter, hub lineage.Head) (NativeWindow, nativeIndex, error) {
-	idx, err := s.load(key)
+// loadForRead returns the stored index a Read starts from. The keyed lock is held only for the disk
+// read; the parse that follows runs unlocked.
+func (s NativeWindowStore) loadForRead(key string) (nativeIndex, error) {
+	unlock := lockNativeWindow(s.Dir, s.FormatID, key)
+	defer unlock()
+	return s.load(key)
+}
+
+// mergeAndSave persists the anchors one Read verified. It takes the keyed lock again, reloads the
+// freshest on-disk index and merges into it, so a concurrent reader's anchors are never overwritten
+// with a stale copy. stale lists the stored anchors this read proved belong to an older generation
+// of the native file (the prefix hash no longer matches); they are never re-added from the reloaded
+// index. A corrupt index still fails closed: it is never replaced. When the merge adds nothing, the
+// write is skipped: rewriting an identical index would only force another fsync and another Windows
+// rename window.
+func (s NativeWindowStore) mergeAndSave(key string, computed nativeIndex, stale []storedAnchor) error {
+	unlock := lockNativeWindow(s.Dir, s.FormatID, key)
+	defer unlock()
+	latest, err := s.load(key)
 	if err != nil {
-		return NativeWindow{}, nativeIndex{}, err
+		return err
 	}
-	pos, err := src.start(ctx, &idx, hub)
+	merged := mergeAnchors(latest, computed, stale)
+	if sameIndex(merged, latest) {
+		return nil
+	}
+	return s.save(key, merged)
+}
+
+// read parses the window after hub starting from idx. It returns the window, the index with the
+// anchors this read verified, and the stored anchors it proved stale. It writes nothing. Read
+// applies the race guard before any save.
+func (s NativeWindowStore) read(ctx context.Context, src *nativeSource, idx nativeIndex, adapter sessions.TranscriptAdapter, hub lineage.Head) (NativeWindow, nativeIndex, []storedAnchor, error) {
+	pos, stale, err := src.start(ctx, &idx, hub)
 	if err != nil {
-		return NativeWindow{}, nativeIndex{}, err
+		return NativeWindow{}, nativeIndex{}, nil, err
 	}
 	skipped := false
 	for pos.anchor.Head.Records < hub.Records {
 		want := int(min(hub.Records-pos.anchor.Head.Records, nativeWindowMaxRecords))
 		_, more, next, err := src.step(ctx, adapter, pos, want)
 		if err != nil {
-			return NativeWindow{}, nativeIndex{}, err
+			return NativeWindow{}, nativeIndex{}, nil, err
 		}
 		if !more && next.anchor.Head.Records < hub.Records {
-			return NativeWindow{}, nativeIndex{}, ErrNativeCanonicalConflict // the file ends before the hub
+			return NativeWindow{}, nativeIndex{}, nil, ErrNativeCanonicalConflict // the file ends before the hub
 		}
 		pos, skipped = next, true
 	}
 	if pos.anchor.Head != hub {
-		return NativeWindow{}, nativeIndex{}, ErrNativeCanonicalConflict
+		return NativeWindow{}, nativeIndex{}, nil, ErrNativeCanonicalConflict
 	}
 	var hubAnchor storedAnchor
 	if skipped {
 		if hubAnchor, err = pos.stored(); err != nil {
-			return NativeWindow{}, nativeIndex{}, err
+			return NativeWindow{}, nativeIndex{}, nil, err
 		}
 	}
 	win, more, next, err := src.step(ctx, adapter, pos, nativeWindowMaxRecords)
 	if err != nil {
-		return NativeWindow{}, nativeIndex{}, err
+		return NativeWindow{}, nativeIndex{}, nil, err
 	}
 	if skipped {
 		addAnchor(&idx, hubAnchor)
@@ -156,11 +246,11 @@ func (s NativeWindowStore) read(ctx context.Context, src *nativeSource, key stri
 	if next.anchor.Head.Records > hub.Records {
 		end, err := next.stored()
 		if err != nil {
-			return NativeWindow{}, nativeIndex{}, err
+			return NativeWindow{}, nativeIndex{}, nil, err
 		}
 		addAnchor(&idx, end)
 	}
-	return NativeWindow{Transcript: win, More: more, ObservedSize: src.observed}, idx, nil
+	return NativeWindow{Transcript: win, More: more, ObservedSize: src.observed}, idx, stale, nil
 }
 
 func (s NativeWindowStore) validate(key string, adapter sessions.TranscriptAdapter, hub lineage.Head) error {
@@ -190,6 +280,7 @@ type nativeSource struct {
 	path     string
 	initial  os.FileInfo // metadata captured when the file was opened; the race guard compares against it
 	observed int64
+	cache    *PrefixDigestCache
 }
 
 // permitReaderAt passes each ReadAt through the optional permit hook. A nil permit reads directly.
@@ -213,7 +304,7 @@ func (p permitReaderAt) ReadAt(b []byte, off int64) (int, error) {
 	return p.f.ReadAt(b, off)
 }
 
-func openNativeSource(ctx context.Context, path string, limit int64, permit func(context.Context, int64) (func(), error)) (*nativeSource, error) {
+func openNativeSource(ctx context.Context, path string, limit int64, permit func(context.Context, int64) (func(), error), cache *PrefixDigestCache) (*nativeSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -231,7 +322,7 @@ func openNativeSource(ctx context.Context, path string, limit int64, permit func
 		f.Close()
 		return nil, ErrNativeSourceTooLarge
 	}
-	return &nativeSource{f: f, ra: permitReaderAt{ctx: ctx, f: f, permit: permit}, path: path, initial: fi, observed: fi.Size()}, nil
+	return &nativeSource{f: f, ra: permitReaderAt{ctx: ctx, f: f, permit: permit}, path: path, initial: fi, observed: fi.Size(), cache: cache}, nil
 }
 
 // changed reports whether the handle or the path no longer matches the metadata captured when the
@@ -266,8 +357,9 @@ func (s *nativeSource) endsWithNewline() (bool, error) {
 
 // start picks the position to resume from: the stored anchor with the largest record count at or
 // below hub, verified, or the empty position. If the anchor's bytes changed, it and every later
-// anchor are dropped, since their prefixes include the changed bytes.
-func (s *nativeSource) start(ctx context.Context, idx *nativeIndex, hub lineage.Head) (nativePosition, error) {
+// anchor are dropped, since their prefixes include the changed bytes; the dropped anchors are
+// returned as stale so a later merge never re-adds them from the reloaded index.
+func (s *nativeSource) start(ctx context.Context, idx *nativeIndex, hub lineage.Head) (nativePosition, []storedAnchor, error) {
 	best := -1
 	for i, a := range idx.Anchors {
 		if a.Head.Records <= hub.Records {
@@ -275,39 +367,56 @@ func (s *nativeSource) start(ctx context.Context, idx *nativeIndex, hub lineage.
 		}
 	}
 	if best < 0 {
-		return emptyPosition(), nil
+		return emptyPosition(), nil, nil
 	}
 	pos, ok, err := s.verify(ctx, idx.Anchors[best])
 	if err != nil {
-		return nativePosition{}, err
+		return nativePosition{}, nil, err
 	}
 	if ok {
-		return pos, nil
+		return pos, nil, nil
 	}
+	stale := append([]storedAnchor(nil), idx.Anchors[best:]...)
 	idx.Anchors = idx.Anchors[:best]
-	return emptyPosition(), nil
+	return emptyPosition(), stale, nil
 }
 
 // verify hashes the whole native prefix [0, Cut.Offset) again. It accepts the anchor only when the
 // SHA-256 and the hash state both match. The hash state seeds later hashing, so it comes from the
-// actual bytes read now.
+// actual bytes read now. With PrefixDigests set, an unchanged file reuses the proof it verified
+// earlier; any metadata change misses the cache and rehashes the prefix.
 func (s *nativeSource) verify(ctx context.Context, a storedAnchor) (nativePosition, bool, error) {
 	if a.Cut.Offset > s.observed {
 		return nativePosition{}, false, nil
 	}
-	proof, err := MultiPrefixDigest(ctx, s.ra, []int64{a.Cut.Offset})
+	var proof PrefixProof
+	var err error
+	if s.cache != nil {
+		proof, err = s.cache.ProofAt(ctx, s.path, s.ra, s.initial, a.Cut.Offset)
+		if errors.Is(err, ErrPrefixSourceChanged) {
+			// The bytes changed while the cache was validating them. The anchor is
+			// not proven; the read restarts from the empty position and the
+			// post-read race guard fails the window closed.
+			return nativePosition{}, false, nil
+		}
+	} else {
+		var proofs map[int64]PrefixProof
+		proofs, err = MultiPrefixDigest(ctx, s.ra, []int64{a.Cut.Offset})
+		if err == nil {
+			proof = proofs[a.Cut.Offset]
+		}
+	}
 	if errors.Is(err, ErrPrefixShort) {
 		return nativePosition{}, false, nil
 	}
 	if err != nil {
 		return nativePosition{}, false, err
 	}
-	p := proof[a.Cut.Offset]
-	if p.SHA256 != a.SHA256 || !bytes.Equal(p.Hasher, a.Hasher) {
+	if proof.SHA256 != a.SHA256 || !bytes.Equal(proof.Hasher, a.Hasher) {
 		return nativePosition{}, false, nil
 	}
 	h := sha256.New()
-	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(p.Hasher); err != nil {
+	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(proof.Hasher); err != nil {
 		return nativePosition{}, false, err
 	}
 	return nativePosition{anchor: lineage.TranscriptAnchor{Cut: a.Cut, Head: a.Head}, h: h}, true, nil
@@ -447,6 +556,68 @@ func dropSparsest(a []storedAnchor) []storedAnchor {
 		}
 	}
 	return append(a[:best], a[best+1:]...)
+}
+
+// mergeAnchors unions the anchors one read verified into the freshest index on disk. base is the
+// index reloaded under the keyed lock; computed is the index this read started from plus the
+// anchors it verified; stale are stored anchors this read proved belong to an older generation of
+// the native file.
+//
+// An anchor is only combined with anchors it chains with, so two indexes that describe different
+// generations of the same native file are not mixed. computed wins a record-count conflict (it was
+// just verified against the bytes this read observed), stale copies are never re-added, and every
+// other base anchor that chains with the result is kept. A concurrent save therefore never rolls
+// the newest stored anchor back.
+func mergeAnchors(base, computed nativeIndex, stale []storedAnchor) nativeIndex {
+	merged := computed
+	records := make(map[int64]struct{}, len(computed.Anchors))
+	for _, a := range computed.Anchors {
+		records[a.Head.Records] = struct{}{}
+	}
+	staleByRecords := make(map[int64]storedAnchor, len(stale))
+	for _, a := range stale {
+		staleByRecords[a.Head.Records] = a
+	}
+	for _, a := range base.Anchors {
+		if _, ok := records[a.Head.Records]; ok {
+			continue // computed wins the record-count conflict
+		}
+		if old, ok := staleByRecords[a.Head.Records]; ok && sameAnchor(a, old) {
+			continue // this read proved the bytes behind the stored anchor changed
+		}
+		compatible := true
+		for _, m := range merged.Anchors {
+			if !chained(m, a) {
+				compatible = false
+				break
+			}
+		}
+		if !compatible {
+			continue // base anchor belongs to another file generation
+		}
+		addAnchor(&merged, a)
+		records[a.Head.Records] = struct{}{}
+	}
+	return merged
+}
+
+// sameAnchor reports whether two anchors persist the same verified parse.
+func sameAnchor(a, b storedAnchor) bool {
+	return a.Cut == b.Cut && a.Head == b.Head && a.SHA256 == b.SHA256 && bytes.Equal(a.Hasher, b.Hasher)
+}
+
+// sameIndex reports whether two indexes persist the same bytes, so an unchanged index is not
+// rewritten.
+func sameIndex(a, b nativeIndex) bool {
+	if a.Version != b.Version || a.Format != b.Format || a.KeyDigest != b.KeyDigest || len(a.Anchors) != len(b.Anchors) {
+		return false
+	}
+	for i := range a.Anchors {
+		if !sameAnchor(a.Anchors[i], b.Anchors[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (idx nativeIndex) ordered() bool {

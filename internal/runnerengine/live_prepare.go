@@ -32,11 +32,16 @@ type livePreparations struct {
 	jobs    map[string]*livePreparation
 	queue   chan *livePreparation
 	stopped chan struct{}
+	// onDone is called after a job finishes successfully. The worker uses it to
+	// wake the network owner so the prepared value is consumed on the next pass
+	// instead of waiting for the next ticker. Failed jobs never wake, otherwise a
+	// persistently failing source would spin a hot loop.
+	onDone func()
 }
 
-func newLivePreparations(owner context.Context) *livePreparations {
+func newLivePreparations(owner context.Context, onDone func()) *livePreparations {
 	ctx, cancel := context.WithCancel(owner)
-	p := &livePreparations{ctx: ctx, cancel: cancel, jobs: map[string]*livePreparation{}, queue: make(chan *livePreparation, livePreparationLimit), stopped: make(chan struct{})}
+	p := &livePreparations{ctx: ctx, cancel: cancel, jobs: map[string]*livePreparation{}, queue: make(chan *livePreparation, livePreparationLimit), stopped: make(chan struct{}), onDone: onDone}
 	var workers sync.WaitGroup
 	workers.Add(livePreparationWorkers)
 	for i := 0; i < livePreparationWorkers; i++ {
@@ -53,6 +58,9 @@ func newLivePreparations(owner context.Context) *livePreparations {
 						job.value, job.err = runLivePreparation(job.ctx, job.fn)
 					}
 					close(job.done)
+					if job.err == nil && p.onDone != nil {
+						p.onDone()
+					}
 				}
 			}
 		}()
@@ -179,13 +187,27 @@ func (p *livePreparations) close(ctx context.Context) error {
 	}
 }
 
+// signalPrepReady wakes the worker after a successful preparation. It never
+// blocks: the channel has capacity one and a pending wake already covers this
+// completion. A worker without the channel (tests constructing LiveSync
+// directly) simply ignores it.
+func (l *LiveSync) signalPrepReady() {
+	if l.prepReady == nil {
+		return
+	}
+	select {
+	case l.prepReady <- struct{}{}:
+	default:
+	}
+}
+
 func (l *LiveSync) prepare(ctx context.Context, key, version string, fn func(context.Context) (any, error)) (any, error) {
 	if !l.sched.active {
 		return fn(ctx)
 	}
 	l.prepareMu.Lock()
 	if l.preparations == nil || l.preparations.ctx.Err() != nil {
-		l.preparations = newLivePreparations(ctx)
+		l.preparations = newLivePreparations(ctx, l.signalPrepReady)
 	}
 	p := l.preparations
 	l.prepareMu.Unlock()

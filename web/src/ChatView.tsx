@@ -12,6 +12,12 @@ import {
 } from "./api";
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
+import {
+  aggregateTurns,
+  findToolCall,
+  indexToolCall,
+  mergePairedToolResult,
+} from "./conversationModel";
 import ToolCard from "./ToolCard";
 
 type Props = {
@@ -36,43 +42,6 @@ type ChatItem =
 
 type TextItem = Extract<ChatItem, { kind: "text" }>;
 
-type ConversationTurn = {
-  role: "user" | "agent";
-  items: ChatItem[];
-};
-
-type ConversationBlock =
-  { kind: "notice"; text: string } | { kind: "turn"; turn: ConversationTurn };
-
-/** Groups consecutive assistant text and tool blocks into one visible turn so
- * the transcript reads as an exchange instead of a flat log. */
-function groupTurns(items: ChatItem[]): ConversationBlock[] {
-  const blocks: ConversationBlock[] = [];
-  for (const item of items) {
-    if (item.kind === "notice") {
-      blocks.push({ kind: "notice", text: item.text });
-      continue;
-    }
-    if (item.kind === "text" && item.role === "user") {
-      blocks.push({
-        kind: "turn",
-        turn: { role: "user", items: [item] },
-      });
-      continue;
-    }
-    const last = blocks.at(-1);
-    if (last?.kind === "turn" && last.turn.role === "agent") {
-      last.turn.items.push(item);
-    } else {
-      blocks.push({
-        kind: "turn",
-        turn: { role: "agent", items: [item] },
-      });
-    }
-  }
-  return blocks;
-}
-
 function isBlocks(
   value: StreamMessage[] | undefined,
 ): value is StreamMessage[] {
@@ -83,7 +52,7 @@ function isBlocks(
  * groupMessages pairs a tool call with the result that carries its callId, so
  * one card shows the invocation and its outcome instead of two unrelated rows.
  * A call without a result stays pending; an unmatched result becomes its own
- * card rather than being dropped.
+ * card rather than being dropped. Pairing itself is shared with the Hub view.
  */
 function groupMessages(
   messages: StreamMessage[],
@@ -108,25 +77,20 @@ function groupMessages(
       continue;
     }
     if (meta.kind === "tool_result") {
-      const index = meta.callId ? byCall.get(meta.callId) : undefined;
-      if (index !== undefined) {
-        const current = items[index];
-        if (current && current.kind === "tool") {
-          items[index] = {
-            ...current,
-            pending: false,
-            text: [current.text, message.text].filter(Boolean).join("\n"),
-            meta: {
-              ...current.meta,
-              isError: current.meta.isError || meta.isError,
-              bodyOmitted: current.meta.bodyOmitted || meta.bodyOmitted,
-              files: current.meta.files?.length
-                ? current.meta.files
-                : meta.files,
-            },
-          };
-          continue;
-        }
+      const index = findToolCall(byCall, meta);
+      const current = index === undefined ? undefined : items[index];
+      if (index !== undefined && current?.kind === "tool") {
+        const paired = mergePairedToolResult(current, {
+          text: message.text,
+          meta,
+        });
+        items[index] = {
+          ...current,
+          pending: false,
+          text: paired.text,
+          meta: paired.meta,
+        };
+        continue;
       }
       items.push({
         kind: "tool",
@@ -148,7 +112,7 @@ function groupMessages(
       time: message.timestamp,
       pending: meta.kind === "tool_call" && running,
     };
-    if (meta.callId) byCall.set(meta.callId, items.length);
+    indexToolCall(byCall, meta.callId, items.length);
     items.push(item);
   }
   return items;
@@ -172,7 +136,6 @@ export default function ChatView({
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [hasOlder, setHasOlder] = useState(false);
   const [follow, setFollow] = useState(true);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -183,7 +146,6 @@ export default function ChatView({
     setTurnState(undefined);
     setError("");
     setNotice("");
-    setHasOlder(false);
     setFollow(true);
 
     setConnected(false);
@@ -217,7 +179,6 @@ export default function ChatView({
         setNotice(
           event.type === "reset" ? (frame.reason ?? "会话文件已重建") : "",
         );
-        setHasOlder(Boolean(frame.hasOlder));
       }
       if (frame.turnState !== undefined)
         setTurnState(frame.turnState as TurnState);
@@ -286,11 +247,6 @@ export default function ChatView({
         onScroll={onScroll}
         data-testid="chat-scroll"
       >
-        {hasOlder && (
-          <p className="chat-hint">
-            这里显示的是最新一段对话；更早的内容在「历史」中继续翻页。
-          </p>
-        )}
         {notice && <p className="chat-notice">{notice}</p>}
         {items.length === 0 ? (
           <div className="chat-empty" data-testid="chat-empty">
@@ -304,7 +260,13 @@ export default function ChatView({
             </span>
           </div>
         ) : (
-          groupTurns(items).map((block, index) => {
+          aggregateTurns(items, (item) =>
+            item.kind === "notice"
+              ? ({ kind: "notice", text: item.text } as const)
+              : item.kind === "text" && item.role === "user"
+                ? ({ kind: "user" } as const)
+                : ({ kind: "agent" } as const),
+          ).map((block, index) => {
             if (block.kind === "notice") {
               return (
                 <p
@@ -316,7 +278,7 @@ export default function ChatView({
                 </p>
               );
             }
-            const { turn } = block;
+            const turn = block;
             if (turn.role === "user") {
               return (
                 <div className="chat-turn user" key={`user-${index}`}>
