@@ -42,3 +42,34 @@ test("an overlong request field is not promoted", () => {
   const raw = JSON.stringify({ request: "x".repeat(201) });
   assert.equal(candidateTitle(raw, "native"), raw);
 });
+
+test("a JSON title truncated mid-object still shows the request text", () => {
+  const raw =
+    '{"request":"这篇论文用了什么方法","correction":"","harnessBrief":"Use a model-driven Agent loop. Int…';
+  assert.equal(candidateTitle(raw, "native"), "这篇论文用了什么方法");
+});
+
+test("escaped request values are decoded once", () => {
+  const raw =
+    '{"request":"第一行\\n第二行 \\"引用\\" \\u4e2d文","correction":"","harnessBrief":"…';
+  assert.equal(candidateTitle(raw, "native"), '第一行 第二行 "引用" 中文');
+});
+
+test("a truncated request value keeps its visible prefix", () => {
+  assert.equal(
+    candidateTitle('{"request":"这是一个很长的问…', "native"),
+    "这是一个很长的问",
+  );
+});
+
+test("nested objects never donate their own request field", () => {
+  const raw = '{"correction":{"request":"nested-value"},"harnessBrief":"…';
+  assert.equal(candidateTitle(raw, "native"), raw);
+});
+
+test("a truncated prompt field is used when request is absent", () => {
+  assert.equal(
+    candidateTitle('{"prompt":"Reply with exactly: OK","note":"…', "native"),
+    "Reply with exactly: OK",
+  );
+});

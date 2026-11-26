@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildSessionGroups,
+  friendlyProjectName,
   groupCandidatesByDirectory,
   isEphemeralHubProject,
+  isGeneratedDirName,
   isRunnerManagedPath,
   sessionGroupFolded,
   summarizeProjects,
@@ -219,6 +221,67 @@ test("Runner-managed directories are recognised and grouped apart", () => {
     groups.map((group) => group.label),
     ["demo", "other", "Runner 托管工作目录"],
   );
+});
+
+test("hash-per-session cache directories group under their parent", () => {
+  const groups = groupCandidatesByDirectory([
+    candidate("h1", `D:/cache/local-agent/${"a".repeat(64)}`),
+    candidate("h2", `D:\\cache\\local-agent\\${"b".repeat(64)}`),
+    candidate("h3", `D:/cache/local-agent/${"c".repeat(64)}`),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].kind, "generated");
+  assert.equal(groups[0].label, "local-agent");
+  assert.equal(groups[0].fullPath, "D:/cache/local-agent/*");
+  assert.equal(groups[0].items.length, 3);
+});
+
+test("single-session directories merge only when there are several", () => {
+  const merged = groupCandidatesByDirectory([
+    candidate("s1", "E:/work/alpha"),
+    candidate("s2", "E:/work/beta"),
+    candidate("m1", "E:/work/project", true),
+    candidate("m2", "E:/work/project"),
+  ]);
+  const singletons = merged.find((group) => group.key === "dir:singletons");
+  assert.ok(singletons);
+  assert.equal(singletons.label, "其他目录（单会话）");
+  assert.equal(singletons.kind, "singletons");
+  assert.equal(singletons.items.length, 2);
+  assert.equal(
+    merged.some((group) => group.label === "alpha" || group.label === "beta"),
+    false,
+  );
+
+  const lone = groupCandidatesByDirectory([candidate("s1", "E:/work/alpha")]);
+  assert.equal(lone.length, 1);
+  assert.equal(lone[0].kind, "directory");
+  assert.equal(lone[0].label, "alpha");
+});
+
+test("generated directory names are recognised without matching real names", () => {
+  assert.equal(isGeneratedDirName("a".repeat(64)), true);
+  assert.equal(
+    isGeneratedDirName("0ccf78f7-8618-4c9e-b314-0e5dd4109874"),
+    true,
+  );
+  assert.equal(
+    isGeneratedDirName("hub-90bd6be5-5b07-4580-8416-4e558618869f"),
+    true,
+  );
+  assert.equal(isGeneratedDirName("local-agent"), false);
+  assert.equal(isGeneratedDirName("dir-d-ai-tools-new-item"), false);
+});
+
+test("a hash-named project shows its parent directory instead", () => {
+  const name = "d".repeat(64);
+  assert.equal(
+    friendlyProjectName({ name, repoKeys: [] }, [
+      { path: `D:/NeuInk/data/cache/local-agent/${name}` },
+    ]),
+    `local-agent · ${"d".repeat(8)}`,
+  );
+  assert.equal(friendlyProjectName({ name: "demo", repoKeys: [] }), "demo");
 });
 
 test("project summaries hide empty and Hub-private placeholders", () => {

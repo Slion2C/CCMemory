@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, Folder } from "lucide-react";
+import { ChevronDown, Folder, Search, X } from "lucide-react";
 import { agentName, type DeviceInfo } from "./api";
 import { candidateTitle } from "./candidateTitle";
 import {
@@ -9,8 +9,8 @@ import {
   candidateStatus,
   candidateStatusNames,
   groupCandidatesByDirectory,
-  isRunnerManagedPath,
   type Candidate,
+  type CandidateGroup,
 } from "./hubWorkspaceModel";
 
 type Props = {
@@ -72,13 +72,18 @@ export default function HubCandidatesView({
     candidateGroupFolded(group, folded, searching, hasRealGroups);
   const allFolded = groups.length > 0 && groups.every(isFolded);
 
-  const renderCandidate = (c: Candidate) => {
+  const renderCandidate = (c: Candidate, group: CandidateGroup) => {
     const key = candidateKey(c);
     const status = candidateStatus(c);
     const pending = toggleKey === key;
     const title = candidateTitle(c.title, c.nativeKey);
     const offline = devices.find((d) => d.id === c.deviceId)?.online === false;
-    const managed = isRunnerManagedPath(c.cwd);
+    const dirLabel =
+      group.kind === "generated"
+        ? candidateDir(c.cwd).slice(0, 8)
+        : group.kind === "managed" || group.kind === "singletons"
+          ? candidateDir(c.cwd)
+          : "";
     return (
       <article
         key={key}
@@ -96,7 +101,7 @@ export default function HubCandidatesView({
         <p className="candidate-meta">
           <span>{agentName(c.agent)}</span>
           <span>{deviceName(c.deviceId)}</span>
-          {managed && <code title={c.cwd}>{candidateDir(c.cwd)}</code>}
+          {dirLabel && <code title={c.cwd}>{dirLabel}</code>}
           {status === "listening" && <em>已同步 {c.syncedRecords ?? 0} 条</em>}
           {!c.present && <em className="candidate-warning">本地暂未发现</em>}
           {offline && <em className="candidate-warning">Runner 离线</em>}
@@ -182,7 +187,7 @@ export default function HubCandidatesView({
   };
 
   return (
-    <>
+    <div className="hub-candidates-page">
       <h2>Runner 本地会话</h2>
       <div className="candidate-toolbar">
         <div className="candidate-filters" role="group" aria-label="候选筛选">
@@ -208,14 +213,26 @@ export default function HubCandidatesView({
             未导入 <small>{candidateCounts.unimported}</small>
           </button>
         </div>
-        <input
-          className="candidate-search"
-          type="search"
-          aria-label="搜索本地会话"
-          placeholder="搜索标题、路径或会话 ID"
-          value={candidateQuery}
-          onChange={(e) => setCandidateQuery(e.target.value)}
-        />
+        <label className="hub-search-field candidate-search-field">
+          <Search size={14} aria-hidden />
+          <input
+            type="search"
+            aria-label="搜索本地会话"
+            placeholder="搜索标题、路径或会话 ID"
+            value={candidateQuery}
+            onChange={(e) => setCandidateQuery(e.target.value)}
+          />
+          {candidateQuery && (
+            <button
+              type="button"
+              className="hub-search-clear"
+              aria-label="清空本地会话搜索"
+              onClick={() => setCandidateQuery("")}
+            >
+              <X size={13} aria-hidden />
+            </button>
+          )}
+        </label>
         <select
           className="candidate-device"
           aria-label="按 Runner 筛选"
@@ -250,9 +267,18 @@ export default function HubCandidatesView({
       <div className="hub-candidates">
         {groups.map((group) => {
           const hidden = isFolded(group);
+          const single = group.items.length === 1;
+          const tag =
+            group.kind === "managed"
+              ? "Hub/Runner 自动目录"
+              : group.kind === "generated"
+                ? "自动子目录"
+                : group.kind === "singletons"
+                  ? "单会话目录"
+                  : "";
           return (
             <section
-              className="candidate-group"
+              className={`candidate-group is-${group.kind}`}
               key={group.key}
               aria-label={`目录 ${group.label}`}
             >
@@ -277,11 +303,7 @@ export default function HubCandidatesView({
                   />
                   <Folder size={14} aria-hidden />
                   <span className="candidate-group-name">{group.label}</span>
-                  {group.managed && (
-                    <span className="candidate-group-tag">
-                      Hub/Runner 自动目录
-                    </span>
-                  )}
+                  {tag && <span className="candidate-group-tag">{tag}</span>}
                   {group.listeningCount > 0 && (
                     <span
                       className="candidate-group-active"
@@ -299,8 +321,10 @@ export default function HubCandidatesView({
                 )}
               </div>
               {!hidden && (
-                <div className="candidate-grid">
-                  {group.items.map(renderCandidate)}
+                <div className={`candidate-grid${single ? " is-single" : ""}`}>
+                  {group.items.map((candidate) =>
+                    renderCandidate(candidate, group),
+                  )}
                 </div>
               )}
             </section>
@@ -315,6 +339,6 @@ export default function HubCandidatesView({
           </p>
         )}
       </div>
-    </>
+    </div>
   );
 }

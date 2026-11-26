@@ -258,6 +258,8 @@ test("本地会话按目录折叠分组并使用多列卡片网格", async ({ pa
   });
   await expect(managed).toBeVisible();
   await expect(page.locator(".candidate-row")).toHaveCount(3);
+  // A lone directory section spans the row instead of hugging the left edge.
+  await expect(page.locator(".candidate-grid.is-single")).toHaveCount(1);
 
   await page.setViewportSize({ width: 1440, height: 960 });
   const columns = await page
@@ -267,6 +269,7 @@ test("本地会话按目录折叠分组并使用多列卡片网格", async ({ pa
       (el) => getComputedStyle(el).gridTemplateColumns.split(" ").length,
     );
   expect(columns).toBeGreaterThanOrEqual(2);
+  await page.screenshot({ path: "../work/candidates-grouped-desktop.png" });
 
   await managed.click();
   await expect(page.locator(".candidate-row")).toHaveCount(5);
@@ -295,6 +298,94 @@ test("本地会话按目录折叠分组并使用多列卡片网格", async ({ pa
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
+});
+
+test("哈希子目录聚合为单组，单会话目录合并并恢复截断标题", async ({ page }) => {
+  const hex = (n: string) => n.repeat(64);
+  const harnessTitle = (question: string) =>
+    `{"request":"${question}","correction":"","harnessBrief":"Use a model-driven Agent loop. Int…`;
+  await mockHub(page, {
+    sessions: [],
+    projects: {},
+    candidates: [
+      candidate(
+        "h1",
+        harnessTitle("这篇论文用了什么方法"),
+        `D:/cache/local-agent/${hex("a")}`,
+      ),
+      candidate(
+        "h2",
+        harnessTitle("这篇论文讲了什么"),
+        `D:/cache/local-agent/${hex("b")}`,
+      ),
+      candidate(
+        "h3",
+        harnessTitle("它里面的图1讲了什么"),
+        `D:/cache/local-agent/${hex("c")}`,
+      ),
+      candidate("s1", "独立目录一", "E:/work/alpha"),
+      candidate("s2", "独立目录二", "E:/work/beta"),
+    ],
+  });
+  await page.goto(server.url);
+  await page
+    .getByRole("button", { name: "Runner 本地会话", exact: true })
+    .click();
+
+  // Three hash-per-session cache directories become one section.
+  await expect(page.locator(".candidate-group")).toHaveCount(2);
+  const generated = page.getByRole("region", {
+    name: "目录 local-agent",
+    exact: true,
+  });
+  await expect(generated.locator(".candidate-group-count")).toHaveText("3");
+  await expect(
+    page.getByRole("button", { name: /折叠目录 [0-9a-f]{16}/ }),
+  ).toHaveCount(0);
+
+  // The truncated harness JSON shows the human question instead of raw JSON.
+  for (const question of [
+    "这篇论文用了什么方法",
+    "这篇论文讲了什么",
+    "它里面的图1讲了什么",
+  ])
+    await expect(page.getByText(question, { exact: true })).toBeVisible();
+  await expect(page.getByText(/^\{"request"/)).toHaveCount(0);
+
+  // Several one-session directories share one multi-column grid.
+  const singletons = page.getByRole("region", {
+    name: "目录 其他目录（单会话）",
+    exact: true,
+  });
+  await expect(singletons.locator(".candidate-group-count")).toHaveText("2");
+  await expect(page.locator(".candidate-row")).toHaveCount(5);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const columns = (locator: ReturnType<typeof page.locator>) =>
+    locator.evaluate(
+      (el) => getComputedStyle(el).gridTemplateColumns.split(" ").length,
+    );
+  expect(
+    await columns(generated.locator(".candidate-grid")),
+  ).toBeGreaterThanOrEqual(3);
+  expect(
+    await columns(singletons.locator(".candidate-grid")),
+  ).toBeGreaterThanOrEqual(2);
+  // Opening a card menu must not stretch its row neighbour.
+  expect(
+    await generated
+      .locator(".candidate-grid")
+      .evaluate((el) => getComputedStyle(el).alignItems),
+  ).toBe("start");
+  await page.screenshot({ path: "../work/candidates-aggregated-desktop.png" });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({ path: "../work/candidates-aggregated-mobile.png" });
 });
 
 test("项目页默认隐藏空与临时占位项目并可返回卡片总览", async ({ page }) => {

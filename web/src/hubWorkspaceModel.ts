@@ -160,6 +160,21 @@ const RUNNER_MANAGED_PATH =
 export function isRunnerManagedPath(path: string): boolean {
   return RUNNER_MANAGED_PATH.test(path ?? "");
 }
+/** Harness caches store one directory per session, named after a content hash
+ * or a generated run id. Those leaves are not projects: grouping them by their
+ * parent keeps one real workspace from exploding into dozens of one-card
+ * sections with meaningless hex titles. */
+const GENERATED_DIR_NAME =
+  /^(?:[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:hub|run)-[0-9a-f-]{8,})$/i;
+export function isGeneratedDirName(segment: string): boolean {
+  return GENERATED_DIR_NAME.test((segment ?? "").trim());
+}
+/** Parent of a filesystem path, preserving its original separators. */
+export function pathParent(path: string): string {
+  const trimmed = (path ?? "").replace(/[\\/]+$/, "");
+  const cut = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  return cut > 0 ? trimmed.slice(0, cut) : "";
+}
 const ACTIVE_RUN_STATES = [
   "pending",
   "starting",
@@ -196,8 +211,17 @@ export function friendlyProjectName(
   const gitKey = (project.repoKeys ?? []).find((key) => key.startsWith("git:"));
   if (gitKey) return repoLabel(gitKey);
   const name = (project.name ?? "").trim();
-  if (name && !name.startsWith("local:") && !name.startsWith("git:"))
+  if (name && !name.startsWith("local:") && !name.startsWith("git:")) {
+    // A cache project is named after a content hash; the parent directory is
+    // the only part an operator can recognise.
+    if (isGeneratedDirName(name)) {
+      const parent = pathParent(workspaces[0]?.path ?? "");
+      return parent
+        ? `${pathBase(parent)} · ${name.slice(0, 8)}`
+        : `${name.slice(0, 8)}…`;
+    }
     return name;
+  }
   const path = workspaces[0]?.path || fallbackRepoKey;
   if (path.startsWith("git:")) return repoLabel(path);
   if (path && !path.startsWith("local:")) return pathBase(path);
@@ -553,12 +577,16 @@ export function forkCountsByParent(views: View[]): Map<string, number> {
   return counts;
 }
 
+export type CandidateGroupKind =
+  "directory" | "generated" | "managed" | "singletons";
+
 /** One collapsible directory section of the Runner-local candidate page. */
 export type CandidateGroup = {
   key: string;
   label: string;
   fullPath?: string;
   managed: boolean;
+  kind: CandidateGroupKind;
   items: Candidate[];
   listeningCount: number;
 };
@@ -573,48 +601,104 @@ function candidateDirectoryKey(cwd: string): string {
     .toLowerCase();
 }
 
+function compareCandidates(a: Candidate, b: Candidate): number {
+  const rank = CANDIDATE_STATUS_RANK[candidateStatus(a)];
+  const other = CANDIDATE_STATUS_RANK[candidateStatus(b)];
+  if (rank !== other) return rank - other;
+  const updated = (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+  if (updated) return updated;
+  return (a.title || a.nativeKey).localeCompare(
+    b.title || b.nativeKey,
+    "zh-Hans-CN",
+  );
+}
+
+function finishGroup(group: CandidateGroup): void {
+  group.items.sort(compareCandidates);
+  group.listeningCount = group.items.filter(
+    (candidate) => candidateStatus(candidate) === "listening",
+  ).length;
+}
+
 /** Group Runner-local candidates by working directory. Runner-managed copies
- * collect into one trailing section so real projects stay scannable. */
+ * collect into one trailing section so real projects stay scannable, and
+ * hash-per-session cache directories fold into their parent directory. */
 export function groupCandidatesByDirectory(
   candidates: Candidate[],
 ): CandidateGroup[] {
   const groups = new Map<string, CandidateGroup>();
-  for (const c of candidates) {
-    const managed = isRunnerManagedPath(c.cwd);
-    const key = managed
-      ? "runner:managed"
-      : `dir:${candidateDirectoryKey(c.cwd)}`;
-    const group = groups.get(key);
-    if (group) {
-      group.items.push(c);
-      continue;
+  const push = (
+    key: string,
+    label: string,
+    fullPath: string | undefined,
+    kind: CandidateGroupKind,
+    candidate: Candidate,
+  ) => {
+    const existing = groups.get(key);
+    if (existing) {
+      existing.items.push(candidate);
+      return;
     }
     groups.set(key, {
       key,
-      label: managed
-        ? "Runner 托管工作目录"
-        : candidateDir(c.cwd) || c.cwd || "未知目录",
-      fullPath: managed ? undefined : c.cwd,
-      managed,
-      items: [c],
+      label,
+      fullPath,
+      managed: kind === "managed",
+      kind,
+      items: [candidate],
       listeningCount: 0,
     });
-  }
-  for (const group of groups.values()) {
-    group.items.sort((a, b) => {
-      const rank = CANDIDATE_STATUS_RANK[candidateStatus(a)];
-      const other = CANDIDATE_STATUS_RANK[candidateStatus(b)];
-      if (rank !== other) return rank - other;
-      const updated = (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
-      if (updated) return updated;
-      return (a.title || a.nativeKey).localeCompare(
-        b.title || b.nativeKey,
-        "zh-Hans-CN",
+  };
+  for (const candidate of candidates) {
+    if (isRunnerManagedPath(candidate.cwd)) {
+      push(
+        "runner:managed",
+        "Runner 托管工作目录",
+        undefined,
+        "managed",
+        candidate,
       );
-    });
-    group.listeningCount = group.items.filter(
-      (c) => candidateStatus(c) === "listening",
-    ).length;
+      continue;
+    }
+    const parent = pathParent(candidate.cwd);
+    if (parent && isGeneratedDirName(candidateDir(candidate.cwd))) {
+      const separator = candidate.cwd.includes("\\") ? "\\" : "/";
+      push(
+        `dir:${candidateDirectoryKey(parent)}`,
+        candidateDir(parent) || parent,
+        `${parent}${separator}*`,
+        "generated",
+        candidate,
+      );
+      continue;
+    }
+    push(
+      `dir:${candidateDirectoryKey(candidate.cwd)}`,
+      candidateDir(candidate.cwd) || candidate.cwd || "未知目录",
+      candidate.cwd,
+      "directory",
+      candidate,
+    );
+  }
+  for (const group of groups.values()) finishGroup(group);
+  // A row of one-card sections leaves the right half of a wide page empty.
+  // Merge single-session real directories into one grid, but keep a lone
+  // directory under its own name so a small workspace stays literal.
+  const singles = [...groups.values()].filter(
+    (group) => group.kind === "directory" && group.items.length === 1,
+  );
+  if (singles.length >= 2) {
+    for (const single of singles) groups.delete(single.key);
+    const merged: CandidateGroup = {
+      key: "dir:singletons",
+      label: "其他目录（单会话）",
+      managed: false,
+      kind: "singletons",
+      items: singles.flatMap((single) => single.items),
+      listeningCount: 0,
+    };
+    finishGroup(merged);
+    groups.set(merged.key, merged);
   }
   return [...groups.values()].sort((a, b) => {
     const managed = Number(a.managed) - Number(b.managed);
