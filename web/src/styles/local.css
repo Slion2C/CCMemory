@@ -993,6 +993,14 @@
   gap: 10px;
 }
 
+.project-group {
+  min-width: 0;
+  padding: 6px 8px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #0d0d10;
+}
+
 .project-heading {
   width: 100%;
   justify-content: flex-start;
@@ -1115,8 +1123,9 @@
 
 .session-row-meta {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 0 29px 8px 25px;
   pointer-events: none;
   font-size: 10px;
@@ -1124,24 +1133,72 @@
   color: var(--muted);
 }
 
-.session-agent.claude {
+.session-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.session-agent-chip {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid #27272a;
+  border-radius: 999px;
+  background: #18181c;
+  color: #d4d4d8;
+  font-size: 9.5px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.session-agent-chip.claude {
+  border-color: #4a3413;
+  background: #1d170b;
   color: #fbbf24;
 }
 
-.session-status-summary {
-  color: var(--green);
+.session-device-chip {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #a1a1aa;
 }
 
-.session-status-summary.running {
-  color: var(--success);
+.session-status-chip {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 9.5px;
+  line-height: 1.7;
+  white-space: nowrap;
 }
 
-.session-status-summary.unknown {
+.session-status-chip.opening {
+  border-color: #3f3466;
+  background: #1e1b2e;
+  color: #c4b5fd;
+}
+
+.session-status-chip.running {
+  border-color: #164e3a;
+  background: #0f2a1f;
+  color: #34d399;
+}
+
+.session-status-chip.unknown {
+  border-color: #594114;
+  background: #241b0c;
   color: #fbbf24;
 }
 
-.session-status-summary.failed {
-  color: #f87171;
+.session-status-chip.failed {
+  border-color: #5c1e26;
+  background: #261215;
+  color: #fca5a5;
 }
 
 .session-options-content {
@@ -1748,6 +1805,16 @@
 .project-count {
   flex: none;
   white-space: nowrap;
+}
+
+.project-running {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.15);
 }
 
 .project-menu {
