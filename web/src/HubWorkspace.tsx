@@ -291,14 +291,21 @@ export default function HubWorkspace({
     setWorkspaceMode("default");
     setWorkspacePath("");
   }, [selected, target]);
-  const savedPath = v?.state.deviceWorkspaces?.[target];
+  // Workspace resolution follows the device the start will actually use. A
+  // retry from the status row has no picker target, but still runs on the
+  // device that owns the failed run; reading the empty picker here would look
+  // like "no recorded directory" and force a new workspace (which then needs
+  // a checkpoint that may not exist).
+  const savedPath = v?.state.deviceWorkspaces?.[effectiveTarget];
   const nativePath = candidates.find(
-    (c) => c.deviceId === target && c.lineageId === selected && c.present,
+    (c) =>
+      c.deviceId === effectiveTarget && c.lineageId === selected && c.present,
   )?.cwd;
   const project = catalog.projects[v?.state.projectId ?? ""];
-  const projectDefault = catalog.workspaces[project?.defaults[target] ?? ""];
+  const projectDefault =
+    catalog.workspaces[project?.defaults[effectiveTarget] ?? ""];
   const boundWorkspace =
-    catalog.workspaces[v?.state.workspaceBindings?.[target] ?? ""];
+    catalog.workspaces[v?.state.workspaceBindings?.[effectiveTarget] ?? ""];
   const recordedPath = boundWorkspace?.path || savedPath || nativePath;
   const knownPath = recordedPath || projectDefault?.path;
   const manualWorkspace = workspaceMode === "manual";
@@ -316,7 +323,7 @@ export default function HubWorkspace({
     if (key) seenPaths.add(key);
     workspaceChoices.push(choice);
   };
-  if (target) {
+  if (effectiveTarget) {
     if (recordedPath)
       addPathChoice({
         value: "default",
@@ -336,7 +343,7 @@ export default function HubWorkspace({
       });
     if (project) {
       for (const w of Object.values(catalog.workspaces)) {
-        if (w.projectId === project.id && w.deviceId === target)
+        if (w.projectId === project.id && w.deviceId === effectiveTarget)
           addPathChoice({
             value: `workspace:${w.id}`,
             label: "已有工作区",

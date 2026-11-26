@@ -740,6 +740,37 @@ test("重新尝试启动回退到原运行 Runner 而不是发送空设备", asy
   });
 });
 
+test("重新尝试启动复用已记录的原工作区而不是新建工作区", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0, stopped: true });
+  const base = view({ messages: [], count: 0, stopped: true });
+  const withWorkspace = {
+    ...base,
+    state: {
+      ...base.state,
+      deviceWorkspaces: { "dev-a": "D:\\work\\demo" },
+      workspaceBindings: {},
+      deviceCopies: { "dev-a": "copy-a" },
+    },
+  };
+  await page.route("**/api/hub/sessions", (route) =>
+    route.fulfill({ json: [withWorkspace] }),
+  );
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  const retry = page.getByTestId("hub-retry-start");
+  await expect(retry).toBeEnabled();
+  const command = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/commands") && request.method() === "POST",
+  );
+  await retry.click();
+  const body = (await command).postDataJSON();
+  expect(body).toMatchObject({ action: "start", deviceId: "dev-a" });
+  // The recorded directory is reused; a retry must not ask for a fresh
+  // workspace (that path needs a checkpoint the session may not have).
+  expect(body.createWorkspace).not.toBe(true);
+});
+
 test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   const base = view({ messages: [], count: 0, stopped: true });
