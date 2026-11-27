@@ -16,11 +16,11 @@ export {
 import type { Agent, AgentInfo } from "./agentCatalog";
 
 export type Session = {
-	deviceId?: string;
-	deviceName?: string;
-	repoKey?: string;
-	repoName?: string;
-	localOnly?: boolean;
+  deviceId?: string;
+  deviceName?: string;
+  repoKey?: string;
+  repoName?: string;
+  localOnly?: boolean;
   key: string;
   id: string;
   agent: Agent;
@@ -87,7 +87,11 @@ export type DiffFileSummary = {
 
 export type PlanStep = { step: string; status: string };
 
-export type QuestionItem = { header?: string; prompt: string; options?: string[] };
+export type QuestionItem = {
+  header?: string;
+  prompt: string;
+  options?: string[];
+};
 
 /**
  * StructuredMeta is the GUI view of one decoded block: correlation id, tool
@@ -131,64 +135,7 @@ export type StreamFrame = {
 
 /** Turn activity derived from the transcript when no hook reported one. */
 export type TurnState =
-  | "idle"
-  | "thinking"
-  | "running_tool"
-  | "awaiting_approval"
-  | "awaiting_input";
-
-/** One decoded message inside a history-only projection record. */
-export type LiveMessage = {
-  role: string;
-  kind?: string;
-  text: string;
-  timestamp?: string;
-  meta?: StructuredMeta;
-  lineOffset?: number;
-  lineEndOffset?: number;
-  msgIndex?: number;
-};
-
-/**
- * One projected native record. `omitted` records keep their position and hash
- * but carry no text, so a single oversized line never blocks the cursor.
- */
-export type LiveProjectionRecord = {
-  recordId: string;
-  offset: number;
-  endOffset: number;
-  rawHash: string;
-  omitted?: boolean;
-  messages: LiveMessage[];
-};
-
-/** One accepted live item. Only `projection` items carry readable text. */
-export type LiveItem = {
-  seq: number;
-  kind: string;
-  copyId: string;
-  batchId: string;
-  authority?: string;
-  projection?: LiveProjectionRecord;
-  generation: number;
-  manifestSha256: string;
-};
-
-/** One page of one live kind. `authority` is never canonical. */
-export type LivePage = {
-  kind: string;
-  authority: string;
-  items: LiveItem[];
-  next: number;
-  hasMore: boolean;
-};
-
-/** Bounded projection-only search hits, never canonical or restorable. */
-export type LiveSearch = {
-  query: string;
-  authority: "history-only";
-  hits: LiveItem[];
-};
+  "idle" | "thinking" | "running_tool" | "awaiting_approval" | "awaiting_input";
 
 export type WarningDetail = { kind: string; message: string };
 
@@ -211,7 +158,8 @@ export type SyncState = {
   syncedAt?: string;
 };
 
-export type LaunchStatus = "opening" | "running" | "exited" | "failed" | "unknown";
+export type LaunchStatus =
+  "opening" | "running" | "exited" | "failed" | "unknown";
 
 export type Launch = {
   id: string;
@@ -350,6 +298,9 @@ export type DeviceInfo = {
   capabilities: { agents: AgentCapability[] };
   online: boolean;
   lastSeenAt?: string;
+  createdAt?: string;
+  revokedAt?: string;
+  allowedRepos?: string[];
 };
 
 export { isAbortError };
@@ -370,7 +321,10 @@ export type AccessTokenMetadata = {
   revokedAt?: string;
   status: "active" | "revoked" | "expired";
 };
-export type AccessTokenPage = { tokens: AccessTokenMetadata[]; nextCursor?: string };
+export type AccessTokenPage = {
+  tokens: AccessTokenMetadata[];
+  nextCursor?: string;
+};
 export type CreatedAccessToken = AccessTokenMetadata & { token: string };
 
 export type PairingCode = {
@@ -382,45 +336,80 @@ export type PairingCode = {
 
 /** ApiError exposes the HTTP status so callers can react to 409 (stale cursor)
  * differently from a generic failure. A blocked open also carries the existing
- * launch, so the UI can offer "查看实时终端" instead of restarting it. */
+ * launch, so the UI can offer "查看实时终端" instead of restarting it. Local
+ * capabilities add a machine-readable `code` (for example `worktree_dirty`) so
+ * the UI can offer the exact next step instead of parsing Chinese text. */
 export class ApiError extends Error {
   readonly status: number;
   readonly launchId?: string;
   readonly launchStatus?: string;
   readonly retryAfter?: number;
+  readonly code?: string;
 
-  constructor(message: string, status: number, launchId?: string, launchStatus?: string, retryAfter?: number) {
+  constructor(
+    message: string,
+    status: number,
+    launchId?: string,
+    launchStatus?: string,
+    retryAfter?: number,
+    code?: string,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.launchId = launchId;
     this.launchStatus = launchStatus;
     this.retryAfter = retryAfter;
+    this.code = code;
   }
 }
 
-type ErrorBody = { error?: string; launchId?: string; status?: string };
+type ErrorBody = {
+  error?: string;
+  launchId?: string;
+  status?: string;
+  code?: string;
+};
 
 /** Only delta-seconds Retry-After is accepted; dates/overflow are not trusted. */
 export function retryAfterSeconds(value: string | null): number | undefined {
   if (!value || !/^[0-9]{1,10}$/.test(value)) return undefined;
   const seconds = Number(value);
-  return Number.isFinite(seconds) ? Math.max(1, Math.min(seconds, 3600)) : undefined;
+  return Number.isFinite(seconds)
+    ? Math.max(1, Math.min(seconds, 3600))
+    : undefined;
 }
 
 export function securityError(cause: unknown, fallback: string): string {
   if (cause instanceof ApiError && cause.status === 429) {
-    return cause.retryAfter ? `操作过于频繁，请等待 ${cause.retryAfter} 秒后重试。` : "操作过于频繁，请稍后重试。";
+    return cause.retryAfter
+      ? `操作过于频繁，请等待 ${cause.retryAfter} 秒后重试。`
+      : "操作过于频繁，请稍后重试。";
   }
-  if (cause instanceof ApiError && cause.status === 403) return "没有执行此操作的权限。";
-  if (cause instanceof ApiError && cause.status === 400) return "请求无效，请检查名称和仓库授权范围。";
+  if (cause instanceof ApiError && cause.status === 403)
+    return "没有执行此操作的权限。";
+  if (cause instanceof ApiError && cause.status === 400)
+    return "请求无效，请检查名称和仓库授权范围。";
   return fallback;
 }
 
-export async function api<T>(path: string, method = "GET", body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
+/**
+ * Shared authenticated fetch for every `/api` call that needs the session gate.
+ * It injects the logout/epoch AbortSignal, refuses to hand back responses that
+ * belong to an older identity, and routes 401s to the app's unauthorized
+ * handler. SSE (`EventSource`) and the terminal WebSocket do not go through
+ * fetch, so they keep their own probe path in `checkStreamAuthentication`.
+ */
+export async function authorizedFetch(
+  path: string,
+  init: RequestInit = {},
+  externalSignal?: AbortSignal,
+): Promise<Response> {
   const epoch = sessionEpoch();
   const controller = new AbortController();
-  const signals = [sessionSignal(), options.signal].filter((signal): signal is AbortSignal => Boolean(signal));
+  const signals = [sessionSignal(), externalSignal, init.signal].filter(
+    (signal): signal is AbortSignal => Boolean(signal),
+  );
   const abort = () => controller.abort();
   signals.forEach((signal) => {
     if (signal.aborted) abort();
@@ -428,34 +417,87 @@ export async function api<T>(path: string, method = "GET", body?: unknown, optio
   });
   try {
     const response = await fetch("/api" + path, {
-      method,
+      ...init,
       signal: controller.signal,
-      headers: method === "GET" || method === "HEAD" ? {} : { "Content-Type": "application/json" },
-      body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
     });
-    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
+    if (!sessionCurrent(epoch) || controller.signal.aborted)
+      throw new ApiError("请求已取消", 0);
+    if (!response.ok && response.status === 401 && path !== "/auth/login")
+      onUnauthorized?.();
+    return response;
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      controller.signal.aborted ||
+      !sessionCurrent(epoch)
+    ) {
+      throw new ApiError("请求已取消", 0);
+    }
+    throw cause;
+  } finally {
+    signals.forEach((signal) => signal.removeEventListener("abort", abort));
+  }
+}
+
+export async function api<T>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+  options: { signal?: AbortSignal } = {},
+): Promise<T> {
+  const epoch = sessionEpoch();
+  const signal = options.signal;
+  try {
+    const response = await authorizedFetch(
+      path,
+      {
+        method,
+        headers:
+          method === "GET" || method === "HEAD"
+            ? {}
+            : { "Content-Type": "application/json" },
+        body:
+          method === "GET" || method === "HEAD"
+            ? undefined
+            : JSON.stringify(body ?? {}),
+      },
+      signal,
+    );
     if (!response.ok) {
-      if (response.status === 401 && path !== "/auth/login") onUnauthorized?.();
       const value = (await response.json().catch(() => ({}))) as ErrorBody;
       // Credential endpoints never reflect server-provided text (which may echo input).
-      const sensitive = path.startsWith("/auth/") || path.includes("/pairing-tokens");
-      const message = response.status === 429 ? "操作过于频繁，请稍后重试。"
-        : sensitive ? (response.status === 401 ? "登录失败，请检查登录方式与凭据。" : "凭据管理操作失败。")
-        : value.error ?? `HTTP ${response.status}`;
-      throw new ApiError(message, response.status, value.launchId, value.status,
-        response.status === 429 ? retryAfterSeconds(response.headers.get("Retry-After")) : undefined);
+      const sensitive =
+        path.startsWith("/auth/") || path.includes("/pairing-tokens");
+      const message =
+        response.status === 429
+          ? "操作过于频繁，请稍后重试。"
+          : sensitive
+            ? response.status === 401
+              ? "登录失败，请检查登录方式与凭据。"
+              : "凭据管理操作失败。"
+            : (value.error ?? `HTTP ${response.status}`);
+      throw new ApiError(
+        message,
+        response.status,
+        value.launchId,
+        value.status,
+        response.status === 429
+          ? retryAfterSeconds(response.headers.get("Retry-After"))
+          : undefined,
+        value.code,
+      );
     }
-    const value = await response.json() as T;
-    if (!sessionCurrent(epoch) || controller.signal.aborted) throw new ApiError("请求已取消", 0);
+    const value = (await response.json()) as T;
+    if (!sessionCurrent(epoch) || signal?.aborted)
+      throw new ApiError("请求已取消", 0);
     return value;
   } catch (cause) {
     // The 401 handler invalidates the epoch itself; retain its HTTP status while
     // component generation guards prevent old-identity state from repainting.
-    if (cause instanceof ApiError && cause.status === 401) throw cause;
-    if (isAbortError(cause) || controller.signal.aborted || !sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
+    if (cause instanceof ApiError) throw cause;
+    if (isAbortError(cause) || signal?.aborted || !sessionCurrent(epoch))
+      throw new ApiError("请求已取消", 0);
     throw cause;
-  } finally {
-    signals.forEach((signal) => signal.removeEventListener("abort", abort));
   }
 }
 
@@ -485,9 +527,7 @@ export function cancelHandoff(id: string): Promise<Handoff> {
 
 /** Read the stored summary body and metadata. Administrator only in this slice. */
 export function fetchHandoffSummary(id: string): Promise<HandoffSummary> {
-  return api<HandoffSummary>(
-    `/hub/handoffs/${encodeURIComponent(id)}/summary`,
-  );
+  return api<HandoffSummary>(`/hub/handoffs/${encodeURIComponent(id)}/summary`);
 }
 
 /** Re-run the summary at the same source cut after summary_ready. */
@@ -516,54 +556,71 @@ let streamAuthProbe: { epoch: number; promise: Promise<boolean> } | undefined;
 export function checkStreamAuthentication(): Promise<boolean> {
   const epoch = sessionEpoch();
   if (streamAuthProbe?.epoch === epoch) return streamAuthProbe.promise;
-  const promise: Promise<boolean> = api<AuthStatus>("/auth/status").then((status) => {
-    if (!sessionCurrent(epoch)) return false;
-    if (status.mode === "hub" && !status.authenticated) {
-      onUnauthorized?.();
-      return false;
-    }
-    return true;
-  }).catch((cause) => {
-    if (cause instanceof ApiError && (cause.status === 0 || cause.status === 401)) return false;
-    throw cause;
-  }).finally(() => {
-    if (streamAuthProbe?.promise === promise) streamAuthProbe = undefined;
-  });
+  const promise: Promise<boolean> = api<AuthStatus>("/auth/status")
+    .then((status) => {
+      if (!sessionCurrent(epoch)) return false;
+      if (status.mode === "hub" && !status.authenticated) {
+        onUnauthorized?.();
+        return false;
+      }
+      return true;
+    })
+    .catch((cause) => {
+      if (
+        cause instanceof ApiError &&
+        (cause.status === 0 || cause.status === 401)
+      )
+        return false;
+      throw cause;
+    })
+    .finally(() => {
+      if (streamAuthProbe?.promise === promise) streamAuthProbe = undefined;
+    });
   streamAuthProbe = { epoch, promise };
   return promise;
-}
-
-/**
- * liveItems pages one live kind of one lineage. The projection kind is
- * history-only text; its `after` cursor is the last item seq the caller saw.
- */
-export function liveItems(
-  lineageId: string,
-  kind: "projection" | "delta",
-  after: number,
-  limit = 128,
-): Promise<LivePage> {
-  const query = `after=${after}&limit=${limit}`;
-  return api<LivePage>(
-    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/${kind}?${query}`,
-  );
-}
-
-/** Search only stored history-only projection text, with a bounded hit limit. */
-export function liveSearch(
-  lineageId: string,
-  query: string,
-  limit = 32,
-): Promise<LiveSearch> {
-  const params = new URLSearchParams({ q: query, limit: String(limit) });
-  return api<LiveSearch>(
-    `/hub/protocol/lineages/${encodeURIComponent(lineageId)}/live/search?${params}`,
-  );
 }
 
 /** The same-origin SSE endpoint of one native transcript. */
 export function sessionStreamUrl(key: string): string {
   return `/api/sessions/${encodeURIComponent(key)}/stream`;
+}
+
+/** One browser's persisted choice to pause Hub backups while it controls a
+ * session through its terminal. It is a preference, never a privilege. */
+export type ClientPolicy = { remoteOnly: boolean };
+
+async function policyError(response: Response): Promise<ApiError> {
+  const value = (await response.json().catch(() => ({}))) as ErrorBody;
+  return new ApiError(
+    value.error ?? `HTTP ${response.status}`,
+    response.status,
+  );
+}
+
+/** Read the controller's persisted remote-only preference. */
+export async function fetchClientPolicy(): Promise<ClientPolicy> {
+  const epoch = sessionEpoch();
+  const response = await authorizedFetch("/client-policy");
+  if (!response.ok) throw await policyError(response);
+  const value = (await response.json()) as ClientPolicy;
+  if (!sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
+  return { remoteOnly: Boolean(value.remoteOnly) };
+}
+
+/** Persist the controller's remote-only preference through the Hub cookie. */
+export async function updateClientPolicy(
+  remoteOnly: boolean,
+): Promise<ClientPolicy> {
+  const epoch = sessionEpoch();
+  const response = await authorizedFetch("/client-policy", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ remoteOnly }),
+  });
+  if (!response.ok) throw await policyError(response);
+  const value = (await response.json()) as ClientPolicy;
+  if (!sessionCurrent(epoch)) throw new ApiError("请求已取消", 0);
+  return { remoteOnly: Boolean(value.remoteOnly) };
 }
 
 export type TerminalInputKind = "prompt" | "interrupt";

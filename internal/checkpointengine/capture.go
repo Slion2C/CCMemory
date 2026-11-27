@@ -85,6 +85,15 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	if !w.IsGit && ws.HasRepository(ctx, item.CWD) {
 		return lineage.Checkpoint{}, fmt.Errorf("Git 仓库探测未完成")
 	}
+	// Declared supplements are excluded from the Git tree and frozen into the
+	// checkpoint CAS instead. The declaration is read before the first capture
+	// so an invalid one fails before any byte is copied.
+	plans, err := e.planSupplements(ctx, w)
+	if err != nil {
+		return lineage.Checkpoint{}, err
+	}
+	policy := e.opts.WorkspacePolicy.normalized()
+	captureOpts := WorkspaceOptions{AllowLFS: policy.AllowLFS, MaxBlobBytes: policy.MaxBlobBytes, ExcludePaths: supplementPlanPaths(plans)}
 	// Observers can freeze a consistent native package, but cannot certify an
 	// external Agent's process tree for a published workspace checkpoint.
 	observedManual := r.ManualCheckpoint && req.Mode == "live" && r.Run.ID == ""
@@ -100,7 +109,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 			ctx = gateCtx
 			defer release()
 		}
-		before, err := ws.Capture(ctx, item.CWD)
+		before, err := ws.Capture(ctx, item.CWD, captureOpts)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
@@ -116,7 +125,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		if sessions.NormalizeRemoteURL(identityURL) != w.RepoKey {
 			identityURL = w.RemoteURL
 		}
-		workspace = &sessions.WorkspaceCheckpoint{RemoteURL: ws.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded}
+		workspace = &sessions.WorkspaceCheckpoint{RemoteURL: ws.RemoteURL(ctx, item.CWD, remote), IdentityURL: identityURL, CodeBytes: before.Bytes, SourceLineage: r.LineageID, RepoKey: w.RepoKey, Commit: before.Commit, Remote: remote, Subdir: filepath.ToSlash(sub), Included: before.Included, Excluded: before.Excluded, LFSUsed: before.LFSUsed}
 	}
 	result, err := engine.Export(ctx, item, func(ctx context.Context, path, kind string) (string, error) {
 		dir := filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects")
@@ -139,12 +148,45 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 			break
 		}
 	}
-	if workspace != nil {
-		after, err := ws.Capture(ctx, item.CWD)
+	if originalMain == "" {
+		return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+	}
+	// An opaque Agent package is one structured document, not a record stream.
+	// It has to be rendered before the transcript chain can be scanned, so the
+	// pre-redaction cut check below applies only to record streams. Redacting an
+	// opaque package rewrites its bytes, and the rendered head is derived from
+	// the uploaded object on both sides, so there is no width-preserving
+	// reference to compare against here.
+	_, renderer := transcript.(sessions.PackageTranscriptRenderer)
+	opaque := renderer && stateAdapter.MainKind() == agentstate.KindOpaque
+	var originalScan lineage.TranscriptStats
+	if !opaque {
+		// Read the pre-redaction frozen copy first. It is the reference the source
+		// concurrency guard compares against, and it proves that redaction preserved
+		// the canonical head the Hub derives from the original native bytes.
+		originalScan, err = transcriptStatsFromFile(ctx, originalMain, transcript)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		if after.Commit != workspace.Commit || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+		if !originalScan.Head.Valid() || !originalScan.Complete {
+			return lineage.Checkpoint{}, lineage.ErrCheckpointLag
+		}
+	}
+	if workspace != nil {
+		// Declared supplements are frozen while the same idle window still holds
+		// the tree, so a large asset cannot change between capture and copy.
+		frozen, err := e.freezeSupplements(ctx, plans)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		after, err := ws.Capture(ctx, item.CWD, captureOpts)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
+		if after.Commit != workspace.Commit || after.LFSUsed != workspace.LFSUsed || !reflect.DeepEqual(after.Included, workspace.Included) || !reflect.DeepEqual(after.Excluded, workspace.Excluded) {
+			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
+		}
+		if err := recheckSupplements(frozen); err != nil {
 			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
 		}
 		if req.Mode == "live" {
@@ -156,6 +198,7 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
+		workspace.Supplements = supplementEntries(frozen)
 		result.Manifest.Workspace = workspace
 	}
 	// A repeated capture of unchanged files must not differ only because Export
@@ -174,8 +217,6 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	if err = atomicfile.Write(e.objectPath(result.ManifestSHA256), data); err != nil {
 		return lineage.Checkpoint{}, err
 	}
-	_, renderer := transcript.(sessions.PackageTranscriptRenderer)
-	opaque := renderer && stateAdapter.MainKind() == agentstate.KindOpaque
 	var scan lineage.TranscriptStats
 	var renderedPath string
 	objects := map[string]bool{}
@@ -200,37 +241,39 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 			defer os.Remove(renderedPath)
 			scanFile = renderedPath
 		}
-		frozen, err := os.Open(scanFile)
+		scan, err = transcriptStatsFromFile(ctx, scanFile, transcript)
 		if err != nil {
 			return lineage.Checkpoint{}, err
-		}
-		scan, err = lineage.ReadTranscriptStats(ctx, frozen, transcript)
-		closeErr := frozen.Close()
-		if err != nil {
-			return lineage.Checkpoint{}, err
-		}
-		if closeErr != nil {
-			return lineage.Checkpoint{}, closeErr
 		}
 	}
 	if !scan.Head.Valid() || !scan.Complete {
 		return lineage.Checkpoint{}, fmt.Errorf("%w：采集的记录流不完整（head=%+v complete=%v）", lineage.ErrCheckpointLag, scan.Head, scan.Complete)
 	}
-	if workspace != nil {
-		// Check the captured native boundary again after both code reads.
-		file, err := os.Open(item.File)
+	if workspace != nil && !opaque {
+		// Redaction preserves record byte widths, so the redacted frozen copy
+		// must decode to the same canonical head and the same native offsets as
+		// the original freeze. The Hub canonical history comes from the original
+		// native bytes, so a differing head would mean the package no longer
+		// describes the history it claims to cover. An opaque package is
+		// excluded: both sides render its uploaded document, and redacting the
+		// structured document is not width-preserving.
+		if scan.Cut.Offset != originalScan.Cut.Offset || scan.Head != originalScan.Head {
+			return lineage.Checkpoint{}, fmt.Errorf("脱敏后的原生记录与冻结切点不一致")
+		}
+		// Check the captured native boundary again after both code reads. Both
+		// sides compare original bytes, so a masking difference can never look
+		// like a concurrent source rewrite.
+		sourceScan, err := transcriptStatsFromFile(ctx, item.File, transcript)
 		if err != nil {
 			return lineage.Checkpoint{}, err
 		}
-		sourceScan, err := lineage.ReadTranscriptStats(ctx, file, transcript)
-		file.Close()
-		if err != nil {
-			return lineage.Checkpoint{}, err
-		}
-		if !sourceScan.Complete || sourceScan.Cut.Offset != scan.Cut.Offset || sourceScan.Head != scan.Head {
+		if !sourceScan.Complete || sourceScan.Cut != originalScan.Cut || sourceScan.Head != originalScan.Head {
 			return lineage.Checkpoint{}, agentstate.ErrSourceChanged
 		}
 	}
+	// NativeCut names the uploaded (possibly redacted) bytes the Hub verifier
+	// re-reads; CoversThrough is the canonical platform head that must equal the
+	// history head derived from the original native file.
 	cp := lineage.Checkpoint{Workspace: workspace, Manifest: result.ManifestSHA256, NativeCut: scan.Cut, CoversThrough: scan.Head, CaptureMode: req.Mode, Claim: r.Claim}
 	for hash := range objects {
 		cp.Objects = append(cp.Objects, hash)
@@ -304,6 +347,25 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 
 func (e *Engine) objectPath(digest string) string {
 	return filepath.Join(e.opts.DataDir, "runner", "checkpoint-objects", digest)
+}
+
+// transcriptStatsFromFile opens one native transcript file and returns its
+// chain stats without keeping the file open. The caller chooses whether the
+// path is the original source or a pre-redaction frozen copy.
+func transcriptStatsFromFile(ctx context.Context, path string, adapter sessions.TranscriptAdapter) (lineage.TranscriptStats, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return lineage.TranscriptStats{}, err
+	}
+	stats, readErr := lineage.ReadTranscriptStats(ctx, file, adapter)
+	closeErr := file.Close()
+	if readErr != nil {
+		return lineage.TranscriptStats{}, readErr
+	}
+	if closeErr != nil {
+		return lineage.TranscriptStats{}, closeErr
+	}
+	return stats, nil
 }
 
 // checkpointRecoverability maps a recovery report to the values the Hub accepts.

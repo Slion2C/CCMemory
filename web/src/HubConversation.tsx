@@ -8,40 +8,26 @@ import {
   type ConversationItem,
   type ToolCall,
 } from "./hubConversationModel";
-import { loadHubHistory } from "./hubHistory";
-import { useLiveRefresh } from "./liveRefresh";
+import {
+  aggregateTurns,
+  type ConversationTurn,
+} from "./conversationModel";
+import { emptyHubHistory, loadHubHistory, type HubHistoryWindow } from "./hubHistory";
+import { isAbortError } from "./authView";
 import HubComposer from "./HubComposer";
 import type { TerminalInputApi, TerminalInputState } from "./LiveTerminal";
+import {
+  EMPTY_PENDING_MESSAGES,
+  PENDING_MESSAGE_MAX_AGE_MS,
+  canonicalUserAnchor,
+  countCanonicalUserMessages,
+  pruneExpiredPendingMessages,
+  reconcilePendingMessages,
+  type PendingHubMessage,
+  type PendingMessagesUpdate,
+  type PendingSendStart,
+} from "./hubPendingMessages";
 import ToolCard from "./ToolCard";
-
-type Turn =
-  | { kind: "notice"; text: string }
-  | {
-      kind: "turn";
-      role: "user" | "agent";
-      items: Exclude<ConversationItem, { kind: "notice" }>[];
-    };
-
-function toTurns(items: ConversationItem[]): Turn[] {
-  const turns: Turn[] = [];
-  for (const item of items) {
-    if (item.kind === "notice") {
-      turns.push({ kind: "notice", text: item.text });
-      continue;
-    }
-    if (item.kind === "text" && item.role === "user") {
-      turns.push({ kind: "turn", role: "user", items: [item] });
-      continue;
-    }
-    const last = turns.at(-1);
-    if (last?.kind === "turn" && last.role === "agent") {
-      last.items.push(item);
-    } else {
-      turns.push({ kind: "turn", role: "agent", items: [item] });
-    }
-  }
-  return turns;
-}
 
 function timeLabel(time?: string): string {
   if (!time) return "";
@@ -127,64 +113,224 @@ export default function HubConversation({
   inputState,
   inputApi,
   onOpenTerminal,
+  onStart,
+  connectOnly = false,
+  pending,
+  onPendingChange,
 }: {
   id: string;
   count: number;
   running: boolean;
   runId?: string;
   agentLabel: string;
+  /** Session-level connect-only fact: no canonical history is uploaded. */
+  connectOnly?: boolean;
   inputState?: TerminalInputState;
   inputApi?: TerminalInputApi | null;
   onOpenTerminal: () => void;
+  /** Start a stopped session; the first prompt is queued and written once its
+   * terminal reports an input API. */
+  onStart?: () => void;
+  /** Local echoes of messages written to the terminal but not yet in canonical
+   * history. Owned by the workspace so a tab switch keeps them. */
+  pending?: PendingHubMessage[];
+  onPendingChange?: (update: PendingMessagesUpdate) => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]),
     [error, setError] = useState(""),
     [limit, setLimit] = useState(128);
+  const [firstPrompt, setFirstPrompt] = useState("");
+  const [queuedFirst, setQueuedFirst] = useState("");
+  const firstSend = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const scrolled = useRef(false);
+  const windowRef = useRef<HubHistoryWindow>(emptyHubHistory(id));
+  // Follow new content only while the reader is already near the bottom.
+  const followRef = useRef(true);
+  const pendingMessages = pending ?? EMPTY_PENDING_MESSAGES;
+  const updatePending = useCallback(
+    (update: PendingMessagesUpdate) => {
+      onPendingChange?.(update);
+    },
+    [onPendingChange],
+  );
 
   useEffect(() => {
     setMessages([]);
     setLimit(128);
     setError("");
-    scrolled.current = false;
+    windowRef.current = emptyHubHistory(id);
+    followRef.current = true;
   }, [id]);
 
-  const load = useCallback(
-    async (current: () => boolean) => {
-      try {
-        const out = await loadHubHistory(id, count, limit);
-        if (current()) {
-          setMessages(out);
-          setError("");
-        }
-      } catch (cause) {
-        if (current()) setError(failure(cause));
-      }
-    },
-    [id, count, limit],
-  );
-  useLiveRefresh(load, "history");
-
-  useEffect(() => {
-    if (scrolled.current || !messages.length) return;
+  const scrollToBottom = useCallback(() => {
     const element = scrollRef.current;
     if (element) element.scrollTop = element.scrollHeight;
-    scrolled.current = true;
-  }, [messages.length]);
+  }, []);
 
-  const turns = toTurns(buildConversationItems(messages, running));
+  // A paged window can slide while its length stays 128; follow the tail identity
+  // rather than the array length so new messages still scroll into view.
+  const tailKey = messages.length
+    ? `${messages.at(-1)!.role}|${messages.at(-1)!.text}|${messages.at(-1)!.time ?? ""}`
+    : "";
+  useEffect(() => {
+    if (followRef.current) scrollToBottom();
+  }, [tailKey, pendingMessages.length, scrollToBottom]);
+
+  // A stopped session accepts its first prompt before it has a terminal. Once
+  // start brings the terminal input API up, write that queued sentence exactly
+  // once (send itself acquires the input lock).
+  useEffect(() => {
+    if (!running || !inputApi || !queuedFirst || firstSend.current) return;
+    firstSend.current = true;
+    void (async () => {
+      try {
+        const acquired = await inputApi.acquire();
+        if (!acquired) return;
+        const result = await inputApi.send(queuedFirst);
+        if (result.ok) {
+          setQueuedFirst("");
+          setFirstPrompt("");
+        } else {
+          setQueuedFirst("");
+          setError(result.error || "发送失败");
+        }
+      } finally {
+        firstSend.current = false;
+      }
+    })();
+  }, [running, inputApi, queuedFirst]);
+
+  const handleSendStart = useCallback(
+    (entry: PendingSendStart) => {
+      const anchor = canonicalUserAnchor(messages);
+      followRef.current = true;
+      updatePending((current) => [
+        ...current,
+        {
+          ...entry,
+          baselineUserCount: countCanonicalUserMessages(messages),
+          anchorText: anchor?.text,
+          anchorTime: anchor?.time,
+          status: "sending",
+        },
+      ]);
+    },
+    [messages, updatePending],
+  );
+
+  const handleSendResult = useCallback(
+    (id: string, ok: boolean, finalText?: string) => {
+      updatePending((current) =>
+        ok
+          ? current.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: "sent",
+                    text: finalText?.trim() ? finalText : item.text,
+                  }
+                : item,
+            )
+          : current.filter((item) => item.id !== id),
+      );
+    },
+    [updatePending],
+  );
+
+  const submitFirstPrompt = useCallback(() => {
+    const text = firstPrompt.trim();
+    if (!text || !onStart) return;
+    setError("");
+    setQueuedFirst(text);
+    onStart();
+  }, [firstPrompt, onStart]);
+
+  // Canonical history is the only authority: once a matching record arrives the
+  // local echo is dropped, never kept beside a duplicate bubble.
+  useEffect(() => {
+    if (!pendingMessages.length) return;
+    const next = reconcilePendingMessages(
+      pendingMessages,
+      messages,
+      Date.now(),
+    );
+    if (next.length !== pendingMessages.length) updatePending(next);
+  }, [messages, pendingMessages, updatePending]);
+
+  // A timer-only command never produces a canonical record, so expiry cannot ride
+  // on a history refresh. Prune at the earliest deadline and re-arm on change.
+  useEffect(() => {
+    if (!pendingMessages.length) return;
+    const now = Date.now();
+    const pruned = pruneExpiredPendingMessages(pendingMessages, now);
+    if (pruned.length !== pendingMessages.length) {
+      updatePending(pruned);
+      return;
+    }
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const item of pendingMessages) {
+      const sentAt = new Date(item.sentAt).getTime();
+      if (Number.isFinite(sentAt)) earliest = Math.min(earliest, sentAt);
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(250, earliest + PENDING_MESSAGE_MAX_AGE_MS - now + 50);
+    const timer = window.setTimeout(() => {
+      updatePending((current) =>
+        pruneExpiredPendingMessages(current, Date.now()),
+      );
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [pendingMessages, updatePending]);
+
+  // The parent owns the "history" notification and passes the new record count
+  // down. This component only fetches the incremental tail or, when the operator
+  // grew the window, the earlier records; every request is abortable so a stale
+  // page can never overwrite the current session.
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    void loadHubHistory(
+      id,
+      count,
+      limit,
+      windowRef.current,
+      controller.signal,
+    )
+      .then((next) => {
+        if (cancelled) return;
+        windowRef.current = next;
+        setMessages(next.messages);
+        setError("");
+      })
+      .catch((cause) => {
+        if (cancelled || isAbortError(cause)) return;
+        setError(failure(cause));
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [id, count, limit]);
+
+  const turns: ConversationTurn<ConversationItem>[] = aggregateTurns(
+    buildConversationItems(messages, running),
+    (item) =>
+      item.kind === "notice"
+        ? ({ kind: "notice", text: item.text } as const)
+        : item.kind === "text" && item.role === "user"
+          ? ({ kind: "user" } as const)
+          : ({ kind: "agent" } as const),
+  );
   return (
     <section className="hub-conversation" aria-label="对话">
-      <div className="hub-conversation-note">
-        <span>来自 Hub 规范历史；恢复与接力以它为准。</span>
-        {running && (
+      {running && (
+        <div className="hub-conversation-note">
           <button type="button" onClick={onOpenTerminal}>
             <Terminal size={14} aria-hidden />
             正在运行 · 打开终端
           </button>
-        )}
-      </div>
+        </div>
+      )}
       {error && (
         <p className="banner error" role="alert">
           {error}
@@ -199,7 +345,17 @@ export default function HubConversation({
           加载更早对话
         </button>
       )}
-      <div className="hub-conversation-scroll" ref={scrollRef}>
+      <div
+        className="hub-conversation-scroll"
+        ref={scrollRef}
+        onScroll={() => {
+          const element = scrollRef.current;
+          if (!element) return;
+          followRef.current =
+            element.scrollHeight - element.scrollTop - element.clientHeight <
+            80;
+        }}
+      >
         {turns.map((turn, index) => {
           if (turn.kind === "notice") {
             return (
@@ -247,24 +403,109 @@ export default function HubConversation({
             </div>
           );
         })}
-        {!turns.length && !error && (
-          <div className="hub-conversation-empty">
-            <p>暂无已同步对话。</p>
-            <p className="panel-hint">
-              运行中可切到终端看实时输出；Runner 上传预览后可在实时投影查看。
-            </p>
+        {pendingMessages.map((item) => (
+          <div
+            className="hub-turn user pending"
+            key={item.id}
+            data-testid="hub-pending-turn"
+            data-status={item.status}
+          >
+            <div className="hub-turn-bubble">
+              {item.text
+                .replace(/\r\n?/g, "\n")
+                .split("\n")
+                .map((line, index) => (
+                  <p className="chat-text" key={index}>
+                    {line}
+                  </p>
+                ))}
+            </div>
+            <span className="hub-turn-meta">
+              你 ·{" "}
+              {item.status === "sending"
+                ? "发送中…"
+                : `已发送到终端，等待同步…${item.sentAt ? ` · ${timeLabel(item.sentAt)}` : ""}`}
+            </span>
+          </div>
+        ))}
+        {!turns.length && !pendingMessages.length && !error && (
+          <div
+            className={
+              connectOnly
+                ? "hub-conversation-empty connect-only"
+                : "hub-conversation-empty"
+            }
+            data-testid={
+              connectOnly ? "hub-connect-only-notice" : "hub-conversation-empty"
+            }
+          >
+            {connectOnly ? (
+              <>
+                <p>
+                  <strong>仅连接模式</strong>
+                  ：此会话只通过实时终端控制，不向 Hub
+                  上传对话历史与检查点。
+                </p>
+                <p>
+                  旧历史仍存在于 Hub（如有），后续产生的对话不会同步到此处。
+                </p>
+                <button type="button" onClick={onOpenTerminal}>
+                  <Terminal size={14} aria-hidden />
+                  切换到终端
+                </button>
+              </>
+            ) : (
+              <>
+                <p>目前尚无信息，请输入开始。</p>
+                <p className="hub-conversation-empty-hint">
+                  在下方输入第一句话即可开始，无需先打开终端或手动获取输入锁。
+                </p>
+              </>
+            )}
           </div>
         )}
       </div>
-      {running && inputState && (
+      {running && inputState ? (
         <HubComposer
           state={inputState}
           api={inputApi ?? null}
           sessionId={id}
           runId={runId}
+          empty={!turns.length && !pendingMessages.length}
           onOpenTerminal={onOpenTerminal}
+          onSendStart={handleSendStart}
+          onSendResult={handleSendResult}
         />
-      )}
+      ) : !connectOnly && onStart ? (
+        <div className="hub-composer" data-testid="hub-first-prompt">
+          <div className="hub-composer-row">
+            <textarea
+              rows={2}
+              value={firstPrompt}
+              placeholder="输入第一句话，发送后启动会话"
+              onChange={(event) => setFirstPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  submitFirstPrompt();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="primary hub-composer-send"
+              data-testid="hub-first-prompt-send"
+              disabled={!firstPrompt.trim()}
+              onClick={submitFirstPrompt}
+            >
+              启动并发送
+            </button>
+          </div>
+          <p className="hub-composer-hint">
+            会话未运行；发送会启动会话并把这句话写入终端。
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }

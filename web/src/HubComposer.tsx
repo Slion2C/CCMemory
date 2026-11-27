@@ -9,22 +9,25 @@ import {
   X,
 } from "lucide-react";
 import type { TerminalInputApi, TerminalInputState } from "./LiveTerminal";
+import type { PendingSendStart } from "./hubPendingMessages";
 import {
   buildAttachmentPrompt,
   errorMessage,
   materializePromptAttachment,
   uploadPromptAttachment,
-  type PromptAttachment,
 } from "./hubAttachments";
+import {
+  addHubDrafts,
+  clearHubDraftAttachments,
+  patchHubDraftAttachment,
+  removeHubDraftAttachment,
+  setHubDraftError,
+  setHubDraftText,
+  useHubDrafts,
+  type HubDraftAttachment,
+} from "./hubDrafts";
 
-type Draft = {
-  id: string;
-  file: File;
-  preview: string;
-  status: "uploading" | "ready" | "error";
-  uploaded?: PromptAttachment;
-  error?: string;
-};
+type Draft = HubDraftAttachment;
 
 const IMAGE_TYPES = /^image\/(png|jpeg|webp|gif)$/i;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -35,70 +38,89 @@ function draftID(): string {
 }
 
 /** HubComposer writes into the same PTY the terminal owns. The worker's mode
- * frame remains the only authority for whether this browser may write. */
+ * frame remains the only authority for whether this browser may write.
+ *
+ * Draft text/images/errors live in the module-level `hubDrafts` store keyed by
+ * session id: switching 对话/终端/历史 unmounts this component, and remounting
+ * must restore exactly what the user had typed. Uploads are aborted when their
+ * draft is removed or the composer unmounts; a remount restarts anything that
+ * was still uploading. */
 export default function HubComposer({
   state,
   api,
   sessionId,
   runId,
+  empty = false,
   onOpenTerminal,
+  onSendStart,
+  onSendResult,
 }: {
   state: TerminalInputState;
   api: TerminalInputApi | null;
   sessionId: string;
   runId?: string;
+  /** No canonical history or pending echo yet: invite the first sentence. */
+  empty?: boolean;
   onOpenTerminal: () => void;
+  /** Fired synchronously on send, so the conversation page can echo the message
+   * before the write reaches the PTY. */
+  onSendStart?: (entry: PendingSendStart) => void;
+  /** Fired once the write settles: ok=true carries the exact payload written to
+   * the terminal; ok=false removes the local echo. */
+  onSendResult?: (id: string, ok: boolean, finalText?: string) => void;
 }) {
-  const [text, setText] = useState("");
-  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const draftState = useHubDrafts(sessionId);
+  const { text, drafts, error } = draftState;
   const [dragActive, setDragActive] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
-  const previews = useRef<Set<string>>(new Set());
+  // One AbortController per in-flight image upload, keyed by draft id.
+  const uploads = useRef<Map<string, AbortController>>(new Map());
+  // Synchronous re-entry guard, matching ChatComposer. React state is async, so a
+  // double Enter or a second click can arrive before `busy` disables the form.
+  const inFlight = useRef(false);
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      previews.current.forEach((url) => URL.revokeObjectURL(url));
-      previews.current.clear();
-    };
-  }, []);
-
-  const connected = state.connection === "connected";
-  const locked = connected && state.writable && state.writer;
-  const uploading = drafts.some((draft) => draft.status === "uploading");
-  const failed = drafts.some((draft) => draft.status === "error");
-  const canSend =
-    !!api &&
-    !busy &&
-    connected &&
-    !uploading &&
-    !failed &&
-    (!!text.trim() || drafts.length > 0);
+  const setError = (message: string) => setHubDraftError(sessionId, message);
+  const setText = (value: string) => setHubDraftText(sessionId, value);
 
   const patchDraft = (id: string, patch: Partial<Draft>) => {
-    setDrafts((current) =>
-      current.map((draft) =>
-        draft.id === id ? { ...draft, ...patch } : draft,
-      ),
-    );
+    patchHubDraftAttachment(sessionId, id, patch);
+  };
+
+  const discardPreviews = (items: Draft[]) => {
+    items.forEach((draft) => URL.revokeObjectURL(draft.preview));
   };
 
   const upload = async (draft: Draft) => {
+    const controller = new AbortController();
+    uploads.current.get(draft.id)?.abort();
+    uploads.current.set(draft.id, controller);
     patchDraft(draft.id, { status: "uploading", error: "" });
     try {
-      const uploaded = await uploadPromptAttachment(sessionId, draft.file);
-      if (mounted.current) patchDraft(draft.id, { status: "ready", uploaded });
+      const uploaded = await uploadPromptAttachment(
+        sessionId,
+        draft.file,
+        controller.signal,
+      );
+      if (uploads.current.get(draft.id) === controller) {
+        uploads.current.delete(draft.id);
+      }
+      patchDraft(draft.id, { status: "ready", uploaded, error: "" });
     } catch (cause) {
+      if (uploads.current.get(draft.id) === controller) {
+        uploads.current.delete(draft.id);
+      }
+      // An abort means the draft was removed or the composer unmounted; the
+      // store is then either already clean or intentionally kept for a remount
+      // to retry. Never surface it as a hanging "uploading" draft error.
+      if (controller.signal.aborted) return;
       if (mounted.current) {
-        patchDraft(draft.id, {
-          status: "error",
-          error: errorMessage(cause, "图片上传失败"),
-        });
+        // A failed upload must not leave a dangling draft: drop it, revoke its
+        // preview and show the reason so the user can pick the image again.
+        const removed = removeHubDraftAttachment(sessionId, draft.id);
+        if (removed) URL.revokeObjectURL(removed.preview);
+        setError(errorMessage(cause, "图片上传失败"));
       }
     }
   };
@@ -128,7 +150,6 @@ export default function HubComposer({
       }
       totalBytes += file.size;
       const preview = URL.createObjectURL(file);
-      previews.current.add(preview);
       next.push({
         id: draftID(),
         file,
@@ -137,30 +158,33 @@ export default function HubComposer({
       });
     }
     if (!next.length) return;
-    setDrafts((current) => [...current, ...next]);
+    addHubDrafts(sessionId, next);
     next.forEach((draft) => void upload(draft));
   };
 
   const removeDraft = (id: string) => {
-    setDrafts((current) => {
-      const draft = current.find((item) => item.id === id);
-      if (draft) {
-        URL.revokeObjectURL(draft.preview);
-        previews.current.delete(draft.preview);
-      }
-      return current.filter((item) => item.id !== id);
-    });
+    uploads.current.get(id)?.abort();
+    uploads.current.delete(id);
+    const removed = removeHubDraftAttachment(sessionId, id);
+    if (removed) URL.revokeObjectURL(removed.preview);
   };
 
   const send = async () => {
-    if (!api || !canSend) return;
+    if (!api || !canSend || inFlight.current) return;
     if (drafts.length > 0 && !runId) {
       setError("当前没有可用的执行 Runner，无法写入图片");
       return;
     }
+    const entry = {
+      id: draftID(),
+      text: text.trim() ? text : drafts.length ? "正在发送图片…" : "",
+      sentAt: new Date().toISOString(),
+    };
+    let settled = false;
+    inFlight.current = true;
     setBusy(true);
     setError("");
-    setNotice("");
+    onSendStart?.(entry);
     try {
       const paths: string[] = [];
       for (const draft of drafts) {
@@ -175,26 +199,64 @@ export default function HubComposer({
       }
       const payload = paths.length ? buildAttachmentPrompt(paths, text) : text;
       const result = await api.send(payload);
+      settled = true;
       if (result.ok) {
+        onSendResult?.(entry.id, true, payload);
         setText("");
-        drafts.forEach((draft) => {
-          URL.revokeObjectURL(draft.preview);
-          previews.current.delete(draft.preview);
-        });
-        setDrafts([]);
-        setNotice(
-          paths.length ? "图片已写入 Runner，路径已发送" : "已写入终端",
-        );
-        window.setTimeout(() => setNotice(""), 3000);
+        discardPreviews(clearHubDraftAttachments(sessionId));
       } else {
+        onSendResult?.(entry.id, false);
         setError(result.error || "发送失败");
       }
     } catch (cause) {
+      settled = true;
+      onSendResult?.(entry.id, false);
       setError(errorMessage(cause, "图片写入失败"));
     } finally {
+      if (!settled) onSendResult?.(entry.id, false);
+      inFlight.current = false;
       setBusy(false);
     }
   };
+
+  const connected = state.connection === "connected";
+  const locked = connected && state.writable && state.writer;
+  const uploading = drafts.some((draft) => draft.status === "uploading");
+  const failed = drafts.some((draft) => draft.status === "error");
+  const canSend =
+    !!api &&
+    !busy &&
+    connected &&
+    !uploading &&
+    !failed &&
+    (!!text.trim() || drafts.length > 0);
+
+  useEffect(() => {
+    mounted.current = true;
+    // A remount may find drafts whose upload was aborted by the unmount; restart
+    // them so the restored draft eventually becomes ready instead of hanging.
+    for (const draft of getUploadsToResume()) {
+      void upload(draft);
+    }
+    return () => {
+      mounted.current = false;
+      for (const controller of uploads.current.values()) controller.abort();
+      uploads.current.clear();
+    };
+    // Resume exactly once per mount/session; `upload` deliberately reads the
+    // current store snapshot at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  function getUploadsToResume(): Draft[] {
+    return getCurrentDrafts().filter(
+      (draft) => draft.status === "uploading" && !uploads.current.has(draft.id),
+    );
+  }
+
+  function getCurrentDrafts(): Draft[] {
+    return draftState.drafts;
+  }
 
   return (
     <div
@@ -362,7 +424,11 @@ export default function HubComposer({
           data-testid="hub-composer-input"
           rows={2}
           value={text}
-          placeholder="输入到运行中的终端，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+          placeholder={
+            empty
+              ? "输入第一句话开始会话，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+              : "输入到运行中的终端，Enter 发送，Shift+Enter 换行；可拖入或粘贴图片"
+          }
           disabled={busy}
           onChange={(event) => setText(event.target.value)}
           onPaste={(event) => {
@@ -383,6 +449,9 @@ export default function HubComposer({
               return;
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
+              // Holding Enter must neither queue extra sends nor keep inserting
+              // newlines, so the default is suppressed before the repeat check.
+              if (event.repeat) return;
               void send();
             }
           }}
@@ -398,16 +467,17 @@ export default function HubComposer({
           {busy ? "发送中…" : "发送"}
         </button>
       </div>
+      {runId && (
+        <p className="hub-composer-hint">
+          文本写入当前终端；图片先保存到 Runner
+          工作区，再把路径随文本发送
+        </p>
+      )}
       {dragActive && (
         <div className="hub-composer-drop" aria-hidden>
           松开以附加图片
         </div>
       )}
-      <p className="hub-composer-hint">
-        输入直接写入运行中的终端；对话记录同步后才会出现在上方。图片会保存到
-        Runner 工作区，是否识别取决于 Agent 能力。
-        {notice && ` ${notice}`}
-      </p>
       {error && (
         <p
           className="banner error"

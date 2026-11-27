@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildServerBinary,
   createWorkspace,
+  openSessionHistory,
   removeWorkspace,
   startServer,
   stopServer,
@@ -183,7 +184,10 @@ test("窄屏会话导航作为抽屉；键盘可退出，选中后右侧占满�
     .click();
   await expect(nav).toBeHidden();
   await expect(page.getByTestId("session-panel")).toBeVisible();
-  await page.getByTestId("panel-tab-history").click();
+  // Re-open the catalog to reach the selected card's history menu entry.
+  await toggle.click();
+  await expect(nav).toBeVisible();
+  await openSessionHistory(page);
   await expect(page.getByTestId("history-panel")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
@@ -192,3 +196,5 @@ test("窄屏会话导航作为抽屉；键盘可退出，选中后右侧占满�
     390,
   );
 });
+
+

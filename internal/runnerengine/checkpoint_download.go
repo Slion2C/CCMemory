@@ -12,6 +12,14 @@ import (
 	"agentrepo/internal/transport/hubclient"
 )
 
+// CheckpointDownloader is the authenticated object reader for one lineage. Both
+// the native restore and the workspace supplement restore use it, so the Hub
+// authorization scope is built in exactly one place.
+func CheckpointDownloader(dataDir, hubURL, token, lineageID string) func(context.Context, string, string) error {
+	client := &hubclient.BlobClient{HubURL: hubURL, Token: token, DownloadPrefix: "/api/hub/sessions/" + lineageID + "/objects/"}
+	return CachedCheckpointDownload(dataDir, client)
+}
+
 // Reuse verified content-addressed objects between restores. Staging remains
 // temporary; an unchanged native object is not downloaded for every new Run.
 func CachedCheckpointDownload(dataDir string, client *hubclient.BlobClient) func(context.Context, string, string) error {

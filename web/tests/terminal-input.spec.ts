@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   buildServerBinary,
   createWorkspace,
+  openSessionHistory,
   removeWorkspace,
   spawnWorker,
   startServer,
@@ -278,13 +279,18 @@ test("Ctrl+C 按钮发送 0x03 并中断运行中的 Agent", async ({ page }) =>
   await expect(terminal).toContainText("ECHO:after-interrupt");
 });
 
-test("尺寸显式作用于共享 PTY，窗口变化不自动调整", async ({ page }) => {
+test("进入终端自动调整一次，页内窗口变化不自动调整，显式调整仍生效", async ({
+  page,
+}) => {
   await openTerminal(page);
 
   await page.getByTestId("input-toggle").click();
   await expect(page.getByTestId("terminal-status")).toContainText("网页输入已开启");
   const sizeLabel = page.getByTestId("resize-terminal");
   await expect(sizeLabel).toBeVisible();
+  // The automatic fit on entering the terminal settles before we record the
+  // size this test treats as the baseline.
+  await page.waitForTimeout(500);
 
   let cols = Number(await sizeLabel.getAttribute("data-cols"));
   let rows = Number(await sizeLabel.getAttribute("data-rows"));
@@ -301,7 +307,7 @@ test("尺寸显式作用于共享 PTY，窗口变化不自动调整", async ({ p
   await page.waitForTimeout(500);
   await expect(sizeLabel).toHaveAttribute("data-cols", String(cols));
 
-  // Only the explicit action applies the fitted web size to the PTY.
+  // The explicit action applies the new fitted web size to the PTY.
   await page.getByTestId("resize-terminal").click();
   await expect
     .poll(async () => Number(await sizeLabel.getAttribute("data-cols")))
@@ -355,12 +361,7 @@ test("两个可写窗口串行输入，并显示“另一个窗口正在输入�
   await second.close();
 });
 
-test("网页连接只读取 PTY 尺寸，不静默调整；只有“调整尺寸”才改变它", async ({
-  page,
-}) => {
-  // Record the shared PTY size from the native side before any browser
-  // attaches. A connect-time size frame used to resize the native console
-  // silently, which the user never asked for.
+test("进入终端自动按可见视口调整共享 PTY", async ({ page }) => {
   const sizeLines = () =>
     [...readNativeLog().matchAll(/SIZE:(\d+) (\d+)/g)].map(
       (match) => `${match[1]} ${match[2]}`,
@@ -372,26 +373,94 @@ test("网页连接只读取 PTY 尺寸，不静默调整；只有“调整尺寸
   await openTerminal(page);
   const sizeLabel = page.getByTestId("resize-terminal");
   await expect(sizeLabel).toBeVisible();
-  const [beforeCols, beforeRows] = before.split(" ");
+  await page.waitForTimeout(600);
 
-  // The view mirrors the PTY's current size instead of pushing the browser's
-  // fitted size into it.
-  await expect(sizeLabel).toHaveAttribute("data-cols", beforeCols);
-  await expect(sizeLabel).toHaveAttribute("data-rows", beforeRows);
-
-  const connectedChecks = sizeLines().length;
+  // Entering the terminal fits the web panel to the shared PTY once.
   worker!.process.stdin!.write("size\r");
-  await expect.poll(() => sizeLines().length).toBeGreaterThan(connectedChecks);
-  expect(sizeLines().at(-1)).toBe(before);
+  const afterOpen = sizeLines().length;
+  await expect.poll(() => sizeLines().length).toBeGreaterThan(afterOpen);
+  const applied = sizeLines().at(-1)!;
+  expect(applied).not.toBe(before);
+  expect(
+    `${await sizeLabel.getAttribute("data-cols")} ${await sizeLabel.getAttribute("data-rows")}`,
+  ).toBe(applied);
 
-  // Only the explicit action applies the fitted browser size to the PTY.
-  await page.getByTestId("resize-terminal").click();
-  await expect
-    .poll(async () => Number(await sizeLabel.getAttribute("data-cols")))
-    .not.toBe(Number(beforeCols));
-  const applied = `${await sizeLabel.getAttribute("data-cols")} ${await sizeLabel.getAttribute("data-rows")}`;
-  const afterClick = sizeLines().length;
+  // A later viewport change while the terminal stays open is not applied.
+  await page.setViewportSize({ width: 980, height: 720 });
+  await page.waitForTimeout(500);
+  const afterResize = sizeLines().length;
   worker!.process.stdin!.write("size\r");
-  await expect.poll(() => sizeLines().length).toBeGreaterThan(afterClick);
+  await expect.poll(() => sizeLines().length).toBeGreaterThan(afterResize);
   expect(sizeLines().at(-1)).toBe(applied);
 });
+
+test("断连后输入锁与可写状态同步清零，不再接受输入", async ({ page }) => {
+  await openTerminal(page);
+  await page.getByTestId("input-toggle").click();
+  await expect(page.getByTestId("terminal-status")).toContainText(
+    "网页输入已开启",
+  );
+  await expect(page.getByTestId("send-ctrl-c")).toBeEnabled();
+
+  // Killing the worker closes the browser WebSocket. The close handler must
+  // clear writable/writer synchronously instead of leaving a stale lock bit.
+  await stopWorker(worker);
+  worker = undefined;
+  await expect(page.getByTestId("terminal-status")).toContainText(
+    "连接已断开",
+  );
+  await expect(page.getByTestId("input-toggle")).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+  await expect(page.getByTestId("input-toggle")).toBeDisabled();
+  await expect(page.getByTestId("send-ctrl-c")).toBeDisabled();
+  await expect(page.getByTestId("resize-terminal")).toBeDisabled();
+
+  // A keystroke after the close must not reopen input or reach the PTY.
+  await page.locator(".terminal-host").click();
+  await page.keyboard.type("after-close\r");
+  await page.waitForTimeout(400);
+  await expect(page.getByTestId("terminal-status")).toContainText(
+    "连接已断开",
+  );
+  await expect(page.locator(".xterm-rows")).not.toContainText(
+    "ECHO:after-close",
+  );
+});
+
+test("Local 切到历史再切回终端会标记隐藏态并保持 PTY 内容", async ({
+  page,
+}) => {
+  await openTerminal(page);
+  await page.getByTestId("input-toggle").click();
+  await expect(page.getByTestId("terminal-status")).toContainText(
+    "网页输入已开启",
+  );
+  await page.locator(".terminal-host").click();
+  await page.keyboard.type("tab-return\r");
+  await expect(page.locator(".xterm-rows")).toContainText("ECHO:tab-return");
+
+  // The panel keeps the PTY mounted on other tabs; the live view must be told it
+  // is hidden (no focus stealing) and refresh when it becomes visible again.
+  await openSessionHistory(page);
+  await expect(page.getByTestId("live-terminal")).toHaveAttribute(
+    "data-hidden",
+    "true",
+  );
+  await expect(page.getByTestId("terminal-host")).toBeHidden();
+
+  await page.getByTestId("panel-tab-terminal").click();
+  await expect(page.getByTestId("live-terminal")).toHaveAttribute(
+    "data-hidden",
+    "false",
+  );
+  await expect(page.getByTestId("terminal-host")).toBeVisible();
+  await expect(page.locator(".xterm-rows")).toContainText("ECHO:tab-return");
+  await expect(page.getByTestId("terminal-status")).toContainText(
+    "网页输入已开启",
+  );
+});
+
+
+

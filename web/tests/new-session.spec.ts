@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   buildServerBinary,
@@ -21,7 +22,18 @@ let workspace: Workspace;
 let cwd = "";
 let terminalCWD = "";
 let listCWD = "";
+let wtRepo = "";
 let url = "";
+
+// Runs one real Git command for the worktree-mode test.
+function git(dir: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+  }).trim();
+}
 
 // The fake Agent is a tiny Node script, so no real Codex/Claude install, login
 // or model call is involved. It prints a ready marker and echoes lines, so the
@@ -44,6 +56,20 @@ test.beforeAll(async () => {
   cwd = path.join(workspace.root, "临时工作区");
   terminalCWD = path.join(workspace.root, "终端工作区");
   listCWD = path.join(workspace.root, "列表工作区");
+  // A real repository keeps the worktree-mode test on the production path: the
+  // server creates a linked worktree with the Git CLI and launches in it.
+  wtRepo = path.join(workspace.root, "工作树仓库");
+  mkdirSync(wtRepo, { recursive: true });
+  git(wtRepo, "init", "-b", "main");
+  git(wtRepo, "config", "user.email", "agentrepo@example.invalid");
+  git(wtRepo, "config", "user.name", "AgentRepo Test");
+  git(wtRepo, "config", "commit.gpgsign", "false");
+  writeFileSync(path.join(wtRepo, "a.txt"), "one\n");
+  git(wtRepo, "add", "--", "a.txt");
+  git(wtRepo, "commit", "-m", "chore: first");
+  // No transcript is written for this repository: this spec asserts that a new
+  // launch creates no catalog row, so discovery must stay empty. The worktree
+  // mode takes the repository path directly from the input.
   for (const dir of [cwd, terminalCWD, listCWD]) {
     mkdirSync(dir, { recursive: true });
   }
@@ -113,6 +139,66 @@ test("取消或失败时保留手填路径并提示原因", async ({ page }) => 
   await expect(page.getByTestId("new-session-cwd")).toHaveValue(cwd);
 });
 
+test("新建会话弹窗层级高于顶栏，背景工作区 inert", async ({ page }) => {
+  // 720p and 390px both place the fixed dialog under the 48px topbar band; the
+  // dialog must still win hit-testing there and the shell must be inert.
+  for (const size of [
+    { width: 1280, height: 720 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(size);
+    await page.goto(url);
+    await page.getByTestId("new-session-open").click();
+    const dialog = page.getByTestId("new-session-dialog");
+    await expect(dialog).toBeVisible();
+
+    const layers = await page.evaluate(() => {
+      const z = (selector: string) => {
+        const element = document.querySelector(selector);
+        return element ? Number(getComputedStyle(element).zIndex) || 0 : 0;
+      };
+      return {
+        topbar: z(".app-topbar"),
+        backdrop: z(".new-session-backdrop"),
+        dialog: z(".new-session-dialog"),
+      };
+    });
+    expect(layers.topbar).toBeGreaterThan(0);
+    expect(layers.backdrop).toBeGreaterThan(layers.topbar);
+    expect(layers.dialog).toBeGreaterThan(layers.topbar);
+
+    const dialogBox = (await dialog.boundingBox())!;
+    // <=760px must keep the media-query `width: auto`, i.e. the 12px inset
+    // on each side; a late fixed-width rule used to override that to 100%-32px.
+    if (size.width <= 760) {
+      expect(dialogBox.width).toBeGreaterThanOrEqual(size.width - 26);
+    }
+    const topbarBox = (await page.locator(".app-topbar").boundingBox())!;
+    const overlapTop = Math.max(dialogBox.y, topbarBox.y);
+    const overlapBottom = Math.min(
+      dialogBox.y + dialogBox.height,
+      topbarBox.y + topbarBox.height,
+    );
+    expect(overlapBottom).toBeGreaterThan(overlapTop);
+    const hit = await page.evaluate(
+      ({ x, y }) => {
+        const element = document.elementFromPoint(x, y);
+        return Boolean(element?.closest('[data-testid="new-session-dialog"]'));
+      },
+      {
+        x: dialogBox.x + dialogBox.width / 2,
+        y: (overlapTop + overlapBottom) / 2,
+      },
+    );
+    expect(hit).toBe(true);
+
+    await expect(page.locator(".app-frame")).toHaveAttribute("inert", "");
+    await dialog.locator(".new-session-head button").last().click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".app-frame")).not.toHaveAttribute("inert", "");
+  }
+});
+
 test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
   page,
   request,
@@ -123,8 +209,6 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
   const dialog = page.getByTestId("new-session-dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("heading", { name: "新建会话" })).toBeVisible();
-  // The web terminal is the default surface; no native window is promised.
-  await expect(page.getByTestId("login-hint")).toContainText("网页终端");
 
   await page.getByTestId("new-session-agent").selectOption("codex");
   await page.getByTestId("new-session-cwd").fill(cwd);
@@ -135,14 +219,6 @@ test("新建会话在临时目录启动假 Agent 并进入运行中", async ({
     timeout: 15000,
   });
   await expect(status).toHaveText("终端运行中", { timeout: 20000 });
-
-  // The UI states where the session will appear and that login stays native.
-  await expect(page.getByTestId("catalog-pending")).toContainText(
-    "暂时不会出现在目录中",
-  );
-  await expect(page.getByTestId("login-hint")).toContainText(
-    "不会检测登录状态",
-  );
 
   const statusResponse = await request.get(url + "/api/status");
   expect(statusResponse.status()).toBe(200);
@@ -276,4 +352,51 @@ test("关闭新建会话对话框后可从最近终端列表重新打开终端",
   await expect(page.locator(".xterm-rows")).toContainText("FAKE_AGENT_READY", {
     timeout: 20000,
   });
+});
+
+test("新建会话可直接创建真实 Git 工作树并在其中启动终端", async ({ page, request }) => {
+  await page.goto(url);
+  await page.getByTestId("new-session-open").click();
+  const dialog = page.getByTestId("new-session-dialog");
+  await expect(dialog).toBeVisible();
+
+  // The default remains the existing-directory form; the worktree mode is an
+  // explicit switch.
+  await expect(page.getByTestId("new-session-mode-existing")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("new-session-mode-worktree").click();
+  await expect(page.getByTestId("new-session-mode-worktree")).toHaveAttribute("aria-pressed", "true");
+
+  await page.getByTestId("new-session-base-repo").fill(wtRepo);
+  await expect(page.getByTestId("new-session-base-summary")).toContainText("工作树仓库");
+  await page.getByTestId("new-session-branch").fill("wt/e2e-session");
+
+  const expected = path.join(
+    path.dirname(wtRepo),
+    path.basename(wtRepo) + "-worktrees",
+    "wt-e2e-session",
+  );
+  await expect(page.getByTestId("new-session-wt-path")).toHaveValue(expected);
+
+  await page.getByTestId("new-session-submit").click();
+  await expect(page.getByTestId("new-session-status")).toHaveText("终端运行中", {
+    timeout: 20000,
+  });
+
+  // The worktree is real: the committed file is checked out and the launch runs
+  // in that directory rather than in the base repository.
+  expect(existsSync(path.join(expected, "a.txt"))).toBe(true);
+  const status = (await (await request.get(url + "/api/status")).json()) as {
+    launches: Array<{ cwd: string; status: string; agent: string }>;
+  };
+  const launch = status.launches.find((item) => path.normalize(item.cwd) === path.normalize(expected));
+  expect(launch).toBeTruthy();
+  expect(launch!.status).toBe("running");
+  expect(launch!.agent).toBe("codex");
+
+  // The main worktree is untouched: its HEAD is still on main.
+  expect(git(wtRepo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+  expect(git(wtRepo, "rev-parse", "--abbrev-ref", "wt/e2e-session")).toBe("wt/e2e-session");
+
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 });

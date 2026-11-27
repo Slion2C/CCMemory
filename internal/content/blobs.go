@@ -385,6 +385,25 @@ func (b *Blobs) Init(ctx context.Context, spec BlobSpec, caller BlobCaller) (Upl
 	return b.state(ctx, upload)
 }
 
+// UploadScope reports the owner device and session key recorded when an upload
+// was admitted. It is read-only and deliberately does not authorize the caller
+// or evaluate expiry: transport uses it only to choose which exact session
+// authorizer to consult. A missing or malformed id is reported as ok=false with
+// no error, so the caller keeps the historical fallback path.
+func (b *Blobs) UploadScope(ctx context.Context, uploadID string) (ownerDeviceID, sessionKey string, ok bool, err error) {
+	if !uploadIDPattern.MatchString(uploadID) {
+		return "", "", false, nil
+	}
+	upload, found, err := b.store.GetBlobUpload(ctx, uploadID)
+	if err != nil {
+		return "", "", false, err
+	}
+	if !found {
+		return "", "", false, nil
+	}
+	return upload.OwnerDeviceID, upload.SessionKey, true, nil
+}
+
 // Status reports which parts are safely stored and can be skipped.
 func (b *Blobs) Status(ctx context.Context, uploadID string, caller BlobCaller) (UploadState, error) {
 	if !uploadIDPattern.MatchString(uploadID) {
@@ -700,7 +719,12 @@ func (b *Blobs) VerifyObject(ctx context.Context, sha256 string) (VerifyObject, 
 		report.Detail = "对象哈希不符"
 	default:
 		report.OK = true
-		_ = b.store.ReverifyBlobObject(ctx, sha256, b.now())
+		// Record the successful check so retention/pruning can trust verified_at.
+		// The bytes are valid, but a failed audit write must not look like a
+		// successful verification to the caller.
+		if err := b.store.ReverifyBlobObject(ctx, sha256, b.now()); err != nil {
+			return report, fmt.Errorf("内容对象校验通过但无法记录校验结果：%w", err)
+		}
 	}
 	return report, nil
 }

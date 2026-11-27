@@ -11,3 +11,4 @@
 *.test
 *.tsbuildinfo
 .playwright-mcp/
+/agentrepo.exe

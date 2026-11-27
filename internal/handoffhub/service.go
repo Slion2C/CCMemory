@@ -17,10 +17,15 @@ import (
 )
 
 // TargetLineageCreator creates the empty target lineage for a confirmed
-// handoff. app implements it through the lineage authority; the Hub service
-// never writes protocol_lineages itself.
+// handoff, and discards it when the confirmation cannot be recorded. app
+// implements it through the lineage authority; the Hub service never writes
+// protocol_lineages itself.
 type TargetLineageCreator interface {
 	CreateHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, targetAgent, expectedSourceHead string) error
+	// DiscardHandoffTarget removes an empty target lineage that no handoff
+	// record references. Implementations must refuse a lineage that already has
+	// a copy, history or run, so a concurrent bind is never discarded.
+	DiscardHandoffTarget(ctx context.Context, caller handoff.Caller, sourceLineageID, targetLineageID, expectedSourceHead string) error
 }
 
 // TargetBinder binds a target device's native copy to the target lineage and
@@ -101,6 +106,12 @@ func (s *Service) Create(ctx context.Context, caller handoff.Caller, in handoff.
 			return handoff.Record{}, handoff.ErrSourceNotBound
 		}
 		return handoff.Record{}, fmt.Errorf("无法确认源会话：%w", err)
+	}
+	// A connect-only source kept its conversation and native files on the
+	// device. A cross-machine handoff would create an empty target lineage, so
+	// refuse before any record or source stop exists.
+	if source.ConnectOnly {
+		return handoff.Record{}, fmt.Errorf("%w：connect-only 会话仅支持实时遥控，不能跨机交接", handoff.ErrInvalidRequest)
 	}
 	// Reject an unsupported direction before any record or source stop exists,
 	// instead of stopping it and failing during the summary.
@@ -319,6 +330,7 @@ func (s *Service) Confirm(ctx context.Context, caller handoff.Caller, id string)
 	if !caller.Admin {
 		return handoff.Record{}, handoff.ErrForbidden
 	}
+	var lastRecord handoff.Record
 	for attempt := 0; attempt < 3; attempt++ {
 		record, err := s.repo.Handoff(ctx, id)
 		if err != nil {
@@ -331,9 +343,16 @@ func (s *Service) Confirm(ctx context.Context, caller handoff.Caller, id string)
 		default:
 			return handoff.Record{}, fmt.Errorf("%w：只有 summary_ready 可确认，当前 %q", handoff.ErrInvalidTransition, record.Status)
 		}
+		// Apply the same path rule the target device's ValidateHandoffBinding
+		// applies before any target lineage exists. A record created by an older
+		// program or a hand-edited row must not create an unbindable lineage.
+		if err := validateTargetBinding(record); err != nil {
+			return handoff.Record{}, err
+		}
 		if record.TargetLineageID == "" {
 			record.TargetLineageID = targetLineageID(record)
 		}
+		lastRecord = record
 		if s.targets == nil {
 			return handoff.Record{}, errors.New("Hub 未配置目标谱系创建能力")
 		}
@@ -360,11 +379,16 @@ func (s *Service) Confirm(ctx context.Context, caller handoff.Caller, id string)
 			if errors.Is(err, handoff.ErrConflict) {
 				continue
 			}
-			return handoff.Record{}, err
+			// The target lineage exists but the handoff record was not advanced.
+			// Explicitly roll back the still-unreferenced lineage, leaving the
+			// record in its retryable summary_ready state.
+			return handoff.Record{}, errors.Join(err, s.discardUnreferencedTarget(ctx, caller, record))
 		}
 		return next, nil
 	}
-	return handoff.Record{}, handoff.ErrConflict
+	// Guarded updates kept losing: keep the target lineage only if another
+	// confirmation advanced the record and now references it.
+	return handoff.Record{}, errors.Join(handoff.ErrConflict, s.discardUnreferencedTarget(ctx, caller, lastRecord))
 }
 
 // Retry resumes a failed handoff at the stage its failure code permits. It is
@@ -443,13 +467,54 @@ func normalizeCreate(in handoff.CreateRequest, agents Agents) (handoff.CreateReq
 	if agents == nil || !agents.Supported(in.TargetAgent) {
 		return in, fmt.Errorf("%w：不支持的目标 Agent %q", handoff.ErrInvalidRequest, in.TargetAgent)
 	}
-	if in.TargetCwd == "" || len(in.TargetCwd) > 4096 || !absolutePath(in.TargetCwd) || handoff.HasControl(in.TargetCwd) {
+	if in.TargetCwd == "" || !handoff.ValidPath(in.TargetCwd, handoff.MaxHandoffPathBytes) ||
+		!absolutePath(in.TargetCwd) {
 		return in, fmt.Errorf("%w：目标工作目录必须是绝对路径", handoff.ErrInvalidRequest)
 	}
 	if in.RequestID != "" && !handoff.ValidText(in.RequestID, 128) {
 		return in, fmt.Errorf("%w：请求编号无效", handoff.ErrInvalidRequest)
 	}
 	return in, nil
+}
+
+// validateTargetBinding pre-checks the persisted target fields Confirm requires
+// before it creates the target lineage. It mirrors Create's path validation and
+// the target device's ValidateHandoffBinding CWD rule (non-empty absolute path,
+// up to handoff.MaxHandoffPathBytes, no NUL/control bytes).
+func validateTargetBinding(record handoff.Record) error {
+	if !handoff.ValidPath(record.TargetCwd, handoff.MaxHandoffPathBytes) || !absolutePath(record.TargetCwd) {
+		return fmt.Errorf("%w：目标工作目录必须是绝对路径", handoff.ErrInvalidRequest)
+	}
+	return nil
+}
+
+// discardUnreferencedTarget compensates a confirmation whose target lineage was
+// created but whose handoff record could not be advanced. It re-reads the record
+// first: once any writer references this target lineage, or the record moved
+// into target_creating/ready, the lineage belongs to that writer and is kept.
+// A cancelled or failed record that still references no lineage is also safe to
+// clean up. Failure to roll back is returned; a later retry stays idempotent on
+// the same deterministic lineage id.
+func (s *Service) discardUnreferencedTarget(ctx context.Context, caller handoff.Caller, record handoff.Record) error {
+	if s.targets == nil || record.TargetLineageID == "" {
+		return nil
+	}
+	current, err := s.repo.Handoff(ctx, record.ID)
+	if err != nil {
+		return nil
+	}
+	if current.TargetLineageID != "" {
+		return nil
+	}
+	switch current.Status {
+	case handoff.StatusSummaryReady, handoff.StatusCancelled, handoff.StatusFailed:
+	default:
+		return nil
+	}
+	if err := s.targets.DiscardHandoffTarget(ctx, caller, current.SourceLineageID, record.TargetLineageID, current.SourceHead); err != nil {
+		return fmt.Errorf("回滚未绑定的目标谱系失败：%w", err)
+	}
+	return nil
 }
 
 // absolutePath accepts an absolute path for the target Runner's platform, not

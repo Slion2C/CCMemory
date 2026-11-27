@@ -100,10 +100,15 @@ type ExecutionRequest struct {
 
 // ExecutionStore serializes the transition and its durable write in one
 // transaction. History fencing must use the same writer transaction boundary.
+//
+// VerifyControl is the read-only twin of Control: it must not open the write
+// transaction. The HTTP terminal hot path uses it to validate the ownership and
+// input-lock predicates before a network write that cannot run inside SQLite.
 type ExecutionStore interface {
 	ChangeExecution(context.Context, string, func(*ExecutionView) error) (ExecutionView, error)
 	ReadExecution(context.Context, string) (ExecutionView, error)
 	ListExecutions(context.Context) ([]ExecutionView, error)
+	VerifyControl(context.Context, string, ExecutionRequest) error
 }
 
 type Executions struct{ store ExecutionStore }
@@ -308,28 +313,88 @@ func (s *Executions) Control(ctx context.Context, key string, q ExecutionRequest
 	return err
 }
 
+// VerifyControl validates exactly the predicates Control applies, but reads the
+// execution store without opening its write transaction. It exists for callers
+// that must forward a terminal frame to another process after checking the
+// input lease: the network write must never run inside the store's writer
+// transaction. Callers that need the check to remain authoritative until the
+// write completes must serialize the write with the same lock that guards their
+// in-memory copy of the lease and re-check it immediately before writing.
+func (s *Executions) VerifyControl(ctx context.Context, key string, q ExecutionRequest) error {
+	if key == "" || len(key) > 256 {
+		return ErrExecutionConflict
+	}
+	return s.store.VerifyControl(ctx, key, q)
+}
+
+// CheckControl validates a control request against an already projected view.
+// The reducer's control action only validates; it never mutates the view, so a
+// read-only caller can run it on a throw-away projection.
+func (e *ExecutionView) CheckControl(q ExecutionRequest) error {
+	q.Action = "control"
+	return e.apply(q)
+}
+
 func (e *ExecutionView) clearInput() { e.InputVersion++; e.InputHolder = "" }
+
+// recoveryTargets reports whether a reconnect of wantDevice/wantRuntime owns
+// this Run or transfer target. An empty target matches every device; an empty
+// runtime matches every runtime of the named device.
+func recoveryTargets(wantDevice, wantRuntime, device, runtime string) bool {
+	return wantDevice == "" || (device == wantDevice && (wantRuntime == "" || runtime != wantRuntime))
+}
+
+// recoverChange reports whether Recover must open a writer transaction for this
+// projected execution. It mirrors the recovery reducer without mutating the
+// view: only a current Run that would actually move to stop_unknown (not
+// stopped, not already unknown) or a transfer a disconnected device must fail
+// needs a durable write.
+func (e *ExecutionView) recoverChange(deviceID, runtimeID string) bool {
+	r := e.Runs[e.CurrentRun]
+	// A Run whose runtime generation already moved is not reconciled again.
+	if r.RuntimeGeneration > 0 {
+		return false
+	}
+	if t := e.Transfer; t != nil && (t.Phase == "target" || t.Phase == "importing") && recoveryTargets(deviceID, runtimeID, t.Target.DeviceID, t.Target.RuntimeID) {
+		return true
+	}
+	return recoveryTargets(deviceID, runtimeID, r.DeviceID, r.RuntimeID) && r.ID != "" && r.State != RunStopped && r.State != RunUnknown
+}
+
+// applyRecover performs exactly the transitions recoverChange reports. It never
+// invents stop evidence, so a ready handoff keeps its already durable evidence.
+func (e *ExecutionView) applyRecover(deviceID, runtimeID string) {
+	r := e.Runs[e.CurrentRun]
+	if r.RuntimeGeneration > 0 {
+		return
+	}
+	if t := e.Transfer; t != nil && (t.Phase == "target" || t.Phase == "importing") && recoveryTargets(deviceID, runtimeID, t.Target.DeviceID, t.Target.RuntimeID) {
+		t.Phase = "failed"
+		t.Error = "目标 Runner 连接中断，请上线后按原交接重试"
+	}
+	if recoveryTargets(deviceID, runtimeID, r.DeviceID, r.RuntimeID) && r.ID != "" && r.State != RunStopped && r.State != RunUnknown {
+		_ = e.apply(ExecutionRequest{Action: "unknown"})
+	}
+}
 
 // Recover never treats a service restart, disconnect or changed runtime as a
 // stop acknowledgement. Ready handoffs keep their already durable evidence.
+//
+// It projects every committed state on the store's read path first and only
+// opens a writer transaction for the executions the projected state says must
+// change. A startup recovery pass therefore no longer rewrites the whole lineage
+// table once per device/runtime recovery call.
 func (s *Executions) Recover(ctx context.Context, deviceID, runtimeID string) error {
 	all, err := s.List(ctx)
 	if err != nil {
 		return err
 	}
-	for _, e := range all {
-		_, err = s.store.ChangeExecution(ctx, e.Key, func(current *ExecutionView) error {
-			r := current.Runs[current.CurrentRun]
-			if r.RuntimeGeneration > 0 {
-				return nil
-			}
-			if t := current.Transfer; t != nil && (t.Phase == "target" || t.Phase == "importing") && (deviceID == "" || (t.Target.DeviceID == deviceID && (runtimeID == "" || t.Target.RuntimeID != runtimeID))) {
-				t.Phase = "failed"
-				t.Error = "目标 Runner 连接中断，请上线后按原交接重试"
-			}
-			if deviceID == "" || (r.DeviceID == deviceID && (runtimeID == "" || r.RuntimeID != runtimeID)) {
-				return current.apply(ExecutionRequest{Action: "unknown"})
-			}
+	for _, view := range all {
+		if !view.recoverChange(deviceID, runtimeID) {
+			continue
+		}
+		_, err = s.store.ChangeExecution(ctx, view.Key, func(current *ExecutionView) error {
+			current.applyRecover(deviceID, runtimeID)
 			return nil
 		})
 		if err != nil {

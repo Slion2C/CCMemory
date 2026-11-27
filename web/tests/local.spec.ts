@@ -7,6 +7,7 @@ import {
   createWorkspace,
   delay,
   hashFile,
+  openSessionHistory,
   removeWorkspace,
   spawnWorker,
   startServer,
@@ -199,10 +200,10 @@ test("点击会话打开历史面板，并向前分页且不重复", async ({ pa
   await page.goto(url);
 
   // Clicking a card opens the right-hand panel on its default 终端 tab; the
-  // history view is the 历史 tab, not a second drawer.
+  // history opens from the card menu, not a second drawer.
   await page.getByTestId("session-card").locator(".session-select").click();
   await expect(page.getByTestId("session-panel")).toBeVisible();
-  await page.getByTestId("panel-tab-history").click();
+  await openSessionHistory(page);
   const panel = page.getByTestId("history-panel");
   await expect(panel).toBeVisible();
   await expect(panel.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
@@ -236,7 +237,7 @@ test("点击会话打开历史面板，并向前分页且不重复", async ({ pa
 test("历史游标失效时重置到最新一页并给出提示", async ({ page }) => {
   await page.goto(url);
   await page.getByTestId("session-card").locator(".session-select").click();
-  await page.getByTestId("panel-tab-history").click();
+  await openSessionHistory(page);
   await expect(page.getByTestId("load-older")).toBeVisible();
   await expect(page.getByText("历史消息第 59 条", { exact: false })).toBeVisible();
 
@@ -274,9 +275,9 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
   );
 
   // Cross-feature: the same UI build opens the renamed session in the panel's
-  // 历史 tab.
+  // history view from the card menu.
   await page.getByTestId("session-card").locator(".session-select").click();
-  await page.getByTestId("panel-tab-history").click();
+  await openSessionHistory(page);
   const history = page.getByTestId("history-panel");
   await expect(history).toBeVisible();
   await expect(
@@ -284,6 +285,8 @@ test("重命名、收藏、隐藏与恢复会保存管理属性", async ({ page 
   ).toBeVisible();
   await page.getByTestId("panel-close").click();
   await expect(page.getByTestId("session-panel")).toHaveCount(0);
+  // The history action closed the card menu; reopen it for the metadata actions.
+  await page.getByTestId("session-card").locator(".session-options").click();
 
   // Favorite shows its current state and pins the card.
   const favorite = page.getByTestId("favorite-toggle");
@@ -446,3 +449,4 @@ test("损坏记录显示可忽略的扫描提示且不隐藏会话列表", async
   await page.getByRole("button", { name: "刷新会话" }).click();
   await expect(page.getByTestId("scan-warnings")).toHaveCount(0);
 });
+

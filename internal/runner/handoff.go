@@ -40,6 +40,11 @@ type HandoffStop struct {
 func (p *ProtocolRunner) StopForHandoff(ctx context.Context, lineageID string) (HandoffStop, error) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
+	// A handoff cut must not report stop evidence before its final checkpoint
+	// upload finished. Raise the blocking marker for this stop and lower it when
+	// the stop path returns, so later periodic captures stay asynchronous.
+	p.blockingPublish.Store(true)
+	defer p.blockingPublish.Store(false)
 
 	if p.token == "" {
 		return HandoffStop{}, ErrHandoffNotManaged

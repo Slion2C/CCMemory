@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ShieldAlert, Terminal } from "lucide-react";
+import { ArrowDown, ShieldAlert } from "lucide-react";
 import {
   checkStreamAuthentication,
   sessionStreamUrl,
@@ -12,6 +12,12 @@ import {
 } from "./api";
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
+import {
+  aggregateTurns,
+  findToolCall,
+  indexToolCall,
+  mergePairedToolResult,
+} from "./conversationModel";
 import ToolCard from "./ToolCard";
 
 type Props = {
@@ -21,6 +27,8 @@ type Props = {
   activity?: TurnState;
   active?: boolean;
   onSwitchToTerminal: () => void;
+  /** Start the catalog session's terminal from the chat page. */
+  onStart?: () => Promise<unknown> | void;
 };
 
 type ChatItem =
@@ -36,43 +44,6 @@ type ChatItem =
 
 type TextItem = Extract<ChatItem, { kind: "text" }>;
 
-type ConversationTurn = {
-  role: "user" | "agent";
-  items: ChatItem[];
-};
-
-type ConversationBlock =
-  { kind: "notice"; text: string } | { kind: "turn"; turn: ConversationTurn };
-
-/** Groups consecutive assistant text and tool blocks into one visible turn so
- * the transcript reads as an exchange instead of a flat log. */
-function groupTurns(items: ChatItem[]): ConversationBlock[] {
-  const blocks: ConversationBlock[] = [];
-  for (const item of items) {
-    if (item.kind === "notice") {
-      blocks.push({ kind: "notice", text: item.text });
-      continue;
-    }
-    if (item.kind === "text" && item.role === "user") {
-      blocks.push({
-        kind: "turn",
-        turn: { role: "user", items: [item] },
-      });
-      continue;
-    }
-    const last = blocks.at(-1);
-    if (last?.kind === "turn" && last.turn.role === "agent") {
-      last.turn.items.push(item);
-    } else {
-      blocks.push({
-        kind: "turn",
-        turn: { role: "agent", items: [item] },
-      });
-    }
-  }
-  return blocks;
-}
-
 function isBlocks(
   value: StreamMessage[] | undefined,
 ): value is StreamMessage[] {
@@ -83,7 +54,7 @@ function isBlocks(
  * groupMessages pairs a tool call with the result that carries its callId, so
  * one card shows the invocation and its outcome instead of two unrelated rows.
  * A call without a result stays pending; an unmatched result becomes its own
- * card rather than being dropped.
+ * card rather than being dropped. Pairing itself is shared with the Hub view.
  */
 function groupMessages(
   messages: StreamMessage[],
@@ -108,25 +79,20 @@ function groupMessages(
       continue;
     }
     if (meta.kind === "tool_result") {
-      const index = meta.callId ? byCall.get(meta.callId) : undefined;
-      if (index !== undefined) {
-        const current = items[index];
-        if (current && current.kind === "tool") {
-          items[index] = {
-            ...current,
-            pending: false,
-            text: [current.text, message.text].filter(Boolean).join("\n"),
-            meta: {
-              ...current.meta,
-              isError: current.meta.isError || meta.isError,
-              bodyOmitted: current.meta.bodyOmitted || meta.bodyOmitted,
-              files: current.meta.files?.length
-                ? current.meta.files
-                : meta.files,
-            },
-          };
-          continue;
-        }
+      const index = findToolCall(byCall, meta);
+      const current = index === undefined ? undefined : items[index];
+      if (index !== undefined && current?.kind === "tool") {
+        const paired = mergePairedToolResult(current, {
+          text: message.text,
+          meta,
+        });
+        items[index] = {
+          ...current,
+          pending: false,
+          text: paired.text,
+          meta: paired.meta,
+        };
+        continue;
       }
       items.push({
         kind: "tool",
@@ -148,7 +114,7 @@ function groupMessages(
       time: message.timestamp,
       pending: meta.kind === "tool_call" && running,
     };
-    if (meta.callId) byCall.set(meta.callId, items.length);
+    indexToolCall(byCall, meta.callId, items.length);
     items.push(item);
   }
   return items;
@@ -166,13 +132,13 @@ export default function ChatView({
   activity,
   active = true,
   onSwitchToTerminal,
+  onStart,
 }: Props) {
   const [messages, setMessages] = useState<StreamMessage[]>([]);
   const [turnState, setTurnState] = useState<TurnState | undefined>();
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [hasOlder, setHasOlder] = useState(false);
   const [follow, setFollow] = useState(true);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -183,7 +149,6 @@ export default function ChatView({
     setTurnState(undefined);
     setError("");
     setNotice("");
-    setHasOlder(false);
     setFollow(true);
 
     setConnected(false);
@@ -217,7 +182,6 @@ export default function ChatView({
         setNotice(
           event.type === "reset" ? (frame.reason ?? "会话文件已重建") : "",
         );
-        setHasOlder(Boolean(frame.hasOlder));
       }
       if (frame.turnState !== undefined)
         setTurnState(frame.turnState as TurnState);
@@ -286,59 +250,64 @@ export default function ChatView({
         onScroll={onScroll}
         data-testid="chat-scroll"
       >
-        {hasOlder && (
-          <p className="chat-hint">
-            这里显示的是最新一段对话；更早的内容在「历史」中继续翻页。
-          </p>
-        )}
         {notice && <p className="chat-notice">{notice}</p>}
         {items.length === 0 ? (
-          <div className="chat-empty" data-testid="chat-empty">
-            <strong>
-              {connected ? "开始与 Agent 对话" : "正在连接会话流…"}
-            </strong>
-            <span>
-              {connected
-                ? "Agent 的输出会按回合显示在这里，工具调用折叠在对应回合内。"
-                : "正在读取这个会话的实时记录。"}
-            </span>
+          <div className="hub-conversation-empty" data-testid="chat-empty">
+            {connected ? (
+              <>
+                <p>目前尚无信息，请输入开始。</p>
+                <p className="hub-conversation-empty-hint">
+                  在下方输入第一句话即可开始。
+                </p>
+              </>
+            ) : (
+              <p>正在连接会话流…</p>
+            )}
           </div>
         ) : (
-          groupTurns(items).map((block, index) => {
+          aggregateTurns(items, (item) =>
+            item.kind === "notice"
+              ? ({ kind: "notice", text: item.text } as const)
+              : item.kind === "text" && item.role === "user"
+                ? ({ kind: "user" } as const)
+                : ({ kind: "agent" } as const),
+          ).map((block, index) => {
             if (block.kind === "notice") {
               return (
                 <p
                   key={`notice-${index}`}
-                  className="chat-divider"
+                  className="hub-conversation-notice"
                   data-testid="chat-notice"
                 >
                   {block.text}
                 </p>
               );
             }
-            const { turn } = block;
+            const turn = block;
             if (turn.role === "user") {
+              const first = turn.items.find(
+                (item): item is TextItem => item.kind === "text",
+              );
               return (
-                <div className="chat-turn user" key={`user-${index}`}>
-                  {turn.items.map((item, itemIndex) => {
-                    if (item.kind !== "text") return null;
-                    return (
-                      <article
-                        className="chat-message user"
-                        data-testid="chat-message"
-                        aria-label="我"
-                        key={itemIndex}
-                        title={item.time}
-                      >
-                        <p className="chat-text">{item.text}</p>
-                        {item.time && (
-                          <time className="chat-time" dateTime={item.time}>
-                            {item.time.slice(11, 16)}
-                          </time>
-                        )}
-                      </article>
-                    );
-                  })}
+                <div className="hub-turn user" key={`user-${index}`}>
+                  <div className="hub-turn-bubble">
+                    {turn.items.map((item, itemIndex) =>
+                      item.kind === "text" ? (
+                        <p
+                          className="chat-text"
+                          data-testid="chat-message"
+                          aria-label="我"
+                          key={itemIndex}
+                        >
+                          {item.text}
+                        </p>
+                      ) : null,
+                    )}
+                  </div>
+                  <span className="hub-turn-meta">
+                    你 ·{" "}
+                    {first?.time ? first.time.slice(11, 16) : ""}
+                  </span>
                 </div>
               );
             }
@@ -346,20 +315,18 @@ export default function ChatView({
               (item): item is TextItem => item.kind === "text",
             );
             return (
-              <div className="chat-turn agent" key={`agent-${index}`}>
-                <span className="chat-avatar" aria-hidden>
-                  <Terminal size={13} />
-                </span>
-                <div className="chat-turn-main">
-                  <div className="chat-turn-head">
+              <div className="hub-turn agent" key={`agent-${index}`}>
+                <div className="hub-turn-avatar" aria-hidden>
+                  A
+                </div>
+                <div className="hub-turn-main">
+                  <div className="hub-turn-head">
                     <strong>Agent</strong>
-                    {firstText?.time && (
-                      <time className="chat-time" dateTime={firstText.time}>
-                        {firstText.time.slice(11, 16)}
-                      </time>
-                    )}
+                    <span className="hub-turn-meta">
+                      {firstText?.time ? firstText.time.slice(11, 16) : ""}
+                    </span>
                   </div>
-                  <div className="chat-turn-body">
+                  <div className="hub-turn-body">
                     {turn.items.map((item, itemIndex) => {
                       if (item.kind === "tool") {
                         return (
@@ -372,14 +339,14 @@ export default function ChatView({
                         );
                       }
                       return (
-                        <article
-                          className="chat-message assistant"
+                        <p
+                          className="chat-text"
                           data-testid="chat-message"
                           aria-label="Agent"
                           key={itemIndex}
                         >
-                          <p className="chat-text">{item.text}</p>
-                        </article>
+                          {item.text}
+                        </p>
                       );
                     })}
                   </div>
@@ -444,6 +411,7 @@ export default function ChatView({
         sessionKey={session.key}
         activity={effectiveActivity}
         onSwitchToTerminal={onSwitchToTerminal}
+        onStart={onStart}
       />
     </div>
   );

@@ -2,12 +2,15 @@ package statetest
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,28 +74,78 @@ func main() {
 }
 `
 
+// fakeCLIRoot is created once per test process by TestMain and removed after the
+// run. Building a fake CLI costs a full `go build`; doing it for every probe
+// test creates many short-lived .exe files that Windows Defender scans on write,
+// which delays the following `--version` invocations.
+var fakeCLIRoot string
+
+// fakeCLIs caches the built executable of every distinct source by its sha256.
+// A failed build is never stored, so a later test retries instead of reusing a
+// bad result.
+var fakeCLIs sync.Map
+
+// fakeCLIBuildMu serializes builds so two callers cannot compile the same
+// source twice; the cache is still safe to read concurrently without it.
+var fakeCLIBuildMu sync.Mutex
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "agentrepo-statetest-cli-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create fake CLI directory: %v\n", err)
+		os.Exit(1)
+	}
+	fakeCLIRoot = dir
+	code := m.Run()
+	if err := os.RemoveAll(dir); err != nil {
+		fmt.Fprintf(os.Stderr, "remove fake CLI directory: %v\n", err)
+	}
+	os.Exit(code)
+}
+
 func buildFakeClaude(t *testing.T) string {
 	return buildProbeCLI(t, fakeClaudeSource)
 }
 
+// buildProbeCLI returns a process-wide cached executable for source. Tests that
+// need different behavior vary it through environment variables at run time,
+// not by rebuilding, so one build per source is enough.
 func buildProbeCLI(t *testing.T, source string) string {
 	t.Helper()
-	dir := t.TempDir()
-	srcDir := filepath.Join(dir, "src")
-	if err := os.MkdirAll(srcDir, 0o700); err != nil {
-		t.Fatal(err)
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
+	if cached, ok := fakeCLIs.Load(key); ok {
+		return cached.(string)
 	}
+	fakeCLIBuildMu.Lock()
+	defer fakeCLIBuildMu.Unlock()
+	if cached, ok := fakeCLIs.Load(key); ok {
+		return cached.(string)
+	}
+	bin, err := compileProbeCLI(key, source)
+	if err != nil {
+		t.Fatalf("build fake claude: %v", err)
+	}
+	fakeCLIs.Store(key, bin)
+	return bin
+}
+
+func compileProbeCLI(key, source string) (string, error) {
+	srcDir, err := os.MkdirTemp(fakeCLIRoot, "src-")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(srcDir) }()
 	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module fakeclaude\n\ngo 1.25.0\n"), 0o600); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(source), 0o600); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
-	out := filepath.Join(dir, "claude-fake")
+	out := filepath.Join(fakeCLIRoot, "claude-fake-"+key)
 	if runtime.GOOS == "windows" {
 		out += ".exe"
 	}
@@ -100,9 +153,15 @@ func buildProbeCLI(t *testing.T, source string) string {
 	cmd.Dir = srcDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if body, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build fake claude: %v\n%s", err, body)
+		return "", fmt.Errorf("%w\n%s", err, body)
 	}
-	return out
+	// Execute the fresh image once with a generous deadline so a first-run scan
+	// cannot consume the readiness probe's own timeout. The result is ignored.
+	warmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	warm := exec.CommandContext(warmCtx, out, "--version")
+	_ = warm.Run()
+	return out, nil
 }
 
 func TestProbeTargetReadsVersionAndAuthStatus(t *testing.T) {
@@ -188,12 +247,17 @@ func TestProbeTargetUsesEnvHomeWhenEmpty(t *testing.T) {
 func TestProbeTargetTimeoutAndBadVersion(t *testing.T) {
 	bin := buildFakeClaude(t)
 	t.Setenv("FAKE_SLEEP", "1")
+	// The caller's deadline must bound the probe, independent of the 5s
+	// production default: the fake CLI sleeps for 30s, so returning before the
+	// global bound proves the shorter context won.
 	start := time.Now()
-	if _, err := testStateEngine().ProbeTargetFor(context.Background(), claude.Agent, bin, t.TempDir()); !errors.Is(err, agentstate.ErrProbeFailed) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := testStateEngine().ProbeTargetFor(ctx, claude.Agent, bin, t.TempDir()); !errors.Is(err, agentstate.ErrProbeFailed) {
 		t.Fatalf("error = %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("probe took %s", elapsed)
+	if elapsed := time.Since(start); elapsed < time.Second || elapsed > 3*time.Second {
+		t.Fatalf("probe did not stop at the caller deadline: took %s", elapsed)
 	}
 
 	t.Setenv("FAKE_SLEEP", "")

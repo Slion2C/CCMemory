@@ -4,7 +4,6 @@ import { ApiError, api, agentName, type Launch, type Session } from "./api";
 import ChatView from "./ChatView";
 import HistoryView from "./HistoryView";
 import LiveTerminal from "./LiveTerminal";
-import RemoteSession from "./RemoteSession";
 import {
   acknowledgeLaunch,
   fetchLaunch,
@@ -18,8 +17,6 @@ import {
 type Tab = "terminal" | "chat" | "history";
 
 type Props = {
-  remote?: boolean;
-  admin?: boolean;
   /** Catalog session; absent for a bare launch that has no row yet. */
   session?: Session;
   /** Bare launch from a new session or the recent-launch list. */
@@ -27,6 +24,7 @@ type Props = {
   /** Polled /api/status view; the App owns the single poll loop. */
   launches: Launch[];
   onClose: () => void;
+  initialTab?: Tab;
 };
 
 /**
@@ -36,14 +34,13 @@ type Props = {
  * stays in the page layout and closing the panel never stops the launch.
  */
 export default function SessionPanel({
-  remote = false,
-  admin = false,
   session: selectedSession,
   launch: bare,
   launches,
   onClose,
+  initialTab = "terminal",
 }: Props) {
-  const [tab, setTab] = useState<Tab>("terminal");
+  const [tab, setTab] = useState<Tab>(initialTab);
   // The chat pane is mounted on first use and then kept alive, so a panel that
   // never opens it costs no transcript stream and no duplicate DOM.
   const [chatMounted, setChatMounted] = useState(false);
@@ -68,7 +65,7 @@ export default function SessionPanel({
   // record. Resolve exactly that key; never infer a conversation from cwd.
   useEffect(() => {
     setBoundSession(undefined);
-    if (selectedSession || remote || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
+    if (selectedSession || !launch?.nativeSessionId || launch.key.startsWith("new-")) return;
     const controller = new AbortController();
     void api<{ sessions: Session[] }>(`/sessions?q=${encodeURIComponent(launch.nativeSessionId)}`, "GET", undefined,
       { signal: controller.signal }).then((result) => {
@@ -76,17 +73,17 @@ export default function SessionPanel({
           item.key === launch.key && item.id === launch.nativeSessionId));
       }).catch(() => { /* A later catalog refresh can retry discovery. */ });
     return () => controller.abort();
-  }, [selectedSession, remote, launch?.key, launch?.nativeSessionId]);
+  }, [selectedSession, launch?.key, launch?.nativeSessionId]);
 
-  // A new target starts on the terminal tab; panel-local action state must not
+  // A new target starts on its requested tab; panel-local action state must not
   // leak from the previous session.
   useEffect(() => {
-    setTab("terminal");
-    setChatMounted(false);
-    setHistoryMounted(false);
+    setTab(initialTab);
+    setChatMounted(initialTab === "chat");
+    setHistoryMounted(initialTab === "history");
     setLocal(undefined);
     setError("");
-  }, [target]);
+  }, [target, initialTab]);
 
   // Escape collapses the panel, but xterm owns Escape while focus is inside the
   // terminal (and a modal dialog owns it while one is open).
@@ -152,6 +149,7 @@ export default function SessionPanel({
       aria-label="会话面板"
       data-testid="session-panel"
     >
+      <div className="panel-topbar">
       <header className="panel-head">
         <div className="panel-identity">
           <div className="panel-title-row">
@@ -180,16 +178,6 @@ export default function SessionPanel({
             )}
           </p>
         </div>
-        <button
-          type="button"
-          className="panel-close"
-          data-testid="panel-close"
-          aria-label="关闭会话面板"
-          onClick={onClose}
-        >
-          <X size={16} aria-hidden />
-          关闭
-        </button>
       </header>
 
       <div className="panel-tabs" role="tablist" aria-label="会话内容">
@@ -205,7 +193,7 @@ export default function SessionPanel({
         >
           终端直连视图 (PTY)
         </button>
-        {session && !remote && (
+        {session && (
           <button
             type="button"
             role="tab"
@@ -222,26 +210,21 @@ export default function SessionPanel({
             会话推理视图
           </button>
         )}
-        {session && (
-          <button
-            type="button"
-            role="tab"
-            id="panel-tab-history"
-            aria-selected={tab === "history"}
-            aria-controls="panel-history"
-            data-testid="panel-tab-history"
-            aria-label="历史"
-            onClick={() => {
-              setHistoryMounted(true);
-              setTab("history");
-            }}
-          >
-            历史
-          </button>
-        )}
+      </div>
+      <button
+        type="button"
+        className="panel-close"
+        data-testid="panel-close"
+        aria-label="关闭会话面板"
+        title="关闭会话面板"
+        onClick={onClose}
+      >
+        <X size={16} aria-hidden />
+        关闭
+      </button>
       </div>
 
-      {session && !remote && chatMounted && (
+      {session && chatMounted && (
         <div
           className={tab === "chat" ? "panel-chat" : "panel-chat hidden"}
           id="panel-chat"
@@ -255,6 +238,7 @@ export default function SessionPanel({
             activity={chatLaunch?.activity}
             active={tab === "chat"}
             onSwitchToTerminal={() => setTab("terminal")}
+            onStart={open}
           />
         </div>
       )}
@@ -279,21 +263,22 @@ export default function SessionPanel({
         data-testid="panel-terminal"
         hidden={tab !== "terminal"}
       >
-          {remote && session ? (
-            <RemoteSession key={session.key} session={session} admin={admin} />
-          ) : launch && active ? (
+          {launch && active ? (
             // The key remounts the view once an opening launch reports running,
             // so a socket attempted before the worker published its endpoint is
             // retried instead of staying failed on the same launch id.
             <LiveTerminal
               key={`${launch.id}-${running ? "running" : "opening"}`}
               launchId={launch.id}
+              // The panel keeps the PTY mounted on 对话/历史, so tell the terminal
+              // it is hidden: it must not steal focus and must refresh on return.
+              hidden={tab !== "terminal"}
             />
           ) : (
             <div className="panel-launch" data-testid="panel-launch">
               <h3>继续这个会话</h3>
               <p className="panel-hint" data-testid="panel-hint">
-                终端在网页中运行，不会弹出原生窗口；关闭面板不会结束终端进程。
+                关闭面板不会结束终端进程。
               </p>
               <p
                 className={`launch-status ${launch?.status ?? ""}`}
@@ -336,12 +321,6 @@ export default function SessionPanel({
                   确认原终端已关闭并解除
                 </button>
               )}
-              {launch && !session && (
-                <p className="panel-hint">
-                  这是新建会话的启动记录；Agent
-                  写入第一条原生记录后，刷新目录即可在左侧会话列表中继续查看。
-                </p>
-              )}
               {error && (
                 <p
                   className="banner error"
@@ -357,3 +336,4 @@ export default function SessionPanel({
     </aside>
   );
 }
+

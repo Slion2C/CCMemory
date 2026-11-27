@@ -64,7 +64,7 @@ func (c *fakeCAS) kinds() []string {
 }
 
 func TestStateExportRestoreRewritesOnlyHeaderCWD(t *testing.T) {
-	sourceCWD := filepath.Join(t.TempDir(), "source")
+	sourceCWD := canonicalStateDir(t, filepath.Join(t.TempDir(), "source"))
 	home, path := sessionFixture(t, sourceCWD, "Parser fix")
 	sourceBefore, err := os.ReadFile(path)
 	if err != nil {
@@ -106,12 +106,16 @@ func TestStateExportRestoreRewritesOnlyHeaderCWD(t *testing.T) {
 		t.Fatalf("uploaded kinds = %v", kinds)
 	}
 
-	targetCWD := filepath.Join(t.TempDir(), "target")
+	targetCWD := canonicalStateDir(t, filepath.Join(t.TempDir(), "target"))
 	if err := os.MkdirAll(targetCWD, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	targetHome := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(targetHome); err == nil {
+		targetHome = resolved
+	}
 	target := agentstate.Target{
-		Home:         t.TempDir(),
+		Home:         targetHome,
 		CWD:          targetCWD,
 		OS:           runtime.GOOS,
 		AgentVersion: "1.1.0",
@@ -263,4 +267,18 @@ func ReadHeaderFromBytes(data []byte) (Header, error) {
 	var header Header
 	err := json.Unmarshal(line, &header)
 	return header, err
+}
+
+// canonicalStateDir creates a directory and resolves the short 8.3 path some
+// Windows CI temp directories use, so restored and expected paths compare equal.
+func canonicalStateDir(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
 }

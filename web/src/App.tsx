@@ -10,7 +10,7 @@ import {
   Star,
   MessagesSquare,
 } from "lucide-react";
-import { ScmGraph } from "./WorktreeGraph";
+import LocalWorktrees from "./LocalWorktrees";
 import { WorkbenchTopbar } from "./DesignChrome";
 import HubLauncherDialog, {
   emptyHubStatus,
@@ -77,15 +77,20 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState("");
   const [view, setView] = useState<View>("visible");
   const [newOpen, setNewOpen] = useState(false);
+  // The worktree panel can prefill the new-session dialog with its directory.
+  const [newSessionCwd, setNewSessionCwd] = useState<string | undefined>(undefined);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [lane, setLane] = useState<"graph" | "sessions">("sessions");
+  const [lane, setLane] = useState<"worktrees" | "sessions">("sessions");
   const [hubStatus, setHubStatus] = useState<HubLaunchStatus>(emptyHubStatus);
   const [hubLauncherOpen, setHubLauncherOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(
     () => window.matchMedia("(max-width: 760px)").matches,
   );
   const [selectedSession, setSelectedSession] = useState<Session>();
+  const [panelTab, setPanelTab] = useState<"terminal" | "chat" | "history">(
+    "terminal",
+  );
   const sidebarRef = useRef<HTMLElement>(null);
   const navToggleRef = useRef<HTMLButtonElement>(null);
   const restoreNavFocusRef = useRef(false);
@@ -259,6 +264,11 @@ export default function App() {
     let disposed = false;
     let events: EventSource | undefined;
     let retry: number | undefined;
+    // A reconnect means this page may have missed events; it must re-read every
+    // resource once. The first successful connection is not a reconnect: the
+    // initial load already fetched the same data, so broadcasting "all" here
+    // would issue a duplicate first-screen round of every endpoint.
+    let wasDisconnected = false;
     const epoch = sessionEpoch();
     const signal = sessionSignal();
     const current = () => !disposed && sessionCurrent(epoch) && !signal.aborted;
@@ -270,12 +280,21 @@ export default function App() {
     };
     const connect = () => {
       disconnect();
-      if (!current() || document.hidden) return;
+      if (!current() || document.hidden) {
+        // While hidden the stream is closed. Treat the next open as a reconnect
+        // so a page that was away catches up once it becomes visible again.
+        wasDisconnected = true;
+        return;
+      }
       const stream = new EventSource("/api/events");
       events = stream;
       const active = () => current() && events === stream;
       stream.addEventListener("open", () => {
-        if (active()) notifyResource("all");
+        if (!active()) return;
+        if (wasDisconnected) {
+          wasDisconnected = false;
+          notifyResource("all");
+        }
       });
       stream.addEventListener("history", () => {
         if (active()) notifyResource("history");
@@ -300,6 +319,7 @@ export default function App() {
       });
       stream.onerror = () => {
         if (!active()) return;
+        wasDisconnected = true;
         disconnect();
         void checkStreamAuthentication()
           .then((valid) => {
@@ -518,6 +538,15 @@ export default function App() {
     setPanelLaunch(undefined);
     setSelectedKey(session.key);
     setSelectedSession(session);
+    setPanelTab("terminal");
+    setMobileOpen(false);
+  }, []);
+
+  const viewSessionHistory = useCallback((session: Session) => {
+    setPanelLaunch(undefined);
+    setSelectedKey(session.key);
+    setSelectedSession(session);
+    setPanelTab("history");
     setMobileOpen(false);
   }, []);
 
@@ -525,6 +554,7 @@ export default function App() {
     setSelectedKey("");
     setSelectedSession(undefined);
     setPanelLaunch(launch);
+    setPanelTab("terminal");
     setMobileOpen(false);
   }, []);
 
@@ -579,7 +609,18 @@ export default function App() {
           ...(sidebarRef.current?.querySelectorAll<HTMLElement>(
             'button:not(:disabled), input, select, summary, [tabindex="0"]',
           ) ?? []),
-        ].filter((el) => el.getClientRects().length > 0);
+        ].filter((el) => {
+          // A closed <details> can still lay its children out in modern Chrome
+          // (content-visibility), so getClientRects alone would let the focus trap
+          // land on an invisible button instead of the visible summary.
+          if (typeof el.checkVisibility === "function") {
+            return el.checkVisibility({
+              checkOpacity: true,
+              checkVisibilityCSS: true,
+            });
+          }
+          return el.getClientRects().length > 0;
+        });
         const first = focusable[0],
           last = focusable.at(-1);
         if (event.shiftKey && document.activeElement === first) {
@@ -607,8 +648,16 @@ export default function App() {
 
   const showNew = () => {
     setMobileOpen(false);
+    setNewSessionCwd(undefined);
     setNewOpen(true);
   };
+  // A new session started from the worktree panel opens the same dialog with
+  // that directory prefilled; it is still the ordinary /api/new path.
+  const showNewIn = useCallback((cwd: string) => {
+    setMobileOpen(false);
+    setNewSessionCwd(cwd);
+    setNewOpen(true);
+  }, []);
   const toggleSidebar = () => {
     if (window.matchMedia("(max-width: 760px)").matches)
       setMobileOpen((open) => !open);
@@ -641,7 +690,7 @@ export default function App() {
     <div
       className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}${mobileOpen ? " sidebar-open" : ""}`}
     >
-      <div className="app-frame" inert={newOpen}>
+      <div className="app-frame" inert={newOpen || hubLauncherOpen}>
         <WorkbenchTopbar
           projectValue={activeProject}
           projectOptions={projectFilterOptions}
@@ -684,12 +733,12 @@ export default function App() {
             <div className="lane-switch" role="group" aria-label="左侧视图">
               <button
                 type="button"
-                aria-pressed={lane === "graph"}
-                className={lane === "graph" ? "selected" : ""}
-                onClick={() => setLane("graph")}
+                aria-pressed={lane === "worktrees"}
+                className={lane === "worktrees" ? "selected" : ""}
+                onClick={() => setLane("worktrees")}
               >
                 <GitBranch size={14} aria-hidden />
-                示例拓扑
+                工作树
               </button>
               <button
                 type="button"
@@ -712,8 +761,8 @@ export default function App() {
                 className={view === "visible" ? "selected" : ""}
                 onClick={() => selectView("visible")}
               >
-                <MessagesSquare size={15} aria-hidden />
-                <span>全部会话</span>
+                <MessagesSquare size={14} aria-hidden />
+                <span>全部</span>
                 <small>{sessions.length - hiddenCount}</small>
               </button>
               <button
@@ -723,7 +772,7 @@ export default function App() {
                 className={view === "favorites" ? "selected" : ""}
                 onClick={() => selectView("favorites")}
               >
-                <Star size={15} aria-hidden />
+                <Star size={14} aria-hidden />
                 <span>收藏</span>
                 <small>
                   {sessions.filter((s) => s.favorite && !s.hidden).length}
@@ -736,7 +785,7 @@ export default function App() {
                 data-testid="hidden-nav"
                 onClick={() => selectView("hidden")}
               >
-                <EyeOff size={15} aria-hidden />
+                <EyeOff size={14} aria-hidden />
                 <span>已隐藏</span>
                 <small>{hiddenCount}</small>
               </button>
@@ -768,6 +817,7 @@ export default function App() {
                   hiddenMatches={hiddenMatches}
                   selectedKey={selectedKey}
                   onSelect={selectSession}
+                  onViewHistory={viewSessionHistory}
                   launches={launches}
                   onViewTerminal={selectSession}
                   hiddenView={view === "hidden"}
@@ -816,8 +866,15 @@ export default function App() {
               </section>
             </div>
           </div>
-          {lane === "graph" && <ScmGraph onCreate={showNew} />}
-          <footer className="sidebar-foot" hidden={lane === "graph"}>
+          {lane === "worktrees" && (
+            <LocalWorktrees
+              repositories={repositories}
+              project={activeProject}
+              selectedCwd={panelSession?.cwd}
+              onNewSession={showNewIn}
+            />
+          )}
+          <footer className="sidebar-foot" hidden={lane === "worktrees"}>
             <div className="sidebar-status">
               <span className="local-indicator" aria-hidden />
               <span>本机服务</span>
@@ -884,11 +941,10 @@ export default function App() {
           )}
           {panelOpen ? (
             <SessionPanel
-              remote={auth?.mode === "hub"}
-              admin={auth?.admin ?? false}
               session={panelSession}
               launch={panelLaunch}
               launches={launches}
+              initialTab={panelTab}
               onClose={closePanel}
             />
           ) : (
@@ -909,6 +965,8 @@ export default function App() {
         <NewSessionDialog
           projects={projectPaths}
           agents={agents}
+          repositories={repositories}
+          initialCwd={newSessionCwd}
           onClose={() => setNewOpen(false)}
           onViewTerminal={(launch) => {
             setNewOpen(false);

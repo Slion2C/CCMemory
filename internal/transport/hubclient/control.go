@@ -3,6 +3,7 @@ package hubclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,17 @@ import (
 	"github.com/coder/websocket"
 )
 
-type ControlClient struct{ HubURL string }
+// ControlClient is the Runner's Hub control-plane client. The snapshot cache
+// keeps the last successful state transfer so a conditional request can be
+// answered with 304 and no body while its Runner idles.
+type ControlClient struct {
+	HubURL string
+
+	snapshotMu    sync.Mutex
+	snapshotToken [sha256.Size]byte
+	snapshotETag  string
+	snapshotRaw   []byte
+}
 
 var controlClient = &http.Client{Timeout: 15 * time.Second}
 
@@ -37,7 +48,7 @@ func (c *ControlClient) Pair(ctx context.Context, input devices.PairInput) (stri
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := controlClient.Do(req)
+	res, err := hubHTTP(controlClient).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -67,7 +78,7 @@ func (c *ControlClient) Connect(ctx context.Context, token string) (runner.Contr
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
-	conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: header})
+	conn, resp, err := websocket.Dial(ctx, endpoint, hubWebSocket(&websocket.DialOptions{HTTPHeader: header}))
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_, _ = io.Copy(io.Discard, resp.Body)

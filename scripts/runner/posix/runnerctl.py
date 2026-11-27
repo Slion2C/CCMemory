@@ -27,8 +27,17 @@ UNIT = "agentrepo-runner.service"
 LABEL = "com.agentrepo.runner"
 OWNER = "agentrepo-runner-tools-v1"
 KEYS = {"schema_version", "binary", "data_dir", "hub_url", "device_name",
-        "codex_home", "claude_home", "codex_bin", "claude_bin", "path"}
+        "codex_home", "claude_home", "codex_bin", "claude_bin", "path", "session_policy", "tailnet", "tailnet_hostname", "agent_proxy", "agent_no_proxy",
+        "native_attachments_enabled", "attachment_roots", "attachment_max_count",
+        "attachment_total_bytes", "attachment_file_bytes", "attachment_depth"}
 REQUIRED = {"schema_version", "binary", "data_dir", "hub_url", "device_name"}
+
+# The opt-in native attachment closure. Every limit takes its documented default
+# when the config omits it; the Go engine applies the same ceiling again.
+ATTACHMENT_KEYS = ("attachment_roots", "attachment_max_count", "attachment_total_bytes",
+                   "attachment_file_bytes", "attachment_depth")
+ATTACHMENT_LIMITS = (("attachment_max_count", 64), ("attachment_total_bytes", 64 << 20),
+                     ("attachment_file_bytes", 16 << 20), ("attachment_depth", 16))
 
 
 class Failure(Exception):
@@ -172,6 +181,55 @@ def validate_data_target(directory, config, config_path=None):
                     "existing nonempty data_dir must be a recognizable Runner-only directory")
 
 
+def assert_attachments(data, directory):
+    """Validate the opt-in native attachment closure before anything is started.
+
+    Every root must be an existing, owned directory narrower than the home
+    directory and disjoint from Runner state and Agent native homes. The Go
+    engine re-checks all of it; this copy keeps the deployed configuration from
+    starting a Runner that can only fail closed at checkpoint time.
+    """
+    enabled = data.get("native_attachments_enabled")
+    if enabled is not None:
+        require(type(enabled) is bool, "native_attachments_enabled must be a boolean")
+    if not enabled:
+        for key in ATTACHMENT_KEYS:
+            require(key not in data, key + " requires native_attachments_enabled: true")
+        return
+    require("attachment_roots" in data,
+            "attachment_roots is required when native_attachments_enabled is true")
+    roots = data["attachment_roots"]
+    require(isinstance(roots, list) and bool(roots),
+            "attachment_roots must be a nonempty array of absolute directories")
+    home = Path(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+    if sys.platform == "darwin":
+        tools = home / "Library" / "Application Support" / "AgentRepo" / "runner-tools"
+    else:
+        tools = home / ".local" / "share" / "agentrepo" / "runner-tools"
+    native = [home / ".codex", home / ".claude"]
+    for key in ("codex_home", "claude_home"):
+        if key in data:
+            native.append(Path(os.path.realpath(data[key])))
+    resolved = []
+    for item in roots:
+        root = canonical(str(item), exists=True)
+        trusted_parents(root)
+        require(root.is_dir(), "each attachment root must be an existing directory")
+        require(root != home, "an attachment root must be narrower than the home directory")
+        require(not overlaps(root, directory), "attachment roots must not overlap Runner data")
+        require(not overlaps(root, tools), "attachment roots must not contain managed Runner tools or logs")
+        for path in native:
+            require(not overlaps(root, path), "attachment roots must not overlap an Agent native home")
+        resolved.append(str(root))
+    data["attachment_roots"] = resolved
+    for key, default in ATTACHMENT_LIMITS:
+        value = data.get(key, default)
+        require(type(value) is int and value > 0, key + " must be a positive integer")
+        data[key] = value
+    require(data["attachment_file_bytes"] <= data["attachment_total_bytes"],
+            "attachment_file_bytes cannot exceed attachment_total_bytes")
+
+
 def validate_config(data, config_path=None):
     require(isinstance(data, dict) and not set(data) - KEYS and REQUIRED <= set(data),
             "unknown/secret config keys or missing required keys")
@@ -188,12 +246,35 @@ def validate_config(data, config_path=None):
     for key in ("codex_home", "claude_home", "codex_bin", "claude_bin"):
         if key in data:
             canonical(data[key], exists=True)
+    if "session_policy" in data:
+        require(data["session_policy"] in ("sync", "connect-only"),
+                "session_policy must be sync or connect-only")
+    if "agent_proxy" in data:
+        proxy = data["agent_proxy"]
+        require(isinstance(proxy, str) and proxy.strip() == proxy and proxy
+                and not any(c.isspace() for c in proxy) and "?" not in proxy and "#" not in proxy,
+                "agent_proxy must be a credential-free proxy URL without query or whitespace")
+        require(re.fullmatch(r"(https?|socks5h?)://[^/@]+", proxy) is not None,
+                "agent_proxy must not embed credentials or a path")
+    if "agent_no_proxy" in data:
+        require("agent_proxy" in data, "agent_no_proxy requires agent_proxy")
+        entries = data["agent_no_proxy"]
+        require(isinstance(entries, str) and entries and not any(c.isspace() for c in entries),
+                "agent_no_proxy must be a comma-separated list without whitespace")
+    if "tailnet" in data:
+        require(type(data["tailnet"]) is bool, "tailnet must be a boolean")
+    if "tailnet_hostname" in data:
+        require(data.get("tailnet") is True, "tailnet_hostname requires tailnet: true")
+        require(isinstance(data["tailnet_hostname"], str)
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", data["tailnet_hostname"]),
+                "tailnet_hostname must be a lowercase DNS label")
     if "path" in data:
         require(isinstance(data["path"], list) and bool(data["path"]), "path must be a nonempty array")
         for item in data["path"]:
             require(":" not in str(item), "PATH entries cannot contain a colon")
             canonical(item, exists=True)
     validate_data_target(directory, data, config_path)
+    assert_attachments(data, directory)
     try:
         url = urlsplit(data["hub_url"])
         _ = url.port
@@ -389,6 +470,23 @@ def runner_args(config, pairing=None):
     for key in ("codex_home", "claude_home", "codex_bin", "claude_bin"):
         if key in config:
             result += ["--" + key.replace("_", "-"), config[key]]
+    if "session_policy" in config:
+        result += ["--session-policy", config["session_policy"]]
+    if "agent_proxy" in config:
+        result += ["--agent-proxy", config["agent_proxy"]]
+        if "agent_no_proxy" in config:
+            result += ["--agent-no-proxy", config["agent_no_proxy"]]
+    if config.get("tailnet"):
+        result += ["--tailnet"]
+        if "tailnet_hostname" in config:
+            result += ["--tailnet-hostname", config["tailnet_hostname"]]
+    if config.get("native_attachments_enabled"):
+        result += ["--native-attachments-enabled"]
+        for root in config["attachment_roots"]:
+            result += ["--attachment-root", root]
+        for key in ("attachment_max_count", "attachment_total_bytes",
+                    "attachment_file_bytes", "attachment_depth"):
+            result += ["--" + key.replace("_", "-"), str(config[key])]
     if pairing:
         result += ["--pair-token", pairing]
     return result

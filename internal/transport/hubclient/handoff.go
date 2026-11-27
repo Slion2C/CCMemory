@@ -2,10 +2,22 @@ package hubclient
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 
 	"agentrepo/internal/handoff"
+	"agentrepo/internal/runner"
 )
+
+// maxSummaryResponseBytes bounds one HandoffSummary JSON body. The summary body
+// itself is at most handoff.MaxSummaryBytes, but JSON string escaping can roughly
+// double it (a control byte becomes a six-byte escape) and the metadata wrapper
+// adds a little. The shared executionRequest reader uses 8 MiB and truncated
+// legitimate summaries at the maximum size.
+const maxSummaryResponseBytes = handoff.MaxSummaryBytes*2 + 64<<10
 
 // HandoffAssignments returns the active handoffs this device holds a role in.
 func (c *ControlClient) HandoffAssignments(ctx context.Context, token string) ([]handoff.DeviceAssignment, error) {
@@ -63,11 +75,60 @@ func (c *ControlClient) ReportHandoffSummary(ctx context.Context, token, id stri
 	return out, err
 }
 
-// HandoffSummary downloads the summary body for the target device.
+// HandoffSummary downloads the summary body for the target device. The response
+// can approach twice the raw summary size once JSON escaping is applied, so it
+// uses the summary-specific reader bound instead of the shared 8 MiB one.
 func (c *ControlClient) HandoffSummary(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
+	return c.handoffSummaryContent(ctx, token, id)
+}
+
+// handoffSummaryContent mirrors executionRequest's path escaping and status
+// mapping but with the summary body bound. It stays a separate read path because
+// the shared helper has one fixed decoder limit for every execution response.
+func (c *ControlClient) handoffSummaryContent(ctx context.Context, token, id string) (handoff.SummaryContent, error) {
+	requestPath, err := url.ParseRequestURI("/api/hub/handoffs/" + url.PathEscape(id) + "/summary")
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	endpoint, err := apiURL(c.HubURL, requestPath.Path)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	endpointURL, err := url.Parse(endpoint)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	endpointURL.RawPath = requestPath.RawPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL.String(), nil)
+	if err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := hubHTTP(controlClient).Do(req)
+	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return handoff.SummaryContent{}, ctx.Err()
+		}
+		return handoff.SummaryContent{}, err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return handoff.SummaryContent{}, runner.ErrUnauthorized
+	case http.StatusNotFound:
+		return handoff.SummaryContent{}, handoff.ErrNotFound
+	default:
+		return handoff.SummaryContent{}, fmt.Errorf("读取交接摘要失败（HTTP %d）", res.StatusCode)
+	}
 	var out handoff.SummaryContent
-	err := c.executionRequest(ctx, token, "GET", "/api/hub/handoffs/"+url.PathEscape(id)+"/summary", nil, &out)
-	return out, err
+	if err := json.NewDecoder(io.LimitReader(res.Body, maxSummaryResponseBytes)).Decode(&out); err != nil {
+		return handoff.SummaryContent{}, err
+	}
+	return out, nil
 }
 
 // ReportHandoffTarget submits the created native session and its first

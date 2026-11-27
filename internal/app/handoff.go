@@ -57,12 +57,13 @@ func (h handoffSource) HandoffSource(ctx context.Context, caller handoff.Caller,
 		sourceCWD = view.Workspace.CWD
 	}
 	return handoff.Source{
-		LineageID: view.ID,
-		Title:     view.Title,
-		Agent:     agent,
-		DeviceID:  deviceID,
-		CWD:       sourceCWD,
-		CopyID:    view.State.DeviceCopies[deviceID],
+		LineageID:   view.ID,
+		Title:       view.Title,
+		Agent:       agent,
+		DeviceID:    deviceID,
+		CWD:         sourceCWD,
+		CopyID:      view.State.DeviceCopies[deviceID],
+		ConnectOnly: view.State.ConnectOnly(),
 	}, nil
 }
 

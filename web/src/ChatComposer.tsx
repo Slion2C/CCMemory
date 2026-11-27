@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CornerDownLeft, Square, Terminal } from "lucide-react";
 import {
   ApiError,
@@ -13,6 +13,8 @@ type Props = {
   activity?: TurnState;
   /** Switch the panel to the terminal tab, where the TUI owns the keyboard. */
   onSwitchToTerminal: () => void;
+  /** Start the terminal from the chat view; the first prompt is sent when ready. */
+  onStart?: () => Promise<unknown> | void;
 };
 
 function newID(): string {
@@ -51,10 +53,12 @@ export default function ChatComposer({
   sessionKey,
   activity,
   onSwitchToTerminal,
+  onStart,
 }: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [queued, setQueued] = useState(false);
   const running =
     launch?.status === "running" &&
     Boolean(sessionKey) &&
@@ -120,26 +124,99 @@ export default function ChatComposer({
     }
   };
 
+  const startAndSend = async () => {
+    const value = text.trim();
+    if (!value || !onStart || busy) return;
+    setQueued(true);
+    setBusy(true);
+    setError("");
+    try {
+      await onStart();
+    } catch (cause) {
+      setQueued(false);
+      setError(cause instanceof ApiError ? cause.message : "启动失败，请重试");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!running || !queued || inFlight.current) return;
+    setQueued(false);
+    void send();
+  }, [running, queued]);
+
   if (!running) {
+    if (!onStart) {
+      return (
+        <div
+          className="chat-composer readonly"
+          data-testid="chat-composer-readonly"
+        >
+          <p>
+            <span className="chat-prompt" aria-hidden>
+              ›
+            </span>
+            这个会话还没有由 AgentRepo 启动的终端，因此不能在这里输入。
+          </p>
+          <button
+            type="button"
+            onClick={onSwitchToTerminal}
+            data-testid="chat-open-terminal"
+          >
+            <Terminal size={15} aria-hidden />
+            切到终端查看
+          </button>
+        </div>
+      );
+    }
     return (
-      <div
-        className="chat-composer readonly"
-        data-testid="chat-composer-readonly"
-      >
-        <p>
+      <div className="chat-composer" data-testid="chat-composer-start">
+        <p className="chat-start-hint">
           <span className="chat-prompt" aria-hidden>
             ›
           </span>
-          这个会话还没有由 AgentRepo 启动的终端，因此不能在这里输入。
+          这个会话还没有由 AgentRepo 启动的终端。输入第一句话，发送后启动。
         </p>
-        <button
-          type="button"
-          onClick={onSwitchToTerminal}
-          data-testid="chat-open-terminal"
-        >
-          <Terminal size={15} aria-hidden />
-          切到终端查看
-        </button>
+        <div className="chat-input-row">
+          <span className="chat-prompt" aria-hidden>
+            ›
+          </span>
+          <textarea
+            data-testid="chat-input"
+            value={text}
+            rows={2}
+            placeholder="输入第一句话，发送后启动会话"
+            disabled={busy}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (
+                event.nativeEvent.isComposing ||
+                event.nativeEvent.keyCode === 229
+              )
+                return;
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void startAndSend();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="primary chat-send"
+            data-testid="chat-start-send"
+            disabled={busy || text.trim() === ""}
+            onClick={() => void startAndSend()}
+          >
+            <CornerDownLeft size={15} aria-hidden />
+            启动并发送
+          </button>
+        </div>
+        {error && (
+          <p className="banner error" role="alert" data-testid="chat-error">
+            {error}
+          </p>
+        )}
       </div>
     );
   }
@@ -209,9 +286,6 @@ export default function ChatComposer({
           发送
         </button>
       </div>
-      <p className="chat-composer-hint">
-        Enter 发送 · Shift+Enter 换行 · 输入写入同一个终端会话
-      </p>
       {error && (
         <p className="banner error" role="alert" data-testid="chat-error">
           {error}

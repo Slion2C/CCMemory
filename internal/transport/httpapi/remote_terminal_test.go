@@ -71,6 +71,16 @@ func TestRemoteTerminalRequiresExplicitInputAndFencesOldRun(t *testing.T) {
 	}
 	readBrowserFrame(t, down)
 	readBrowserFrame(t, down)
+	// A size control is a viewport request, not input: a read-only attach must
+	// still be able to fit the shared PTY when entering the terminal.
+	sizeFrame := []byte(`{"type":"size","cols":80,"rows":24}`)
+	if err = down.Write(context.Background(), websocket.MessageText, sizeFrame); err != nil {
+		t.Fatal(err)
+	}
+	sizeKind, forwarded := readBrowserFrame(t, up)
+	if sizeKind != websocket.MessageText || !bytes.Equal(forwarded, sizeFrame) {
+		t.Fatalf("size control = %q", forwarded)
+	}
 	if err = down.Write(context.Background(), websocket.MessageBinary, []byte("forbidden")); err != nil {
 		t.Fatal(err)
 	}

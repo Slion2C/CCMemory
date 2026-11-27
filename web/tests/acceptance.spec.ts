@@ -14,6 +14,7 @@ import {
   buildServerBinary,
   createWorkspace,
   hashFile,
+  openSessionHistory,
   removeWorkspace,
   spawnWorker,
   startServer,
@@ -436,6 +437,13 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // a time, so open and close it for each group instead of expecting it to be
     // permanently visible in the sidebar.
     for (const group of await groups.all()) {
+      // The project heading itself carries the local-only badge; the details
+      // panel repeats it, so assert the visible one rather than a strict count.
+      await expect(group.locator(".repo-local-only:visible")).toHaveText(
+        "仅限本机",
+      );
+      // Open the details panel as well and assert the badge it renders, then
+      // close it so the next group starts from the same state.
       await group.locator("summary[aria-label='项目选项：app']").click();
       await group.getByRole("button", { name: "项目详情" }).click();
       await expect(group.getByTestId("repo-local-only")).toBeVisible();
@@ -500,7 +508,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
   }) => {
     await page.goto(url);
     await mainCard(page).locator(".session-select").click();
-    await page.getByTestId("panel-tab-history").click();
+    await openSessionHistory(page);
 
     const panel = page.getByTestId("history-panel");
     await expect(panel).toBeVisible();
@@ -553,7 +561,7 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     // so the history tab is selected again explicitly.
     await page.getByTestId("panel-close").click();
     await claudeCard(page).locator(".session-select").click();
-    await page.getByTestId("panel-tab-history").click();
+    await openSessionHistory(page);
     const claudePanel = page.getByTestId("history-panel");
     await expect(claudePanel.getByText("Claude 可见回答", { exact: true })).toBeVisible();
     await expect(claudePanel).not.toContainText("Claude 内部思考");
@@ -908,3 +916,5 @@ test.describe("M1.0 端到端验收（合成原生记录 + PTY 回显，不调�
     expect(hash(mainTranscript)).toBe(mainHash);
   });
 });
+
+

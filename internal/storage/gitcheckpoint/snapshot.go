@@ -26,6 +26,10 @@ type Snapshot struct {
 	Commit   string
 	Included []string
 	Excluded []string
+	// LFSUsed records that the snapshot tree carries Git LFS pointers, so the
+	// caller must publish the objects before the checkpoint ref and fetch them
+	// before a checkout.
+	LFSUsed bool
 }
 
 type repository struct{ dir, index string }
@@ -139,7 +143,30 @@ func boundLine(line string) string {
 	return line
 }
 
+// CaptureOptions adjusts one snapshot. The zero value keeps the historical
+// behaviour: no Git LFS, no size ceiling, no exclusions.
+type CaptureOptions struct {
+	// AllowLFS accepts a worktree whose tracked files are Git LFS pointers. The
+	// caller must publish and fetch the LFS objects; a snapshot that carries
+	// pointers is useless without them.
+	AllowLFS bool
+	// MaxBlobBytes rejects a snapshot whose largest Git blob exceeds it. Zero
+	// disables the check. Code hosts refuse oversized blobs at push time with an
+	// opaque error, so the limit is checked before anything is published.
+	MaxBlobBytes int64
+	// ExcludePaths are worktree-relative, slash-separated paths that must not
+	// enter the snapshot. They are stored in the Hub content store instead. A
+	// path that is tracked in the real index is still excluded: the caller owns
+	// the decision, and a large asset must not enter a Git commit by accident.
+	ExcludePaths []string
+}
+
+// Capture snapshots dir with the historical options.
 func Capture(ctx context.Context, dir string) (Snapshot, error) {
+	return CaptureWithOptions(ctx, dir, CaptureOptions{})
+}
+
+func CaptureWithOptions(ctx context.Context, dir string, opts CaptureOptions) (Snapshot, error) {
 	r := repository{dir: dir}
 	root, err := r.run(ctx, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -182,6 +209,9 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if _, err = r.run(ctx, nil, "-c", "core.splitIndex=false", "add", "-A", "--", "."); err != nil {
 		return Snapshot{}, err
 	}
+	if err := excludeFromIndex(ctx, r, opts.ExcludePaths); err != nil {
+		return Snapshot{}, err
+	}
 	entries, err := r.run(ctx, nil, "ls-files", "--stage", "-z")
 	if err != nil {
 		return Snapshot{}, err
@@ -206,18 +236,34 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	fields := strings.Split(attrs, "\x00")
+	lfsUsed := false
 	for i := 0; i+2 < len(fields); i += 3 {
-		if fields[i+2] == "lfs" {
+		if fields[i+2] != "lfs" {
+			continue
+		}
+		if !opts.AllowLFS {
 			return Snapshot{}, fmt.Errorf("检查点暂不支持 Git LFS: %s", fields[i])
 		}
+		lfsUsed = true
 	}
-	_, err = r.run(ctx, nil, "grep", "--cached", "-I", "-q", "-e", "^version https://git-lfs[.]github[.]com/spec/v1$", "--", ".")
-	if err == nil {
-		return Snapshot{}, errors.New("检查点暂不支持 Git LFS 指针")
-	}
-	var status *exec.ExitError
-	if !errors.As(err, &status) || status.ExitCode() != 1 {
+	// A committed pointer whose .gitattributes entry is gone would otherwise slip
+	// through the attribute check above.
+	pointer, err := hasLFSPointer(ctx, r)
+	if err != nil {
 		return Snapshot{}, err
+	}
+	if pointer {
+		if !opts.AllowLFS {
+			return Snapshot{}, errors.New("检查点暂不支持 Git LFS 指针")
+		}
+		lfsUsed = true
+	}
+	if lfsUsed {
+		// A snapshot of pointers is useless without the objects, so prove the
+		// client exists before anything is committed or pushed.
+		if _, err := r.run(ctx, nil, "lfs", "version"); err != nil {
+			return Snapshot{}, errors.New("检查点暂不支持 Git LFS：本机未安装 git-lfs")
+		}
 	}
 	tree, err := r.run(ctx, nil, "write-tree")
 	if err != nil {
@@ -243,6 +289,9 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if paths != "" {
 		included = strings.Split(strings.TrimSuffix(paths, "\x00"), "\x00")
 	}
+	if len(opts.ExcludePaths) > 0 {
+		included = withoutPaths(included, opts.ExcludePaths)
+	}
 	ignored, err := r.run(ctx, nil, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
 	if err != nil {
 		return Snapshot{}, err
@@ -251,21 +300,113 @@ func Capture(ctx context.Context, dir string) (Snapshot, error) {
 	if ignored != "" {
 		excluded = strings.Split(strings.TrimSuffix(ignored, "\x00"), "\x00")
 	}
-	sizes, err := r.run(ctx, nil, "ls-tree", "-r", "--format=%(objectsize)", tree)
+	sizes, err := r.run(ctx, nil, "ls-tree", "-r", "-z", "--format=%(objectsize) %(path)", tree)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	var total int64
-	if sizes != "" {
-		for _, size := range strings.Split(sizes, "\n") {
-			n, err := strconv.ParseInt(size, 10, 64)
-			if err != nil {
-				return Snapshot{}, err
-			}
-			total += n
+	var total, largest int64
+	var largestPath string
+	for _, entry := range strings.Split(strings.TrimSuffix(sizes, "\x00"), "\x00") {
+		if entry == "" {
+			continue
+		}
+		rawSize, path, ok := strings.Cut(entry, " ")
+		if !ok {
+			return Snapshot{}, errors.New("malformed Git tree listing")
+		}
+		n, err := strconv.ParseInt(rawSize, 10, 64)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		total += n
+		if n > largest {
+			largest, largestPath = n, path
 		}
 	}
-	return Snapshot{Head: head, Tree: tree, Commit: commit, Included: included, Excluded: excluded, Bytes: total}, nil
+	// A code host refuses an oversized blob at push time with an opaque error.
+	// Name the file and the three real ways out before anything is published.
+	if opts.MaxBlobBytes > 0 && largest > opts.MaxBlobBytes {
+		return Snapshot{}, fmt.Errorf("代码工作区单文件超过 Git 远端上限（%d MiB）：%s。请将其加入 .gitignore、改用 Git LFS，或通过 .agentrepo/supplements.json 托管到 Hub", opts.MaxBlobBytes>>20, largestPath)
+	}
+	return Snapshot{Head: head, Tree: tree, Commit: commit, Included: included, Excluded: excluded, Bytes: total, LFSUsed: lfsUsed}, nil
+}
+
+// excludeFromIndex removes declared supplement paths from the disposable index.
+// It never touches the worktree, the real index or the commit: a supplement is
+// stored in the Hub content store, not in Git.
+func excludeFromIndex(ctx context.Context, r repository, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	var spec strings.Builder
+	for _, path := range paths {
+		if path == "" || strings.HasPrefix(path, "/") || strings.ContainsAny(path, "\x00\\") || !filepath.IsLocal(filepath.FromSlash(path)) {
+			return fmt.Errorf("工作区补充包路径无效: %s", path)
+		}
+		spec.WriteString(path)
+		spec.WriteByte(0)
+	}
+	// -f keeps the removal index-only even when the staged blob differs from
+	// HEAD; the disposable index is ours, and the worktree is never touched.
+	// git rm has no -z: the NUL form comes from --pathspec-file-nul.
+	_, err := r.run(ctx, []byte(spec.String()), "rm", "--cached", "-f", "--ignore-unmatch", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul")
+	return err
+}
+
+// withoutPaths drops excluded entries from an inclusion report.
+func withoutPaths(paths, remove []string) []string {
+	drop := make(map[string]bool, len(remove))
+	for _, path := range remove {
+		drop[path] = true
+	}
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path != "" && !drop[path] {
+			out = append(out, path)
+		}
+	}
+	return out
+}
+
+// hasLFSPointer reports whether the staged tree already carries LFS pointer
+// bytes. That catches a pointer whose .gitattributes entry was removed.
+func hasLFSPointer(ctx context.Context, r repository) (bool, error) {
+	_, err := r.run(ctx, nil, "grep", "--cached", "-I", "-q", "-e", "^"+lfsPointerHeader+"$", "--", ".")
+	if err == nil {
+		return true, nil
+	}
+	var status *exec.ExitError
+	if errors.As(err, &status) && status.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// Tracked reports which of the given worktree-relative paths are in the Git
+// index. A Hub-stored supplement must never overwrite one: the commit already
+// defines that file, and silently replacing it would make the restore lie.
+func Tracked(ctx context.Context, dir string, rels []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(rels))
+	if len(rels) == 0 {
+		return out, nil
+	}
+	args := []string{"ls-files", "--cached", "-z", "--"}
+	for _, rel := range rels {
+		if rel == "" || strings.ContainsAny(rel, "\x00") {
+			return nil, fmt.Errorf("工作区路径无效: %s", rel)
+		}
+		args = append(args, rel)
+	}
+	raw, err := (repository{dir: dir}).run(ctx, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00") {
+		if entry != "" {
+			out[entry] = true
+		}
+	}
+	return out, nil
 }
 
 // HasRemote distinguishes a local-only code bundle from a Git-backed handoff.

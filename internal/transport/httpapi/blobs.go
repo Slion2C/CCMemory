@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -31,6 +33,37 @@ func (s *Server) blobCaller(r *http.Request) (content.BlobCaller, bool, error) {
 		DeviceID: principal.DeviceID,
 		Admin:    principal.Admin,
 	}
+	// A copy-scoped request carries an exact session identity in the protocol
+	// snapshot. Resolve it before the directory snapshot: the checkpoint upload
+	// loop issues one request per part, and this keeps each part PUT from
+	// listing the whole directory just to replace the list one line later.
+	if id := r.Header.Get("X-AgentRepo-Copy"); id != "" {
+		if principal.DeviceID == "" || s.Protocol == nil {
+			return content.BlobCaller{}, false, auth.ErrForbidden
+		}
+		snap, err := s.Protocol.Snapshot(r.Context(), protocolCaller(r))
+		if err != nil {
+			return content.BlobCaller{}, false, err
+		}
+		for _, copy := range snap.Copies {
+			if copy.ID != id || copy.DeviceID != principal.DeviceID || copy.LineageID != r.Header.Get("X-AgentRepo-Lineage") {
+				continue
+			}
+			for _, state := range snap.States {
+				if state.ID == copy.LineageID {
+					project := r.Header.Get("X-AgentRepo-Project")
+					if len(project) > 8192 {
+						return content.BlobCaller{}, false, auth.ErrForbidden
+					}
+					caller.Sessions = []sessions.Session{{Key: "device:" + copy.DeviceID + ":" + copy.NativeKey, SyncKey: copy.NativeKey, DeviceID: copy.DeviceID, RepoKey: state.RepoKey, Project: project}}
+					caller.SessionsProvided = true
+					caller.SnapshotProvidedByDevice = map[string]bool{copy.DeviceID: true}
+					return caller, true, nil
+				}
+			}
+		}
+		return content.BlobCaller{}, false, auth.ErrForbidden
+	}
 	if svc, ok := s.Sessions.(RepositoryDirectory); ok {
 		items, _, err := s.directory().List()
 		if err != nil {
@@ -46,38 +79,99 @@ func (s *Server) blobCaller(r *http.Request) (content.BlobCaller, bool, error) {
 	} else if !caller.Admin && !auth.FullAccess(caller.Repos) {
 		return content.BlobCaller{}, false, errors.New("无法读取会话目录")
 	}
-	if id := r.Header.Get("X-AgentRepo-Copy"); id != "" {
-		if principal.DeviceID == "" || s.Protocol == nil {
-			return content.BlobCaller{}, false, auth.ErrForbidden
+	return caller, true, nil
+}
+
+// blobCallerFor is the shared entry point for blob handlers. A repository
+// denial is a 403, never a 500; every other lookup failure is answered with a
+// generic 500 while the detail stays in the server log.
+func (s *Server) blobCallerFor(w http.ResponseWriter, r *http.Request) (content.BlobCaller, bool) {
+	caller, ok, err := s.blobCaller(r)
+	if err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			denyRepo(w)
+			return content.BlobCaller{}, false
 		}
-		snap, err := s.Protocol.Snapshot(r.Context(), protocolCaller(r))
-		if err != nil {
-			return content.BlobCaller{}, false, err
-		}
-		found := false
-		for _, copy := range snap.Copies {
-			if copy.ID != id || copy.DeviceID != principal.DeviceID || copy.LineageID != r.Header.Get("X-AgentRepo-Lineage") {
-				continue
+		failInternal(w, r, "无法读取会话目录", err)
+		return content.BlobCaller{}, false
+	}
+	if !ok {
+		fail(w, http.StatusUnauthorized, "未登录")
+		return content.BlobCaller{}, false
+	}
+	return caller, true
+}
+
+// uploadScopeReader is the narrow read that binds a legacy chunk request (no
+// X-AgentRepo-Copy header) to the exact session its upload was admitted for.
+// It is optional so a Server whose Blobs implementation does not expose it keeps
+// the historical snapshot fallback.
+type uploadScopeReader interface {
+	UploadScope(ctx context.Context, uploadID string) (ownerDeviceID, sessionKey string, ok bool, err error)
+}
+
+// blobCallerForUpload authorizes the upload part/complete routes. A legacy
+// (copy-header-less) request whose upload is bound to a session can be answered
+// from that one session key, so the part PUT hot path no longer lists the whole
+// directory. Everything else keeps the historical snapshot decision unchanged.
+func (s *Server) blobCallerForUpload(w http.ResponseWriter, r *http.Request, uploadID string) (content.BlobCaller, bool) {
+	if r.Header.Get("X-AgentRepo-Copy") == "" && s.SessionKeys != nil {
+		if scope, ok := s.Blobs.(uploadScopeReader); ok {
+			ownerDeviceID, sessionKey, found, err := scope.UploadScope(r.Context(), uploadID)
+			if err != nil {
+				failInternal(w, r, "无法读取上传任务", err)
+				return content.BlobCaller{}, false
 			}
-			for _, state := range snap.States {
-				if state.ID == copy.LineageID {
-					project := r.Header.Get("X-AgentRepo-Project")
-					if len(project) > 8192 {
-						return content.BlobCaller{}, false, auth.ErrForbidden
+			if found && sessionKey != "" {
+				caller, decided, err := s.exactBlobCaller(r, ownerDeviceID, sessionKey)
+				if err != nil {
+					if errors.Is(err, auth.ErrForbidden) {
+						denyRepo(w)
+					} else {
+						failInternal(w, r, "无法读取会话", err)
 					}
-					caller.Sessions = []sessions.Session{{Key: "device:" + copy.DeviceID + ":" + copy.NativeKey, SyncKey: copy.NativeKey, DeviceID: copy.DeviceID, RepoKey: state.RepoKey, Project: project}}
-					caller.SessionsProvided = true
-					caller.SnapshotProvidedByDevice = map[string]bool{copy.DeviceID: true}
-					found = true
-					break
+					return content.BlobCaller{}, false
+				}
+				if decided {
+					return caller, true
 				}
 			}
 		}
-		if !found {
-			return content.BlobCaller{}, false, auth.ErrForbidden
-		}
 	}
-	return caller, true, nil
+	return s.blobCallerFor(w, r)
+}
+
+// exactBlobCaller resolves one upload-bound session through the injected
+// exact-key authorizer. decided=false means the historical snapshot path must
+// still answer: the caller is unauthenticated, the upload belongs to another
+// device and the caller is not an administrator, or the exact lookup found no
+// session (a wildcard Runner may not have reported it yet).
+func (s *Server) exactBlobCaller(r *http.Request, ownerDeviceID, sessionKey string) (content.BlobCaller, bool, error) {
+	if s.Auth == nil {
+		return content.BlobCaller{Repos: []string{"*"}, Local: true}, true, nil
+	}
+	principal, ok := auth.PrincipalFrom(r.Context())
+	if !ok || !principal.Authenticated {
+		return content.BlobCaller{}, false, nil
+	}
+	if principal.DeviceID != ownerDeviceID && !principal.Admin {
+		return content.BlobCaller{}, false, nil
+	}
+	item, found, err := s.SessionKeys.AuthorizeSessionKey(r.Context(), principal.AllowedRepos, sessionKey)
+	if err != nil {
+		return content.BlobCaller{}, false, err
+	}
+	if !found {
+		return content.BlobCaller{}, false, nil
+	}
+	return content.BlobCaller{
+		Repos:                    principal.AllowedRepos,
+		DeviceID:                 principal.DeviceID,
+		Admin:                    principal.Admin,
+		Sessions:                 []sessions.Session{item},
+		SessionsProvided:         true,
+		SnapshotProvidedByDevice: map[string]bool{item.DeviceID: true},
+	}, true, nil
 }
 
 func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
@@ -86,13 +180,8 @@ func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerFor(w, r)
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	var body struct {
@@ -139,7 +228,7 @@ func (s *Server) blobUploadInit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			fail(w, http.StatusInternalServerError, "无法读取会话："+err.Error())
+			failInternal(w, r, "无法读取会话", err)
 			return
 		}
 		if !found {
@@ -166,13 +255,8 @@ func (s *Server) blobUploadStatus(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerFor(w, r)
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	state, err := svc.Status(r.Context(), r.PathValue("id"), caller)
@@ -189,13 +273,8 @@ func (s *Server) blobUploadPart(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerForUpload(w, r, r.PathValue("id"))
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	partNo, err := strconv.Atoi(r.PathValue("n"))
@@ -232,13 +311,8 @@ func (s *Server) blobUploadComplete(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerForUpload(w, r, r.PathValue("id"))
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	// Complete walks and re-hashes the whole object, which can outlast the
@@ -269,13 +343,8 @@ func (s *Server) blobUploadAbort(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerFor(w, r)
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	if err := svc.Abort(r.Context(), r.PathValue("id"), caller); err != nil {
@@ -291,13 +360,8 @@ func (s *Server) blobDownload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerFor(w, r)
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	sha := r.PathValue("sha256")
@@ -328,13 +392,8 @@ func (s *Server) blobVerifyOne(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
-	caller, ok, callerErr := s.blobCaller(r)
-	if callerErr != nil {
-		fail(w, http.StatusInternalServerError, "无法读取会话目录："+callerErr.Error())
-		return
-	}
+	caller, ok := s.blobCallerFor(w, r)
 	if !ok {
-		fail(w, http.StatusUnauthorized, "未登录")
 		return
 	}
 	sha := r.PathValue("sha256")
@@ -365,7 +424,7 @@ func (s *Server) contentVerify(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	report, err := svc.VerifyAll(r.Context())
 	if err != nil {
-		fail(w, http.StatusInternalServerError, "无法校验内容目录："+err.Error())
+		failInternal(w, r, "无法校验内容目录", err)
 		return
 	}
 	response(w, report)
@@ -394,7 +453,8 @@ func writeBlobError(w http.ResponseWriter, err error) {
 	case errors.Is(err, content.ErrBlobCorrupt):
 		fail(w, http.StatusGone, err.Error())
 	default:
-		fail(w, http.StatusInternalServerError, err.Error())
+		log.Printf("httpapi: blob request: %v", err)
+		fail(w, http.StatusInternalServerError, "内容操作失败")
 	}
 }
 

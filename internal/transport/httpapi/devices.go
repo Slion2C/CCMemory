@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,17 +50,56 @@ func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "接口不存在")
 		return
 	}
+	// Pairing redemption is unauthenticated, so it shares the login IP limiter:
+	// one flood of bad one-time codes must not reach SQLite or the global
+	// Devices.mu at full rate. The per-IP bucket is distinct from login's, so
+	// pairing misses cannot lock an administrator out of the password form.
+	limiter, limitErr := s.loginLimit()
+	if limitErr != nil {
+		fail(w, http.StatusInternalServerError, "配对暂不可用")
+		return
+	}
+	finish, retry := limiter.reserve("pair:"+s.loginIdentity(r), func() string { return "token" })
+	if finish == nil {
+		seconds := int((retry + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		fail(w, http.StatusTooManyRequests, "配对尝试过多，请稍后重试")
+		return
+	}
+	success, countFailure := false, true
+	defer func() { finish(success, countFailure) }()
 	var body hubwire.PairRequest
 	if !readAuthJSON(w, r, &body) {
 		return
 	}
 	token, err := s.Devices.Pair(r.Context(), devices.PairInput(body))
 	if err != nil {
+		// Server-side failures must not burn the IP's credential quota, mirroring
+		// the login handler.
+		if hubErrorIsServerFailure(err) {
+			countFailure = false
+		}
 		writeHubError(w, err)
 		return
 	}
+	success = true
 	s.notifyChange("devices")
 	response(w, map[string]string{"deviceToken": token, "deviceId": body.DeviceID})
+}
+
+// hubErrorIsServerFailure mirrors writeHubError's 500 mapping for the rate
+// limiter: only credential rejections count as a failed pairing attempt.
+func hubErrorIsServerFailure(err error) bool {
+	switch {
+	case errors.Is(err, devices.ErrPairingRejected), errors.Is(err, devices.ErrDeviceToken),
+		errors.Is(err, devices.ErrDeviceNotFound), errors.Is(err, devices.ErrLocalDevice):
+		return false
+	default:
+		return strings.Contains(err.Error(), "无法")
+	}
 }
 
 func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +266,10 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 		switch frame.Type {
 		case "attachment.result":
 			if frame.PromptAttachment != nil {
-				s.resolvePromptAttachment(*frame.PromptAttachment)
+				// Bind the callback to the authenticated device: another Runner
+				// must not resolve (and thereby hijack) this request by forging
+				// its RequestID.
+				s.resolvePromptAttachment(*frame.PromptAttachment, device.ID)
 			}
 			continue
 		case "hello", "heartbeat", "capabilities":

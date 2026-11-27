@@ -41,7 +41,6 @@ export default function HubStartPanel({
   onWorkspacePath,
   deviceName,
   candidates,
-  project,
 }: {
   devices: StartDevice[];
   target: string;
@@ -58,8 +57,17 @@ export default function HubStartPanel({
   onWorkspacePath: (value: string) => void;
   deviceName: (id?: string) => string;
   candidates: StartCandidate[];
-  project: unknown;
 }) {
+  const selected = devices.find((device) => device.id === target);
+  const targetBlocked =
+    !!selected && (selected.online === false || selected.status === "revoked");
+  // Starting is never implicit: an empty or unusable target must be chosen
+  // again, even when the only Runner is the obvious one.
+  const startHint = !target
+    ? "请先选择执行 Runner，选择后才能启动。"
+    : targetBlocked
+      ? "所选 Runner 已离线或被撤销，请重新选择。"
+      : "";
   return (
     <div className="hub-start" data-testid="hub-start-panel">
       <div className="hub-start-controls">
@@ -94,13 +102,22 @@ export default function HubStartPanel({
         </label>
         <button
           className="primary hub-start-action"
-          disabled={busy || !target || unknown || missingPath}
+          disabled={busy || !target || targetBlocked || unknown || missingPath}
           onClick={onStart}
         >
           <Play size={15} />
           {unknown ? "需先确认异常恢复" : "在所选 Runner 启动"}
         </button>
       </div>
+      {startHint && !unknown && (
+        <p
+          className="panel-hint hub-start-hint"
+          role="status"
+          data-testid="hub-start-hint"
+        >
+          {startHint}
+        </p>
+      )}
       {target ? (
         <>
           <label className="sr-only">
@@ -138,11 +155,6 @@ export default function HubStartPanel({
                   <legend>
                     {group === "continue" ? "继续这条会话" : "换一个目录"}
                   </legend>
-                  {group === "other" && (
-                    <p className="workspace-group-hint">
-                      以下位置都在 {deviceName(target)} 上，不会移动原目录。
-                    </p>
-                  )}
                   {choices.map((choice) => (
                     <label
                       key={choice.value}
@@ -215,15 +227,7 @@ export default function HubStartPanel({
             </p>
           </div>
         </>
-      ) : (
-        <p className="hub-start-hint">先选择执行 Runner，再选择工作区。</p>
-      )}
-      {project !== null && project !== undefined && project !== false && (
-        <p className="panel-hint">
-          默认值仅适用于此项目与 Runner。
-          允许共享目录，但不推荐多个会话同时使用，建议独立 worktree。
-        </p>
-      )}
+      ) : null}
     </div>
   );
 }

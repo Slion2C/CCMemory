@@ -56,6 +56,19 @@ type CodeIntegration struct {
 	At        time.Time `json:"at"`
 }
 
+// WorkspaceSupplement is one worktree asset the code environment cannot store.
+// The bytes live in the Hub content store, never in a Git commit, so a large
+// untracked file never has to fit a Git host's size limit. Path is relative to
+// the worktree root and always slash-separated.
+type WorkspaceSupplement struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	// Mode carries the executable bit only. A supplement is never a directory,
+	// a symbolic link or a special file.
+	Mode uint32 `json:"mode,omitempty"`
+}
+
 // WorkspaceCheckpoint describes the immutable code tree bound to a native manifest.
 type WorkspaceCheckpoint struct {
 	RemoteURL     string   `json:"remoteUrl,omitempty"`
@@ -69,6 +82,12 @@ type WorkspaceCheckpoint struct {
 	Subdir        string   `json:"subdir,omitempty"`
 	Included      []string `json:"included,omitempty"`
 	Excluded      []string `json:"excluded,omitempty"`
+	// LFSUsed records that the published snapshot carries Git LFS pointers, so
+	// a restore must fetch the LFS objects before it checks the tree out.
+	LFSUsed bool `json:"lfsUsed,omitempty"`
+	// Supplements are explicitly declared worktree assets stored in the Hub
+	// content store instead of the Git remote. They are never part of the commit.
+	Supplements []WorkspaceSupplement `json:"supplements,omitempty"`
 }
 
 // RepoWorkspace is one device's observation of a session working directory.

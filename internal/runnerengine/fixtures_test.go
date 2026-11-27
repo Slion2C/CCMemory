@@ -89,9 +89,13 @@ func (testWorkspaces) HasRepository(ctx context.Context, cwd string) bool {
 func (testWorkspaces) HasRemote(ctx context.Context, cwd string) bool {
 	return gitcheckpoint.HasRemote(ctx, cwd)
 }
-func (testWorkspaces) Capture(ctx context.Context, cwd string) (checkpointengine.WorkspaceCapture, error) {
-	s, err := gitcheckpoint.Capture(ctx, cwd)
-	return checkpointengine.WorkspaceCapture{Commit: s.Commit, Bytes: s.Bytes, Included: s.Included, Excluded: s.Excluded}, err
+func (testWorkspaces) Capture(ctx context.Context, cwd string, opts checkpointengine.WorkspaceOptions) (checkpointengine.WorkspaceCapture, error) {
+	s, err := gitcheckpoint.CaptureWithOptions(ctx, cwd, gitcheckpoint.CaptureOptions{
+		AllowLFS:     opts.AllowLFS,
+		MaxBlobBytes: opts.MaxBlobBytes,
+		ExcludePaths: opts.ExcludePaths,
+	})
+	return checkpointengine.WorkspaceCapture{Commit: s.Commit, Bytes: s.Bytes, Included: s.Included, Excluded: s.Excluded, LFSUsed: s.LFSUsed}, err
 }
 func (testWorkspaces) PushRemote(ctx context.Context, cwd string) (string, error) {
 	return gitcheckpoint.PushRemote(ctx, cwd)

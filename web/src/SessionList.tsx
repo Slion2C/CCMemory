@@ -8,7 +8,18 @@ import {
 } from "./api";
 import LaunchStatus from "./LaunchStatus";
 import SessionActions from "./SessionActions";
-import { launchStatusLabels, pickSessionLaunch } from "./launches";
+import {
+  isActiveLaunch,
+  launchStatusLabels,
+  pickSessionLaunch,
+} from "./launches";
+import {
+  HUB_TEMP_GROUP,
+  groupLocalSessions,
+  groupRepositories,
+  groupWorkspaces,
+  sessionGroupName,
+} from "./localSessionGroups";
 
 export function projectName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
@@ -26,16 +37,13 @@ function formatTime(value: string): string {
   );
 }
 
-function groupByProject(sessions: Session[]): Array<[string, Session[]]> {
-  const groups = new Map<string, Session[]>();
-  for (const session of sessions) {
-    const project = session.repoKey || session.project || "未知工作目录";
-    const bucket = groups.get(project);
-    if (bucket) bucket.push(session);
-    else groups.set(project, [session]);
-  }
-  return [...groups.entries()];
-}
+/** Compact chip label; the full sentence stays in the tooltip and the panel. */
+const launchChipLabels: Record<string, string> = {
+  opening: "正在启动",
+  running: "运行中",
+  unknown: "状态未知",
+  failed: "启动失败",
+};
 
 type Props = {
   repositories?: RepositorySummary[];
@@ -44,6 +52,7 @@ type Props = {
   hiddenMatches?: number;
   selectedKey?: string;
   onSelect?: (session: Session) => void;
+  onViewHistory?: (session: Session) => void;
   launches: Launch[];
   onViewTerminal?: (session: Session) => void;
   hiddenView: boolean;
@@ -60,6 +69,7 @@ export default function SessionList({
   hiddenMatches = 0,
   selectedKey,
   onSelect,
+  onViewHistory,
   launches,
   onViewTerminal,
   hiddenView,
@@ -128,19 +138,36 @@ export default function SessionList({
 
   return (
     <div className="session-groups">
-      {groupByProject(sessions).map(([project, items]) => {
-        const repository = repositories.find(
-          (repo) => repo.repoKey === project,
-        );
-        const name =
-          repository?.name || items[0]?.repoName || projectName(project);
+      {groupLocalSessions(sessions).map(({ key: project, items }) => {
+        const groupRepos = groupRepositories(project, items, repositories);
+        const repository = groupRepos[0];
+        const workspaces = groupWorkspaces(groupRepos);
+        const name = sessionGroupName(project, items, repositories);
+        const running = items.some((item) => {
+          const launch = pickSessionLaunch(launches, item);
+          return !!launch && isActiveLaunch(launch);
+        });
+        const identityPath =
+          project === HUB_TEMP_GROUP
+            ? (items[0]?.project ?? "")
+            : repository?.localOnly
+              ? items[0]?.project
+              : project;
+        // Local-only groups are addressed by their real path; a merged Hub
+        // temporary group has no single path, so it uses its friendly name.
+        const ariaProject =
+          project === HUB_TEMP_GROUP
+            ? name
+            : repository?.localOnly
+              ? (items[0]?.project ?? name)
+              : project;
         // Search always reveals results, without discarding the user's folds.
         const folded = !query && collapsed.has(project);
         return (
           <section
             className="project-group"
             data-testid="project-group"
-            aria-label={`项目 ${repository?.localOnly ? items[0]?.project : project}`}
+            aria-label={`项目 ${ariaProject}`}
             key={project}
           >
             <div className="project-header">
@@ -149,7 +176,7 @@ export default function SessionList({
                 type="button"
                 aria-expanded={!folded}
                 aria-label={`${folded ? "展开" : "折叠"}项目 ${name}`}
-                title={repository?.localOnly ? items[0]?.project : project}
+                title={identityPath}
                 onClick={() =>
                   setCollapsed((previous) => {
                     const next = new Set(previous);
@@ -166,9 +193,23 @@ export default function SessionList({
                 />
                 <Folder size={15} aria-hidden />
                 <span className="project-name">{name}</span>
+                {/* Local-only repositories are visible facts, not details-panel
+                    trivia: the project heading must say why a group cannot be
+                    shared across devices without opening the details panel. */}
+                {repository?.localOnly ||
+                items.some((item) => item.localOnly) ? (
+                  <span className="repo-local-only">仅限本机</span>
+                ) : null}
+                {running && (
+                  <span
+                    className="project-running"
+                    title="有会话在运行"
+                    aria-label="有会话在运行"
+                  />
+                )}
                 <span className="project-count">{items.length} 个会话</span>
                 <span className="sr-only" data-testid="project-path">
-                  {repository?.localOnly ? items[0]?.project : project}
+                  {identityPath}
                 </span>
               </button>
               <details
@@ -238,7 +279,12 @@ export default function SessionList({
               </header>
               <p className="project-details-name">{name}</p>
               <p>
-                仓库身份：<code>{project}</code>
+                仓库身份：
+                <code>
+                  {project === HUB_TEMP_GROUP
+                    ? "Hub 临时工作区（不参与跨设备共享）"
+                    : project}
+                </code>
               </p>
               {repository?.localOnly && (
                 <p>
@@ -251,12 +297,9 @@ export default function SessionList({
                   ：未识别到可归并的远程仓库身份，不是访问权限设置。
                 </p>
               )}
-              <h3>目录报告 · {repository?.workspaces.length ?? 0} 个目录</h3>
-              <p className="project-details-hint">
-                以下为最近一次扫描结果；仅展示状态，不修改文件。
-              </p>
+              <h3>目录报告 · {workspaces.length} 个目录</h3>
               <div className="repo-workspaces" data-testid="repo-workspaces">
-                {repository?.workspaces.map((workspace) => (
+                {workspaces.map((workspace) => (
                   <div
                     className="repo-workspace"
                     key={`${workspace.deviceId}:${workspace.cwd}`}
@@ -287,7 +330,7 @@ export default function SessionList({
                     )}
                   </div>
                 ))}
-                {!repository?.workspaces.length && <p>暂无目录报告。</p>}
+                {!workspaces.length && <p>暂无目录报告。</p>}
               </div>
             </section>
             {!folded && (
@@ -357,27 +400,29 @@ export default function SessionList({
                           </button>
                         </div>
                         <div className="session-row-meta">
-                          <span className={`session-agent ${session.agent}`}>
-                            {agentName(session.agent)}
+                          <span className="session-meta-left">
+                            <span
+                              className={`session-agent session-agent-chip ${session.agent}`}
+                            >
+                              {agentName(session.agent)}
+                            </span>
+                            {session.deviceName && (
+                              <span
+                                className="session-device-chip"
+                                title={session.cwd}
+                              >
+                                {session.deviceName}
+                              </span>
+                            )}
                           </span>
-                          {session.deviceName && (
-                            <span title={session.cwd}>
-                              {session.deviceName}
+                          {launch && launchChipLabels[launch.status] && (
+                            <span
+                              className={`session-status-chip ${launch.status}`}
+                              title={launchStatusLabels[launch.status]}
+                            >
+                              {launchChipLabels[launch.status]}
                             </span>
                           )}
-                          <span
-                            className={`session-status-summary ${launch?.status ?? ""}`}
-                          >
-                            {launch &&
-                            [
-                              "opening",
-                              "running",
-                              "unknown",
-                              "failed",
-                            ].includes(launch.status)
-                              ? launchStatusLabels[launch.status]
-                              : ""}
-                          </span>
                         </div>
                         <div
                           className="session-options-content"
@@ -423,6 +468,19 @@ export default function SessionList({
                               </dd>
                             </div>
                           </dl>
+                          {onViewHistory && (
+                            <button
+                              type="button"
+                              className="session-history-action"
+                              data-testid="session-history"
+                              onClick={() => {
+                                setMenuKey("");
+                                onViewHistory(session);
+                              }}
+                            >
+                              查看历史
+                            </button>
+                          )}
                           <SessionActions
                             session={session}
                             onSaved={onSaved}

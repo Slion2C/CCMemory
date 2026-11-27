@@ -137,7 +137,15 @@ func (e *Engine) ValidateManifest(m Manifest) error {
 		return ManifestError("无法解析 CLI 版本 %q", m.CLIVersion)
 	}
 	if !VersionInRange(adapter, version) {
-		return fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, m.CLIVersion)
+		accepted := false
+		if acceptor, ok := adapter.(interface {
+			AcceptWriterVersion(string) bool
+		}); ok {
+			accepted = acceptor.AcceptWriterVersion(m.CLIVersion)
+		}
+		if !accepted {
+			return fmt.Errorf("%w：%s", ErrCLIVersionUnsupported, m.CLIVersion)
+		}
 	}
 	if len(m.AgentData) > MaxAgentDataBytes {
 		return ManifestError("agentData 超过 %d 字节上限", MaxAgentDataBytes)

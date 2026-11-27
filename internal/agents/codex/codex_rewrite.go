@@ -166,10 +166,10 @@ func processCodexRolloutObserved(ctx context.Context, dst io.Writer, src io.Read
 					return meta, stats, fmt.Errorf("%w：Codex session_meta.id 不匹配", agentstate.ErrSessionMismatch)
 				}
 				v, ok := (State{}).ParseVersion(meta.Version)
-				if !ok || !agentstate.VersionInRange(State{}, v) {
+				if !ok || (!agentstate.VersionInRange(State{}, v) && !(State{}).AcceptWriterVersion(meta.Version)) {
 					return meta, stats, fmt.Errorf("%w：Codex %s", agentstate.ErrCLIVersionUnsupported, meta.Version)
 				}
-				if opts.CLIVersion != "" && v.String() != opts.CLIVersion {
+				if opts.CLIVersion != "" && meta.Version != opts.CLIVersion && v.String() != opts.CLIVersion {
 					return meta, stats, fmt.Errorf("%w：Codex 写入版本与清单不一致", agentstate.ErrSessionMismatch)
 				}
 				if meta.HistoryMode != "" && meta.HistoryMode != "legacy" && meta.HistoryMode != "paginated" {

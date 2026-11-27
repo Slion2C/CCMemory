@@ -28,9 +28,11 @@
 | 文档 | 内容 |
 | --- | --- |
 | [checkpoints.md](checkpoints.md) | 代码与上下文检查点的保存、恢复、维护与灾备 |
+| [workspace-supplements.md](workspace-supplements.md) | 代码环境与会话内容分离：Git LFS、Hub 工作区补充包与大文件分层 |
 | [code-checkpoint.md](code-checkpoint.md) | `internal/codecheckpoint` 独立代码包的 API、纳入与排除规则 |
 | [code-reclaim.md](code-reclaim.md) | 代码恢复尝试的预览与显式退役 |
 | [project-workspaces.md](project-workspaces.md) | 项目工作区与会话代码合并 |
+| [local-worktrees.md](local-worktrees.md) | Local 模式本机 Git 工作树：列举、创建、删除与只读提交图 |
 | [repository-identity.md](repository-identity.md) | 跨设备仓库身份与授权匹配 |
 | [native-recovery-evidence.md](native-recovery-evidence.md) | 原生恢复证据与上传边界 |
 
