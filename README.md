@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="web/public/favicon.svg" alt="AgentRepo" width="96" height="96" />
+  <img src="web/public/logo.png" alt="AgentRepo" width="420" />
 </p>
-
-<h1 align="center">AgentRepo</h1>
 
 <p align="center">
   以仓库为中心，统一管理多设备上的代码工作区、Agent 与会话 —— 让开发任务跨设备、跨 Agent 持续推进。
