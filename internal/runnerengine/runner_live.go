@@ -25,6 +25,7 @@ import (
 	"agentrepo/internal/sessions"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/sessions/redact"
+	"agentrepo/internal/storage/sessionfs"
 	"agentrepo/internal/transport/hubclient"
 )
 
@@ -83,6 +84,10 @@ func (l *LiveSync) historyBase(path, agent string) (string, error) {
 
 type LiveSync struct {
 	dir string
+	// derivedDir holds the materialized transcripts of Agents whose native store
+	// is not directly readable (agy, opencode). Live observation must refresh the
+	// derived file before it stats the source.
+	derivedDir string
 	// transcriptReads counts native transcript reads started by a tick. Tests read it
 	// to prove that an idle tick does not read the source at all.
 	transcriptReads atomic.Int64
@@ -147,6 +152,10 @@ type sourceTrack struct {
 	dependencyNext        time.Time
 	dependencyFingerprint string
 	dependencySampled     bool
+	// materializedAt rate-limits derived refresh for this lineage. materializeErr
+	// deduplicates the warning when the refresh keeps failing.
+	materializedAt time.Time
+	materializeErr string
 }
 
 // NewLiveSync wires the worker to the protocol runner's capture and publish hooks.
@@ -155,23 +164,30 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 	if engine == nil && cfg.Agents != nil {
 		engine = cfg.Agents.StateEngine()
 	}
+	// An empty data dir has no derived store; leave the refresh disabled rather
+	// than writing a relative "derived" directory.
+	derivedDir := ""
+	if cfg.DataDir != "" {
+		derivedDir = sessionfs.DerivedBase(cfg.DataDir)
+	}
 	return &LiveSync{
-		dir:       filepath.Join(cfg.DataDir, "runner", "live"),
-		hubURL:    cfg.HubURL,
-		adapters:  adapters,
-		agents:    cfg.Agents,
-		engine:    engine,
-		source:    source,
-		snapshots: hub,
-		publisher: hub,
-		protocol:  p,
-		objectDir: filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
-		budgetMax: cfg.DeltaBytesPerHour,
-		bootstrap: cfg.LiveBootstrap,
-		deltaDB:   livesync.NewDebounce(cfg.DeltaInterval),
-		projDB:    livesync.NewDebounce(livesync.DefaultProjectionQuiet),
-		track:     map[string]*sourceTrack{},
-		done:      make(chan struct{}),
+		dir:        filepath.Join(cfg.DataDir, "runner", "live"),
+		derivedDir: derivedDir,
+		hubURL:     cfg.HubURL,
+		adapters:   adapters,
+		agents:     cfg.Agents,
+		engine:     engine,
+		source:     source,
+		snapshots:  hub,
+		publisher:  hub,
+		protocol:   p,
+		objectDir:  filepath.Join(cfg.DataDir, "runner", "checkpoint-objects"),
+		budgetMax:  cfg.DeltaBytesPerHour,
+		bootstrap:  cfg.LiveBootstrap,
+		deltaDB:    livesync.NewDebounce(cfg.DeltaInterval),
+		projDB:     livesync.NewDebounce(livesync.DefaultProjectionQuiet),
+		track:      map[string]*sourceTrack{},
+		done:       make(chan struct{}),
 	}
 }
 
@@ -505,6 +521,12 @@ func (l *LiveSync) trackOf(lineageID string) *sourceTrack {
 		l.track[lineageID] = tr
 	}
 	return tr
+}
+
+// derivedRoot mirrors the catalog's derived layout so a live refresh writes the
+// same file the source snapshot points at.
+func (l *LiveSync) derivedRoot(agent, home string) string {
+	return sessionfs.DerivedRoot(l.derivedDir, agent, home)
 }
 
 // findSource returns the native file that backs a copy on this Runner.

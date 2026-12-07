@@ -40,6 +40,43 @@ type liveTurn struct {
 	skip map[string]bool
 }
 
+const (
+	liveMaterializeInterval = 2 * time.Second
+	liveMaterializeTimeout  = 5 * time.Second
+)
+
+// refreshDerived keeps a materialized Agent transcript (agy, opencode) in step
+// with its native store. Live observation stats the derived file, so without
+// this the projection only advances on the next directory scan. Failures leave
+// the previous valid derived file in place and log once per distinct error.
+func (l *LiveSync) refreshDerived(ctx context.Context, now time.Time, item sessions.Session, tr *sourceTrack) {
+	if !item.Derived || l.derivedDir == "" || item.Home == "" || item.ID == "" {
+		return
+	}
+	materializer, ok := l.adapters[item.Agent].(sessions.TranscriptMaterializer)
+	if !ok {
+		return
+	}
+	current := now
+	if current.IsZero() {
+		current = time.Now()
+	}
+	if !tr.materializedAt.IsZero() && current.Sub(tr.materializedAt) < liveMaterializeInterval {
+		return
+	}
+	tr.materializedAt = current
+	matCtx, cancel := context.WithTimeout(ctx, liveMaterializeTimeout)
+	defer cancel()
+	if _, err := materializer.MaterializeSession(matCtx, item.Home, l.derivedRoot(item.Agent, item.Home), item.ID); err != nil {
+		if msg := err.Error(); msg != tr.materializeErr {
+			tr.materializeErr = msg
+			log.Printf("live derived refresh failed (%s/%s): %v", item.Agent, item.ID, err)
+		}
+		return
+	}
+	tr.materializeErr = ""
+}
+
 func (t *liveTurn) failDelta(err error) {
 	if err != nil && !errors.Is(err, errUnitYield) {
 		t.deltaErr = err
@@ -75,6 +112,8 @@ func (l *LiveSync) observeTurn(ctx context.Context, now time.Time, token string,
 	if err != nil {
 		return nil, &liveSourceError{err}
 	}
+	tr := l.trackOf(s.ID)
+	l.refreshDerived(ctx, now, item, tr)
 	info, err := os.Stat(item.File)
 	if err != nil {
 		return nil, &liveSourceError{err}
@@ -84,7 +123,6 @@ func (l *LiveSync) observeTurn(ctx context.Context, now time.Time, token string,
 	if t.diagnosticErr != nil {
 		log.Printf("live diagnostic initial cursor read failed (%s): %v", s.ID, t.diagnosticErr)
 	}
-	tr := l.trackOf(s.ID)
 	t.tr = tr
 	sig := fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
 	if sig != tr.sig {
