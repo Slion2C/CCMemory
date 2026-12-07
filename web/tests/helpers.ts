@@ -43,6 +43,8 @@ export type Workspace = {
   agyHome: string;
   /** Isolated Pi native home. */
   piHome: string;
+  /** Isolated Grok native home; keeps the real user store out of specs. */
+  grokHome: string;
   data: string;
 };
 
@@ -89,9 +91,10 @@ export function createWorkspace(
     opencodeHome: path.join(root, "opencode"),
     agyHome: path.join(root, "agy"),
     piHome: path.join(root, "pi"),
+    grokHome: path.join(root, "grok"),
     data: path.join(root, "data"),
   };
-  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.opencodeHome, workspace.agyHome, workspace.piHome, workspace.data, ...directories]) {
+  for (const dir of [workspace.codexHome, workspace.claudeHome, workspace.opencodeHome, workspace.agyHome, workspace.piHome, workspace.grokHome, workspace.data, ...directories]) {
     mkdirSync(dir, { recursive: true });
   }
   return workspace;
@@ -136,14 +139,17 @@ export async function startServer(
       "--claude-home",
       workspace.claudeHome,
       // Every catalogue Agent gets a default home; keep the real OpenCode,
-      // Antigravity and Pi stores (and their CLI cost) out of specs by naming
-      // empty ones. Antigravity ignores HOME, so only this flag isolates it.
+      // Antigravity, Pi and Grok stores (and their CLI cost) out of specs by
+      // naming empty ones. Antigravity ignores HOME, so only this flag
+      // isolates it.
       "--agent-home",
       `opencode=${workspace.opencodeHome}`,
       "--agent-home",
       `agy=${workspace.agyHome}`,
       "--agent-home",
       `pi=${workspace.piHome}`,
+      "--agent-home",
+      `grok=${workspace.grokHome}`,
       ...args,
     ],
     {
