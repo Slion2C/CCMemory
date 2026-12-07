@@ -12,6 +12,7 @@ import {
 } from "./api";
 import { sessionCurrent, sessionEpoch, sessionSignal } from "./authView";
 import ChatComposer from "./ChatComposer";
+import ConversationActivity from "./ConversationActivity";
 import {
   aggregateTurns,
   findToolCall,
@@ -143,6 +144,13 @@ export default function ChatView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const effectiveActivity = turnState ?? activity;
+  const activeLabel =
+    effectiveActivity === "running_tool"
+      ? "执行工具…"
+      : effectiveActivity === "thinking"
+        ? "思考中…"
+        : "";
 
   useEffect(() => {
     setMessages([]);
@@ -224,7 +232,7 @@ export default function ChatView({
   useEffect(() => {
     if (!follow || !active) return;
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [messages, follow, active]);
+  }, [messages, follow, active, activeLabel]);
 
   const onScroll = useCallback(() => {
     const element = scrollRef.current;
@@ -239,7 +247,6 @@ export default function ChatView({
     () => groupMessages(messages, running),
     [messages, running],
   );
-  const effectiveActivity = turnState ?? activity;
   const awaitingApproval = effectiveActivity === "awaiting_approval";
 
   return (
@@ -354,6 +361,9 @@ export default function ChatView({
               </div>
             );
           })
+        )}
+        {activeLabel && (
+          <ConversationActivity label={activeLabel} testId="chat-activity-row" />
         )}
         <div ref={endRef} />
       </div>

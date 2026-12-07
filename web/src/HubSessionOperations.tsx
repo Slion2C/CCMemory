@@ -1,4 +1,5 @@
-import { useMemo, useState, type RefObject } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Play, X } from "lucide-react";
 import type { AgentInfo, DeviceInfo } from "./api";
 import CheckpointBranches from "./CheckpointBranches";
 import HandoffPanel from "./HandoffPanel";
@@ -51,16 +52,13 @@ type OperationsProps = {
   act: Act;
   setSelected: (id: string) => void;
   setCreating: (creating: boolean) => void;
-  opsRef: RefObject<HTMLDetailsElement | null>;
-  startRef: RefObject<HTMLElement | null>;
+  settingsOpen: boolean;
+  onCloseSettings: () => void;
 };
 
-/** The collapsed operator panel of a stopped session: policy settings, the
- * Runner/workspace launch card and the cross-Agent handoff form.
- *
- * The disclosure is intentionally uncontrolled. The workspace container writes
- * `open` through `opsRef`, which is the single source of truth for whether the
- * panel is open, so a background reload can never fold the operator's panel. */
+/** The one-line operations bar of a stopped session. The primary button starts
+ * with the remembered configuration; the settings button opens the modal that
+ * holds the Runner/workspace choice, policy settings and cross-Agent handoff. */
 export default function HubSessionOperations({
   view: v,
   admin,
@@ -88,72 +86,132 @@ export default function HubSessionOperations({
   act,
   setSelected,
   setCreating,
-  opsRef,
-  startRef,
+  settingsOpen,
+  onCloseSettings,
 }: OperationsProps) {
+  const selectedDevice = devices.find((device) => device.id === target);
+  const targetBlocked =
+    !!selectedDevice &&
+    (selectedDevice.online === false || selectedDevice.status === "revoked");
+  const canStart =
+    !!target && !targetBlocked && !busy && !unknown && !missingPath;
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCloseSettings();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [busy, onCloseSettings, settingsOpen]);
+
+  const start = async () => {
+    if (!canStart) return;
+    if (await act("start")) onCloseSettings();
+  };
+
+  if (!settingsOpen) return null;
   return (
-    <details ref={opsRef} className="hub-ops">
-      <summary>
-        <strong>会话操作</strong>
-        <span>启动、恢复、交接与会话工具</span>
-      </summary>
-      <div className="hub-ops-body">
-        <section className="hub-policy-settings" aria-label="操控端设置">
-          <strong>操控端设置</strong>
-          <RemoteOnlyToggle
-            remoteOnly={remoteOnly}
-            state={policyState}
-            error={policyError}
-            onToggle={() => void onToggleRemoteOnly()}
-            testId="hub-remote-only-toggle-settings"
-          />
-          <p className="panel-hint">
-            仅遥控模式只暂停本浏览器操控会话期间的云端备份；电脑端与其它设备不受影响。
-          </p>
-        </section>
-        <section className="hub-run hub-run-top" ref={startRef}>
-          <HubStartPanel
-            devices={devices}
-            target={target}
-            onTarget={onTarget}
-            busy={busy}
-            unknown={unknown}
-            missingPath={missingPath}
-            onStart={() => void act("start")}
-            workspaceValue={workspaceValue}
-            workspaceChoices={workspaceChoices}
-            workspacePath={workspacePath}
-            manualWorkspace={manualWorkspace}
-            onWorkspaceMode={onWorkspaceMode}
-            onWorkspacePath={onWorkspacePath}
-            deviceName={deviceName}
-            candidates={candidates}
-          />
-        </section>
-        {(tab === "conversation" || tab === "terminal") && (
-          <HandoffPanel
-            key={v.id}
-            admin={admin}
-            sessionId={v.id}
-            sourceAgent={v.agent}
-            agents={agents}
-            projectId={v.state.projectId ?? ""}
-            devices={devices}
-            candidates={candidates}
-            workspaces={catalog.workspaces}
-            workspaceDefaults={
-              v.state.projectId
-                ? catalog.projects[v.state.projectId]?.defaults
-                : undefined
-            }
-            onOpenSession={(id) => {
-              setSelected(id);
-              setCreating(false);
-            }}
-          />
-        )}
-      </div>
-    </details>
+    <div
+      className="recovery-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) {
+          onCloseSettings();
+        }
+      }}
+    >
+          <section
+            className="recovery-dialog hub-ops-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="会话操作设置"
+          >
+            <header>
+              <div>
+                <strong>会话操作设置</strong>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭会话操作设置"
+                disabled={busy}
+                onClick={onCloseSettings}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </header>
+            <div className="hub-ops-dialog-body">
+              <section className="hub-policy-settings" aria-label="操控端设置">
+                <strong>操控端设置</strong>
+                <RemoteOnlyToggle
+                  remoteOnly={remoteOnly}
+                  state={policyState}
+                  error={policyError}
+                  onToggle={() => void onToggleRemoteOnly()}
+                  testId="hub-remote-only-toggle-settings"
+                />
+                <p className="panel-hint">
+                  仅遥控模式只暂停本浏览器操控会话期间的云端备份；电脑端与其它设备不受影响。
+                </p>
+              </section>
+              <section className="hub-run hub-run-top">
+                <HubStartPanel
+                  devices={devices}
+                  target={target}
+                  onTarget={onTarget}
+                  busy={busy}
+                  unknown={unknown}
+                  missingPath={missingPath}
+                  onStart={() => void start()}
+                  workspaceValue={workspaceValue}
+                  workspaceChoices={workspaceChoices}
+                  workspacePath={workspacePath}
+                  manualWorkspace={manualWorkspace}
+                  onWorkspaceMode={onWorkspaceMode}
+                  onWorkspacePath={onWorkspacePath}
+                  deviceName={deviceName}
+                  candidates={candidates}
+                />
+              </section>
+              {(tab === "conversation" || tab === "terminal") && (
+                <HandoffPanel
+                  key={v.id}
+                  admin={admin}
+                  sessionId={v.id}
+                  sourceAgent={v.agent}
+                  agents={agents}
+                  projectId={v.state.projectId ?? ""}
+                  devices={devices}
+                  candidates={candidates}
+                  workspaces={catalog.workspaces}
+                  workspaceDefaults={
+                    v.state.projectId
+                      ? catalog.projects[v.state.projectId]?.defaults
+                      : undefined
+                  }
+                  onOpenSession={(id) => {
+                    setSelected(id);
+                    setCreating(false);
+                  }}
+                />
+              )}
+            </div>
+            <footer className="hub-ops-dialog-actions">
+              <button type="button" disabled={busy} onClick={onCloseSettings}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                data-testid="hub-ops-dialog-start"
+                disabled={!canStart}
+                onClick={() => void start()}
+              >
+                <Play size={14} aria-hidden />
+                启动会话
+              </button>
+            </footer>
+          </section>
+    </div>
   );
 }
 

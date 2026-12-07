@@ -94,6 +94,7 @@ for (const status of [
     });
     await page.goto(server.url);
     await page.getByRole("button", { name: /Diagnostic fixture/ }).click();
+    await page.getByTestId("hub-open-tools").click();
     await page.getByTestId("session-diagnostics").locator("summary").click();
     const panel = page.getByRole("region", { name: "实时同步诊断" });
     await expect(panel).toContainText("不构成原生恢复证明");
@@ -175,6 +176,7 @@ for (const [errorCode, description] of [
     });
     await page.goto(server.url);
     await page.getByRole("button", { name: /Budget diagnostic/ }).click();
+    await page.getByTestId("hub-open-tools").click();
     await page.getByTestId("session-diagnostics").locator("summary").click();
     const panel = page.getByRole("region", { name: "实时同步诊断" });
     await expect(panel).toContainText(description);
@@ -222,6 +224,7 @@ test("折叠的同步诊断不挂载面板也不轮询，展开后才读取", as
   });
   await page.goto(server.url);
   await page.getByRole("button", { name: /Lazy diagnostic fixture/ }).click();
+  await page.getByTestId("hub-open-tools").click();
   await expect(page.getByTestId("session-diagnostics")).toBeVisible();
   await expect(
     page.getByRole("region", { name: "实时同步诊断" }),

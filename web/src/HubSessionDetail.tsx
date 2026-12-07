@@ -1,5 +1,5 @@
-import { useEffect, useState, type RefObject } from "react";
-import { SquareTerminal } from "lucide-react";
+import { useEffect, useState } from "react";
+import { SquareTerminal, X } from "lucide-react";
 import { agentName, type AgentInfo, type DeviceInfo } from "./api";
 import HubConversation from "./HubConversation";
 import HubRunStatusBar, { type Act } from "./HubRunStatusBar";
@@ -38,7 +38,7 @@ type SessionTabsProps = {
   setTab: (tab: Tab) => void;
   pendingMessages: PendingHubMessage[];
   updatePendingMessages: (update: PendingMessagesUpdate) => void;
-  onStart: () => void;
+  onStart: () => void | Promise<unknown>;
 };
 
 /** The conversation/terminal/history tab strip. It owns the live terminal input
@@ -203,8 +203,9 @@ type Props = {
   setWorkspacePath: (path: string) => void;
   pendingMessages: PendingHubMessage[];
   updatePendingMessages: (update: PendingMessagesUpdate) => void;
-  opsRef: RefObject<HTMLDetailsElement | null>;
-  startRef: RefObject<HTMLElement | null>;
+  settingsOpen: boolean;
+  onOpenSettings: () => void;
+  onCloseSettings: () => void;
 };
 
 /**
@@ -261,13 +262,59 @@ export default function HubSessionDetail({
   setWorkspacePath,
   pendingMessages,
   updatePendingMessages,
-  opsRef,
-  startRef,
+  settingsOpen,
+  onOpenSettings,
+  onCloseSettings,
 }: Props) {
   const [tab, setTab] = useState<Tab>("conversation");
+  // Run details, diagnostics, checkpoints, copies and deletion are progressive
+  // disclosure: one entry in the merged status row opens this dialog.
+  const [toolsOpen, setToolsOpen] = useState(false);
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) setToolsOpen(false);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [busy, toolsOpen]);
   // The session policy is a Hub fact, not an operator toggle: a connect-only
   // lineage keeps live remote control but refuses history/checkpoint uploads.
   const connectOnly = connectOnlyState(v.state);
+  // A stopped session merges its launch summary and controls into the run
+  // status row; the full settings stay in the modal.
+  const selectedDevice = devices.find((device) => device.id === target);
+  const targetBlocked =
+    !!selectedDevice &&
+    (selectedDevice.online === false || selectedDevice.status === "revoked");
+  const workspaceLabel = manualWorkspace
+    ? "指定本地仓库"
+    : (workspaceChoices.find((choice) => choice.value === workspaceValue)
+        ?.label ?? "工作区");
+  const canStart =
+    !!target && !targetBlocked && !busy && !unknown && !missingPath;
+  const operations =
+    admin && !live && !pending
+      ? {
+          summary: target
+            ? `${deviceName(target)} · ${workspaceLabel}`
+            : "未选择执行位置",
+          startLabel: unknown
+            ? "确认异常恢复"
+            : !target || targetBlocked
+              ? "选择 Runner"
+              : "启动会话",
+          startDisabled: busy || unknown || missingPath,
+          onSettings: onOpenSettings,
+          onStart: () => {
+            if (!canStart) {
+              onOpenSettings();
+              return;
+            }
+            void act("start");
+          },
+        }
+      : undefined;
   return (
     <>
       <div className="hub-title">
@@ -338,8 +385,8 @@ export default function HubSessionDetail({
           act={act}
           setSelected={setSelected}
           setCreating={setCreating}
-          opsRef={opsRef}
-          startRef={startRef}
+          settingsOpen={settingsOpen}
+          onCloseSettings={onCloseSettings}
         />
       )}
       <HubRunStatusBar
@@ -357,6 +404,8 @@ export default function HubSessionDetail({
         act={act}
         onToggleFullscreen={onToggleFullscreen}
         revealStartPanel={revealStartPanel}
+        onOpenTools={() => setToolsOpen(true)}
+        operations={operations}
       />
       {unknown && admin && (
         <div className="hub-recovery-banner" role="status">
@@ -402,26 +451,62 @@ export default function HubSessionDetail({
         setTab={setTab}
         pendingMessages={pendingMessages}
         updatePendingMessages={updatePendingMessages}
-        onStart={() => void act("start")}
+        onStart={() => act("start")}
       />
-      <HubSessionTools
-        view={v}
-        admin={admin}
-        devices={devices}
-        candidates={candidates}
-        run={run}
-        lease={lease}
-        live={live}
-        pending={pending}
-        unknown={unknown}
-        busy={busy}
-        effectiveTarget={effectiveTarget}
-        missingPath={missingPath}
-        deviceName={deviceName}
-        revealStartPanel={revealStartPanel}
-        remove={remove}
-        act={act}
-      />
+      {toolsOpen && (
+        <div
+          className="recovery-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !busy) {
+              setToolsOpen(false);
+            }
+          }}
+        >
+          <section
+            className="recovery-dialog hub-tools-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="会话工具"
+          >
+            <header>
+              <div>
+                <strong>会话工具</strong>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭会话工具"
+                disabled={busy}
+                onClick={() => setToolsOpen(false)}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </header>
+            <div className="hub-tools-dialog-body">
+              <HubSessionTools
+                view={v}
+                admin={admin}
+                devices={devices}
+                candidates={candidates}
+                run={run}
+                lease={lease}
+                live={live}
+                pending={pending}
+                unknown={unknown}
+                busy={busy}
+                effectiveTarget={effectiveTarget}
+                missingPath={missingPath}
+                deviceName={deviceName}
+                revealStartPanel={() => {
+                  setToolsOpen(false);
+                  revealStartPanel();
+                }}
+                remove={remove}
+                act={act}
+              />
+            </div>
+          </section>
+        </div>
+      )}
     </>
   );
 }

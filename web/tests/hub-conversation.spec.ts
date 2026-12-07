@@ -353,16 +353,21 @@ test("会话卡片三点菜单提供原位置启动", async ({ page }) => {
   await expect(menu.getByRole("menuitem", { name: "打开会话" })).toBeVisible();
 });
 
-test("启动卡位于页签上方，历史区内部不重复启动选项", async ({ page }) => {
+test("会话操作为一行，启动设置与交接只在模态框内", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const start = page.getByTestId("hub-start-panel");
+  const bar = page.getByTestId("hub-ops-bar");
   const tabs = page.locator(".panel-tabs");
-  await expect(start).toBeVisible();
-  const startBox = await start.boundingBox();
+  await expect(bar).toBeVisible();
+  const barBox = await bar.boundingBox();
   const tabsBox = await tabs.boundingBox();
-  expect(startBox!.y).toBeLessThan(tabsBox!.y);
+  expect(barBox!.y).toBeLessThan(tabsBox!.y);
+  // The inline launch card is gone; it only exists in the settings modal.
+  await expect(page.getByTestId("hub-start-panel")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "跨 Agent 交接" })).toHaveCount(
+    0,
+  );
 
   await page.getByRole("button", { name: "历史", exact: true }).click();
   const history = page.getByTestId("hub-history-panel");
@@ -370,20 +375,16 @@ test("启动卡位于页签上方，历史区内部不重复启动选项", async
   await expect(
     history.getByRole("heading", { name: "规范历史" }),
   ).toBeVisible();
-  // The launch card is global, but never duplicated inside the history panel.
-  await expect(start).toBeVisible();
   await expect(
     history.getByRole("combobox", { name: "执行 Runner" }),
   ).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "跨 Agent 交接" })).toHaveCount(
-    0,
-  );
+
   await page.getByRole("button", { name: "对话", exact: true }).click();
-  const handoff = page.getByRole("region", { name: "跨 Agent 交接" });
-  await expect(handoff).toBeVisible();
-  const handoffBox = await handoff.boundingBox();
-  const finalTabsBox = await tabs.boundingBox();
-  expect(handoffBox!.y).toBeLessThan(finalTabsBox!.y);
+  await page.getByTestId("hub-ops-settings").click();
+  const dialog = page.getByRole("dialog", { name: "会话操作设置" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("hub-start-panel")).toBeVisible();
+  await expect(dialog.getByRole("region", { name: "跨 Agent 交接" })).toBeVisible();
 });
 
 test("停止状态未知时提示原因且确认后恢复按钮可用", async ({ page }) => {
@@ -637,10 +638,11 @@ test("后台历史同步不会折叠用户正在操作的面板", async ({ page 
   });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const ops = page.locator("details.hub-ops");
-  await expect(ops).not.toHaveAttribute("open", "");
-  await ops.locator("summary").click();
-  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
+  await expect(page.getByTestId("hub-ops-bar")).toBeVisible();
+  await page.getByTestId("hub-ops-settings").click();
+  const dialog = page.getByRole("dialog", { name: "会话操作设置" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("hub-start-panel")).toBeVisible();
 
   hub.setMessages(
     [
@@ -656,9 +658,9 @@ test("后台历史同步不会折叠用户正在操作的面板", async ({ page 
       .getByRole("region", { name: "对话" })
       .getByText("第三条", { exact: true }),
   ).toBeVisible();
-  // A background record-count update must leave the open panel untouched.
-  await expect(ops).toHaveAttribute("open", "");
-  await expect(page.getByTestId("hub-start-panel")).toBeVisible();
+  // A background record-count update must leave the open modal untouched.
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("hub-start-panel")).toBeVisible();
 });
 
 test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状态", async ({
@@ -718,6 +720,7 @@ test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状�
   );
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-ops-settings").click();
   await expect(page.getByTestId("handoff-confirm")).toHaveText(
     "确认并创建 Claude Code 会话",
   );
@@ -727,6 +730,7 @@ test("重新尝试启动回退到原运行 Runner 而不是发送空设备", asy
   await mockHub(page, { messages: [], count: 0, stopped: true });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeEnabled();
   const command = page.waitForRequest(
@@ -757,6 +761,7 @@ test("重新尝试启动复用已记录的原工作区而不是新建工作区",
   );
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeEnabled();
   const command = page.waitForRequest(
@@ -791,6 +796,7 @@ test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", 
   );
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeDisabled();
   const hint = page.getByTestId("hub-retry-start-hint");
@@ -803,6 +809,7 @@ test("新会话打开时不预选 Runner，选择前无法启动", async ({ page
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-ops-settings").click();
   await expect(page.getByTestId("hub-start-panel")).toBeVisible();
   const runner = page.getByRole("combobox", { name: "执行 Runner" });
   await expect(runner).toHaveValue("");
@@ -820,6 +827,7 @@ test("停止状态未知时重新尝试启动禁用并引导异常恢复", async
   await mockHub(page, { messages: [], count: 0, unknown: true });
   await page.goto(server.url);
   await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-open-tools").click();
   await expect(page.getByTestId("hub-retry-start")).toBeDisabled();
   await expect(page.getByTestId("hub-retry-start-hint")).toContainText(
     "停止状态未知",
@@ -851,4 +859,75 @@ test("同设备异常恢复弹窗默认选中旧设备并预勾风险确认", as
     deviceId: "dev-a",
     recoveryConfirmed: true,
   });
+});
+
+test("等待 Agent 回复时显示 CLI 加载动画", async ({ page }) => {
+  await mockHub(page, {
+    running: true,
+    messages: [{ role: "user", text: "等待回答的问题" }],
+  });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  const activity = page.getByTestId("hub-activity");
+  await expect(activity).toBeVisible();
+  await expect(activity).toContainText("思考中…");
+  await expect(activity.locator(".activity-spinner")).toBeVisible();
+});
+
+test("收到 Agent 回复后 CLI 加载动画消失", async ({ page }) => {
+  await mockHub(page, {
+    running: true,
+    messages: [
+      { role: "user", text: "已经回答的问题" },
+      { role: "assistant", text: "回答内容" },
+    ],
+  });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await expect(page.getByTestId("hub-activity")).toHaveCount(0);
+});
+
+test("首句启动时立即回显并显示启动动画", async ({ page }) => {
+  await mockHub(page, { running: false, messages: [], count: 0 });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page
+    .getByPlaceholder("输入第一句话，发送后启动会话")
+    .fill("第一句话");
+  await page.getByTestId("hub-first-prompt-send").click();
+  await expect(page.getByTestId("hub-pending-turn")).toContainText("第一句话");
+  await expect(page.getByTestId("hub-activity")).toContainText("正在启动…");
+  await expect(
+    page.getByPlaceholder("输入第一句话，发送后启动会话"),
+  ).toBeDisabled();
+});
+
+test("重新打开会话时默认使用上一次的启动配置", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0 });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByTestId("hub-ops-settings").click();
+  const dialog = page.getByRole("dialog", { name: "会话操作设置" });
+  await dialog
+    .getByRole("combobox", { name: "执行 Runner" })
+    .selectOption("dev-a");
+  await dialog
+    .getByRole("combobox", { name: "会话工作区" })
+    .selectOption("auto");
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // A reload clears component state but not the remembered configuration.
+  await page.reload();
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await expect(page.getByTestId("hub-ops-summary")).toContainText(
+    "MIBOOK · 自动新建工作区",
+  );
+  await page.getByTestId("hub-ops-settings").click();
+  const reopened = page.getByRole("dialog", { name: "会话操作设置" });
+  await expect(
+    reopened.getByRole("combobox", { name: "执行 Runner" }),
+  ).toHaveValue("dev-a");
+  await expect(
+    reopened.getByRole("combobox", { name: "会话工作区" }),
+  ).toHaveValue("auto");
 });

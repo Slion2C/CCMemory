@@ -6,6 +6,7 @@ import {
   type Launch,
   type TurnState,
 } from "./api";
+import ActivitySpinner from "./ActivitySpinner";
 
 type Props = {
   launch?: Launch;
@@ -228,6 +229,9 @@ export default function ChatComposer({
           className={`chat-activity ${activity ?? "idle"}`}
           data-testid="chat-activity"
         >
+          {(activity === "running_tool" || activity === "thinking") && (
+            <ActivitySpinner />
+          )}
           {activityLabel(activity)}
         </span>
         {(activity === "running_tool" || activity === "thinking") && (

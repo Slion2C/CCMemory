@@ -11,6 +11,10 @@ import {
 } from "./api";
 import { sessionCurrent, sessionEpoch } from "./authView";
 import { sendHubSessionCommand } from "./hubCommands";
+import {
+  loadHubStartPrefs,
+  saveHubStartPrefs,
+} from "./hubStartPrefs";
 import { candidateTitle } from "./candidateTitle";
 import {
   failure,
@@ -95,6 +99,7 @@ export default function HubWorkspace({
     agents = useAgents(true),
     agentOptions = resolveAgentOptions(agents, ["claude", "codex"]),
     [fullscreen, setFullscreen] = useState(false),
+    [settingsOpen, setSettingsOpen] = useState(false),
     [recoveryOpen, setRecoveryOpen] = useState(false),
     [replacementOpen, setReplacementOpen] = useState(false),
     [replacement, setReplacement] = useState<ReplacementRequest | null>(null),
@@ -103,15 +108,6 @@ export default function HubWorkspace({
     [collapseOverrides, setCollapseOverrides] = useState<
       Record<string, boolean>
     >({});
-  const startRef = useRef<HTMLElement | null>(null);
-  const opsRef = useRef<HTMLDetailsElement | null>(null);
-  const setOpsPanelOpen = useCallback((open: boolean) => {
-    // The disclosure is intentionally uncontrolled: a controlled <details open>
-    // races its own asynchronous toggle events, and a stale event re-opening the
-    // panel would defeat the "never fold the operator's panel" rule. The DOM is
-    // the single source of truth for whether the panel is open.
-    if (opsRef.current) opsRef.current.open = open;
-  }, []);
   // Guard reloads against unmounts, identity changes and overlapping requests:
   // only the newest response may write state.
   const mountedRef = useRef(true);
@@ -224,18 +220,9 @@ export default function HubWorkspace({
       setPolicyState("error");
     }
   };
-  const revealStartPanel = useCallback(() => {
-    setOpsPanelOpen(true);
-    // The start card lives inside a <details>; scrolling synchronously would run
-    // before the expanded panel exists. Defer one frame so scrollIntoView sees
-    // the layout the operator is about to use.
-    requestAnimationFrame(() => {
-      startRef.current?.scrollIntoView({
-        behavior: "smooth",
-        block: "nearest",
-      });
-    });
-  }, []);
+  // Start problems (offline Runner, missing path) are resolved in the settings
+  // modal now; the status row simply opens it.
+  const revealStartPanel = useCallback(() => setSettingsOpen(true), []);
   const v = useMemo(
       () => views.find((item) => item.id === selected),
       [views, selected],
@@ -245,6 +232,49 @@ export default function HubWorkspace({
   // After switching sessions the picker is cleared, but "retry start" must still
   // target the Runner that owns the failed run instead of sending an empty id.
   const effectiveTarget = target || run?.runtime.deviceId || "";
+  // Every launch setting is remembered per session, so reopening the settings
+  // modal starts from the configuration that was used last time.
+  const selectTarget = useCallback(
+    (value: string) => {
+      setTarget(value);
+      setWorkspaceMode("default");
+      setWorkspacePath("");
+      if (selected) {
+        saveHubStartPrefs(selected, {
+          target: value,
+          workspaceMode: "default",
+          workspacePath: "",
+        });
+      }
+    },
+    [selected],
+  );
+  const chooseWorkspaceMode = useCallback(
+    (mode: string) => {
+      setWorkspaceMode(mode);
+      if (selected) {
+        saveHubStartPrefs(selected, {
+          target: effectiveTarget,
+          workspaceMode: mode,
+          workspacePath,
+        });
+      }
+    },
+    [selected, effectiveTarget, workspacePath],
+  );
+  const updateWorkspacePath = useCallback(
+    (path: string) => {
+      setWorkspacePath(path);
+      if (selected) {
+        saveHubStartPrefs(selected, {
+          target: effectiveTarget,
+          workspaceMode: "manual",
+          workspacePath: path,
+        });
+      }
+    },
+    [selected, effectiveTarget],
+  );
   // If the recovery dialog opens before the device list has loaded (or the
   // opener did not preselect), pick the old device once it is available and
   // pre-acknowledge the same-device risk. Another device stays manual.
@@ -268,7 +298,13 @@ export default function HubWorkspace({
     setConfirm(true);
   }, [devices, recoveryOpen, target, v]);
   useEffect(() => {
-    setTarget("");
+    // Restore the configuration this session used last time; fall back to the
+    // derived defaults (recorded directory / project default) when absent.
+    const prefs = loadHubStartPrefs(selected);
+    setTarget(prefs?.target ?? "");
+    setWorkspaceMode(prefs?.workspaceMode ?? "default");
+    setWorkspacePath(prefs?.workspacePath ?? "");
+    setSettingsOpen(false);
     setConfirm(false);
     setFullscreen(false);
     setRecoveryOpen(false);
@@ -287,10 +323,6 @@ export default function HubWorkspace({
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [fullscreen]);
-  useEffect(() => {
-    setWorkspaceMode("default");
-    setWorkspacePath("");
-  }, [selected, target]);
   // Workspace resolution follows the device the start will actually use. A
   // retry from the status row has no picker target, but still runs on the
   // device that owns the failed run; reading the empty picker here would look
@@ -475,6 +507,13 @@ export default function HubWorkspace({
           : {}),
         ...extra,
       });
+      if (action === "start") {
+        saveHubStartPrefs(v.id, {
+          target: actionTarget,
+          workspaceMode,
+          workspacePath,
+        });
+      }
       if ((action === "fork" || action === "branch_promote") && result.id)
         setSelected(result.id);
       await guardedReload();
@@ -699,15 +738,6 @@ export default function HubWorkspace({
   const pending = run?.state === "pending";
   const { pending: pendingMessages, update: updatePendingMessages } =
     usePendingHubMessages(v?.id ?? "", !!live || !!pending);
-  useEffect(() => {
-    // Only a brand-new session with no transcript opens its tools by default.
-    // This is intentionally evaluated on a session switch or a run transition,
-    // not on the record count: a background history sync must never fold a panel
-    // the operator is currently using.
-    setOpsPanelOpen(
-      !live && !pending && (v?.state.historyHead.recordCount ?? 0) === 0,
-    );
-  }, [selected, live, pending, setOpsPanelOpen]);
   const devicesById = useMemo(
     () => new Map(devices.map((item) => [item.id, item])),
     [devices],
@@ -1048,13 +1078,14 @@ export default function HubWorkspace({
               setError={setError}
               setRecoveryOpen={setRecoveryOpen}
               setConfirm={setConfirm}
-              setTarget={setTarget}
-              setWorkspaceMode={setWorkspaceMode}
-              setWorkspacePath={setWorkspacePath}
+              setTarget={selectTarget}
+              setWorkspaceMode={chooseWorkspaceMode}
+              setWorkspacePath={updateWorkspacePath}
+              settingsOpen={settingsOpen}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onCloseSettings={() => setSettingsOpen(false)}
               pendingMessages={pendingMessages}
               updatePendingMessages={updatePendingMessages}
-              opsRef={opsRef}
-              startRef={startRef}
             />
           ) : (
             <section className="hub-empty">
@@ -1073,7 +1104,7 @@ export default function HubWorkspace({
           open
           devices={devices}
           target={target}
-          onTarget={setTarget}
+          onTarget={selectTarget}
           workspacePath={
             run?.worktree?.path ?? v.state.deviceWorkspaces?.[target] ?? ""
           }

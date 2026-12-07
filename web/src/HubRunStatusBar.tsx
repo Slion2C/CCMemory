@@ -1,4 +1,13 @@
-import { CloudOff, Maximize2, Minimize2, Save, Square } from "lucide-react";
+import {
+  CloudOff,
+  Ellipsis,
+  Maximize2,
+  Minimize2,
+  Play,
+  Save,
+  Settings,
+  Square,
+} from "lucide-react";
 import {
   states,
   type ClientPolicyState,
@@ -75,6 +84,15 @@ export function RemoteOnlyToggle({
   );
 }
 
+export type StartOperations = {
+  /** Runner + workspace summary shown beside the run state. */
+  summary: string;
+  startLabel: string;
+  startDisabled: boolean;
+  onSettings: () => void;
+  onStart: () => void;
+};
+
 type Props = {
   run?: Run;
   admin: boolean;
@@ -90,6 +108,11 @@ type Props = {
   act: Act;
   onToggleFullscreen: () => void;
   revealStartPanel: () => void;
+  /** One entry for the progressive-disclosure tools dialog below the tabs. */
+  onOpenTools: () => void;
+  /** Stopped-session launch controls. They share this row so a stopped session
+   * has one header line, not a separate operations bar above the status row. */
+  operations?: StartOperations;
 };
 
 /** The run status row above the tab strip: where the session runs, the manual
@@ -110,17 +133,54 @@ export default function HubRunStatusBar({
   act,
   onToggleFullscreen,
   revealStartPanel,
+  onOpenTools,
+  operations,
 }: Props) {
   const checkpointFailed = checkpointRequest?.stage === "FAILED";
   return (
     <>
-      <div className="hub-session-status" aria-label="运行状态">
+      <div
+        className="hub-session-status"
+        aria-label="运行状态与会话操作"
+        data-testid={operations ? "hub-ops-bar" : undefined}
+      >
         <span className={`hub-run-state state-${run?.state ?? "stopped"}`}>
           {run
             ? `${deviceName(run.runtime.deviceId)} · ${states[run.state] ?? run.state}`
             : "尚未启动"}
         </span>
+        {operations && (
+          <span
+            className="hub-operations-summary"
+            data-testid="hub-ops-summary"
+            title={operations.summary}
+          >
+            {operations.summary}
+          </span>
+        )}
         <div className="hub-session-status-actions">
+          {operations && (
+            <>
+              <button
+                type="button"
+                data-testid="hub-ops-settings"
+                onClick={operations.onSettings}
+              >
+                <Settings size={14} aria-hidden />
+                设置
+              </button>
+              <button
+                type="button"
+                className="primary"
+                data-testid="hub-ops-start"
+                disabled={operations.startDisabled}
+                onClick={operations.onStart}
+              >
+                <Play size={14} aria-hidden />
+                {operations.startLabel}
+              </button>
+            </>
+          )}
           {admin && (
             <button
               type="button"
@@ -159,6 +219,14 @@ export default function HubRunStatusBar({
             )}
             {fullscreen ? "退出全屏" : "全屏"}
           </button>
+          <button
+            type="button"
+            data-testid="hub-open-tools"
+            onClick={onOpenTools}
+          >
+            <Ellipsis size={14} aria-hidden />
+            工具
+          </button>
           {admin && (live || pending) ? (
             <button
               disabled={busy || run?.state === "stopping"}
@@ -168,12 +236,13 @@ export default function HubRunStatusBar({
               {pending ? "取消启动" : "停止运行"}
             </button>
           ) : (
-            admin && (
+            admin &&
+            !operations && (
               <button
                 type="button"
                 onClick={() => {
-                  // A refused or stopped run still needs a visible way back:
-                  // reveal the start panel before scrolling to it.
+                  // Without the merged operations row (for example while a
+                  // different tab owns the state), keep a visible way back.
                   revealStartPanel();
                 }}
               >

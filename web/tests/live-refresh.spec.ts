@@ -20,7 +20,12 @@ test.afterAll(async () => {
 });
 async function mount(
   page: Page,
-  options: { recovery?: boolean; offlineWorkspace?: boolean } = {},
+  options: {
+    recovery?: boolean;
+    offlineWorkspace?: boolean;
+    /** Leave the launch-settings modal open for picker interactions. */
+    openSettings?: boolean;
+  } = {},
 ) {
   const counts: Record<string, number> = {};
   let expiry = "2099-11-03T10:00:00Z";
@@ -363,13 +368,13 @@ async function mount(
   await page
     .getByRole("button", { name: "Hub 验收会话", exact: false })
     .click();
-  // A stopped session with synced history starts with its tools collapsed (a
-  // background history update must never fold a panel the operator opened), so
-  // the fixture opens the disclosure when the picker is not already shown.
-  const runner = page.getByRole("combobox", { name: "执行 Runner" });
-  if (!(await runner.isVisible().catch(() => false)))
-    await page.locator("details.hub-ops > summary").click();
-  await expect(runner).toBeVisible();
+  // A stopped session starts with the merged operations row. The launch
+  // settings live in a modal; open it only for specs that drive the picker so
+  // the modal never blocks sidebar or status-row interactions elsewhere.
+  if (options.openSettings) {
+    await page.getByTestId("hub-ops-settings").click();
+    await expect(page.getByRole("combobox", { name: "执行 Runner" })).toBeVisible();
+  }
   await page.waitForTimeout(700);
   return {
     counts,
@@ -418,6 +423,17 @@ async function mount(
     },
   };
 }
+
+/** Close the launch-settings modal and open the progressive-disclosure tools. */
+async function openTools(page: Page) {
+  const cancel = page.getByRole("button", { name: "取消", exact: true });
+  if (await cancel.isVisible().catch(() => false)) await cancel.click();
+  await page.getByTestId("hub-open-tools").click();
+  const dialog = page.getByRole("dialog", { name: "会话工具" });
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
 async function signal(page: Page, resource: string, times = 1) {
   await page.evaluate(
     ({ resource, times }) => {
@@ -434,6 +450,7 @@ async function signal(page: Page, resource: string, times = 1) {
 
 test("分歧显示为原会话的检查点分支，显式创建或丢弃", async ({ page }) => {
   const f = await mount(page);
+  await openTools(page);
   const views = await page.evaluate(async () =>
     (await fetch("/api/hub/sessions")).json(),
   );
@@ -558,7 +575,7 @@ test("项目默认按 Runner 共享，分支无需重选目录；工作区显示
   await page
     .getByRole("button", { name: "分支 · 分支会话", exact: false })
     .click();
-  await page.locator("details.hub-ops > summary").click();
+  await page.getByTestId("hub-ops-settings").click();
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
   await expect(
     page.getByRole("combobox", { name: "会话工作区" }),
@@ -601,6 +618,7 @@ test("合并冲突不阻止运行，停机后提供冻结来源的 worktree 切�
   page,
 }) => {
   const f = await mount(page, true);
+  await openTools(page);
   const list = await page.evaluate(async () =>
     (await fetch("/api/hub/sessions")).json(),
   );
@@ -621,10 +639,13 @@ test("合并冲突不阻止运行，停机后提供冻结来源的 worktree 切�
     page.getByRole("button", { name: "停止运行", exact: true }),
   ).toBeEnabled();
   await expect(page.getByRole("button", { name: "解决后继续" })).toHaveCount(0);
+  // The stop control lives in the merged status row, outside the tools dialog.
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "停止运行", exact: true }).click();
   v.state.runs["run-one"].state = "stopped";
   f.setProjectViews([v]);
   await signal(page, "executions");
+  await openTools(page);
   await page
     .getByRole("button", { name: "从本次来源创建独立 worktree 并启动" })
     .click();
@@ -640,6 +661,7 @@ test("本地副本只统计每个 Runner 的当前绑定，恢复替换后旧记
   page,
 }) => {
   const f = await mount(page);
+  await openTools(page);
   await expect(page.getByText("本地副本（1）", { exact: true })).toBeVisible();
   await expect(page.getByText(/^副本历史/)).toHaveCount(0);
   f.setCopies(
@@ -1122,6 +1144,7 @@ test("本地候选支持过滤搜索", async ({ page }) => {
 });
 test("删除 Hub 会话需要二次确认", async ({ page }) => {
   await mount(page);
+  await openTools(page);
   await page.locator("summary").filter({ hasText: "删除会话" }).click();
   await page.getByRole("button", { name: "删除会话", exact: true }).click();
   await expect(page.getByText("此操作不可撤销。")).toBeVisible();
@@ -1137,7 +1160,7 @@ test("删除 Hub 会话需要二次确认", async ({ page }) => {
   ).not.toBeVisible();
 });
 test("停止后选择其他 Runner 启动，租约与执行位置分开展示", async ({ page }) => {
-  await mount(page);
+  await mount(page, { openSettings: true });
   await expect(
     page.getByText("Runner A · 已确认停止", { exact: true }),
   ).toBeVisible();
@@ -1161,7 +1184,7 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   ).not.toBeVisible();
 });
 test("会话按目标设备复用目录，首次可指定已有仓库", async ({ page }) => {
-  await mount(page);
+  await mount(page, { openSettings: true });
   const runner = page.getByRole("combobox", { name: "执行 Runner" });
   await runner.selectOption("a");
   const workspace = page.getByRole("combobox", {
@@ -1186,7 +1209,7 @@ test("会话按目标设备复用目录，首次可指定已有仓库", async ({
   expect(body.createWorkspace).toBeUndefined();
 });
 test("工作区按继续/换目录分组，重复路径只显示一次", async ({ page }) => {
-  await mount(page);
+  await mount(page, { openSettings: true });
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
   await expect(page.getByRole("group", { name: "继续这条会话" })).toBeVisible();
   await expect(page.getByRole("group", { name: "换一个目录" })).toBeVisible();
@@ -1204,7 +1227,7 @@ test("工作区按继续/换目录分组，重复路径只显示一次", async (
 });
 
 test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ page }) => {
-  await mount(page);
+  await mount(page, { openSettings: true });
   await page.screenshot({ path: "../work/hub-desktop.png" });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
@@ -1219,7 +1242,7 @@ test("桌面与窄屏展示 Hub 会话和租约，无横向溢出", async ({ pag
 });
 
 test("运行中先停止才能换 Runner，终端保留操作高度", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { openSettings: true });
   f.setRunning();
   await signal(page, "executions");
   await expect(
@@ -1277,6 +1300,7 @@ test("检查点状态来自派生证据：已验证快照、落后、部分与�
   page,
 }) => {
   await mount(page);
+  await openTools(page);
   await page.locator(".checkpoint-list summary").click();
   const rows = page.locator(".checkpoint-list li");
   await expect(rows).toHaveCount(6);
@@ -1327,6 +1351,7 @@ test("缺少服务端派生证据时，原始标签和可恢复标志不能显�
   page,
 }) => {
   await mount(page, { recovery: false });
+  await openTools(page);
   await page.locator(".checkpoint-list summary").click();
   await expect(page.locator(".checkpoint-summary")).toContainText(
     "可尝试恢复的检查点覆盖第 8 条记录",
@@ -1347,6 +1372,7 @@ test("缺少服务端派生证据时，原始标签和可恢复标志不能显�
 
 test("历史部分证据可查看，但检查点行没有启动或交接操作", async ({ page }) => {
   await mount(page);
+  await openTools(page);
   await page.locator(".checkpoint-list summary").click();
   const history = page.locator('[data-checkpoint-id="checkpoint-history"]');
   await expect(history).toContainText("部分证据");
@@ -1354,7 +1380,7 @@ test("历史部分证据可查看，但检查点行没有启动或交接操作",
 });
 
 test("启动请求不提交检查点原始标签或证据字段", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { openSettings: true });
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
   const request = page.waitForRequest(
     (r) =>
@@ -1395,7 +1421,7 @@ test("观察租约手动保存原生检查点，失败后显示原因并可立�
 test("跨设备启动返回 recovery_confirmation_required 时仍要求人工异常恢复", async ({
   page,
 }) => {
-  const f = await mount(page);
+  const f = await mount(page, { openSettings: true });
   f.failCommand("recovery_confirmation_required");
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
   await page
@@ -1405,7 +1431,7 @@ test("跨设备启动返回 recovery_confirmation_required 时仍要求人工异
 });
 
 test("同设备启动自动确认异常恢复并继续启动", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { openSettings: true });
   f.failCommandOnce("recovery_confirmation_required");
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
   await page
@@ -1427,7 +1453,7 @@ test("同设备启动自动确认异常恢复并继续启动", async ({ page }) 
 });
 
 test("同设备 fenced 自动确认运行实例替换并继续启动", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { openSettings: true });
   f.failCommandOnce("fenced");
   f.setReplacement({
     id: "replacement-1",
@@ -1467,6 +1493,7 @@ for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {
     page,
   }) => {
     const f = await mount(page);
+    await openTools(page);
     f.failRecovery(code);
     await signal(page, "executions");
     await expect(
@@ -1492,6 +1519,7 @@ for (const code of ["checkpoint_lag", "checkpoint_unverified"]) {
 
 test("源离线时显示已确认版本及 Git 收录范围", async ({ page }) => {
   await mount(page, { offlineWorkspace: true });
+  await openTools(page);
   await expect(page.getByText(/离线后的本地修改尚无法核实/)).toBeVisible();
   await page.getByText("查看检查点（6）").click();
   await page.getByText("代码快照 abababababab").click();

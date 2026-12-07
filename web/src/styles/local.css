@@ -565,12 +565,24 @@
 }
 
 .chat-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 0;
   border: 0;
   background: transparent;
   color: #71717a;
   font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
   font-size: 11px;
+}
+
+/* Braille activity glyph shared by the Local composer and both conversation
+   views. The label never shifts because the frame is monospaced. */
+.activity-spinner {
+  display: inline-block;
+  min-width: 1ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .chat-activity.thinking,
