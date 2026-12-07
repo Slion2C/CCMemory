@@ -1,6 +1,6 @@
 # 核心设计
 
-本目录是各功能的现行设计与规则。总体架构、需求、里程碑和运维文档在 [docs/](../) 根目录，决策与被否决方案在 [adr/](../adr/)，过程记录在 [archive/](../archive/)。
+本目录是各功能的现行设计与规则。总体架构、需求、里程碑和运维文档在 [docs/](../) 根目录，决策与被否决方案在 [adr/](../adr/README.md)，过程记录在 [archive/](../archive/README.md)。
 
 ## 会话执行与同步
 
@@ -44,3 +44,9 @@
 | [chat-view.md](chat-view.md) | 对话视图：结构化 Transcript 渲染与输入回写 |
 | [agent-hooks.md](agent-hooks.md) | Agent 进程级 Hook 注入：活动态上报与 sessionId 绑定 |
 | [frontend-refresh.md](frontend-refresh.md) | 前端数据刷新 |
+
+## 网络接入
+
+| 文档 | 内容 |
+| --- | --- |
+| [tailnet-embedding.md](tailnet-embedding.md) | `--tailnet` 内置 Tailscale 节点：能力边界与待实机验证项 |

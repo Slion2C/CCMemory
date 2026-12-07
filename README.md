@@ -41,7 +41,7 @@
 | `hub` | 多设备控制服务：管理员登录、设备配对、访问令牌、仓库身份、内容寻址存储 |
 | `runner` | 设备端，主动连接 Hub，上报工作区与会话，执行受管会话与检查点 |
 | `verify` | 离线校验已停止 Hub 的数据库引用与内容文件 |
-| `runner-stop` / `code-reclaim` / `backup` / `restore` / `migrate` | 运行停止、代码恢复尝试退役、备份恢复、PR #72 候选库离线转换 |
+| `runner-stop` / `code-reclaim` / `baseline-tasks` / `backup` / `restore` / `migrate` | 运行停止、代码恢复尝试退役、离线基线任务管理、备份恢复、PR #72 候选库离线转换 |
 
 默认数据目录为 `~/.agentrepo`（`--data-dir` 可覆盖）。每次启动会话由独立 Worker 驱动一个 PTY 和一个 Agent 进程，关闭网页不会结束 Agent。Hub 的 CAS 位于 `<data-dir>/hub/objects/<sha256[:2]>/<sha256>`，Runner 身份保存在 `<data-dir>/runner/device.json`。包职责见[目录结构](docs/directory-structure.md)，目标架构见[总体架构](docs/architecture.md)与[模块架构](docs/module-architecture.md)。
 
@@ -121,7 +121,7 @@ docs/
 ├── releasing.md               发布构建、版本与校验和
 ├── pr72-offline-migration.md  PR #72 候选库离线迁移
 ├── design/                    现行功能设计（索引见 design/README.md）
-├── adr/                       架构决策记录
+├── adr/                       架构决策记录（索引见 adr/README.md）
 ├── agents/                    供 AI Agent 使用的协作约定
 └── archive/                   已取代的过程文档，仅供追溯
 ```

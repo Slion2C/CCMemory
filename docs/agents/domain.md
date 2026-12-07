@@ -17,9 +17,10 @@ This repo is single-context:
 /
 ├── GLOSSARY.md
 ├── docs/adr/
-│   ├── 0001-event-sourced-orders.md
-│   └── 0002-postgres-for-write-model.md
-└── src/
+│   ├── 0001-first-agent-combination.md
+│   └── 0002-codex-native-state.md
+├── cmd/agentrepo/
+└── internal/
 ```
 
 If a `GLOSSARY-MAP.md` ever appears at the root, treat the repo as multi-context: read the per-context `GLOSSARY.md` files relevant to the topic, and also check `src/<context>/docs/adr/` for context-scoped decisions.

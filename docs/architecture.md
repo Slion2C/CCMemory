@@ -224,7 +224,7 @@ sequenceDiagram
 - **Agent 适配点**：引擎负责清单、内容寻址、两阶段计划与原子写入；每个 Agent 的原生布局、文件采集、记录识别、路径重写、探针参数与独有状态由 `Adapter` 实现（[adapter.go](../internal/agentstate/adapter.go)）。新增 Agent 时通过 `agentstate.New` 显式注入适配器，不在引擎里按 Agent 分支。
 - **Agent 独有数据**：清单的 `agentData` 是适配器版本化的 JSON（上限 1 MiB，序列化前压缩），参与 `ManifestSHA256`。`claude` 适配器不使用该字段，清单中出现 `agentData` 会被判无效。
 
-Codex 通过同一适配接口支持独立 rollout 与 `history_base` 基底链；上面的 `projects/` 逻辑路径和顶层 `cwd` 规则属于 Claude。Codex 按物理 rollout ID 采集完整依赖文件，保留未被继承的尾部；只修改两类记录的 `payload.cwd` 与迁移所需的基底字节偏移。清单记录版本化依赖闭包，恢复先验证全部对象，再按依赖顺序重算偏移，基底写入原生归档目录、主记录最后进入活动目录。不复制配置、认证或 SQLite 索引；缺失/循环/损坏/冲突均阻断，子代理与本地附件仍明确拒绝。兼容范围与实测证据见 [ADR-0002](adr/0002-codex-native-state.md)，自动化恢复回归见[状态包测试](../internal/agents/state_codex_test.go)。
+Codex 通过同一适配接口支持独立 rollout 与 `history_base` 基底链；上面的 `projects/` 逻辑路径和顶层 `cwd` 规则属于 Claude。Codex 按物理 rollout ID 采集完整依赖文件，保留未被继承的尾部；只修改两类记录的 `payload.cwd` 与迁移所需的基底字节偏移。清单记录版本化依赖闭包，恢复先验证全部对象，再按依赖顺序重算偏移，基底写入原生归档目录、主记录最后进入活动目录。不复制配置、认证或 SQLite 索引；缺失/循环/损坏/冲突均阻断，子代理与本地附件仍明确拒绝。兼容范围与实测证据见 [ADR-0002](adr/0002-codex-native-state.md)，自动化恢复回归见[状态包测试](../internal/agents/statetest/state_codex_test.go)。
 
 ### 异常与离线分支
 

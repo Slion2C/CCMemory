@@ -23,7 +23,7 @@ flowchart LR
 
 | 部分 | 选择 | 职责 |
 | --- | --- | --- |
-| 主语言 | Go 1.25+、Go Modules（发布构建工具链见 `scripts/release/toolchain.json`） | 同一程序提供 Hub 与 Runner |
+| 主语言 | Go 1.27（`go.mod` 声明 1.27.4；发布构建的固定工具链见 `scripts/release/toolchain.json`）、Go Modules | 同一程序提供 Hub 与 Runner |
 | 网页 | React 19、TypeScript strict、Vite | 仓库、会话、检查点与交接入口；构建产物内嵌到二进制 |
 | 网页终端 | xterm.js | 渲染终端画面、接收键盘输入 |
 | Hub 服务 | net/http（Go 1.22+ 路由模式）、coder/websocket | HTTP API、SSE 事件、设备连接与终端代理 |

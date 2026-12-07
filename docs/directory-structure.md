@@ -12,7 +12,9 @@ AgentRepo/
 ├── internal/           全部后端代码（见下文）
 ├── web/                React 前端；构建产物 web/dist 随仓库提交并嵌入二进制
 ├── docs/               产品、架构、ADR 与调研文档
-├── scripts/            开发脚本（ensure-tests-entry.sh：补齐或检查 tests_test.go）
+├── deploy/             部署样例：Linux systemd 单元、macOS launchd、Runner 配置示例
+├── scripts/            开发与运维脚本（见下文）
+├── tests/              跨进程测试夹具：容器 E2E 与 Runner 集成的 fake Agent
 ├── Makefile            构建、测试、格式化入口，`make` 列出全部目标
 ├── AGENTS.md           AI Agent 工作约定（CLAUDE.md 引用它）
 ├── PRODUCT.md          当前产品边界
@@ -21,6 +23,8 @@ AgentRepo/
 └── work/               测试与探针的临时产物，如 e2e 二进制、Playwright 结果（不提交）
 ```
 
+`scripts/` 按用途分组：`ensure-tests-entry.sh` 补齐或检查 `tests_test.go`；`container-e2e.mjs` 驱动宿主机 Hub + 双容器 Runner；`deployment/` 放 `backup-hub.sh`、Tailscale 控制面代理（`tsproxy`）与本地安装脚本；`release/` 是隔离发布构建；`runner/` 是 Windows/POSIX 的 `runnerctl`；`recovery-probes/` 保存原生恢复探针脚本与证据。
+
 ## 后端 `internal/`
 
 按分层组织。核心业务层只定义接口和规则，不接触数据库、网络或具体 Agent；外层实现这些接口，由 `app` 统一组装。
@@ -28,6 +32,7 @@ AgentRepo/
 ```text
 internal/
 ├── app/                  唯一的组装根：按 local / hub / runner / verify 模式装配存储、适配器与传输层
+├── hubctl/               Local 模式启动并监管 Hub 子进程（本机「启动 Hub」入口）
 ├── kernel/               共享值类型：Session、Root、仓库/历史/警告类型
 ├── kernel/history/       协议历史链原语：Head、EmptyHead、ValidHash、Advance
 │
@@ -49,6 +54,7 @@ internal/
 ├── runner/               设备端客户端：配对、控制连接、能力上报、工作区同步
 │
 ├── runnerengine/         设备侧编排：Source、Process、ProtocolRunner、Hub start、live sync、恢复与 runner-stop
+├── codecheckpoint/       代码检查点包：Git worktree 的纳入/排除规则、提交、清单与按收据合并；纯逻辑，不含 HTTP
 ├── checkpointengine/     设备端 Checkpoint 生命周期：采集、发布、恢复、退役、回收
 ├── live/                 投影/增量/基线/预算规划、依赖闭包与诊断；不持有 Runner 生命周期
 ├── handoff/              跨 Agent 交接纯状态机、失败码/重试计划、摘要结构与注入消息；不接触存储与 Agent
@@ -56,13 +62,19 @@ internal/
 ├── handoffengine/        设备侧交接编排：预检、停止、本地切点、摘要运行与目标创建；能力全部由 app 注入
 ├── handoffadapter/       设备侧 Agent 适配：共享摘要/目标创建管线、per-Agent native seam、cut/receipt 与 registry
 ├── agentcatalog/         Agent 身份、配置、adapter、probe 与 handoff 工厂的唯一目录
+├── promptattachments/    Hub 网页上传的提示图片存储（随会话消息投递，不进入历史正文）
 │
 ├── agents/               显式适配器工厂（Transcripts、StateEngine），由 app 选择并注入
 │   ├── claude/           Claude Code 原生记录解析、目录布局、状态导出与 cwd 重写
 │   ├── codex/            Codex rollout 解析、history_base 链、状态导出与偏移重写
 │   │   └── appserver/    app-server 客户端：能力探测、目标 thread 创建与 resume 可恢复性验证
+│   ├── opencode/         OpenCode 只读发现与派生日志（不写原生文件）
+│   ├── agy/              Antigravity CLI 的不透明原生包与流式协议
+│   ├── pi/               Pi 原生目录、会话格式与状态导出
+│   ├── grok/             Grok CLI 的原生记录、重写与状态导出
 │   ├── command/          定位 Agent 真实可执行入口（处理 Windows 上的 npm 包装器）
-│   └── internal/transcript/ 两个适配器共用的 JSONL 扫描与文本提取
+│   ├── internal/transcript/ 各适配器共用的 JSONL 扫描与文本提取
+│   └── statetest/        仅含测试：多个 Agent 共用的原生状态导出/恢复集成回归
 │
 ├── storage/
 │   ├── sqlite/           SQLite 持久化：会话快照、属性、认证、设备、内容对象元数据与引用、历史游标/消息和 Hub 事件；migrations/ 内嵌且只向前（历史同步为 0007）
@@ -79,13 +91,20 @@ internal/
 ├── protocol/
 │   ├── hub/              Hub 与 Runner 之间的控制帧和配对消息
 │   ├── live/             Hub 与 Runner 共用的 live kind, schema, fence, cursor 与 dependency
+│   ├── hook/             Agent 进程级 Hook 的上报帧（launch 作用域，对应 claude hook）
 │   └── terminal/         网页终端 WebSocket 帧协议（前端 web/src/protocol.ts 与之对应）
 │
 ├── platform/
+│   ├── agenttext/        Agent 原生文本规则（行切分、消息文本归一），供适配器共用
 │   ├── atomicfile/       原子写文件
-│   ├── safefs/           文件冻结、有界读取、哈希、路径包含与明文路径规则
 │   ├── datalock/         数据目录进程锁（server.lock）
-│   └── processjob/       受管进程树（Windows Job / Linux PID namespace）创建、终止与归零核验
+│   ├── dirpicker/        调用宿主原生目录选择器（Local/Hub 的「选择目录」）
+│   ├── fileidentity/     文件身份（设备号/inode 等价物），用于「同一文件」判定
+│   ├── pathidentity/     路径比较与规范化规则（大小写、分隔符、UNC）
+│   ├── processjob/       受管进程树（Windows Job / Linux PID namespace）创建、终止与归零核验
+│   ├── proxysplit/       把 Windows 代理客户端配置为仅对 Tailscale 目标生效
+│   ├── safefs/           文件冻结、有界读取、哈希、路径包含与明文路径规则
+│   └── tailnet/          进程内嵌 Tailscale 节点（`--tailnet`），见 design/tailnet-embedding.md
 │
 ├── architecture/         只有测试：检查包依赖规则与循环依赖
 └── testsupport/          测试夹具；生产代码不得引用
@@ -138,26 +157,31 @@ Linux 进程树监督回归：在允许 namespace 的容器里设 `AGENTREPO_TES
 ```text
 web/
 ├── src/
-│   ├── App.tsx            两栏布局：左侧会话管理，右侧工作区
-│   ├── SessionList.tsx    按仓库身份分组，展示设备工作区；无身份数据时回退到项目路径
-│   ├── SearchBox.tsx      会话搜索；SessionActions.tsx 为会话选项
-│   ├── SessionPanel.tsx   右侧工作区，切换终端与历史
-│   ├── LiveTerminal.tsx   xterm.js 网页终端，默认只读，显式开启输入
-│   ├── HistoryView.tsx    分页历史阅读
-│   ├── *Dialog.tsx        登录、新建会话等对话框；DeviceDrawer 为设备管理
-│   ├── api.ts             HTTP 客户端
-│   ├── protocol.ts        终端帧协议（对应 internal/protocol/terminal）
-│   └── authView.ts 等     与组件无关的状态逻辑
-├── tests/                 Playwright 端到端测试；helpers.ts 负责编译、隔离工作区与启动服务
-├── dist/                  构建产物，随仓库提交，由 embed.go 嵌入二进制
-└── embed.go               Go 包 agentrepo/web
+│   ├── main.tsx / App.tsx       入口与顶层布局：Local 与 Hub 两套界面在同一外壳内切换
+│   ├── Hub*.tsx                 Hub 工作区：侧栏、会话详情/列表/历史、对话、检查点、项目看板、启动面板
+│   ├── Hub*.ts / usePendingHubMessages.ts  Hub 状态模型：草稿、待发消息、失败、附件、工作区、导航
+│   ├── Session*.tsx / SearchBox.tsx  Local 会话目录：按仓库身份分组、搜索与单项操作
+│   ├── ChatView.tsx / ChatComposer.tsx  结构化对话渲染与输入回写
+│   ├── LiveTerminal.tsx / terminalSizing.ts  xterm.js 网页终端与尺寸协商（默认只读，显式开启输入）
+│   ├── HistoryView.tsx / FoldableText.tsx   分页历史阅读
+│   ├── *Dialog.tsx / DeviceDrawer.tsx / TokenDrawer.tsx  登录、新建会话、设备与访问令牌管理
+│   ├── CheckpointBranches.tsx / ProjectWorkspaces.tsx / LocalWorktrees.tsx  检查点分支与工作区
+│   ├── HandoffPanel.tsx / RuntimeReplacement*.tsx  跨 Agent 交接与运行替换
+│   ├── api.ts / privateRequests.ts   HTTP 客户端与需要鉴权的请求封装
+│   ├── protocol.ts                   终端帧协议（对应 internal/protocol/terminal）
+│   ├── localSessionGroups.ts / liveRefresh.ts / launches.ts / authView.ts  与组件无关的状态与刷新逻辑
+│   ├── *.test.ts                     与同目录模块配对的单元测试（`npm test`，node --test）
+│   └── styles/                       样式表：tokens、base、local、hub、dialogs、terminal
+├── tests/                            Playwright 端到端测试；helpers.ts 负责编译、隔离工作区与启动服务
+├── dist/                             构建产物，随仓库提交，由 embed.go 嵌入二进制
+└── embed.go                          Go 包 agentrepo/web
 ```
 
 e2e 测试使用合成的原生记录和 PTY 回显程序，不调用真实 Agent 或模型。
 
 ## 文档 `docs/`
 
-文档目录见 [README](../README.md#文档目录)；核心设计索引见 [design/README.md](design/README.md)。
+文档目录见 [README](../README.md#文档目录)；功能设计索引见 [design/README.md](design/README.md)，决策记录索引见 [adr/README.md](adr/README.md)，已被取代的过程记录见 [archive/README.md](archive/README.md)。
 
 ## 运行时数据目录
 

@@ -6,7 +6,7 @@ Repository-centric manager for Codex / Claude Code sessions across devices: one 
 
 ### Process modes
 
-`cmd/agentrepo` parses `local` (default), `hub`, `runner` and `verify`, plus the maintenance commands `runner-stop`, `code-reclaim`, `backup`, `restore` and `migrate`; `internal/app/mode.go` wires each mode.
+`cmd/agentrepo` parses `local` (default), `hub`, `runner` and `verify`, plus the maintenance commands `runner-stop`, `code-reclaim`, `baseline-tasks`, `backup`, `restore` and `migrate`; `internal/app/mode.go` wires each mode.
 
 - **local**: scans native Codex/Claude homes, persists a session snapshot, serves HTTP API, WebSocket terminal and UI.
 - **hub**: multi-device server with admin password, device pairing, `PublicOrigins`, and a CAS under `<data-dir>/hub/` (`agentrepo.db`, `objects/<sha256[:2]>/<sha256>`).
