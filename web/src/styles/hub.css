@@ -1248,6 +1248,22 @@
   overflow-wrap: anywhere;
 }
 
+/* The launch summary shares the run-status row. A separator keeps it readable
+   without adding a second header line. */
+.hub-operations-summary {
+  overflow: hidden;
+  max-width: min(46vw, 560px);
+  color: #71717a;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-operations-summary::before {
+  content: "·";
+  margin-right: 8px;
+  color: #3f3f46;
+}
+
 .hub-run-state.state-running {
   color: #34d399;
 }
@@ -1435,6 +1451,41 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+}
+
+/* One in-progress Agent turn, rendered like a CLI spinner line. */
+.hub-activity {
+  padding: 2px 0;
+}
+
+.hub-activity-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: #a1a1aa;
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 12px;
+}
+
+.hub-activity-line .activity-spinner {
+  color: #34d399;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hub-activity-line {
+    animation: hub-activity-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes hub-activity-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .hub-turn-head {
@@ -2050,6 +2101,108 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #0d0d10;
+}
+
+/* One-line operations bar: the summary and the start action stay visible; the
+   full launch settings live in a modal. */
+.hub-ops-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0d0d10;
+}
+
+.hub-ops-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hub-ops-summary strong {
+  color: #e4e4e7;
+  font-size: 12px;
+}
+
+.hub-ops-summary span {
+  overflow: hidden;
+  color: #71717a;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-ops-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hub-ops-settings {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid #27272a;
+  border-radius: 7px;
+  background: transparent;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+
+.hub-ops-settings:hover {
+  border-color: #3f3f46;
+  color: #e4e4e7;
+}
+
+.hub-ops-start {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hub-ops-dialog {
+  width: min(760px, 100%);
+}
+
+.hub-tools-dialog {
+  width: min(820px, 100%);
+}
+
+.hub-tools-dialog header > div {
+  color: #e4e4e7;
+}
+
+.hub-tools-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.hub-ops-dialog header > div {
+  color: #e4e4e7;
+}
+
+.hub-ops-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.hub-ops-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .hub-ops > summary {

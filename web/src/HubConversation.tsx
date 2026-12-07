@@ -14,6 +14,7 @@ import {
 } from "./conversationModel";
 import { emptyHubHistory, loadHubHistory, type HubHistoryWindow } from "./hubHistory";
 import { isAbortError } from "./authView";
+import ConversationActivity from "./ConversationActivity";
 import HubComposer from "./HubComposer";
 import type { TerminalInputApi, TerminalInputState } from "./LiveTerminal";
 import {
@@ -130,7 +131,7 @@ export default function HubConversation({
   onOpenTerminal: () => void;
   /** Start a stopped session; the first prompt is queued and written once its
    * terminal reports an input API. */
-  onStart?: () => void;
+  onStart?: () => void | Promise<unknown>;
   /** Local echoes of messages written to the terminal but not yet in canonical
    * history. Owned by the workspace so a tab switch keeps them. */
   pending?: PendingHubMessage[];
@@ -142,6 +143,9 @@ export default function HubConversation({
   const [firstPrompt, setFirstPrompt] = useState("");
   const [queuedFirst, setQueuedFirst] = useState("");
   const firstSend = useRef(false);
+  // Pending echo id for the first prompt, created before start so the operator
+  // sees their message and an activity row while the Runner prepares.
+  const firstQueuedID = useRef("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const windowRef = useRef<HubHistoryWindow>(emptyHubHistory(id));
   // Follow new content only while the reader is already near the bottom.
@@ -167,6 +171,44 @@ export default function HubConversation({
     if (element) element.scrollTop = element.scrollHeight;
   }, []);
 
+  const turns: ConversationTurn<ConversationItem>[] = aggregateTurns(
+    buildConversationItems(messages, running),
+    (item) =>
+      item.kind === "notice"
+        ? ({ kind: "notice", text: item.text } as const)
+        : item.kind === "text" && item.role === "user"
+          ? ({ kind: "user" } as const)
+          : ({ kind: "agent" } as const),
+  );
+  type Turn = Extract<ConversationTurn<ConversationItem>, { kind: "turn" }>;
+  let lastTurn: Turn | undefined;
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    if (turn.kind === "turn") {
+      lastTurn = turn;
+      break;
+    }
+  }
+  const pendingTool =
+    lastTurn?.role === "agent" &&
+    lastTurn.items.some(
+      (item) => item.kind === "tools" && item.calls.some((call) => call.pending),
+    );
+  // The Hub view has no live turn state; a user turn without an Agent reply,
+  // or a pending tool call, is the observable "still working" boundary.
+  const waiting =
+    running &&
+    (pendingMessages.length > 0 || lastTurn?.role === "user" || pendingTool);
+  // The first prompt is echoed and started before a run exists. While the
+  // Runner prepares, there is no run state to explain the wait.
+  const startingFirst = Boolean(queuedFirst) && !running;
+  const showActivity = waiting || startingFirst;
+  const activityLabel = startingFirst
+    ? "正在启动…"
+    : pendingTool
+      ? "执行工具…"
+      : "思考中…";
+
   // A paged window can slide while its length stays 128; follow the tail identity
   // rather than the array length so new messages still scroll into view.
   const tailKey = messages.length
@@ -174,31 +216,7 @@ export default function HubConversation({
     : "";
   useEffect(() => {
     if (followRef.current) scrollToBottom();
-  }, [tailKey, pendingMessages.length, scrollToBottom]);
-
-  // A stopped session accepts its first prompt before it has a terminal. Once
-  // start brings the terminal input API up, write that queued sentence exactly
-  // once (send itself acquires the input lock).
-  useEffect(() => {
-    if (!running || !inputApi || !queuedFirst || firstSend.current) return;
-    firstSend.current = true;
-    void (async () => {
-      try {
-        const acquired = await inputApi.acquire();
-        if (!acquired) return;
-        const result = await inputApi.send(queuedFirst);
-        if (result.ok) {
-          setQueuedFirst("");
-          setFirstPrompt("");
-        } else {
-          setQueuedFirst("");
-          setError(result.error || "发送失败");
-        }
-      } finally {
-        firstSend.current = false;
-      }
-    })();
-  }, [running, inputApi, queuedFirst]);
+  }, [tailKey, pendingMessages.length, showActivity, scrollToBottom]);
 
   const handleSendStart = useCallback(
     (entry: PendingSendStart) => {
@@ -237,13 +255,64 @@ export default function HubConversation({
     [updatePending],
   );
 
+  // A stopped session accepts its first prompt before it has a terminal. Once
+  // start brings the terminal input API up, write that queued sentence exactly
+  // once (send itself acquires the input lock).
+  useEffect(() => {
+    if (!running || !inputApi || !queuedFirst || firstSend.current) return;
+    firstSend.current = true;
+    const id = firstQueuedID.current;
+    void (async () => {
+      try {
+        const acquired = await inputApi.acquire();
+        if (!acquired) {
+          handleSendResult(id, false);
+          setQueuedFirst("");
+          setError("无法获取终端输入锁，请重试");
+          return;
+        }
+        const result = await inputApi.send(queuedFirst);
+        if (result.ok) {
+          setQueuedFirst("");
+          setFirstPrompt("");
+          handleSendResult(id, true, queuedFirst);
+        } else {
+          setQueuedFirst("");
+          setError(result.error || "发送失败");
+          handleSendResult(id, false);
+        }
+      } finally {
+        firstSend.current = false;
+      }
+    })();
+  }, [running, inputApi, queuedFirst, handleSendResult]);
+
   const submitFirstPrompt = useCallback(() => {
     const text = firstPrompt.trim();
-    if (!text || !onStart) return;
+    if (!text || !onStart || queuedFirst) return;
     setError("");
+    const id =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random()}`;
+    firstQueuedID.current = id;
+    handleSendStart({ id, text, sentAt: new Date().toISOString() });
     setQueuedFirst(text);
-    onStart();
-  }, [firstPrompt, onStart]);
+    void (async () => {
+      try {
+        const result = await onStart();
+        // act("start") returns false when the Hub rejected the launch; remove
+        // the echo immediately instead of leaving a message that never sent.
+        if (result === false) {
+          handleSendResult(id, false);
+          setQueuedFirst("");
+        }
+      } catch {
+        handleSendResult(id, false);
+        setQueuedFirst("");
+      }
+    })();
+  }, [firstPrompt, onStart, queuedFirst, handleSendStart, handleSendResult]);
 
   // Canonical history is the only authority: once a matching record arrives the
   // local echo is dropped, never kept beside a duplicate bubble.
@@ -312,15 +381,6 @@ export default function HubConversation({
     };
   }, [id, count, limit]);
 
-  const turns: ConversationTurn<ConversationItem>[] = aggregateTurns(
-    buildConversationItems(messages, running),
-    (item) =>
-      item.kind === "notice"
-        ? ({ kind: "notice", text: item.text } as const)
-        : item.kind === "text" && item.role === "user"
-          ? ({ kind: "user" } as const)
-          : ({ kind: "agent" } as const),
-  );
   return (
     <section className="hub-conversation" aria-label="对话">
       {running && (
@@ -428,6 +488,13 @@ export default function HubConversation({
             </span>
           </div>
         ))}
+        {showActivity && (
+          <ConversationActivity
+            label={activityLabel}
+            agentLabel={agentLabel}
+            testId="hub-activity"
+          />
+        )}
         {!turns.length && !pendingMessages.length && !error && (
           <div
             className={
@@ -482,6 +549,7 @@ export default function HubConversation({
             <textarea
               rows={2}
               value={firstPrompt}
+              disabled={Boolean(queuedFirst)}
               placeholder="输入第一句话，发送后启动会话"
               onChange={(event) => setFirstPrompt(event.target.value)}
               onKeyDown={(event) => {
@@ -495,14 +563,16 @@ export default function HubConversation({
               type="button"
               className="primary hub-composer-send"
               data-testid="hub-first-prompt-send"
-              disabled={!firstPrompt.trim()}
+              disabled={Boolean(queuedFirst) || !firstPrompt.trim()}
               onClick={submitFirstPrompt}
             >
               启动并发送
             </button>
           </div>
           <p className="hub-composer-hint">
-            会话未运行；发送会启动会话并把这句话写入终端。
+            {queuedFirst
+              ? "正在启动会话并发送…"
+              : "会话未运行；发送会启动会话并把这句话写入终端。"}
           </p>
         </div>
       ) : null}
