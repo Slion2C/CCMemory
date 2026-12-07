@@ -83,6 +83,43 @@ func (l *LiveSync) ensureDiagnostics(t *liveTurn) {
 // call take its own snapshot (direct compatibility callers). A nil turn with a
 // nil error means the lease names no known copy. A turn returned together with an
 // error must still be finished.
+const (
+	liveMaterializeInterval = 2 * time.Second
+	liveMaterializeTimeout  = 5 * time.Second
+)
+
+// refreshDerived keeps a materialized Agent transcript (agy, opencode) in step
+// with its native store. Live observation stats the derived file, so without
+// this the projection only advances on the next directory scan. Failures leave
+// the previous valid derived file in place and log once per distinct error.
+func (l *LiveSync) refreshDerived(ctx context.Context, now time.Time, item sessions.Session, tr *sourceTrack) {
+	if !item.Derived || l.derivedDir == "" || item.Home == "" || item.ID == "" {
+		return
+	}
+	materializer, ok := l.adapters[item.Agent].(sessions.TranscriptMaterializer)
+	if !ok {
+		return
+	}
+	current := now
+	if current.IsZero() {
+		current = time.Now()
+	}
+	if !tr.materializedAt.IsZero() && current.Sub(tr.materializedAt) < liveMaterializeInterval {
+		return
+	}
+	tr.materializedAt = current
+	matCtx, cancel := context.WithTimeout(ctx, liveMaterializeTimeout)
+	defer cancel()
+	if _, err := materializer.MaterializeSession(matCtx, item.Home, l.derivedRoot(item.Agent, item.Home), item.ID); err != nil {
+		if msg := err.Error(); msg != tr.materializeErr {
+			tr.materializeErr = msg
+			log.Printf("live derived refresh failed (%s/%s): %v", item.Agent, item.ID, err)
+		}
+		return
+	}
+	tr.materializeErr = ""
+}
+
 func (l *LiveSync) observeTurn(ctx context.Context, now time.Time, token string, snap lineage.Snapshot, s lineage.State, lookup *liveSourceLookup) (*liveTurn, error) {
 	var c lineage.Copy
 	for _, v := range snap.Copies {
@@ -103,12 +140,13 @@ func (l *LiveSync) observeTurn(ctx context.Context, now time.Time, token string,
 	if err != nil {
 		return nil, &liveSourceError{err}
 	}
+	tr := l.trackOf(s.ID)
+	l.refreshDerived(ctx, now, item, tr)
 	info, err := os.Stat(item.File)
 	if err != nil {
 		return nil, &liveSourceError{err}
 	}
 	t := &liveTurn{now: now, token: token, s: s, c: c, item: item, size: info.Size(), skip: map[string]bool{}}
-	tr := l.trackOf(s.ID)
 	t.tr = tr
 	sig := fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
 	if sig != tr.sig {

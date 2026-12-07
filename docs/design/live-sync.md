@@ -24,6 +24,7 @@
 - 只有 Hub 明确返回 `lineage.ErrConflict` 或 `lineage.ErrFenced`，或者本地 fence 失效（`ErrFenceChanged`、`ErrHeadRegressed`），才丢弃待确认状态，下一拍从本地游标重新规划。网络错误、预算不足同样保留状态。
 - 没有发布请求的旧增量任务（在请求随任务持久化之前写入的）会被安全丢弃。Hub 从未见过该批次，游标没有移动，下一次规划会重建增量。这样旧任务不会永久阻塞该源。
 - 投影与增量重放相互独立：增量重放失败时，本拍仍然执行投影。新的增量规划在重放未完成时等待，因为它会从同一游标开始。
+- 派生 Agent（`agy`、`opencode`）的投影与增量源是物化 JSONL。实时 worker 在每轮观察前按 lineage 最多每 2 秒刷新一次派生文件；否则观察到的始终是上一次目录扫描的快照，新原生回合不会进入投影。刷新失败保留上一份有效派生文件，并按错误内容去重记录一次。
 - 投影 rebase 不需要任何 native checkpoint。投影是 history-only 文本，首次启动或文件替换时只建立新的 projection generation，不上传 native JSONL，也不需要 `--live-bootstrap`。Hub 对投影 rebase 不要求 `baselineCheckpointId`。
 - 增量 rebase 需要本源基线的 checkpoint。没有 checkpoint 时不上传任何对象，返回 `errNeedBaseline`。增量的 rebase 由 ledger 中记录的 `livePublished` 与基线 checkpoint 比较得出。Hub 拒绝没有 checkpoint 的增量 rebase。
 - 发布接受后，Hub 把请求涉及的对象写入 `protocol_live_pins`（迁移 0013，外键 `ON DELETE RESTRICT`）。被钉住的对象不能从 `blob_objects` 删除。删除 lineage 时会清理其 pin。live pin 与 checkpoint pin 使用不同的表，批次 ID 与 checkpoint ID 不会冲突。
