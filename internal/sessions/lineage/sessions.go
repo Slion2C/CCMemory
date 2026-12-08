@@ -174,7 +174,7 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, a
 // full session directory stays on the Runner; only display fields cross the
 // wire. replace is true for a Runner report, false for a Hub read.
 func (s *Service) Inventory(ctx context.Context, caller Caller, device string, incoming []Listening, replace bool, expected ...Runtime) (Inventory, error) {
-	out := Inventory{Candidates: []Listening{}}
+	out := Inventory{Candidates: []Listening{}, AutoListen: s.AutoListen}
 	if caller.Principal == "" || (!caller.Admin && caller.DeviceID != device) {
 		return out, ErrForbidden
 	}
@@ -339,15 +339,32 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 				return ErrConflict
 			}
 		}
+		now := s.now().UTC()
 		if selected && out.LineageID == "" {
 			out.LineageID = "hub-" + newID()
-			now := s.now().UTC()
 			state := State{ID: out.LineageID, RepoKey: out.RepoKey, Title: out.Title, Agent: out.Agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
 		}
-		out.Selected = selected
+		if s.AutoListen {
+			out.Selected = selected
+		} else {
+			out.Selected = false
+			if selected && out.LineageID != "" {
+				state, err := tx.State(out.LineageID)
+				if err != nil {
+					return err
+				}
+				if !state.ConnectOnly() {
+					state.SyncRequest = &SyncRequest{ID: newID(), DeviceID: device, CandidateID: out.ID, CreatedAt: now}
+					state.UpdatedAt = now
+					if err = tx.PutState(state); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if selected && out.CopyID != "" {
 			if copy, err := tx.Copy(out.CopyID); err == nil {
 				copy.LineageID = out.LineageID
@@ -356,7 +373,7 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 				}
 			}
 		}
-		out.UpdatedAt = s.now().UTC()
+		out.UpdatedAt = now
 		return tx.PutListening(out)
 	})
 	return out, err
@@ -595,6 +612,82 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 			}
 		}
 		state.CheckpointRequest = &out
+		return tx.PutState(state)
+	})
+	return out, err
+}
+
+// RequestSync records an explicit one-shot sync request on a lineage so the
+// owning Runner uploads the latest local transcript on demand.
+func (s *Service) RequestSync(ctx context.Context, caller Caller, id, requestID string) (SyncRequest, error) {
+	var out SyncRequest
+	if !caller.Admin || !validID(requestID) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if state.DiscardedBranch() {
+			return ErrConflict
+		}
+		now := s.now().UTC()
+		if err = Expire(tx, &state, now); err != nil {
+			return err
+		}
+		if state.ConnectOnly() {
+			return ErrTransportPolicy
+		}
+		if old := state.SyncRequest; old != nil {
+			if old.ID == requestID {
+				out = *old
+				return tx.PutState(state)
+			}
+			if old.Stage != "FAILED" && now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+				return ErrConflict
+			}
+		}
+		out = SyncRequest{ID: requestID, CreatedAt: now}
+		if state.Lease != nil {
+			out.DeviceID = state.Lease.Runtime.DeviceID
+		} else {
+			if state.MaintenanceDeviceID != "" {
+				out.DeviceID = state.MaintenanceDeviceID
+			}
+			if out.DeviceID == "" {
+				copies, err := tx.Copies()
+				if err != nil {
+					return err
+				}
+				for _, c := range copies {
+					if c.LineageID == state.ID {
+						out.DeviceID = c.DeviceID
+						break
+					}
+				}
+			}
+			if out.DeviceID == "" {
+				rows, err := tx.Listening("")
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					if row.LineageID == state.ID {
+						out.DeviceID = row.DeviceID
+						out.CandidateID = row.ID
+						break
+					}
+				}
+			}
+			if out.DeviceID == "" {
+				return ErrConflict
+			}
+		}
+		state.SyncRequest = &out
 		return tx.PutState(state)
 	})
 	return out, err

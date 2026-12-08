@@ -65,6 +65,7 @@ func TestTickSnapshotsSourceOncePerPass(t *testing.T) {
 	cfg := Config{
 		DataDir: t.TempDir(), State: agentstate.New(claude.State{}, codex.State{}),
 		DeltaInterval: time.Hour, CanonicalInterval: time.Hour, DeltaBytesPerHour: 1 << 30,
+		AutoListen: true,
 	}
 	source := &countingSource{items: []sessions.Session{itemA, itemB}}
 	adapters := map[string]sessions.TranscriptAdapter{claude.Agent: claude.Transcript{}}
@@ -78,6 +79,28 @@ func TestTickSnapshotsSourceOncePerPass(t *testing.T) {
 	live.tick(ctx)
 	if got := source.calls.Load(); got != 2 {
 		t.Fatalf("two ticks over two leases took %d source snapshots, want one per tick (2)", got)
+	}
+
+	// Default AutoListen=false must skip observed leases in LiveSync.tick while
+	// still processing active managed leases.
+	defaultCfg := cfg
+	defaultCfg.AutoListen = false
+	defaultSource := &countingSource{items: []sessions.Session{itemA, itemB}}
+	defaultLive := NewLiveSync(defaultCfg, protocol, defaultSource, lookupHub{snap: snap}, adapters)
+	t.Cleanup(func() { closeTestPreparations(t, defaultLive) })
+	defaultLive.Offer("tok", snap)
+	defaultLive.tick(ctx)
+	if got := defaultSource.calls.Load(); got != 0 {
+		t.Fatalf("AutoListen=false tick over observed leases took %d source snapshots, want 0", got)
+	}
+	managedSnap := snap
+	managedSnap.States = []lineage.State{
+		{ID: "lin-a", HistoryHead: lineage.EmptyHead(), Lease: &lineage.Lease{Claim: lineage.Claim{LeaseID: "L-a", Epoch: 1, Runtime: rt, CopyID: "copy-a"}, Mode: "managed", RunID: "run-a"}},
+	}
+	defaultLive.Offer("tok", managedSnap)
+	defaultLive.tick(ctx)
+	if got := defaultSource.calls.Load(); got != 1 {
+		t.Fatalf("AutoListen=false tick over managed lease took %d source snapshots, want 1", got)
 	}
 
 	// Every lease must still resolve to its own native file, including a home

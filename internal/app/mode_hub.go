@@ -391,6 +391,7 @@ func serve(ctx context.Context, cfg Config, svc *resources, terminals *terminal.
 			RemoteControl:     app.RemoteControlActive,
 			SummaryCleanup:    handoffSummaryCleaner{store: svc.db, cas: summaries}.DeleteSummaries,
 			HandoffAgents:     agentCatalog,
+			AutoListen:        cfg.AutoListen,
 		})
 		app.Handoffs = handoffhub.New(svc.db, handoffSource{protocol: app.Protocol}, handoffhub.Options{
 			Summaries: summaries,

@@ -1048,28 +1048,27 @@ func (p *ProtocolRunner) observe(ctx context.Context, item sessions.Session, sta
 	return p.observeMode(ctx, item, states, copies, p.NativeReadAsync)
 }
 
-// observeMode is observe with the read mode chosen by the caller. ObserveItem uses
-// the synchronous mode, because a prepared start must see its copy observed before
-// it reserves.
-func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy, async bool) error {
+// ensureObservedCopy resolves the physical copy for item, acquires its home
+// lock, and registers the lineage and copy on the Hub if needed.
+func (p *ProtocolRunner) ensureObservedCopy(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy) (lineage.State, lineage.Copy, error) {
 	home, err := filepath.EvalSymlinks(item.Home)
 	if err != nil {
-		return err
+		return lineage.State{}, lineage.Copy{}, err
 	}
 	home, err = filepath.Abs(home)
 	if err != nil {
-		return err
+		return lineage.State{}, lineage.Copy{}, err
 	}
 	if p.homeLocks[home] == nil {
 		lock, err := datalock.Acquire(filepath.Join(home, ".agentrepo-runner"))
 		if err != nil {
-			return err
+			return lineage.State{}, lineage.Copy{}, err
 		}
 		p.homeLocks[home] = func() { _ = lock.Unlock(); _ = lock.Close() }
 	}
 	instance, err := CopyInstanceID(item)
 	if err != nil {
-		return err
+		return lineage.State{}, lineage.Copy{}, err
 	}
 	var copy lineage.Copy
 	for _, c := range copies {
@@ -1087,21 +1086,35 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 	if !exists {
 		res, err := p.action(ctx, lineage.Request{Action: "lineage.create", LineageID: copy.LineageID, RepoKey: item.RepoKey, TransportPolicy: p.SessionPolicy})
 		if err != nil {
-			return err
+			return lineage.State{}, lineage.Copy{}, err
 		}
 		s = *res.State
 	}
 	// A discarded branch is no longer observed or uploaded. Its native file stays untouched,
 	// and the Hub fences any further write to it.
 	if s.DiscardedBranch() {
-		return nil
+		return s, copy, nil
 	}
 	if copy.HomeID == "" || copies[copy.ID].ID == "" {
 		copy.HomeID, copy.FileInstanceID = home, instance
 		if _, err = p.action(ctx, lineage.Request{Action: "copy.register", LineageID: s.ID, Copy: copy}); err != nil {
-			return err
+			return lineage.State{}, lineage.Copy{}, err
 		}
 		copies[copy.ID] = copy
+	}
+	return s, copy, nil
+}
+
+// observeMode is observe with the read mode chosen by the caller. ObserveItem uses
+// the synchronous mode, because a prepared start must see its copy observed before
+// it reserves.
+func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session, states map[string]lineage.State, copies map[string]lineage.Copy, async bool) error {
+	s, copy, err := p.ensureObservedCopy(ctx, item, states, copies)
+	if err != nil {
+		return err
+	}
+	if s.DiscardedBranch() {
+		return nil
 	}
 	// A connect-only session keeps lease authority current but never reads or
 	// sends a record. Observation is limited to the metadata handshake, so the

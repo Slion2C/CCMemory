@@ -210,6 +210,9 @@ type Config struct {
 	// keeps the five-second default. Tests set a shorter interval.
 	// Runner uses it for known-session protocol progress, never discovery.
 	RefreshInterval time.Duration
+	// AutoListen enables continuous observed-lease listening on Hub and Runner.
+	// Default is false (temporarily deprecated in favor of on-demand sync).
+	AutoListen      bool
 	Assets          fs.FS
 	Ready           func(Info)
 	// Output receives the verify report. Nil means stdout.

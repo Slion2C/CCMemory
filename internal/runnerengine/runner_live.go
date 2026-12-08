@@ -128,6 +128,7 @@ type LiveSync struct {
 	// history is what the Hub conversation view renders, so projection stays off
 	// by default and never consumes budget unless an operator enables it.
 	projectionEnabled bool
+	autoListen        bool
 	canonDB           livesync.Debounce
 	deltaDB           livesync.Debounce
 	projDB            livesync.Debounce
@@ -262,6 +263,7 @@ func NewLiveSync(cfg Options, p *runner.ProtocolRunner, source runner.WorkspaceS
 		deltaDB:           livesync.NewDebounce(cfg.DeltaInterval),
 		projDB:            livesync.NewDebounce(livesync.DefaultProjectionQuiet),
 		projectionEnabled: cfg.LiveProjection,
+		autoListen:        cfg.AutoListen,
 		prepReady:         make(chan struct{}, 1),
 		track:             map[string]*sourceTrack{},
 		done:              make(chan struct{}),

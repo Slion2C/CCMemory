@@ -26,6 +26,9 @@ type Service struct {
 	summaryCleanup func(context.Context, []string) error
 	// agents is the injected Agent catalogue for cross-agent handoff targets.
 	agents AgentLookup
+	// AutoListen enables continuous observed-lease listening on imported/stopped
+	// sessions. Default is false (on-demand sync only).
+	AutoListen bool
 }
 
 type Options struct {
@@ -34,6 +37,8 @@ type Options struct {
 	// A deployment can prohibit unproven recovery for selected repositories.
 	AllowRecovery func(repoKey string) bool
 	RemoteControl func(lineageID string) bool
+	// AutoListen enables continuous observed-lease listening. Default is false.
+	AutoListen bool
 	// ExtraCapabilities names optional behavior implemented by the composition
 	// root, such as a native-state engine that can read a v2 attachment closure.
 	// Names are opaque here: core validates only their portable plain-ID shape,
@@ -67,6 +72,7 @@ func New(store Store, opts Options) *Service {
 		store: store, now: opts.Now, verify: opts.VerifyCheckpoint,
 		allowRecovery: opts.AllowRecovery, remoteControl: opts.RemoteControl, capabilities: capabilities,
 		summaryCleanup: opts.SummaryCleanup, agents: opts.HandoffAgents,
+		AutoListen: opts.AutoListen,
 	}
 }
 
@@ -721,6 +727,9 @@ func Expire(tx RuntimeReader, state *State, now time.Time) error {
 	if r := state.CheckpointRequest; r != nil && !now.Before(r.CreatedAt.Add(checkpointRequestDuration)) {
 		state.CheckpointRequest = nil
 	}
+	if r := state.SyncRequest; r != nil && !now.Before(r.CreatedAt.Add(checkpointRequestDuration)) {
+		state.SyncRequest = nil
+	}
 	return nil
 }
 
@@ -833,8 +842,17 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 			return Result{}, nil
 		}
 	}
+	if decision, handled, err := DecideSync(*state, q, now); handled {
+		if err != nil {
+			return Result{}, err
+		}
+		if err := s.applyDecision(ctx, tx, state, decision); err != nil {
+			return Result{}, err
+		}
+		return Result{}, nil
+	}
 	if strings.HasPrefix(q.Action, "init.") {
-		in := InitInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now}
+		in := InitInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now, AutoListen: s.AutoListen}
 		if q.Action == "init.bind_copy" {
 			c, err := boundCopy(tx, state, q)
 			if err != nil {
@@ -865,7 +883,7 @@ func (s *Service) transition(ctx context.Context, tx Transaction, caller Caller,
 		if err != nil {
 			return Result{}, err
 		}
-		in := ReserveInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now, Bound: c, BoundOK: true}
+		in := ReserveInputs{Caller: caller, AllowRecovery: s.allowRecovery, Now: now, Bound: c, BoundOK: true, AutoListen: s.AutoListen}
 		if state.Runs[q.RunID].Origin == "hub" {
 			rows, err := tx.Listening(c.DeviceID)
 			if err != nil {

@@ -80,6 +80,103 @@ func (p *ProtocolRunner) RegisterCopy(ctx context.Context, c lineage.Copy) error
 func (p *ProtocolRunner) ObserveItem(ctx context.Context, item sessions.Session, s lineage.State, copies map[string]lineage.Copy) error {
 	return p.observeMode(ctx, item, map[string]lineage.State{s.ID: s}, copies, false)
 }
+
+// SyncCopy performs a synchronous one-shot sync of item into lineage s,
+// draining all bounded transcript windows with deferBodies=false so canonical
+// history reaches the Hub without relying on background LiveSync. When
+// wantLease is true, a temporary observed lease is acquired even if the local
+// file is already at the Hub head (needed before checkpoint capture or local
+// resume).
+func (p *ProtocolRunner) SyncCopy(ctx context.Context, item sessions.Session, s *lineage.State, copies map[string]lineage.Copy, wantLease bool) error {
+	states := map[string]lineage.State{s.ID: *s}
+	cur, copy, err := p.ensureObservedCopy(ctx, item, states, copies)
+	if err != nil {
+		return err
+	}
+	if cur.DiscardedBranch() {
+		*s = cur
+		return nil
+	}
+	if cur.ConnectOnly() {
+		if wantLease {
+			if err := p.deferredMetadata(ctx, &cur, &copy); err != nil {
+				return err
+			}
+		}
+		*s = cur
+		copies[copy.ID] = copy
+		return nil
+	}
+	for {
+		before := cur.HistoryHead
+		scan, err := p.observeWindow(ctx, item, copy.ID, cur)
+		if err != nil {
+			return err
+		}
+		more := p.transcriptCache[copy.ID].more
+		if err := p.uploadFromCommon(ctx, &cur, &copy, scan, scan.Base, false); err != nil {
+			return err
+		}
+		if !more || cur.HistoryHead == before {
+			break
+		}
+	}
+	if wantLease && cur.Lease == nil {
+		res, err := p.action(ctx, lineage.Request{Action: "observer.register", LineageID: cur.ID, Copy: copy, Base: cur.HistoryHead, LocalHead: cur.HistoryHead, WantLease: true})
+		if err != nil {
+			return err
+		}
+		cur = *res.State
+		p.noteLeaseState(cur)
+	}
+	*s = cur
+	copies[copy.ID] = copy
+	return nil
+}
+
+// SyncProgress reports progress or failure for an active on-demand SyncRequest.
+func (p *ProtocolRunner) SyncProgress(ctx context.Context, lineageID, requestID, stage, detail string) error {
+	if len(detail) > 512 {
+		detail = detail[:512]
+	}
+	_, err := p.action(ctx, lineage.Request{Action: "sync.progress", LineageID: lineageID, SyncRequestID: requestID, Stage: stage, Detail: detail})
+	return err
+}
+
+// SyncComplete marks an active on-demand SyncRequest completed on the Hub.
+func (p *ProtocolRunner) SyncComplete(ctx context.Context, lineageID, requestID string) error {
+	_, err := p.action(ctx, lineage.Request{Action: "sync.complete", LineageID: lineageID, SyncRequestID: requestID})
+	return err
+}
+
+// ReleaseObserver releases an observed lease held by this runtime on s.
+func (p *ProtocolRunner) ReleaseObserver(ctx context.Context, s lineage.State) error {
+	l := s.Lease
+	if l == nil || l.Runtime != p.runtime || l.Mode != "observed" {
+		return nil
+	}
+	_, err := p.action(ctx, lineage.Request{Action: "observer.release", LineageID: s.ID, Copy: lineage.Copy{ID: l.CopyID}, Claim: l.Claim})
+	return err
+}
+
+func (p *ProtocolRunner) keepObservedLease(s lineage.State) bool {
+	for _, r := range p.receipts {
+		if r.LineageID == s.ID && r.PendingCheckpoint {
+			return true
+		}
+	}
+	if r := s.CheckpointRequest; r != nil && r.Stage != "FAILED" && (r.DeviceID == "" || r.DeviceID == p.device) {
+		return true
+	}
+	if r := s.SyncRequest; r != nil && r.Stage != "FAILED" && (r.DeviceID == "" || r.DeviceID == p.device) {
+		return true
+	}
+	if run := s.Runs[s.CurrentRun]; run.Origin == "hub" && run.State == "pending" && run.Runtime == p.runtime {
+		return true
+	}
+	return false
+}
+
 func (p *ProtocolRunner) ReleaseUnselected(ctx context.Context, snap lineage.Snapshot) error {
 	if p.Selection == nil {
 		return nil
@@ -95,7 +192,7 @@ func (p *ProtocolRunner) ReleaseUnselected(ctx context.Context, snap lineage.Sna
 			}
 			next := s.Runs[s.CurrentRun]
 			yielding := next.Origin == "hub" && next.State == "pending" && next.Runtime != p.runtime
-			if !selected || yielding || p.ObservationPaused[s.ID] {
+			if (!selected && !p.keepObservedLease(s)) || yielding || p.ObservationPaused[s.ID] {
 				if _, err := p.action(ctx, lineage.Request{Action: "observer.release", LineageID: s.ID, Copy: lineage.Copy{ID: l.CopyID}, Claim: l.Claim}); err != nil {
 					return err
 				}

@@ -259,7 +259,7 @@ func (f *liveHTTPFixture) workerWithBootstrap(bootstrap bool) *runnerengine.Live
 		DataDir: f.cfg.DataDir, HubURL: f.cfg.HubURL, State: f.cfg.recoveryEngine(),
 		DeltaInterval: f.cfg.DeltaInterval, DeltaBytesPerHour: f.cfg.DeltaBytesPerHour,
 		LiveBootstrap: bootstrap, CanonicalInterval: f.cfg.CanonicalInterval,
-		LiveProjection: f.cfg.LiveProjection,
+		LiveProjection: f.cfg.LiveProjection, AutoListen: true,
 	}, protocol, source, f.client, adapters)
 	f.t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

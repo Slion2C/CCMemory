@@ -163,6 +163,16 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		response(w, out)
 		return
+	case "sync":
+		out, err := s.Protocol.RequestSync(r.Context(), c, id, q.RequestID)
+		if err != nil {
+			protocolError(w, err)
+			return
+		}
+		s.wakeHubRunners()
+		s.notifyChange("executions")
+		response(w, out)
+		return
 	case "start":
 	default:
 		fail(w, 400, "操作无效")

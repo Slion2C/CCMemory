@@ -81,6 +81,10 @@ func buildIntegrationBinaries(t *testing.T) integrationBinaries {
 }
 
 func newRunnerIntegration(t *testing.T, b integrationBinaries, agent string) *runnerIntegration {
+	return newRunnerIntegrationMode(t, b, agent, true)
+}
+
+func newRunnerIntegrationMode(t *testing.T, b integrationBinaries, agent string, autoListen bool) *runnerIntegration {
 	t.Helper()
 	dir := t.TempDir()
 	remote := filepath.Join(dir, "remote.git")
@@ -97,7 +101,7 @@ func newRunnerIntegration(t *testing.T, b integrationBinaries, agent string) *ru
 	repoGit(t, dir, "clone", cwdA, cwdB)
 	repoGit(t, cwdB, "remote", "set-url", "origin", remoteURL)
 	repoGit(t, cwdB, "config", "url."+filepath.ToSlash(remote)+".insteadOf", remoteURL)
-	f := &runnerIntegration{t: t, bins: b, agent: agent, hubConfig: Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), HubConfig: HubConfig{AdminPassword: hubPassword}}}
+	f := &runnerIntegration{t: t, bins: b, agent: agent, hubConfig: Config{Kind: Hub, Port: 0, DataDir: t.TempDir(), Assets: testAssets(), AutoListen: autoListen, HubConfig: HubConfig{AdminPassword: hubPassword}}}
 	f.startHub()
 	t.Cleanup(f.stopHub)
 	for i, cwd := range []string{cwdA, cwdB} {
@@ -117,7 +121,7 @@ func newRunnerIntegration(t *testing.T, b integrationBinaries, agent string) *ru
 		var pair devices.PairingToken
 		f.api("POST", "/api/hub/devices/pairing-tokens", map[string]any{"deviceName": r.name, "allowedRepos": []string{"*"}, "confirmAllRepos": true}, &pair)
 		r.wire = newRunnerWire(t, f.hub.addr)
-		r.cfg = Config{Kind: Runner, DataDir: r.data, RefreshInterval: 100 * time.Millisecond, AgentConfig: AgentConfig{ClaudeHome: r.claudeHome, CodexHome: r.codexHome, ClaudeBin: b.claude, CodexBin: b.codex}, RunnerConfig: RunnerConfig{HubURL: r.wire.server.URL, PairToken: pair.Token, DeviceName: r.name, WorkerExecutable: b.worker}}
+		r.cfg = Config{Kind: Runner, DataDir: r.data, RefreshInterval: 100 * time.Millisecond, AutoListen: autoListen, AgentConfig: AgentConfig{ClaudeHome: r.claudeHome, CodexHome: r.codexHome, ClaudeBin: b.claude, CodexBin: b.codex}, RunnerConfig: RunnerConfig{HubURL: r.wire.server.URL, PairToken: pair.Token, DeviceName: r.name, WorkerExecutable: b.worker}}
 		f.startRunner(r)
 		t.Cleanup(func() { f.stopRunner(r) })
 		f.until("device paired", func() bool {
