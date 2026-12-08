@@ -397,8 +397,15 @@ export default function HubSessionDetail({
         pending={pending}
         fullscreen={fullscreen}
         checkpointRequest={v.state.checkpointRequest}
+        syncRequest={v.state.syncRequest}
         canSaveCheckpoint={
           !!v.copies.length || v.state.historyHead.recordCount > 0
+        }
+        canSync={
+          !connectOnly &&
+          (!!v.copies.length ||
+            v.state.historyHead.recordCount > 0 ||
+            candidates.some((c) => c.lineageId === v.id))
         }
         deviceName={deviceName}
         act={act}

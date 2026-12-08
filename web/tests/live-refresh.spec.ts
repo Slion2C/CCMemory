@@ -25,6 +25,7 @@ async function mount(
     offlineWorkspace?: boolean;
     /** Leave the launch-settings modal open for picker interactions. */
     openSettings?: boolean;
+    autoListen?: boolean;
   } = {},
 ) {
   const counts: Record<string, number> = {};
@@ -300,6 +301,7 @@ async function mount(
         ],
       },
       "/api/hub/candidates": {
+        autoListen: Boolean(options.autoListen),
         candidates: candidateOverride ?? [
           {
             id: "candidate-one",
@@ -805,8 +807,50 @@ test("SSE 首连不重复全量刷新，断线重连才补同步一次", async (
     .poll(() => f.counts["/api/hub/sessions"], { timeout: 8000 })
     .toBe(after + 1);
 });
-test("本地候选显式导入和停止监听", async ({ page }) => {
-  await mount(page);
+test("本地候选默认按需导入和手动同步更新", async ({ page }) => {
+  const f = await mount(page);
+  await page
+    .getByRole("button", { name: "Runner 本地会话", exact: true })
+    .click();
+  const before = page.locator('[data-candidate-state="new"]');
+  await expect(before).toHaveCount(1);
+  await expect(before.getByText("未导入", { exact: true })).toBeVisible();
+  const request = page.waitForRequest(
+    (r) => r.url().endsWith("/listening") && r.method() === "POST",
+  );
+  await page.getByRole("button", { name: "导入", exact: true }).click();
+  expect((await request).postDataJSON()).toEqual({
+    deviceId: "a",
+    id: "candidate-one",
+    selected: true,
+  });
+  const imported = page.locator('[data-candidate-state="listening"]');
+  await expect(imported).toHaveCount(1);
+  await expect(imported.getByText("已导入", { exact: true })).toBeVisible();
+  await expect(imported).toContainText("已同步 12 条");
+  await expect(
+    imported.getByRole("button", { name: "查看会话", exact: true }),
+  ).toBeVisible();
+  // On-demand sync lives in the card menu when autoListen is disabled.
+  await imported
+    .getByRole("button", { name: "更多操作：本地候选会话", exact: true })
+    .click();
+  await expect(
+    imported.getByRole("button", { name: "停止监听", exact: true }),
+  ).toHaveCount(0);
+  await imported
+    .getByRole("button", { name: "同步更新", exact: true })
+    .click();
+  expect(f.commands.at(-1)?.action).toBe("sync");
+  await imported.getByRole("button", { name: "查看会话", exact: true }).click();
+  await page.getByTestId("hub-sync-session").click();
+  expect(f.commands.at(-1)?.action).toBe("sync");
+});
+
+test("本地候选显式导入和停止监听（启用 autoListen 兼容模式）", async ({
+  page,
+}) => {
+  await mount(page, { autoListen: true });
   await page
     .getByRole("button", { name: "Runner 本地会话", exact: true })
     .click();
@@ -839,7 +883,7 @@ test("本地候选显式导入和停止监听", async ({ page }) => {
 });
 
 test("候选会话按状态分段筛选，并区分已停止监听的条目", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { autoListen: true });
   f.setCandidates([
     {
       id: "candidate-listening",
@@ -1279,7 +1323,7 @@ test("观察租约紫罗兰，执行租约翠绿，到期后不显示有效租�
   f.expireLease();
   await signal(page, "executions");
   await expect(row).toHaveAttribute("data-lease-mode", "none");
-  await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
+  await expect(row.locator(".lease-badge")).toHaveCount(0);
 });
 
 test("手动保存代码与会话检查点发送请求并显示等待", async ({ page }) => {

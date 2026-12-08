@@ -293,7 +293,7 @@ test("initializing → running 不重建终端挂载与 WebSocket", async ({ pag
   await page.getByRole("button", { name: /输入验收会话/ }).click();
   await expect(page.getByTestId("hub-composer")).toBeVisible();
   const runStateLabel = page.locator(".hub-run-state");
-  await expect(runStateLabel).toContainText("初始化中");
+  await expect(runStateLabel).toContainText("已就绪 · 等待首条消息");
   const terminal = page.locator(".hub-terminal-background .live-terminal");
   await expect(terminal).toBeAttached();
 
