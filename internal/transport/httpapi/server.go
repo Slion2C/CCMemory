@@ -393,6 +393,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/hub/devices/pairing-tokens", s.createPairing)
 	mux.HandleFunc("POST /api/hub/devices/pair", s.pairDevice)
 	mux.HandleFunc("GET /api/hub/devices", s.listDevices)
+	mux.HandleFunc("POST /api/hub/devices/{id}/browse", s.hubDeviceBrowse)
+	mux.HandleFunc("POST /api/hub/devices/{id}/workspace/init", s.hubWorkspaceInit)
 	mux.HandleFunc("POST /api/hub/devices/{id}/revoke", s.revokeDevice)
 	mux.HandleFunc("GET /api/hub/runner/ws", s.runnerSocket)
 	mux.HandleFunc("POST /api/hub/sessions/{id}/attachments", s.promptAttachmentUpload)

@@ -272,6 +272,16 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 				s.resolvePromptAttachment(*frame.PromptAttachment, device.ID)
 			}
 			continue
+		case "directory.result":
+			if frame.BrowseDirectory != nil {
+				s.resolveBrowseDirectory(*frame.BrowseDirectory, device.ID)
+			}
+			continue
+		case "workspace.init.result":
+			if frame.WorkspaceInit != nil {
+				s.resolveWorkspaceInit(*frame.WorkspaceInit, device.ID)
+			}
+			continue
 		case "hello", "heartbeat", "capabilities":
 			if s.Executions != nil && frame.Type == "hello" {
 				if err := s.Devices.WithGeneration(device.ID, generation, func() error {

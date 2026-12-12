@@ -262,6 +262,16 @@ func (c *Client) stream(ctx context.Context, id Identity, runtimeID string, onRe
 					result := c.handlePromptAttachment(readCtx, id.Token, *frame.PromptAttachment)
 					_ = conn.Send(readCtx, devices.Presence{Type: "attachment.result", PromptAttachment: &result})
 				}
+			case "directory.list":
+				if frame.BrowseDirectory != nil {
+					result := c.handleBrowseDirectory(*frame.BrowseDirectory)
+					_ = conn.Send(readCtx, devices.Presence{Type: "directory.result", BrowseDirectory: &result})
+				}
+			case "workspace.init":
+				if frame.WorkspaceInit != nil {
+					result := c.handleWorkspaceInit(*frame.WorkspaceInit)
+					_ = conn.Send(readCtx, devices.Presence{Type: "workspace.init.result", WorkspaceInit: &result})
+				}
 			}
 		}
 	}()
