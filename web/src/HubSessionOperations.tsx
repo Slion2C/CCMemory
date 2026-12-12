@@ -20,6 +20,7 @@ import {
   type ClientPolicyState,
   type Lease,
   type Run,
+  type RunnerStartReadiness,
   type View,
   type WorkspaceChoice,
 } from "./hubWorkspaceModel";
@@ -50,6 +51,11 @@ type OperationsProps = {
   policyError: string;
   onToggleRemoteOnly: () => void;
   act: Act;
+  onStartLaunch?: () => Promise<boolean>;
+  readinessForDevice?: (deviceId: string) => RunnerStartReadiness;
+  selectedReadiness?: RunnerStartReadiness;
+  nonGitWorkspace?: boolean;
+  onInitGit?: () => void;
   setSelected: (id: string) => void;
   setCreating: (creating: boolean) => void;
   settingsOpen: boolean;
@@ -84,6 +90,11 @@ export default function HubSessionOperations({
   policyError,
   onToggleRemoteOnly,
   act,
+  onStartLaunch,
+  readinessForDevice,
+  selectedReadiness,
+  nonGitWorkspace,
+  onInitGit,
   setSelected,
   setCreating,
   settingsOpen,
@@ -94,7 +105,12 @@ export default function HubSessionOperations({
     !!selectedDevice &&
     (selectedDevice.online === false || selectedDevice.status === "revoked");
   const canStart =
-    !!target && !targetBlocked && !busy && !unknown && !missingPath;
+    !!target &&
+    !targetBlocked &&
+    selectedReadiness?.kind !== "needs_checkpoint_offline" &&
+    !busy &&
+    !unknown &&
+    !missingPath;
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -107,7 +123,8 @@ export default function HubSessionOperations({
 
   const start = async () => {
     if (!canStart) return;
-    if (await act("start")) onCloseSettings();
+    const ok = onStartLaunch ? await onStartLaunch() : await act("start");
+    if (ok) onCloseSettings();
   };
 
   if (!settingsOpen) return null;
@@ -170,6 +187,10 @@ export default function HubSessionOperations({
                   onWorkspacePath={onWorkspacePath}
                   deviceName={deviceName}
                   candidates={candidates}
+                  readinessForDevice={readinessForDevice}
+                  selectedReadiness={selectedReadiness}
+                  nonGitWorkspace={nonGitWorkspace}
+                  onInitGit={onInitGit}
                 />
               </section>
               {(tab === "conversation" || tab === "terminal") && (
@@ -207,7 +228,9 @@ export default function HubSessionOperations({
                 onClick={() => void start()}
               >
                 <Play size={14} aria-hidden />
-                启动会话
+                {selectedReadiness?.kind === "needs_checkpoint_online"
+                  ? "保存检查点并启动"
+                  : "启动会话"}
               </button>
             </footer>
           </section>

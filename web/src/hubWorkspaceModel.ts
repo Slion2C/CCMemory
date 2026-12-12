@@ -826,3 +826,124 @@ export function summarizeProjects(
     placeholders: summaries.filter((s) => s.isPlaceholder).sort(rank),
   };
 }
+
+export type RunnerStartReadiness = {
+  kind:
+    | "direct"
+    | "checkpoint"
+    | "needs_checkpoint_online"
+    | "needs_checkpoint_offline";
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  optionSuffix: string;
+  hint: string;
+};
+
+/** Classifies whether starting `v` on `deviceId` can reuse a local native copy,
+ * restore from an existing checkpoint, or needs a fresh checkpoint captured
+ * from an online/offline source Runner first. */
+/** Exact-path comparison in the spirit of the Runner's SameSessionWorkspace.
+ * Git worktree-root equivalence is not modelled here: a false mismatch only
+ * costs one extra checkpoint, while a false match makes start fail with
+ * checkpoint_lag after the Runner has already been asked to launch. */
+function sameWorkspacePath(a: string, b: string): boolean {
+  const clean = (p: string) =>
+    p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const left = clean(a);
+  const right = clean(b);
+  if (!left || !right) return false;
+  const windows = /^[a-zA-Z]:/.test(left) && /^[a-zA-Z]:/.test(right);
+  return windows ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export function runnerStartReadiness(
+  v: View,
+  deviceId: string,
+  devices: ReadonlyArray<{ id: string; name?: string; online?: boolean }>,
+  options: {
+    relocatingWorkspace?: boolean;
+    /** Workspace path the operator selected for this start. */
+    workspacePath?: string;
+    /** Native copy's working directory on the target device. */
+    nativeCwd?: string;
+  } = {},
+): RunnerStartReadiness {
+  if (!deviceId) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const hasHistory =
+    v.state.historyHead.recordCount > 0 || v.copies.length > 0;
+  if (!hasHistory) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const copyDevices = new Set<string>();
+  for (const c of v.copies) {
+    if (c.deviceId) copyDevices.add(c.deviceId);
+  }
+  for (const id of Object.keys(v.state.deviceCopies ?? {})) {
+    if (id) copyDevices.add(id);
+  }
+  const hasLocalCopy = copyDevices.has(deviceId);
+  // A local copy can only be resumed in place when the chosen workspace is the
+  // native session's own directory. The Runner refuses a different directory
+  // and requires a checkpoint, so the UI must ask for one before starting.
+  const workspaceMoved =
+    !!options.workspacePath &&
+    !!options.nativeCwd &&
+    !sameWorkspacePath(options.workspacePath, options.nativeCwd);
+  if (hasLocalCopy && !options.relocatingWorkspace && !workspaceMoved) {
+    return {
+      kind: "direct",
+      optionSuffix: " · 本地已有副本",
+      hint: "",
+    };
+  }
+  if (v.state.restorable) {
+    const checkpoint = v.state.restorableCheckpoint
+      ? v.state.checkpoints?.[v.state.restorableCheckpoint]
+      : undefined;
+    const directorySnapshot = checkpoint?.code?.kind === "directory";
+    return {
+      kind: "checkpoint",
+      optionSuffix: directorySnapshot
+        ? " · 可从目录快照恢复"
+        : " · 可从检查点恢复",
+      hint: directorySnapshot
+        ? "检查点携带目录快照；目标空目录会恢复文件，不需要 Git 仓库。"
+        : "",
+    };
+  }
+  if (copyDevices.size === 0) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const deviceLabel = (id: string) =>
+    devices.find((d) => d.id === id)?.name || id;
+  let onlineSource = "";
+  let firstSource = "";
+  for (const id of copyDevices) {
+    if (!firstSource) firstSource = id;
+    const d = devices.find((item) => item.id === id);
+    if (d?.online) {
+      onlineSource = id;
+      break;
+    }
+  }
+  if (onlineSource) {
+    const name = deviceLabel(onlineSource);
+    return {
+      kind: "needs_checkpoint_online",
+      sourceDeviceId: onlineSource,
+      sourceDeviceName: name,
+      optionSuffix: ` · 将先从 ${name} 保存检查点`,
+      hint: `当前缺少覆盖最新历史的检查点，点击后将先从 ${name} 自动保存检查点，完成后自动在所选 Runner 启动。`,
+    };
+  }
+  const name = firstSource ? deviceLabel(firstSource) : "源 Runner";
+  return {
+    kind: "needs_checkpoint_offline",
+    sourceDeviceId: firstSource || undefined,
+    sourceDeviceName: name,
+    optionSuffix: ` · 缺检查点（${name} 离线）`,
+    hint: `最新历史仅保存在离线设备 ${name} 上，请先让 ${name} 上线并保存检查点后再迁移到此 Runner。`,
+  };
+}

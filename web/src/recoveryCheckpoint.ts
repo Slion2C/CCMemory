@@ -74,6 +74,12 @@ export type Checkpoint = {
       mode?: number;
     }[];
   };
+  /** The standalone code binding when the checkpoint has no Git workspace. */
+  code?: {
+    kind?: string;
+    snapshotSha?: string;
+    treeSha?: string;
+  };
   coversThrough: HistoryPosition;
   recoverability: string;
   captureMode: string;

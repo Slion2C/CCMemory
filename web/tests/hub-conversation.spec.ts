@@ -106,6 +106,25 @@ function splitRecords(messages: HistoryMessage[], count: number): string[] {
   return records;
 }
 
+async function openSession(page: Page) {
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+}
+
+/**
+ * The session body opens on 终端. Tests that assert the conversation view
+ * switch to 对话 explicitly, the same way a user would.
+ */
+async function openConversation(page: Page) {
+  await openSession(page);
+  await page.getByRole("button", { name: "对话", exact: true }).click();
+}
+
+/** Maintenance controls live behind the ⋯ status-row menu. */
+async function openMore(page: Page) {
+  await page.getByTestId("hub-more-actions").click();
+  await expect(page.getByTestId("hub-more-menu")).toBeVisible();
+}
+
 async function mockHub(
   page: Page,
   options: {
@@ -235,11 +254,20 @@ test.afterAll(async () => {
   if (workspace) removeWorkspace(workspace);
 });
 
-test("默认对话页签把规范历史渲染为对话，并可切换其他页签", async ({ page }) => {
+test("默认终端页签，切换对话后把规范历史渲染为对话", async ({ page }) => {
   await mockHub(page, { running: false });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openSession(page);
 
+  // Opening a session lands on 终端; a stopped session has no live PTY yet.
+  await expect(
+    page.getByRole("button", { name: "终端", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".hub-terminal-empty")).toContainText(
+    "终端尚未启动",
+  );
+
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   const conversation = page.getByRole("region", { name: "对话" });
   await expect(conversation).toBeVisible();
   await expect(
@@ -279,7 +307,7 @@ test("默认对话页签把规范历史渲染为对话，并可切换其他页�
 test("运行中的对话显示终端入口", async ({ page }) => {
   await mockHub(page, { running: true });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   const conversation = page.getByRole("region", { name: "对话" });
   await expect(conversation).toContainText("正在运行 · 打开终端");
   await conversation
@@ -311,7 +339,7 @@ test("规范历史默认折叠长文本和工具调用", async ({ page }) => {
     ],
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await page.getByRole("button", { name: "历史", exact: true }).click();
   const expand = page.getByRole("button", { name: /展开全文/ });
   await expect(expand).toBeVisible();
@@ -329,7 +357,7 @@ test("规范历史默认折叠长文本和工具调用", async ({ page }) => {
 test("没有规范历史时显示空态", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0, running: true });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   const conversation = page.getByRole("region", { name: "对话" });
   await expect(conversation).toContainText("目前尚无信息，请输入开始");
   await expect(conversation).toContainText("无需先打开终端");
@@ -356,7 +384,7 @@ test("会话卡片三点菜单提供原位置启动", async ({ page }) => {
 test("会话操作为一行，启动设置与交接只在模态框内", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   const bar = page.getByTestId("hub-ops-bar");
   const tabs = page.locator(".panel-tabs");
   await expect(bar).toBeVisible();
@@ -380,6 +408,7 @@ test("会话操作为一行，启动设置与交接只在模态框内", async ({
   ).toHaveCount(0);
 
   await page.getByRole("button", { name: "对话", exact: true }).click();
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   const dialog = page.getByRole("dialog", { name: "会话操作设置" });
   await expect(dialog).toBeVisible();
@@ -390,7 +419,7 @@ test("会话操作为一行，启动设置与交接只在模态框内", async ({
 test("停止状态未知时提示原因且确认后恢复按钮可用", async ({ page }) => {
   await mockHub(page, { unknown: true, messages: [], count: 0 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(page.getByText("停止状态未知，不能直接再次启动")).toBeVisible();
   await page.getByRole("button", { name: "去确认异常恢复" }).click();
   const recovery = page.getByRole("dialog", { name: "异常恢复" });
@@ -412,50 +441,31 @@ test("恢复后的当前运行不再显示历史 stop_unknown 提示", async ({ 
     count: 0,
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(page.getByText("停止状态未知，不能直接再次启动")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "停止运行" })).toBeVisible();
 });
 
-test("运行中不显示会话操作，首屏直接显示对话", async ({ page }) => {
+test("运行中不显示会话操作，默认进入终端", async ({ page }) => {
   await mockHub(page, { running: true, count: 1 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openSession(page);
   await expect(page.locator("details.hub-ops")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "终端", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(
     page.getByRole("button", { name: /正在运行 · 打开终端/ }),
   ).toBeVisible();
-});
-
-test("会话页可全屏并用 Escape 退出", async ({ page }) => {
-  await mockHub(page, { messages: [], count: 0 });
-  await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
-  const normalContent = await page.locator(".hub-content").boundingBox();
-  const normalConversation = await page
-    .locator(".hub-conversation")
-    .boundingBox();
-  expect(normalConversation!.width).toBeGreaterThan(normalContent!.width * 0.9);
-  await page.getByTestId("hub-fullscreen-toggle").click();
-  await expect(page.locator(".hub-content")).toHaveClass(/fullscreen/);
-  await expect(page.getByTestId("hub-fullscreen-toggle")).toHaveText(
-    /退出全屏/,
-  );
-  const fullscreenWidth = await page.evaluate(() => innerWidth);
-  const contentBox = await page.locator(".hub-content").boundingBox();
-  const conversationBox = await page.locator(".hub-conversation").boundingBox();
-  expect(contentBox!.width).toBeGreaterThan(fullscreenWidth * 0.9);
-  expect(conversationBox!.width).toBeGreaterThan(fullscreenWidth * 0.8);
-  await page.keyboard.press("Escape");
-  await expect(page.locator(".hub-content")).not.toHaveClass(/fullscreen/);
-  await expect(page.getByTestId("hub-fullscreen-toggle")).toHaveText(/全屏/);
 });
 
 test("390px 下对话与页签不产生横向溢出", async ({ page }) => {
   await mockHub(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(
     page.getByRole("button", { name: "对话", exact: true }),
   ).toBeVisible();
@@ -475,7 +485,7 @@ test("390px 对话有界内滚动到底，侧栏折叠且状态栏不横向溢�
   await mockHub(page, { running: true, messages, count: 30 });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
 
   const conversation = page.getByRole("region", { name: "对话" });
   await expect(conversation).toContainText("第 30 段历史");
@@ -564,7 +574,7 @@ test("connect-only 会话显示仅连接模式徽标、说明并可切到终端"
     transportPolicy: "connect-only",
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
 
   const banner = page.getByTestId("hub-connect-only");
   await expect(banner).toBeVisible();
@@ -599,7 +609,7 @@ test("历史增量只拉取新增尾部记录，不重复不重排", async ({ pa
       cursorRequests.push(Number(url.searchParams.get("after") ?? 0));
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   const conversation = page.getByRole("region", { name: "对话" });
   await expect(conversation).toContainText("第二条");
   await expect.poll(() => cursorRequests).toEqual([0]);
@@ -637,8 +647,9 @@ test("后台历史同步不会折叠用户正在操作的面板", async ({ page 
     count: 2,
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(page.getByTestId("hub-ops-bar")).toBeVisible();
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   const dialog = page.getByRole("dialog", { name: "会话操作设置" });
   await expect(dialog).toBeVisible();
@@ -719,7 +730,8 @@ test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状�
     }),
   );
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   await expect(page.getByTestId("handoff-confirm")).toHaveText(
     "确认并创建 Claude Code 会话",
@@ -729,7 +741,8 @@ test("交接确认按钮使用目标交接的 Agent 名称，而不是表单状�
 test("重新尝试启动回退到原运行 Runner 而不是发送空设备", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0, stopped: true });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeEnabled();
@@ -760,7 +773,8 @@ test("重新尝试启动复用已记录的原工作区而不是新建工作区",
     route.fulfill({ json: [withWorkspace] }),
   );
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeEnabled();
@@ -795,7 +809,8 @@ test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", 
     route.fulfill({ json: [noTarget] }),
   );
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-open-tools").click();
   const retry = page.getByTestId("hub-retry-start");
   await expect(retry).toBeDisabled();
@@ -808,7 +823,8 @@ test("无可用 Runner 时禁用重新尝试启动并引导展开启动设置", 
 test("新会话打开时不预选 Runner，选择前无法启动", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   await expect(page.getByTestId("hub-start-panel")).toBeVisible();
   const runner = page.getByRole("combobox", { name: "执行 Runner" });
@@ -826,7 +842,8 @@ test("新会话打开时不预选 Runner，选择前无法启动", async ({ page
 test("停止状态未知时重新尝试启动禁用并引导异常恢复", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0, unknown: true });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-open-tools").click();
   await expect(page.getByTestId("hub-retry-start")).toBeDisabled();
   await expect(page.getByTestId("hub-retry-start-hint")).toContainText(
@@ -837,7 +854,7 @@ test("停止状态未知时重新尝试启动禁用并引导异常恢复", async
 test("同设备异常恢复弹窗默认选中旧设备并预勾风险确认", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0, unknown: true });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await page.getByRole("button", { name: "去确认异常恢复" }).click();
   const dialog = page.getByRole("dialog", { name: "异常恢复" });
   await expect(dialog.getByLabel("恢复目标 Runner")).toHaveValue("dev-a");
@@ -867,7 +884,7 @@ test("等待 Agent 回复时显示 CLI 加载动画", async ({ page }) => {
     messages: [{ role: "user", text: "等待回答的问题" }],
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   const activity = page.getByTestId("hub-activity");
   await expect(activity).toBeVisible();
   await expect(activity).toContainText("思考中…");
@@ -883,14 +900,14 @@ test("收到 Agent 回复后 CLI 加载动画消失", async ({ page }) => {
     ],
   });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(page.getByTestId("hub-activity")).toHaveCount(0);
 });
 
 test("首句启动时立即回显并显示启动动画", async ({ page }) => {
   await mockHub(page, { running: false, messages: [], count: 0 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await page
     .getByPlaceholder("输入第一句话，发送后启动会话")
     .fill("第一句话");
@@ -905,7 +922,8 @@ test("首句启动时立即回显并显示启动动画", async ({ page }) => {
 test("重新打开会话时默认使用上一次的启动配置", async ({ page }) => {
   await mockHub(page, { messages: [], count: 0 });
   await page.goto(server.url);
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   const dialog = page.getByRole("dialog", { name: "会话操作设置" });
   await dialog
@@ -918,10 +936,11 @@ test("重新打开会话时默认使用上一次的启动配置", async ({ page 
 
   // A reload clears component state but not the remembered configuration.
   await page.reload();
-  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await openConversation(page);
   await expect(page.getByTestId("hub-ops-summary")).toContainText(
     "MIBOOK · 自动新建工作区",
   );
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   const reopened = page.getByRole("dialog", { name: "会话操作设置" });
   await expect(
@@ -930,4 +949,95 @@ test("重新打开会话时默认使用上一次的启动配置", async ({ page 
   await expect(
     reopened.getByRole("combobox", { name: "会话工作区" }),
   ).toHaveValue("auto");
+});
+
+test("非 Git 工作区提示并可通过向导初始化 Git", async ({ page }) => {
+  await mockHub(page, { stopped: true, count: 0 });
+  const session = view({ stopped: true, count: 0 });
+  session.state.deviceWorkspaces = { "dev-a": "D:/work/demo" };
+  session.state.workspaceBindings = { "dev-a": "ws-dir" };
+  await page.route("**/api/hub/sessions", (route) =>
+    route.fulfill({ json: [session] }),
+  );
+  await page.route("**/api/hub/devices", (route) =>
+    route.fulfill({
+      json: {
+        devices: [
+          {
+            id: "dev-a",
+            name: "MIBOOK",
+            status: "active",
+            online: true,
+            os: "windows",
+            capabilities: { agents: [] },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/hub/projects", (route) =>
+    route.fulfill({
+      json: {
+        projects: {},
+        workspaces: {
+          "ws-dir": {
+            id: "ws-dir",
+            projectId: "",
+            deviceId: "dev-a",
+            path: "D:/work/demo",
+            kind: "directory",
+            status: "available",
+            dirty: false,
+            observedAt: "2026-12-12T00:00:00Z",
+          },
+        },
+      },
+    }),
+  );
+  let executed: Record<string, unknown> | null = null;
+  await page.route("**/api/hub/devices/dev-a/workspace/init", async (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    if (body.mode === "execute") {
+      executed = body;
+      await route.fulfill({
+        json: {
+          requestId: "r2",
+          commit: "a".repeat(40),
+          branchResult: "main",
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        requestId: "r1",
+        files: 2,
+        totalBytes: 42,
+        excluded: [".env (sensitive-env)", "node_modules (cache)"],
+      },
+    });
+  });
+  const command = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/hub/sessions/hub-one/commands") &&
+      request.method() === "POST",
+  );
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /对话验收会话/ }).click();
+  await page.getByRole("button", { name: "对话", exact: true }).click();
+  await page.getByTestId("hub-git-init").click();
+  const dialog = page.getByRole("dialog", { name: "初始化 Git 仓库" });
+  await expect(dialog).toContainText("将纳入");
+  await expect(dialog).toContainText(".env (sensitive-env)");
+  await dialog.getByRole("button", { name: "初始化 Git", exact: true }).click();
+  await expect(dialog).toContainText("Git 仓库已初始化");
+  expect(executed).toMatchObject({
+    path: "D:/work/demo",
+    mode: "execute",
+    branch: "main",
+  });
+  expect((await command).postDataJSON()).toMatchObject({
+    action: "checkpoint",
+    deviceId: "dev-a",
+  });
 });

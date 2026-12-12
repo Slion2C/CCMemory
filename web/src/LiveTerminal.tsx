@@ -32,6 +32,12 @@ export type TerminalInputState = {
 export type TerminalInputApi = {
   /** Acquire the worker's writer lease and wait for its authoritative mode frame. */
   acquire: () => Promise<boolean>;
+  /**
+   * Acquire the writer lease, asking the operator before preempting another
+   * window. `auto` suppresses repeated prompts on automatic reconnect attempts;
+   * `user` always prompts (the top-bar "抢占输入" affordance).
+   */
+  requestControl: (source?: "auto" | "user") => Promise<boolean>;
   release: () => void;
   /** Write text into the shared PTY; acquires the lease first when needed. */
   send: (text: string) => Promise<{ ok: boolean; error?: string }>;
@@ -92,12 +98,17 @@ function measureFitSize(
 // LiveTerminal is the browser view of the worker-owned PTY. Keyboard and paste
 // bytes are forwarded unchanged (chunked under the WebSocket limit), input is
 // only accepted after the worker's explicit mode frame and only by the single
-// browser holding the writer lease, and the shared PTY is fitted once whenever
-// the user enters the terminal; later viewport changes stay explicit.
+// browser holding the writer lease.
+//
+// compact is the Hub session terminal: its controls live in the session status
+// row instead of a terminal toolbar. It acquires input on connect (prompting
+// before preempting another window), follows viewport changes automatically,
+// and reconnects on its own. The local terminal keeps the explicit toolbar.
 export default function LiveTerminal({
   launchId,
   remotePath,
   hidden = false,
+  compact = false,
   onInputApi,
   onInputState,
 }: {
@@ -105,6 +116,8 @@ export default function LiveTerminal({
   remotePath?: string;
   /** Keep the connection and xterm mounted while another tab is visible. */
   hidden?: boolean;
+  /** Hub session mode: no toolbar, automatic input/resize/reconnect. */
+  compact?: boolean;
   onInputApi?: (api: TerminalInputApi | null) => void;
   onInputState?: (state: TerminalInputState) => void;
 }) {
@@ -136,6 +149,10 @@ export default function LiveTerminal({
   // Bounded reconnect after a relay-race rejection; see scheduleRetry below.
   const retryTimer = useRef<number | undefined>(undefined);
   const retryCount = useRef(0);
+  // The automatic post-connect acquire may prompt once for a preempt. A user
+  // click on the status row resets this so it can always ask again.
+  const autoPromptedRef = useRef(false);
+  const autoAcquiredRef = useRef(false);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [writable, setWritable] = useState(false);
   const [writer, setWriter] = useState(false);
@@ -187,6 +204,7 @@ export default function LiveTerminal({
     writableRef.current = false;
     writerRef.current = false;
     reasonRef.current = "";
+    autoAcquiredRef.current = false;
     setWritable(false);
     setWriter(false);
     setReason("");
@@ -287,6 +305,7 @@ export default function LiveTerminal({
         return;
       }
       established = true;
+      retryCount.current = 0;
       // The shared PTY is never resized on connect. The worker's first size
       // frame reports its authoritative cols x rows, which this view mirrors.
       updateConnection("connected");
@@ -357,12 +376,14 @@ export default function LiveTerminal({
     // Only the initial upgrade is retried; see `established` above.
     const retryDelays = [500, 1000, 2000, 3000, 5000];
     const scheduleRetry = () => {
-      if (!current() || established || retryTimer.current !== undefined) return;
-      if (retryCount.current >= 10) return;
+      if (!current() || retryTimer.current !== undefined) return;
+      // The local terminal keeps its explicit reconnect button after a real
+      // disconnect. The Hub terminal has no toolbar, so it reconnects itself.
+      if (!compact && established) return;
+      if (!compact && retryCount.current >= 10) return;
       const delay =
         retryDelays[Math.min(retryCount.current, retryDelays.length - 1)];
       retryCount.current += 1;
-      updateConnection("connecting");
       retryTimer.current = window.setTimeout(() => {
         retryTimer.current = undefined;
         if (current()) setAttempt((value) => value + 1);
@@ -412,7 +433,7 @@ export default function LiveTerminal({
       term.dispose();
       termRef.current = null;
     };
-  }, [attempt, launchId, remotePath, settleMode, updateConnection]);
+  }, [attempt, compact, launchId, remotePath, settleMode, updateConnection]);
 
   // The worker's mode frame is the only source of truth for interactivity; the
   // UI mirrors it instead of deciding locally.
@@ -421,6 +442,7 @@ export default function LiveTerminal({
     allowedRef.current = interactive;
     if (termRef.current) termRef.current.options.disableStdin = !interactive;
   }, [connection, writable, writer]);
+
 
   // Observe only the visible scroll viewport. This never resizes the local
   // xterm or the PTY; it only feeds the "current view can/cannot show the whole
@@ -455,10 +477,12 @@ export default function LiveTerminal({
   // cannot settle it. The authoritative mode frame clears the entry; the timer
   // only prevents a permanently stuck button if the worker dies mid-request.
   const requestMode = useCallback(
-    (target: boolean): boolean => {
-      if (!sendControl(modeRequest(target))) return false;
+    (target: boolean, preempt = false, silent = false): boolean => {
+      if (!sendControl(modeRequest(target, preempt))) return false;
       modePendingTargetRef.current = target;
-      setModePending(true);
+      // The automatic acquire runs silently: its waiter still settles on the
+      // worker's frame, but the UI does not flash "获取输入中" on every entry.
+      if (!silent) setModePending(true);
       window.clearTimeout(modeTimer.current);
       modeTimer.current = window.setTimeout(() => settleMode(false), 3000);
       return true;
@@ -472,26 +496,67 @@ export default function LiveTerminal({
     requestMode(next);
   }, [remotePath, requestMode]);
 
-  const acquireInput = useCallback(async (): Promise<boolean> => {
-    // Connectivity is checked before the current hold state: an offline socket
-    // must fail immediately, even if stale refs still claim the writer lease.
-    if (connectionRef.current !== "connected") return false;
-    if (writableRef.current && writerRef.current) return true;
-    // A release already on the wire is not an answer to this acquire. Queue a
-    // fresh `writable:true` request and wait for its own frame instead of
-    // riding the upcoming `writable:false` broadcast to a false result.
-    if (modePendingTargetRef.current !== true) {
-      if (!requestMode(true)) return false;
-    }
-    return new Promise<boolean>((resolve) => {
-      modeWaiters.current.push(resolve);
-    });
-  }, [requestMode]);
+  const acquireInput = useCallback(
+    async (silent = false): Promise<boolean> => {
+      // Connectivity is checked before the current hold state: an offline socket
+      // must fail immediately, even if stale refs still claim the writer lease.
+      if (connectionRef.current !== "connected") return false;
+      if (writableRef.current && writerRef.current) return true;
+      // A release already on the wire is not an answer to this acquire. Queue a
+      // fresh `writable:true` request and wait for its own frame instead of
+      // riding the upcoming `writable:false` broadcast to a false result.
+      if (modePendingTargetRef.current !== true) {
+        if (!requestMode(true, false, silent)) return false;
+      }
+      return new Promise<boolean>((resolve) => {
+        modeWaiters.current.push(resolve);
+      });
+    },
+    [requestMode],
+  );
+
+  // Acquire the writer lease; when another window holds it, offer to preempt.
+  // The worker only moves the lease on an explicit `preempt` request, so a
+  // plain acquire never silently takes input away from someone typing.
+  const requestControl = useCallback(
+    async (source: "auto" | "user" = "user"): Promise<boolean> => {
+      if (connectionRef.current !== "connected") return false;
+      if (writableRef.current && writerRef.current) return true;
+      if (await acquireInput(source === "auto")) return true;
+      if (connectionRef.current !== "connected" || !writableRef.current) {
+        return false;
+      }
+      if (source === "auto") {
+        if (autoPromptedRef.current) return false;
+        autoPromptedRef.current = true;
+      }
+      if (
+        typeof window === "undefined" ||
+        !window.confirm("另一个窗口正在输入，是否抢占输入权？")
+      ) {
+        return false;
+      }
+      if (!requestMode(true, true)) return false;
+      return new Promise<boolean>((resolve) => {
+        modeWaiters.current.push(resolve);
+      });
+    },
+    [acquireInput, requestMode],
+  );
 
   const releaseInput = useCallback(() => {
     if (!writerRef.current) return;
     requestMode(false);
   }, [requestMode]);
+
+  // Hub terminal: enable input by default as soon as the terminal is visible.
+  // A hidden terminal (conversation/history tab) does not grab the lock.
+  useEffect(() => {
+    if (!compact || hidden || connection !== "connected") return;
+    if (autoAcquiredRef.current) return;
+    autoAcquiredRef.current = true;
+    void requestControl("auto");
+  }, [compact, hidden, connection, requestControl]);
 
   const sendInput = useCallback(
     async (text: string): Promise<{ ok: boolean; error?: string }> => {
@@ -551,12 +616,10 @@ export default function LiveTerminal({
     term.focus();
   }, []);
 
-  // Fit the shared PTY once when the user enters the terminal: on mount, when
-  // its tab becomes visible again, and when this window first obtains the writer
-  // lease. A later viewport change alone must not resize every attached console;
-  // that stays an explicit action.
+  // Local terminal: fit the shared PTY once when the user enters the terminal.
+  // The Hub terminal below follows viewport changes automatically instead.
   useEffect(() => {
-    if (hidden || connection !== "connected") return;
+    if (compact || hidden || connection !== "connected") return;
     if (autoFitDoneRef.current) return;
     window.clearTimeout(autoFitTimer.current);
     const timer = window.setTimeout(() => {
@@ -565,7 +628,39 @@ export default function LiveTerminal({
     }, 120);
     autoFitTimer.current = timer;
     return () => window.clearTimeout(timer);
-  }, [hidden, connection, applySize]);
+  }, [compact, hidden, connection, applySize]);
+
+  // Hub terminal: keep the shared PTY matched to the visible viewport. Only the
+  // window holding input drives the size, so a read-only viewer cannot fight
+  // the writer. The debounce absorbs scrollbar and layout jitter.
+  useEffect(() => {
+    if (!compact) return;
+    if (hidden || connection !== "connected" || !writable || !writer) return;
+    if (!viewportSize || !size) return;
+    if (viewportSize.cols === size.cols && viewportSize.rows === size.rows) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (hiddenRef.current) return;
+      const element = scrollRef.current;
+      const term = termRef.current;
+      if (!element || !term) return;
+      const target = measureFitSize(element, term);
+      if (!target) return;
+      if (target.cols === term.cols && target.rows === term.rows) return;
+      applySize();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    applySize,
+    compact,
+    connection,
+    hidden,
+    size,
+    viewportSize,
+    writable,
+    writer,
+  ]);
 
   const reconnect = useCallback(() => setAttempt((value) => value + 1), []);
   const interactive = connection === "connected" && writable && writer;
@@ -582,12 +677,20 @@ export default function LiveTerminal({
     if (!onInputApi) return;
     onInputApi({
       acquire: acquireInput,
+      requestControl,
       release: releaseInput,
       send: sendInput,
       retry: reconnect,
     });
     return () => onInputApi(null);
-  }, [acquireInput, onInputApi, reconnect, releaseInput, sendInput]);
+  }, [
+    acquireInput,
+    onInputApi,
+    reconnect,
+    releaseInput,
+    requestControl,
+    sendInput,
+  ]);
 
   return (
     <div
@@ -595,7 +698,8 @@ export default function LiveTerminal({
       data-testid="live-terminal"
       data-hidden={hidden ? "true" : "false"}
     >
-      <div className="terminal-tools">
+      {!compact && (
+        <div className="terminal-tools">
         <span
           className={`terminal-status ${connection}`}
           role="status"
@@ -680,6 +784,7 @@ export default function LiveTerminal({
           </button>
         </div>
       </div>
+      )}
       <div className="terminal-scroll" ref={scrollRef} data-testid="terminal-scroll">
         <div
           ref={host}

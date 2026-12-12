@@ -99,7 +99,6 @@ export default function HubWorkspace({
     [agent, setAgent] = useState<Agent>("claude"),
     agents = useAgents(true),
     agentOptions = resolveAgentOptions(agents, ["claude", "codex"]),
-    [fullscreen, setFullscreen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [recoveryOpen, setRecoveryOpen] = useState(false),
     [replacementOpen, setReplacementOpen] = useState(false),
@@ -310,7 +309,6 @@ export default function HubWorkspace({
     setWorkspacePath(prefs?.workspacePath ?? "");
     setSettingsOpen(false);
     setConfirm(false);
-    setFullscreen(false);
     setRecoveryOpen(false);
   }, [selected]);
   // On phones the session list collapses to a compact bar as soon as a session
@@ -319,14 +317,6 @@ export default function HubWorkspace({
     if (window.matchMedia("(max-width: 700px)").matches)
       setMobileNavCollapsed(Boolean(selected));
   }, [selected]);
-  useEffect(() => {
-    if (!fullscreen) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFullscreen(false);
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [fullscreen]);
   // Workspace resolution follows the device the start will actually use. A
   // retry from the status row has no picker target, but still runs on the
   // device that owns the failed run; reading the empty picker here would look
@@ -523,6 +513,37 @@ export default function HubWorkspace({
       await guardedReload();
       return true;
     } catch (e) {
+      // A non-managed directory needs an explicit upload approval before the
+      // checkpoint can include its files. Ask, record the consent, and retry.
+      if (
+        action === "checkpoint" &&
+        String(e).includes("snapshot_consent_required")
+      ) {
+        const consentTarget = target || effectiveTarget;
+        const workspacePath =
+          v?.state.deviceWorkspaces?.[consentTarget] ?? "";
+        if (
+          workspacePath &&
+          window.confirm(
+            `“${workspacePath}”不是 AgentRepo 托管工作区。是否允许把目录内容（按排除规则）上传到 Hub 作为目录快照？`,
+          )
+        ) {
+          try {
+            await sendHubSessionCommand(v!.id, {
+              action: "snapshot_consent",
+              deviceId: consentTarget,
+              workspacePath,
+              requestId: crypto.randomUUID(),
+            });
+            return await act("checkpoint", recovery, checkpointId, runId, extra);
+          } catch (consentError) {
+            setError(failure(consentError));
+            return false;
+          }
+        }
+        setError("已取消目录快照授权，未上传任何文件。");
+        return false;
+      }
       const message = failure(e);
       setError(message);
       // Older stop_unknown runs still require confirmation when the start
@@ -966,7 +987,7 @@ export default function HubWorkspace({
         deviceName={deviceName}
       />
       <main className="hub-main">
-        <div className={`hub-content${fullscreen ? " fullscreen" : ""}`}>
+        <div className="hub-content">
           {scanNotice && (
             <p className="panel-hint hub-scan-notice" role="status">
               {scanNotice}
@@ -1097,8 +1118,6 @@ export default function HubWorkspace({
               policyState={policyState}
               policyError={policyError}
               toggleRemoteOnly={() => void toggleRemoteOnly()}
-              fullscreen={fullscreen}
-              onToggleFullscreen={() => setFullscreen((value) => !value)}
               revealStartPanel={revealStartPanel}
               remove={remove}
               act={act}
