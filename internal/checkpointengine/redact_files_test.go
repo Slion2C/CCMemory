@@ -228,6 +228,30 @@ func TestRedactFilesCleansTemporaryFileOnRecordError(t *testing.T) {
 	}
 }
 
+func TestRedactFilesPreservesBinaryOpaquePackageAndRejectsNonOpaqueBinary(t *testing.T) {
+	_, path := redactObjectsDir(t)
+	binaryPayload := []byte{0xff, 0xfe, 0x00, 0x01, 'S', 'Q', 'L', 'i', 't', 'e'}
+	digest := writeRedactObject(t, path, binaryPayload)
+
+	opaqueManifest := &agentstate.Manifest{Files: []agentstate.File{{
+		Path: "package.tar", Kind: agentstate.KindOpaque, SHA256: digest,
+	}}}
+	count, err := checkpointengine.RedactFiles(opaqueManifest, path)
+	if err != nil {
+		t.Fatalf("RedactFiles(KindOpaque binary) = %v, want nil", err)
+	}
+	if count != 0 || opaqueManifest.Files[0].SHA256 != digest {
+		t.Fatalf("opaque binary modified: count=%d sha=%s want %s", count, opaqueManifest.Files[0].SHA256, digest)
+	}
+
+	companionManifest := &agentstate.Manifest{Files: []agentstate.File{{
+		Path: "sidecar.bin", Kind: agentstate.KindCompanion, SHA256: digest,
+	}}}
+	if _, err := checkpointengine.RedactFiles(companionManifest, path); err == nil || !strings.Contains(err.Error(), "原生文件编码无法安全脱敏") {
+		t.Fatalf("RedactFiles(KindCompanion binary) err = %v, want encoding rejection", err)
+	}
+}
+
 func entryNames(entries []os.DirEntry) []string {
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {

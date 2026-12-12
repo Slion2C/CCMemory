@@ -336,7 +336,9 @@ func (s State) RestorePackage(ctx context.Context, staged agentstate.Staged, tar
 		if same {
 			return nil
 		}
-		return agentstate.ManifestError("目标设备已存在同名会话且内容不同")
+		if !target.ReplaceExisting {
+			return agentstate.ManifestError("目标设备已存在同名会话且内容不同")
+		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
@@ -353,6 +355,10 @@ func (s State) RestorePackage(ctx context.Context, staged agentstate.Staged, tar
 	if err := atomicfile.Write(dstDBPath, finalDBBytes); err != nil {
 		return fmt.Errorf("写入 agy 会话数据库失败：%w", err)
 	}
+	// Drop any stale WAL/SHM sidecars left by a replaced conversation DB so
+	// SQLite does not replay old frames over the newly restored database.
+	_ = os.Remove(dstDBPath + "-wal")
+	_ = os.Remove(dstDBPath + "-shm")
 	return nil
 }
 
@@ -425,6 +431,14 @@ func conversationContentSignature(dbPath string) (string, error) {
 		return "", err
 	}
 	fmt.Fprintf(h, "%s|%s\n", tid, cid)
+
+	var metaBlob []byte
+	if err := db.QueryRow(`SELECT data FROM trajectory_metadata_blob WHERE id = 'main'`).Scan(&metaBlob); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	fmt.Fprintf(h, "meta:%d:", len(metaBlob))
+	h.Write(metaBlob)
+	h.Write([]byte{'\n'})
 
 	rows, err := db.Query(`SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx`)
 	if err != nil {
