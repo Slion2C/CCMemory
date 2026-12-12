@@ -111,12 +111,21 @@ func (b *Bridge) Writable() bool {
 
 // setWritableLocked applies a mode change and broadcasts the resulting
 // per-browser view. Disabling always drops the lease so input stops
-// immediately; enabling grants it to the requester when it is still free.
-func (b *Bridge) setWritableLocked(writable bool, requester *bridgeClient) {
+// immediately; enabling grants it to the requester when it is still free. An
+// explicit preempt moves the lease to the requester even when another attached
+// window currently holds it, which is how a read-only viewer takes over after
+// the operator confirms the prompt.
+func (b *Bridge) setWritableLocked(
+	writable bool,
+	requester *bridgeClient,
+	preempt bool,
+) {
 	b.writable = writable
 	switch {
 	case !writable:
 		b.writer = nil
+	case preempt && requester != nil && b.hasClientLocked(requester):
+		b.writer = requester
 	case b.writer != nil:
 		// Keep the current single writer.
 	case requester != nil && b.hasClientLocked(requester):
@@ -442,7 +451,7 @@ func (b *Bridge) control(client *bridgeClient, data []byte) {
 		}
 		b.inputMu.Lock()
 		b.mu.Lock()
-		b.setWritableLocked(message.Writable, client)
+		b.setWritableLocked(message.Writable, client, message.Preempt)
 		b.mu.Unlock()
 		b.inputMu.Unlock()
 	case terminalwire.FrameInput:
@@ -633,7 +642,7 @@ func listenWorkerChannel(b *Bridge, specPath string, onHook func(hook.Payload)) 
 		b.paused = true
 		b.inputMu.Unlock()
 		b.mu.Lock()
-		b.setWritableLocked(false, nil)
+		b.setWritableLocked(false, nil, false)
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
