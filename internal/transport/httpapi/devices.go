@@ -282,6 +282,11 @@ func (s *Server) runnerSocket(w http.ResponseWriter, r *http.Request) {
 				s.resolveWorkspaceInit(*frame.WorkspaceInit, device.ID)
 			}
 			continue
+		case "workspace.delete.result":
+			if frame.WorkspaceDelete != nil {
+				s.resolveWorkspaceDelete(*frame.WorkspaceDelete, device.ID)
+			}
+			continue
 		case "hello", "heartbeat", "capabilities":
 			if s.Executions != nil && frame.Type == "hello" {
 				if err := s.Devices.WithGeneration(device.ID, generation, func() error {

@@ -33,7 +33,7 @@ func TestMaintenanceTransfersOnlyOnActivationAndSurvivesExpiryAndRestart(t *test
 	}
 	prepareB := func(id string) lineage.Request {
 		t.Helper()
-		if _, err := f.svc.RequestStart(ctx, admin, "x0", "b", id, false); err != nil {
+		if _, err := f.svc.StartInWorkspace(ctx, admin, "x0", "b", id, false, "", "C:/B/repo", false); err != nil {
 			t.Fatal(err)
 		}
 		s := assertOwner("a")

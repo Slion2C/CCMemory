@@ -310,6 +310,9 @@ func (s *Server) hasTailnetDomains() bool {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/hub/projects", s.hubProjects)
+	mux.HandleFunc("POST /api/hub/projects", s.hubProjectCreate)
+	mux.HandleFunc("PATCH /api/hub/projects/{id}", s.hubProjectRename)
+	mux.HandleFunc("DELETE /api/hub/projects/{id}", s.hubProjectDelete)
 	mux.HandleFunc("POST /api/hub/projects/commands", s.hubWorkspaceCommand)
 	mux.HandleFunc("POST /api/hub/projects/observations", s.hubWorkspaceObservations)
 	mux.HandleFunc("GET /api/hub/sessions", s.hubSessions)

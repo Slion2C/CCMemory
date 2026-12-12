@@ -17,6 +17,12 @@ type Project struct {
 	RepoKeys     []string          `json:"repoKeys"`
 	Defaults     map[string]string `json:"defaults"`
 	DefaultReady map[string]bool   `json:"defaultReady,omitempty"`
+	// Origin is "explicit" for a project the operator created directly and
+	// empty (discovered) for a project derived from a session or workspace.
+	// Explicit projects survive even when they have no sessions or workspaces.
+	Origin    string    `json:"origin,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
 type ProjectWorkspace struct {

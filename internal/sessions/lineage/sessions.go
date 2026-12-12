@@ -387,7 +387,19 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 	if len(expectedRuntime) > 0 {
 		runtime = expectedRuntime[0]
 	}
-	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, "", false)
+	// Legacy execution callers carry no workspace field. Resume the directory
+	// already recorded for this device; a session with no recorded workspace
+	// still has to name one through StartInWorkspace.
+	path := ""
+	_ = s.readTransaction(ctx, func(tx ReadTransaction) error {
+		st, err := tx.State(lineageID)
+		if err != nil {
+			return err
+		}
+		path = st.DeviceWorkspaces[device]
+		return nil
+	})
+	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, path, false)
 }
 
 // StartInWorkspace optionally selects an existing directory on the target device.
@@ -462,23 +474,13 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			return ErrFenced
 		}
 		now := s.now().UTC()
+		if createWorkspace {
+			// Workspace creation is an explicit directory choice now; the Hub
+			// never asks a Runner to invent a managed directory on start.
+			return ErrWorkspaceRequired
+		}
 		requestedPath := workspacePath
 		workspaceID := selection.ID
-		if workspaceID == "" && workspacePath == "" && !createWorkspace {
-			if selection.Mode != "default" {
-				workspaceID = state.WorkspaceBindings[device]
-			}
-			if workspaceID == "" {
-				workspaceID = catalog.Projects[state.ProjectID].Defaults[device]
-			}
-		}
-		if workspaceID != "" {
-			w, ok := catalog.Workspaces[workspaceID]
-			if !ok || w.DeviceID != device || w.ProjectID != state.ProjectID {
-				return ErrConflict
-			}
-			workspacePath = w.Path
-		}
 		if selection.SourceRunID != "" {
 			prior, ok := state.Runs[selection.SourceRunID]
 			if !ok || prior.Runtime.DeviceID != device || (prior.State != "stopped" && prior.State != "not_started") || selection.Mode != "worktree" {
@@ -492,6 +494,44 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 				workspacePath = prior.WorkspacePath
 			}
 			workspaceID = prior.WorkspaceID
+			if workspacePath == "" && workspaceID == "" {
+				return ErrWorkspaceRequired
+			}
+			w, _, err := ensureProjectWorkspace(&catalog, state.ProjectID, device, workspacePath, now)
+			if err != nil {
+				return err
+			}
+			workspaceID, workspacePath = w.ID, w.Path
+		} else {
+			if workspaceID == "" && workspacePath == "" && recovery {
+				// Recovery is an explicit confirmation of the recorded directory;
+				// a normal start must still name its workspace.
+				workspacePath = state.DeviceWorkspaces[device]
+			}
+			if workspaceID == "" && workspacePath == "" {
+				return ErrWorkspaceRequired
+			}
+			w, project, err := resolveStartWorkspace(&catalog, device, workspaceID, workspacePath, now)
+			if err != nil {
+				return err
+			}
+			workspaceID, workspacePath = w.ID, w.Path
+			if state.ProjectID != project.ID {
+				state.ProjectID = project.ID
+				for d, id := range state.WorkspaceBindings {
+					if other, ok := catalog.Workspaces[id]; !ok || other.ProjectID != project.ID {
+						delete(state.WorkspaceBindings, d)
+					}
+				}
+				for d, p := range state.DeviceWorkspaces {
+					if other, ok := workspaceByPath(catalog, d, p); !ok || other.ProjectID != project.ID {
+						delete(state.DeviceWorkspaces, d)
+					}
+				}
+			}
+		}
+		if err := tx.PutWorkspaceCatalog(catalog); err != nil {
+			return err
 		}
 		if selection.Mode == "worktree" && state.Checkpoints[state.RestorableCheckpoint].Workspace == nil {
 			return ErrCheckpointUnverified

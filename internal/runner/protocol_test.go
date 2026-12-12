@@ -103,6 +103,7 @@ func protocolSetup(t *testing.T) (*runner.ProtocolRunner, *protocolTransport, st
 	t.Helper()
 	dir := t.TempDir()
 	home := t.TempDir()
+	workspace := t.TempDir()
 	file := filepath.Join(home, "session.jsonl")
 	if err := os.WriteFile(file, []byte("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -113,7 +114,7 @@ func protocolSetup(t *testing.T) (*runner.ProtocolRunner, *protocolTransport, st
 	}
 	t.Cleanup(func() { store.Close() })
 	transport := &protocolTransport{store: store, service: lineage.New(store, lineage.Options{})}
-	p := &runner.ProtocolRunner{Dir: dir, Transport: transport, Source: protocolSource{sessions.Session{Key: "native", Agent: "claude", ID: "id", File: file, Home: home, RepoKey: "git:repo"}}, Adapters: map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}}}
+	p := &runner.ProtocolRunner{Dir: dir, Transport: transport, Source: protocolSource{sessions.Session{Key: "native", Agent: "claude", ID: "id", File: file, Home: home, CWD: workspace, RepoKey: "git:repo"}}, Adapters: map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}}}
 	if err = p.Bind("a", "runtime-one"); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +474,7 @@ func TestHubPendingStartClaimsSyncedLocalCopyWithoutCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-local-start", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-local-start", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +556,7 @@ func TestHubPendingStartDoesNotClaimStaleLocalCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-stale-start", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-stale-start", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +658,7 @@ func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "b", "target-b", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "b", "target-b", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -173,6 +173,12 @@ func protocolError(w http.ResponseWriter, err error) {
 		// Transient: a remote-only controller is attached. The Runner keeps its
 		// pending work and retries once that controller detaches.
 		code = lineage.ErrRemoteControl.Error()
+	case errors.Is(err, lineage.ErrWorkspaceRequired):
+		status, code = http.StatusBadRequest, lineage.ErrWorkspaceRequired.Error()
+	case errors.Is(err, lineage.ErrProjectBusy):
+		code = lineage.ErrProjectBusy.Error()
+	case errors.Is(err, lineage.ErrProjectTargetRequired):
+		status, code = http.StatusBadRequest, lineage.ErrProjectTargetRequired.Error()
 	case errors.Is(err, lineage.ErrConflict):
 	default:
 		status, code = http.StatusInternalServerError, "protocol_storage_error"

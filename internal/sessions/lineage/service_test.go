@@ -18,6 +18,7 @@ type memStore struct {
 	runtimes   map[string]Runtime
 	receipts   map[string]Receipt
 	history    map[string][]string
+	projects   map[string]Project
 	workspaces map[string]ProjectWorkspace
 }
 
@@ -28,6 +29,7 @@ func newMemStore(runtimes ...Runtime) *memStore {
 		runtimes:   map[string]Runtime{},
 		receipts:   map[string]Receipt{},
 		history:    map[string][]string{},
+		projects:   map[string]Project{},
 		workspaces: map[string]ProjectWorkspace{},
 	}
 	for _, rt := range runtimes {
@@ -92,6 +94,14 @@ func (t *memTx) PutReceipt(principal, action, requestID string, receipt Receipt)
 	return nil
 }
 
+func (t *memTx) States() ([]State, error) {
+	out := make([]State, 0, len(t.store.states))
+	for _, st := range t.store.states {
+		out = append(out, st)
+	}
+	return out, nil
+}
+
 func (t *memTx) Copies() ([]Copy, error) {
 	out := make([]Copy, 0, len(t.store.copies))
 	for _, cp := range t.store.copies {
@@ -101,10 +111,11 @@ func (t *memTx) Copies() ([]Copy, error) {
 }
 
 func (t *memTx) WorkspaceCatalog() (WorkspaceCatalog, error) {
-	return WorkspaceCatalog{Projects: map[string]Project{}, Workspaces: t.store.workspaces}, nil
+	return WorkspaceCatalog{Projects: t.store.projects, Workspaces: t.store.workspaces}, nil
 }
 
 func (t *memTx) PutWorkspaceCatalog(catalog WorkspaceCatalog) error {
+	t.store.projects = catalog.Projects
 	t.store.workspaces = catalog.Workspaces
 	return nil
 }

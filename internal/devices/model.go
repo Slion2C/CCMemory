@@ -121,8 +121,19 @@ type WorkspaceInit struct {
 	Error          string   `json:"error,omitempty"`
 }
 
+// WorkspaceDelete asks one Runner to remove a registered workspace directory.
+// The Hub only sends paths the operator explicitly confirmed; the Runner still
+// refuses volume roots, the user home and its own data directory.
+type WorkspaceDelete struct {
+	RequestID string `json:"requestId"`
+	Path      string `json:"path,omitempty"`
+	Removed   bool   `json:"removed,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 type Presence struct {
 	WorkspaceInit    *WorkspaceInit                    `json:"workspaceInit,omitempty"`
+	WorkspaceDelete  *WorkspaceDelete                  `json:"workspaceDelete,omitempty"`
 	BrowseDirectory  *BrowseDirectory                  `json:"browseDirectory,omitempty"`
 	PromptAttachment *PromptAttachment                 `json:"promptAttachment,omitempty"`
 	RunClaim         *sessions.RunClaim                `json:"runClaim,omitempty"`

@@ -26,13 +26,38 @@ func includes(values []string, value string) bool {
 	}
 	return false
 }
-func catalogProject(c WorkspaceCatalog, st State) Project {
+func placeholderRepoKey(key string) bool {
+	return strings.HasPrefix(key, "local:hub:")
+}
+
+// placeholderProject is a legacy catalog row created only to group one
+// Hub-created session. It is not a real project: the session becomes
+// unassigned until it is started in an explicitly chosen workspace.
+func placeholderProject(p Project) bool {
+	if len(p.RepoKeys) == 0 {
+		return false
+	}
+	for _, key := range p.RepoKeys {
+		if !placeholderRepoKey(key) {
+			return false
+		}
+	}
+	return true
+}
+
+func catalogProject(c WorkspaceCatalog, st State) (Project, bool) {
 	if p, ok := c.Projects[st.ProjectID]; ok {
-		return p
+		if placeholderProject(p) {
+			return Project{}, false
+		}
+		return p, true
+	}
+	if placeholderRepoKey(st.RepoKey) {
+		return Project{}, false
 	}
 	keys := []string{st.RepoKey}
 	for _, cp := range st.Checkpoints {
-		if cp.Workspace != nil && cp.Workspace.RepoKey != "" {
+		if cp.Workspace != nil && cp.Workspace.RepoKey != "" && !placeholderRepoKey(cp.Workspace.RepoKey) {
 			keys = append(keys, cp.Workspace.RepoKey)
 		}
 	}
@@ -46,7 +71,7 @@ func catalogProject(c WorkspaceCatalog, st State) Project {
 		p := c.Projects[id]
 		for _, key := range keys {
 			if includes(p.RepoKeys, key) {
-				return p
+				return p, true
 			}
 		}
 	}
@@ -57,7 +82,142 @@ func catalogProject(c WorkspaceCatalog, st State) Project {
 			break
 		}
 	}
-	return Project{ID: stableID("project-", st.RepoKey), Name: name, RepoKeys: keys, Defaults: map[string]string{}}
+	return Project{ID: stableID("project-", st.RepoKey), Name: name, RepoKeys: keys, Defaults: map[string]string{}, Origin: "discovered"}, true
+}
+
+func findProjectByRepoKey(c WorkspaceCatalog, key string) (Project, bool) {
+	ids := make([]string, 0, len(c.Projects))
+	for id := range c.Projects {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		p := c.Projects[id]
+		if includes(p.RepoKeys, key) {
+			return p, true
+		}
+	}
+	return Project{}, false
+}
+
+func workspaceByPath(c WorkspaceCatalog, device, path string) (ProjectWorkspace, bool) {
+	ids := make([]string, 0, len(c.Workspaces))
+	for id := range c.Workspaces {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		w := c.Workspaces[id]
+		if w.DeviceID == device && pathKey(w.Path) == pathKey(path) {
+			return w, true
+		}
+	}
+	return ProjectWorkspace{}, false
+}
+
+// migratePlaceholderSession moves a session that actually ran in a workspace
+// out of the legacy placeholder project and into a project derived from that
+// directory. Never-started sessions stay unassigned.
+func migratePlaceholderSession(c *WorkspaceCatalog, st *State, now time.Time) (Project, bool) {
+	if len(st.Runs) == 0 {
+		return Project{}, false
+	}
+	ids := make([]string, 0, len(st.Runs))
+	for id := range st.Runs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var device, path string
+	for i := len(ids) - 1; i >= 0; i-- {
+		run := st.Runs[ids[i]]
+		if run.WorkspacePath != "" && run.Runtime.DeviceID != "" {
+			device, path = run.Runtime.DeviceID, run.WorkspacePath
+			break
+		}
+	}
+	if path == "" {
+		devices := make([]string, 0, len(st.DeviceWorkspaces))
+		for d := range st.DeviceWorkspaces {
+			devices = append(devices, d)
+		}
+		sort.Strings(devices)
+		for _, d := range devices {
+			if st.DeviceWorkspaces[d] != "" {
+				device, path = d, st.DeviceWorkspaces[d]
+				break
+			}
+		}
+	}
+	if device == "" || path == "" {
+		return Project{}, false
+	}
+	key := sessions.LocalRepoKey(device, path)
+	p, ok := findProjectByRepoKey(*c, key)
+	if !ok {
+		name := strings.TrimSpace(st.Title)
+		if name == "" {
+			name = sessions.LocalRepoName(path)
+		}
+		p = Project{
+			ID: stableID("project-", key), Name: name, RepoKeys: []string{key},
+			Defaults: map[string]string{}, Origin: "discovered", CreatedAt: now, UpdatedAt: now,
+		}
+		c.Projects[p.ID] = p
+	}
+	if w, exists := workspaceByPath(*c, device, path); exists {
+		if legacy, ok := c.Projects[w.ProjectID]; ok && placeholderProject(legacy) {
+			w.ProjectID = p.ID
+			c.Workspaces[w.ID] = w
+		}
+		if p.Defaults == nil {
+			p.Defaults = map[string]string{}
+		}
+		if p.Defaults[device] == "" {
+			p.Defaults[device] = w.ID
+		}
+		c.Projects[p.ID] = p
+		if st.WorkspaceBindings == nil {
+			st.WorkspaceBindings = map[string]string{}
+		}
+		st.WorkspaceBindings[device] = w.ID
+	} else if w := registerWorkspace(c, p, device, path, now); w.ProjectID == p.ID {
+		if st.WorkspaceBindings == nil {
+			st.WorkspaceBindings = map[string]string{}
+		}
+		st.WorkspaceBindings[device] = w.ID
+	}
+	if st.DeviceWorkspaces == nil {
+		st.DeviceWorkspaces = map[string]string{}
+	}
+	st.DeviceWorkspaces[device] = path
+	st.ProjectID = p.ID
+	return p, true
+}
+
+func clearPlaceholderBindings(c WorkspaceCatalog, st *State) {
+	for device, id := range st.WorkspaceBindings {
+		w, ok := c.Workspaces[id]
+		if !ok {
+			delete(st.WorkspaceBindings, device)
+			continue
+		}
+		if p, ok := c.Projects[w.ProjectID]; !ok || placeholderProject(p) {
+			delete(st.WorkspaceBindings, device)
+		}
+	}
+}
+
+func removePlaceholderCatalog(c *WorkspaceCatalog) {
+	for id, p := range c.Projects {
+		if placeholderProject(p) {
+			delete(c.Projects, id)
+		}
+	}
+	for id, w := range c.Workspaces {
+		if _, ok := c.Projects[w.ProjectID]; !ok {
+			delete(c.Workspaces, id)
+		}
+	}
 }
 
 // MigrateWorkspaceCatalog applies the idempotent project/workspace migration
@@ -107,22 +267,53 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 	// The loop below only updates its copy of each state, so collect the
 	// projects that a session keeps alive while the mapping is decided.
 	referenced := make(map[string]bool, len(states))
-	for _, st := range states {
+	for i := range states {
+		st := states[i]
 		// The before/after encodings decide whether PutState is needed. A marshal
 		// failure is a migration bug, not a reason to skip the write silently.
 		original, err := json.Marshal(st)
 		if err != nil {
 			return c, err
 		}
-		p := catalogProject(c, st)
+		var p Project
+		hasProject := false
+		if existing, ok := c.Projects[st.ProjectID]; ok && placeholderProject(existing) {
+			// Legacy Hub-session placeholder: a started session moves to a
+			// project derived from the workspace it actually used; an unstarted
+			// session becomes unassigned until it is started explicitly.
+			if migrated, ok := migratePlaceholderSession(&c, &st, now); ok {
+				p, hasProject = migrated, true
+			} else {
+				st.ProjectID = ""
+				clearPlaceholderBindings(c, &st)
+			}
+		} else {
+			p, hasProject = catalogProject(c, st)
+		}
+		if !hasProject {
+			clearPlaceholderBindings(c, &st)
+			updated, err := json.Marshal(st)
+			if err != nil {
+				return c, err
+			}
+			if string(original) != string(updated) {
+				if err = tx.PutState(st); err != nil {
+					return c, err
+				}
+			}
+			continue
+		}
 		if p.Defaults == nil {
 			p.Defaults = map[string]string{}
 		}
-		if !includes(p.RepoKeys, st.RepoKey) {
+		if !placeholderRepoKey(st.RepoKey) && !includes(p.RepoKeys, st.RepoKey) {
 			p.RepoKeys = append(p.RepoKeys, st.RepoKey)
 		}
 		for _, cp := range st.Checkpoints {
-			if cp.Workspace != nil && !includes(p.RepoKeys, cp.Workspace.RepoKey) {
+			if cp.Workspace == nil || cp.Workspace.RepoKey == "" || placeholderRepoKey(cp.Workspace.RepoKey) {
+				continue
+			}
+			if !includes(p.RepoKeys, cp.Workspace.RepoKey) {
 				p.RepoKeys = append(p.RepoKeys, cp.Workspace.RepoKey)
 				if strings.HasPrefix(cp.Workspace.RepoKey, "git:") {
 					p.Name = sessions.LocalRepoName(strings.TrimPrefix(cp.Workspace.RepoKey, "git:"))
@@ -181,6 +372,7 @@ func migrateWorkspaceCatalog(tx Transaction, now time.Time) (WorkspaceCatalog, e
 			}
 		}
 	}
+	removePlaceholderCatalog(&c)
 	if err := coalesceProjects(tx, &c); err != nil {
 		return c, err
 	}
@@ -248,6 +440,15 @@ func coalesceProjects(tx Transaction, c *WorkspaceCatalog) error {
 					p.DefaultReady[d] = true
 				}
 			}
+			if p.Origin != "explicit" && other.Origin == "explicit" {
+				p.Origin = "explicit"
+			}
+			if p.CreatedAt.IsZero() || (!other.CreatedAt.IsZero() && other.CreatedAt.Before(p.CreatedAt)) {
+				p.CreatedAt = other.CreatedAt
+			}
+			if other.UpdatedAt.After(p.UpdatedAt) {
+				p.UpdatedAt = other.UpdatedAt
+			}
 			for id, w := range c.Workspaces {
 				if w.ProjectID == b {
 					w.ProjectID = a
@@ -294,7 +495,12 @@ func pruneOrphanProjects(c *WorkspaceCatalog, referenced map[string]bool) bool {
 		}
 	}
 	changed := false
-	for id := range c.Projects {
+	for id, p := range c.Projects {
+		// Explicit projects are operator-owned containers; an empty project is
+		// a valid place to register a workspace or create a session later.
+		if p.Origin == "explicit" {
+			continue
+		}
 		if referenced[id] {
 			continue
 		}
@@ -304,6 +510,9 @@ func pruneOrphanProjects(c *WorkspaceCatalog, referenced map[string]bool) bool {
 	return changed
 }
 func projectVisible(caller Caller, p Project) bool {
+	if caller.Admin {
+		return true
+	}
 	for _, key := range p.RepoKeys {
 		if visible(caller, key) {
 			return true
@@ -381,6 +590,42 @@ func (s *Service) ChangeWorkspace(ctx context.Context, caller Caller, q Workspac
 			}
 			p.DefaultReady[q.DeviceID] = true
 			c.Projects[p.ID] = p
+		case "unregister":
+			if !exists || w.DeviceID != q.DeviceID || w.ProjectID != p.ID {
+				return ErrConflict
+			}
+			delete(c.Workspaces, w.ID)
+			if p.Defaults[w.DeviceID] == w.ID {
+				delete(p.Defaults, w.DeviceID)
+			}
+			if p.DefaultReady != nil {
+				delete(p.DefaultReady, w.DeviceID)
+			}
+			c.Projects[p.ID] = p
+			states, err := tx.States()
+			if err != nil {
+				return err
+			}
+			for _, st := range states {
+				changed := false
+				for device, wid := range st.WorkspaceBindings {
+					if wid == w.ID {
+						delete(st.WorkspaceBindings, device)
+						changed = true
+					}
+				}
+				for device, path := range st.DeviceWorkspaces {
+					if device == w.DeviceID && pathKey(path) == pathKey(w.Path) {
+						delete(st.DeviceWorkspaces, device)
+						changed = true
+					}
+				}
+				if changed {
+					if err := tx.PutState(st); err != nil {
+						return err
+					}
+				}
+			}
 		case "bind":
 			st, err := tx.State(q.LineageID)
 			if err != nil {

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
@@ -577,16 +576,6 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			return err
 		}
 		cwd = filepath.Clean(path)
-	}
-	// A directory snapshot can only be unpacked into an empty directory. When
-	// the recorded managed workspace already has files, bind a fresh managed
-	// workspace for this run instead of overwriting it or failing the start.
-	if !initialize && resumeLocal == nil &&
-		(run.CreateWorkspace ||
-			(selectedCheckpoint.Code != nil && selectedCheckpoint.Code.Kind == codecheckpoint.KindDirectory)) {
-		if fresh, changed := freshManagedRestorePath(cfg.DataDir, state.ID, run.ID, cwd); changed {
-			cwd, path = fresh, fresh
-		}
 	}
 	if err := os.MkdirAll(cwd, 0700); err != nil {
 		return err
