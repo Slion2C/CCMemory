@@ -192,3 +192,40 @@ func TestPlaceholderProjectIsRemovedAndUnstartedSessionUnassigned(t *testing.T) 
 		t.Fatal("placeholder project survived")
 	}
 }
+
+func TestCreateSessionInProjectKeepsProjectForManualWorkspace(t *testing.T) {
+	store := newMemStore(Runtime{DeviceID: "a", ID: "rt-a", Generation: 1})
+	svc := New(store, Options{})
+	project, err := svc.CreateProject(context.Background(), admin(), "minigame", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := svc.CreateSession(context.Background(), admin(), "hub-session-one", "hello", "claude", project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.State.ProjectID != project.ID {
+		t.Fatalf("created session project = %q", view.State.ProjectID)
+	}
+	run, err := svc.StartInWorkspace(context.Background(), admin(), "hub-session-one", "a", "run-one", false, "rt-a", "C:/minigame", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.WorkspacePath != "C:/minigame" {
+		t.Fatalf("run = %+v", run)
+	}
+	catalog, err := svc.Projects(context.Background(), admin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catalog.Projects) != 1 {
+		t.Fatalf("manual workspace spawned another project: %+v", catalog.Projects)
+	}
+	workspace := catalog.Workspaces[run.WorkspaceID]
+	if workspace.ProjectID != project.ID || workspace.DeviceID != "a" {
+		t.Fatalf("workspace = %+v", workspace)
+	}
+	if store.states["hub-session-one"].ProjectID != project.ID {
+		t.Fatalf("session project changed to %q", store.states["hub-session-one"].ProjectID)
+	}
+}

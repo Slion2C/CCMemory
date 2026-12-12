@@ -26,14 +26,15 @@ func (s *Server) hubSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var q struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-		Agent string `json:"agent"`
+		ID        string `json:"id"`
+		Title     string `json:"title"`
+		Agent     string `json:"agent"`
+		ProjectID string `json:"projectId"`
 	}
 	if !readJSON(w, r, &q) {
 		return
 	}
-	out, err := s.Protocol.CreateSession(r.Context(), c, q.ID, q.Title, q.Agent)
+	out, err := s.Protocol.CreateSession(r.Context(), c, q.ID, q.Title, q.Agent, q.ProjectID)
 	if err != nil {
 		protocolError(w, err)
 		return

@@ -140,19 +140,33 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 }
 
 // CreateSession creates an empty logical session. It does not start anything.
-func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string) (SessionView, error) {
+func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string, projectIDs ...string) (SessionView, error) {
 	if !caller.Admin || !productID(id) || agent == "" || (s.agents != nil && !s.agents.Supported(agent)) {
 		return SessionView{}, ErrForbidden
 	}
 	if title == "" {
 		title = "新会话"
 	}
+	projectID := ""
+	if len(projectIDs) > 0 {
+		projectID = strings.TrimSpace(projectIDs[0])
+	}
 	var state State
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		if projectID != "" {
+			catalog, err := migrateWorkspaceCatalog(tx, s.now().UTC())
+			if err != nil {
+				return err
+			}
+			p, ok := catalog.Projects[projectID]
+			if !ok || !projectVisible(caller, p) {
+				return ErrForbidden
+			}
+		}
 		old, err := tx.State(id)
 		if err == nil {
 			wantTitle, wantAgent := sessionMetadata(old, s.agents)
-			if wantAgent != agent || wantTitle != title {
+			if wantAgent != agent || wantTitle != title || (projectID != "" && old.ProjectID != projectID) {
 				return ErrConflict
 			}
 			state = old
@@ -162,7 +176,7 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, a
 			return err
 		}
 		now := s.now().UTC()
-		state = State{ID: id, RepoKey: "local:hub:" + id, Title: title, Agent: agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+		state = State{ID: id, RepoKey: "local:hub:" + id, ProjectID: projectID, Title: title, Agent: agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 		return tx.PutState(state)
 	})
 	if err != nil {
@@ -511,7 +525,7 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			if workspaceID == "" && workspacePath == "" {
 				return ErrWorkspaceRequired
 			}
-			w, project, err := resolveStartWorkspace(&catalog, device, workspaceID, workspacePath, now)
+			w, project, err := resolveStartWorkspace(&catalog, device, workspaceID, workspacePath, state.ProjectID, now)
 			if err != nil {
 				return err
 			}

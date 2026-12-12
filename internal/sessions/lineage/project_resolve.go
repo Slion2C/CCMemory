@@ -22,7 +22,7 @@ var (
 // resolveStartWorkspace returns the catalog workspace for an explicit start
 // selection. A manual path without a project gets a discovered project derived
 // from that directory, so a session can always be started on a fresh path.
-func resolveStartWorkspace(c *WorkspaceCatalog, device, workspaceID, path string, now time.Time) (ProjectWorkspace, Project, error) {
+func resolveStartWorkspace(c *WorkspaceCatalog, device, workspaceID, path, preferredProjectID string, now time.Time) (ProjectWorkspace, Project, error) {
 	if workspaceID != "" {
 		w, ok := c.Workspaces[workspaceID]
 		if !ok || w.DeviceID != device {
@@ -45,15 +45,38 @@ func resolveStartWorkspace(c *WorkspaceCatalog, device, workspaceID, path string
 		return w, p, nil
 	}
 	key := sessions.LocalRepoKey(device, path)
-	p, ok := findProjectByRepoKey(*c, key)
-	if !ok {
-		p = Project{
-			ID: stableID("project-", key), Name: sessions.LocalRepoName(path),
-			RepoKeys: []string{key}, Defaults: map[string]string{},
-			Origin: "discovered", CreatedAt: now, UpdatedAt: now,
+	if p, ok := findProjectByRepoKey(*c, key); ok {
+		w := registerWorkspace(c, p, device, path, now)
+		if w.ProjectID != p.ID {
+			return ProjectWorkspace{}, Project{}, ErrConflict
 		}
-		c.Projects[p.ID] = p
+		return w, p, nil
 	}
+	// A session created inside a project keeps that project when the operator
+	// types a new directory for it; the directory becomes that project's
+	// workspace instead of spawning a second project.
+	if preferredProjectID != "" {
+		if p, ok := c.Projects[preferredProjectID]; ok {
+			w := registerWorkspace(c, p, device, path, now)
+			if w.ProjectID != p.ID {
+				return ProjectWorkspace{}, Project{}, ErrConflict
+			}
+			if p.Defaults == nil {
+				p.Defaults = map[string]string{}
+			}
+			if p.Defaults[device] == "" {
+				p.Defaults[device] = w.ID
+			}
+			c.Projects[p.ID] = p
+			return w, p, nil
+		}
+	}
+	p := Project{
+		ID: stableID("project-", key), Name: sessions.LocalRepoName(path),
+		RepoKeys: []string{key}, Defaults: map[string]string{},
+		Origin: "discovered", CreatedAt: now, UpdatedAt: now,
+	}
+	c.Projects[p.ID] = p
 	w := registerWorkspace(c, p, device, path, now)
 	if w.ProjectID != p.ID {
 		return ProjectWorkspace{}, Project{}, ErrConflict
