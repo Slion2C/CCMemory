@@ -12,8 +12,11 @@ import (
 
 // Manifest binds a bundle to the exact source it came from and to every file it contains.
 type Manifest struct {
-	Schema       string `json:"schema"`
-	Mode         string `json:"mode"`
+	Schema string `json:"schema"`
+	Mode   string `json:"mode"`
+	// Kind is KindGit (or empty for legacy manifests) or KindDirectory. Directory
+	// snapshots capture a plain tree and restore into an empty plain directory.
+	Kind         string `json:"kind,omitempty"`
 	CheckpointID string `json:"checkpoint_id,omitempty"`
 	SessionKey   string `json:"session_key,omitempty"`
 	RefName      string `json:"ref_name"`
@@ -86,6 +89,16 @@ func validateManifest(m Manifest) error {
 	}
 	if m.Mode != ModeCodeContent {
 		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupported, m.Mode)
+	}
+	switch m.Kind {
+	case "", KindGit, KindDirectory:
+	default:
+		return fmt.Errorf("%w: unsupported kind %q", ErrUnsupported, m.Kind)
+	}
+	if m.Kind == KindDirectory {
+		if m.SourceHEAD != "" || len(m.Deleted) != 0 || m.GlobalExcludesSHA256 != "" {
+			return fmt.Errorf("%w: directory manifest carries git-only fields", ErrVerify)
+		}
 	}
 	if m.CheckpointID != "" {
 		if err := validateIdentifier("checkpoint id", m.CheckpointID); err != nil {

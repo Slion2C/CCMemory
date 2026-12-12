@@ -16,6 +16,14 @@ import (
 // the staged/unstaged split.
 const ModeCodeContent = "code-content"
 
+// KindGit (the default when Kind is empty) captures a Git worktree and restores into a
+// Git repository. KindDirectory captures a plain directory without touching the source and
+// restores into a new, empty directory without creating a .git there.
+const (
+	KindGit       = "git"
+	KindDirectory = "directory"
+)
+
 // SchemaV1 identifies the manifest layout written by this package.
 const SchemaV1 = "agentrepo.code-checkpoint/v1"
 
@@ -59,6 +67,9 @@ var (
 	ErrRefConflict = errors.New("hidden ref already exists with a different snapshot")
 	// ErrRemoteMutated means a push changed the remote's heads or tags.
 	ErrRemoteMutated = errors.New("remote heads or tags changed during push")
+	// errNotGitWorktree routes Capture to the plain-directory path. It is internal
+	// so callers cannot mistake it for a user-facing error class.
+	errNotGitWorktree = errors.New("source root is not a git worktree")
 )
 
 // Limits bounds what a capture may read. Zero fields take the defaults from DefaultLimits.
