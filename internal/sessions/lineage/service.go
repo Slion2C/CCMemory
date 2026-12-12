@@ -728,7 +728,11 @@ func Expire(tx RuntimeReader, state *State, now time.Time) error {
 		state.CheckpointRequest = nil
 	}
 	if r := state.SyncRequest; r != nil && !now.Before(r.CreatedAt.Add(checkpointRequestDuration)) {
-		state.SyncRequest = nil
+		// Keep a failed marker instead of clearing the request: the UI must be
+		// able to explain why "同步中" ended and offer a retry. Clearing it made
+		// the import look like it completed with no history.
+		r.Stage = "FAILED"
+		r.Detail = "Runner 未在时限内完成同步"
 	}
 	return nil
 }

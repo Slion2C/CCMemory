@@ -377,5 +377,11 @@ func (p *ProtocolRunner) advanceAsync(ctx context.Context, item sessions.Session
 	if res.err != nil {
 		return res.err
 	}
-	return p.uploadFromCommon(ctx, s, c, res.scan, res.scan.Base, p.DeferBodies)
+	if err := p.uploadFromCommon(ctx, s, c, res.scan, res.scan.Base, p.DeferBodies); err != nil {
+		if errors.Is(err, errObservationDeferred) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

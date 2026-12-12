@@ -1139,6 +1139,11 @@ func (p *ProtocolRunner) observeMode(ctx context.Context, item sessions.Session,
 			return err
 		}
 		if err = p.uploadFromCommon(ctx, &s, &copy, scan, scan.Base, p.DeferBodies); err != nil {
+			// Background observation retries after the reservation or the
+			// other runtime releases the copy.
+			if errors.Is(err, errObservationDeferred) {
+				return nil
+			}
 			return err
 		}
 	}
