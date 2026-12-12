@@ -1138,3 +1138,65 @@ test("删除项目时提供删除会话与 Runner 工作区的选项", async ({ 
     deleteWorkspaceFiles: true,
   });
 });
+
+test("在项目中新建会话并直接启动", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0 });
+  const project = {
+    id: "project-demo",
+    name: "minigame",
+    repoKeys: ["local:dev-a:demo"],
+    defaults: { "dev-a": "ws-a" },
+    origin: "explicit",
+  };
+  const workspace = {
+    id: "ws-a",
+    projectId: project.id,
+    deviceId: "dev-a",
+    path: "E:/minigame",
+    kind: "directory",
+    status: "available",
+    dirty: false,
+    observedAt: "2026-12-12T00:00:00Z",
+  };
+  let created: Record<string, unknown> | undefined;
+  let command: Record<string, unknown> | undefined;
+  await page.route("**/api/hub/sessions", async (route) => {
+    if (route.request().method() === "POST") {
+      created = route.request().postDataJSON();
+      await route.fulfill({ json: { id: created?.id } });
+      return;
+    }
+    await route.fulfill({ json: [] });
+  });
+  await page.route(/\/api\/hub\/sessions\/[^/]+\/commands$/, async (route) => {
+    command = route.request().postDataJSON();
+    await route.fulfill({ json: { id: command?.requestId, state: "pending" } });
+  });
+  await page.route("**/api/hub/projects", (route) =>
+    route.fulfill({
+      json: {
+        projects: { [project.id]: project },
+        workspaces: { [workspace.id]: workspace },
+      },
+    }),
+  );
+  await page.goto(server.url);
+  await page.getByRole("button", { name: "项目与工作区" }).click();
+  await page.locator(".project-card").filter({ hasText: "minigame" }).click();
+  await page.getByRole("button", { name: "在项目中新建会话并运行" }).click();
+  const dialog = page.getByRole("dialog", { name: "在项目中新建会话并运行" });
+  await dialog.getByLabel("标题").fill("run hello");
+  await expect(dialog.getByLabel("执行 Runner")).toHaveValue("dev-a");
+  await expect(dialog.getByLabel("工作区")).toHaveValue("ws-a");
+  await dialog.getByRole("button", { name: "创建并运行" }).click();
+  await expect.poll(() => created).toMatchObject({
+    title: "run hello",
+    projectId: project.id,
+  });
+  await expect.poll(() => command).toMatchObject({
+    action: "start",
+    deviceId: "dev-a",
+    workspaceId: "ws-a",
+    workspaceMode: "existing",
+  });
+});

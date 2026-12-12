@@ -1055,6 +1055,7 @@ export default function HubWorkspace({
               catalog={catalog}
               devices={devices}
               sessions={views.filter((s) => s.state.projectId === projectId)}
+              agents={agents}
               admin={admin}
               onSession={(id) => {
                 setSection("sessions");

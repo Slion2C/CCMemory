@@ -14,9 +14,10 @@ import {
   Pencil,
   Trash2,
 } from "lucide-react";
-import { api, type DeviceInfo } from "./api";
+import { api, type AgentInfo, type DeviceInfo } from "./api";
 import { friendlyProjectName, states } from "./hubWorkspaceModel";
 import RunnerDirectoryPicker from "./RunnerDirectoryPicker";
+import ProjectSessionDialog from "./ProjectSessionDialog";
 
 const activeRun = (r: { state: string }) =>
   [
@@ -116,6 +117,7 @@ export function ProjectWorkspaces({
   catalog,
   devices,
   sessions,
+  agents,
   admin,
   onSession,
   onBack,
@@ -126,6 +128,7 @@ export function ProjectWorkspaces({
   catalog: Catalog;
   devices: DeviceInfo[];
   sessions: ProjectSession[];
+  agents: AgentInfo[];
   admin: boolean;
   onSession: (id: string) => void;
   onBack?: () => void;
@@ -148,6 +151,7 @@ export function ProjectWorkspaces({
   const [deleteTarget, setDeleteTarget] = useState("");
   const [deleteErrors, setDeleteErrors] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
+  const [createSessionOpen, setCreateSessionOpen] = useState(false);
 
   const command = async (
     action: string,
@@ -214,6 +218,14 @@ export function ProjectWorkspaces({
               <div className="project-hero-actions">
                 <button
                   type="button"
+                  className="primary"
+                  aria-label="在项目中新建会话并运行"
+                  onClick={() => setCreateSessionOpen(true)}
+                >
+                  <Plus size={13} aria-hidden /> 新建会话
+                </button>
+                <button
+                  type="button"
                   aria-label="重命名项目"
                   title="重命名项目"
                   onClick={() => {
@@ -276,7 +288,14 @@ export function ProjectWorkspaces({
       {tab === "sessions" ? (
         <div className="project-session-list">
           {sessions.length === 0 ? (
-            <p className="panel-hint">该项目下还没有关联会话。</p>
+            <div className="project-session-empty">
+              <p className="panel-hint">该项目下还没有关联会话。</p>
+              {admin && (
+                <button type="button" onClick={() => setCreateSessionOpen(true)}>
+                  新建会话并运行
+                </button>
+              )}
+            </div>
           ) : (
             sessions.map((s) => {
               const run = s.state.currentRun
@@ -764,6 +783,20 @@ export function ProjectWorkspaces({
             </div>
           </div>
         </div>
+      )}
+      {createSessionOpen && (
+        <ProjectSessionDialog
+          project={project}
+          catalog={catalog}
+          devices={devices}
+          agents={agents}
+          onClose={() => setCreateSessionOpen(false)}
+          onCreated={async (id) => {
+            setCreateSessionOpen(false);
+            await onChanged();
+            onSession(id);
+          }}
+        />
       )}
       {pickerDeviceId && (
         <RunnerDirectoryPicker
