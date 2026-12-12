@@ -32,6 +32,10 @@ type ProjectWorkspace struct {
 	Path      string `json:"path"`
 	CommonDir string `json:"commonDir,omitempty"`
 	Kind      string `json:"kind"`
+	// RepoKey is the repository identity the Runner probed for this directory.
+	// It can change after a plain directory is initialized as a Git repository;
+	// the Hub adds it to the project's aliases instead of rejecting the report.
+	RepoKey string `json:"repoKey,omitempty"`
 	// Managed is true for AgentRepo-managed workspaces under the Runner data
 	// directory. Their directory snapshots are automatic; user directories
 	// require explicit consent.

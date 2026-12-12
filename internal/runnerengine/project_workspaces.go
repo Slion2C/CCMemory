@@ -83,30 +83,25 @@ func ReportProjectWorkspaces(ctx context.Context, t *hubclient.ControlClient, to
 		if filepath.IsAbs(w.Path) {
 			probe := gitmeta.ProbeDirectory(ctx, rt.DeviceID, w.Path)
 			if probe.IsGit {
-				matched := false
-				for _, key := range catalog.Projects[w.ProjectID].RepoKeys {
-					if key == probe.RepoKey {
-						matched = true
-					}
+				// The registered device + path is the workspace's identity. A
+				// directory can become a Git repository after it was registered;
+				// report the probed key so the Hub can add it to the project's
+				// aliases instead of failing the workspace forever.
+				root, e := filepath.EvalSymlinks(probe.WorktreeRoot)
+				if e != nil {
+					return e
 				}
-				if matched {
-					root, e := filepath.EvalSymlinks(probe.WorktreeRoot)
-					if e != nil {
-						return e
-					}
-					w.Path = root
-					w.CommonDir = probe.CommonDir
-					w.Head = probe.HeadSHA
-					w.Dirty = !probe.Clean
-					w.Kind = "repository"
-					if info, e := os.Stat(filepath.Join(root, ".git")); e == nil && !info.IsDir() {
-						w.Kind = "worktree"
-					}
-					w.Status = "available"
-					w.Error = ""
-				} else {
-					w.Error = "目录的仓库身份与项目不匹配"
+				w.Path = root
+				w.CommonDir = probe.CommonDir
+				w.Head = probe.HeadSHA
+				w.Dirty = !probe.Clean
+				w.Kind = "repository"
+				w.RepoKey = probe.RepoKey
+				if info, e := os.Stat(filepath.Join(root, ".git")); e == nil && !info.IsDir() {
+					w.Kind = "worktree"
 				}
+				w.Status = "available"
+				w.Error = ""
 			} else if LocalDirectoryProject(catalog.Projects[w.ProjectID]) {
 				if info, e := os.Stat(w.Path); e == nil && info.IsDir() {
 					w.Status = "available"

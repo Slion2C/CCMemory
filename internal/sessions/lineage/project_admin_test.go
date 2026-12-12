@@ -229,3 +229,50 @@ func TestCreateSessionInProjectKeepsProjectForManualWorkspace(t *testing.T) {
 		t.Fatalf("session project changed to %q", store.states["hub-session-one"].ProjectID)
 	}
 }
+
+func TestWorkspaceReportLearnsGitIdentity(t *testing.T) {
+	rt := Runtime{DeviceID: "a", ID: "rt-a", Generation: 1}
+	store := newMemStore(rt)
+	svc := New(store, Options{})
+	project, err := svc.CreateProject(context.Background(), admin(), "minigame", "a", "C:/minigame")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := svc.Projects(context.Background(), admin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workspace ProjectWorkspace
+	for _, w := range catalog.Workspaces {
+		if w.ProjectID == project.ID {
+			workspace = w
+		}
+	}
+	if workspace.ID == "" {
+		t.Fatal("missing workspace")
+	}
+	err = svc.ReportWorkspaces(context.Background(), Caller{Principal: "device:a", DeviceID: "a", Admin: true}, rt, []ProjectWorkspace{{
+		ID: workspace.ID, ProjectID: project.ID, DeviceID: "a", Path: "C:/minigame",
+		Kind: "repository", Status: "available", RepoKey: "git:host/minigame",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err = svc.Projects(context.Background(), admin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := catalog.Projects[project.ID]
+	found := false
+	for _, key := range updated.RepoKeys {
+		if key == "git:host/minigame" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("project did not learn the git alias: %+v", updated)
+	}
+	if got := catalog.Workspaces[workspace.ID]; got.RepoKey != "git:host/minigame" || got.Kind != "repository" {
+		t.Fatalf("workspace = %+v", got)
+	}
+}

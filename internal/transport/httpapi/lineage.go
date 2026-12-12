@@ -179,6 +179,10 @@ func protocolError(w http.ResponseWriter, err error) {
 		code = lineage.ErrProjectBusy.Error()
 	case errors.Is(err, lineage.ErrProjectTargetRequired):
 		status, code = http.StatusBadRequest, lineage.ErrProjectTargetRequired.Error()
+	case errors.Is(err, lineage.ErrSnapshotConsent):
+		// The UI turns this code into the directory-snapshot consent prompt and
+		// retries the checkpoint after the operator agrees.
+		status, code = http.StatusConflict, lineage.ErrSnapshotConsent.Error()
 	case errors.Is(err, lineage.ErrConflict):
 	default:
 		status, code = http.StatusInternalServerError, "protocol_storage_error"

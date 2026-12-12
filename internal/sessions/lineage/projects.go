@@ -734,8 +734,15 @@ func (s *Service) ReportWorkspaces(ctx context.Context, caller Caller, rt Runtim
 					break
 				}
 			}
-			w.Path, w.CommonDir, w.Kind, w.Status, w.Error, w.Head, w.Dirty, w.Managed, w.Empty, w.Files, w.ObservedAt = r.Path, r.CommonDir, r.Kind, r.Status, r.Error, r.Head, r.Dirty, r.Managed, r.Empty, r.Files, s.now().UTC()
+			w.Path, w.CommonDir, w.Kind, w.RepoKey, w.Status, w.Error, w.Head, w.Dirty, w.Managed, w.Empty, w.Files, w.ObservedAt = r.Path, r.CommonDir, r.Kind, r.RepoKey, r.Status, r.Error, r.Head, r.Dirty, r.Managed, r.Empty, r.Files, s.now().UTC()
 			c.Workspaces[w.ID] = w
+			if r.RepoKey != "" && !includes(p.RepoKeys, r.RepoKey) {
+				p.RepoKeys = append(p.RepoKeys, r.RepoKey)
+				if p.Origin != "explicit" && strings.HasPrefix(r.RepoKey, "git:") {
+					p.Name = sessions.LocalRepoName(strings.TrimPrefix(r.RepoKey, "git:"))
+				}
+				c.Projects[p.ID] = p
+			}
 		}
 		// Initial migration may discover several paths at once. Prefer a normal
 		// repository, then the earliest stable registration. Never change a
