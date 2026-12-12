@@ -86,12 +86,13 @@ test("private Hub identities collapse into one 新建会话 group", () => {
       view("hub-2", "local:hub:hub-2", "e2"),
     ],
     projects,
+    {},
     "",
     "all",
     (id) => id ?? "",
   );
   assert.equal(groups.length, 2);
-  const hub = byLabel(groups, "Hub 新建会话");
+  const hub = byLabel(groups, "未归属会话");
   assert.equal(hub.items.length, 2);
   assert.equal(hub.isCatalogProject, false);
   assert.equal(byLabel(groups, "alpha").isCatalogProject, true);
@@ -130,6 +131,7 @@ test("a crowded list folds inactive history but keeps active groups open", () =>
   const groups = buildSessionGroups(
     views,
     projects,
+    {},
     "",
     "all",
     (id) => id ?? "",
@@ -146,7 +148,7 @@ test("a crowded list folds inactive history but keeps active groups open", () =>
     });
   assert.equal(folded(byLabel(groups, "alpha")), false);
   assert.equal(folded(byLabel(groups, "beta")), true);
-  assert.equal(folded(byLabel(groups, "Hub 新建会话")), true);
+  assert.equal(folded(byLabel(groups, "未归属会话")), true);
   // A small list stays fully open and a search always opens matches.
   assert.equal(
     sessionGroupFolded(byLabel(groups, "beta"), {
@@ -192,6 +194,7 @@ test("the active filter keeps only running sessions", () => {
       alpha: project("alpha", "alpha", ["git:github.com/acme/alpha"]),
       beta: project("beta", "beta", ["git:github.com/acme/beta"]),
     },
+    {},
     "",
     "active",
     (id) => id ?? "",

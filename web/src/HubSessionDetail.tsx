@@ -332,8 +332,7 @@ export default function HubSessionDetail({
   const targetBlocked =
     !!selectedDevice &&
     (selectedDevice.online === false || selectedDevice.status === "revoked");
-  const relocatingWorkspace =
-    workspaceValue === "auto" || workspaceValue === "worktree";
+  const relocatingWorkspace = workspaceValue === "worktree";
   // The workspace the operator actually selected. "default" is the recorded
   // continuation directory and may be a Runner-managed workspace created by an
   // earlier launch, which is not the native session's own directory.

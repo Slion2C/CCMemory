@@ -36,6 +36,7 @@ import DeviceDrawer from "./DeviceDrawer";
 import TokenDrawer from "./TokenDrawer";
 import { usePendingHubMessages } from "./usePendingHubMessages";
 import RecoveryDialog from "./RecoveryDialog";
+import ProjectCreateDialog from "./ProjectCreateDialog";
 import RuntimeReplacementDialog from "./RuntimeReplacementDialog";
 import type { ReplacementRequest } from "./RuntimeReplacement";
 import { ProjectWorkspaces, type Catalog } from "./ProjectWorkspaces";
@@ -80,6 +81,7 @@ export default function HubWorkspace({
     [device, setDevice] = useState(""),
     [target, setTarget] = useState(""),
     [workspaceMode, setWorkspaceMode] = useState("default"),
+    [createProjectOpen, setCreateProjectOpen] = useState(false),
     [workspacePath, setWorkspacePath] = useState(""),
     [query, setQuery] = useState(""),
     [candidateQuery, setCandidateQuery] = useState(""),
@@ -332,14 +334,19 @@ export default function HubWorkspace({
     catalog.workspaces[project?.defaults[effectiveTarget] ?? ""];
   const boundWorkspace =
     catalog.workspaces[v?.state.workspaceBindings?.[effectiveTarget] ?? ""];
-  const recordedPath = boundWorkspace?.path || savedPath || nativePath;
+  const runWorkspacePath =
+    run && run.runtime?.deviceId === effectiveTarget
+      ? run.workspacePath
+      : undefined;
+  const recordedPath =
+    boundWorkspace?.path || savedPath || runWorkspacePath || nativePath;
   const knownPath = recordedPath || projectDefault?.path;
   const manualWorkspace = workspaceMode === "manual";
   const workspaceValue =
     workspaceMode === "default" && !recordedPath
       ? projectDefault
         ? "project-default"
-        : "auto"
+        : "manual"
       : workspaceMode;
   const workspaceChoices: WorkspaceChoice[] = [];
   const seenPaths = new Set<string>();
@@ -379,22 +386,6 @@ export default function HubWorkspace({
           });
       }
     }
-    if (
-      project &&
-      v?.state.checkpoints?.[v.state.restorableCheckpoint ?? ""]?.workspace
-    )
-      workspaceChoices.push({
-        value: "worktree",
-        label: "创建独立 worktree",
-        detail: "新工作树不携带原目录的未提交修改",
-        group: "other",
-      });
-    workspaceChoices.push({
-      value: "auto",
-      label: "自动新建工作区",
-      detail: "Runner 在自己的数据目录中准备",
-      group: "other",
-    });
     workspaceChoices.push({
       value: "manual",
       label: "指定本地仓库",
@@ -404,10 +395,22 @@ export default function HubWorkspace({
   }
   useEffect(() => {
     if (workspaceMode === "default" && !recordedPath) {
-      setWorkspaceMode(projectDefault ? "project-default" : "auto");
+      setWorkspaceMode(projectDefault ? "project-default" : "manual");
     }
   }, [workspaceMode, recordedPath, projectDefault]);
-  const missingPath = manualWorkspace && !workspacePath.trim();
+  // Every start names its workspace. Manual mode needs text; a recorded or
+  // project-default directory is explicit once selected.
+  const explicitWorkspace =
+    workspaceMode === "manual"
+      ? workspacePath.trim()
+      : workspaceMode === "project-default"
+        ? (projectDefault?.path ?? "")
+        : workspaceMode.startsWith("workspace:")
+          ? workspaceMode.slice(10)
+          : workspaceMode === "default"
+            ? recordedPath
+            : "";
+  const missingPath = !explicitWorkspace;
   const createID = useRef(`hub-${crypto.randomUUID()}`);
   // A fenced start may carry a pending runtime replacement. Same-device
   // replacements are confirmed automatically; a cross-device pair (or a
@@ -468,37 +471,21 @@ export default function HubWorkspace({
             ? `hub-${crypto.randomUUID()}`
             : crypto.randomUUID(),
         recoveryConfirmed: recovery,
-        ...(action === "start" && manualWorkspace
-          ? { workspacePath: workspacePath.trim() }
-          : {}),
-        ...(action === "start" &&
-        !manualWorkspace &&
-        (workspaceMode === "auto" || !knownPath)
-          ? { createWorkspace: true }
+        ...(action === "start" && !extra.sourceRunId
+          ? workspaceMode === "manual" && workspacePath.trim()
+            ? { workspacePath: workspacePath.trim(), workspaceMode: "existing" }
+            : workspaceMode === "project-default" && projectDefault
+              ? { workspacePath: projectDefault.path, workspaceMode: "existing" }
+              : workspaceMode.startsWith("workspace:")
+                ? { workspaceId: workspaceMode.slice(10), workspaceMode: "existing" }
+                : workspaceMode === "default" && boundWorkspace
+                  ? { workspaceId: boundWorkspace.id, workspaceMode: "existing" }
+                  : workspaceMode === "default" && recordedPath
+                    ? { workspacePath: recordedPath, workspaceMode: "existing" }
+                    : {}
           : {}),
         checkpointId,
         runId,
-        ...(action === "start" && project
-          ? {
-              workspaceMode:
-                workspaceMode === "worktree"
-                  ? "worktree"
-                  : workspaceMode === "project-default"
-                    ? "default"
-                    : workspaceMode.startsWith("workspace:")
-                      ? "existing"
-                      : "bound",
-              ...(workspaceMode.startsWith("workspace:")
-                ? {
-                    workspaceId: workspaceMode.slice(10),
-                    createWorkspace: false,
-                  }
-                : {}),
-              ...(workspaceMode === "project-default"
-                ? { createWorkspace: !projectDefault }
-                : {}),
-            }
-          : {}),
         ...extra,
       });
       if (action === "start") {
@@ -617,7 +604,6 @@ export default function HubWorkspace({
         action: "start",
         deviceId: device,
         requestId: crypto.randomUUID(),
-        createWorkspace: false,
         recoveryConfirmed: false,
         ...(workspaceId
           ? { workspaceId, workspaceMode: "existing" }
@@ -833,11 +819,12 @@ export default function HubWorkspace({
       buildSessionGroups(
         views,
         catalog.projects,
+        catalog.workspaces,
         query,
         sessionFilter,
         deviceName,
       ),
-    [views, catalog.projects, query, sessionFilter, deviceName],
+    [views, catalog.projects, catalog.workspaces, query, sessionFilter, deviceName],
   );
   const activeSessionCount = useMemo(
     () => views.filter(isSessionActive).length,
@@ -1079,6 +1066,11 @@ export default function HubWorkspace({
                 setProjectId("");
               }}
               onChanged={() => guardedReload()}
+              onDeleted={() => {
+                setSection("projects");
+                setProjectId("");
+                void guardedReload();
+              }}
             />
           ) : section === "projects" ? (
             <HubProjectsBoard
@@ -1089,6 +1081,7 @@ export default function HubWorkspace({
                 setSelected("");
                 setCreating(false);
               }}
+              onCreate={() => setCreateProjectOpen(true)}
             />
           ) : v ? (
             <HubSessionDetail
@@ -1173,6 +1166,20 @@ export default function HubWorkspace({
                 setConfirm(false);
               }
             });
+          }}
+        />
+      )}
+      {createProjectOpen && (
+        <ProjectCreateDialog
+          devices={devices}
+          onClose={() => setCreateProjectOpen(false)}
+          onCreated={async (id) => {
+            setCreateProjectOpen(false);
+            await guardedReload();
+            setSection("projects");
+            setProjectId(id);
+            setSelected("");
+            setCreating(false);
           }}
         />
       )}

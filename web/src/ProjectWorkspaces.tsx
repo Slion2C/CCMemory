@@ -11,6 +11,8 @@ import {
   Server,
   AlertTriangle,
   XCircle,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import { api, type DeviceInfo } from "./api";
 import { friendlyProjectName, states } from "./hubWorkspaceModel";
@@ -31,6 +33,11 @@ export type Project = {
   name: string;
   repoKeys: string[];
   defaults: Record<string, string>;
+  /** "explicit" projects are operator-owned containers and survive even with
+   * no sessions or workspaces. */
+  origin?: string;
+  createdAt?: string;
+  updatedAt?: string;
 };
 export type Workspace = {
   id: string;
@@ -113,6 +120,7 @@ export function ProjectWorkspaces({
   onSession,
   onBack,
   onChanged,
+  onDeleted,
 }: {
   project: Project;
   catalog: Catalog;
@@ -122,6 +130,7 @@ export function ProjectWorkspaces({
   onSession: (id: string) => void;
   onBack?: () => void;
   onChanged: () => Promise<void>;
+  onDeleted?: () => void;
 }) {
   const [tab, setTab] = useState<"workspaces" | "sessions">("workspaces");
   const [openRegisterDevice, setOpenRegisterDevice] = useState("");
@@ -131,6 +140,14 @@ export function ProjectWorkspaces({
   );
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameName, setRenameName] = useState(project.name);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteSessions, setDeleteSessions] = useState(false);
+  const [deleteFiles, setDeleteFiles] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState("");
+  const [deleteErrors, setDeleteErrors] = useState<string[]>([]);
+  const [deleting, setDeleting] = useState(false);
 
   const command = async (
     action: string,
@@ -193,6 +210,36 @@ export function ProjectWorkspaces({
               </button>
             )}
             <h2>{displayName}</h2>
+            {admin && (
+              <div className="project-hero-actions">
+                <button
+                  type="button"
+                  aria-label="重命名项目"
+                  title="重命名项目"
+                  onClick={() => {
+                    setRenameName(project.name);
+                    setRenameOpen(true);
+                  }}
+                >
+                  <Pencil size={13} aria-hidden /> 重命名
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  aria-label="删除项目"
+                  title="删除项目"
+                  onClick={() => {
+                    setDeleteSessions(false);
+                    setDeleteFiles(false);
+                    setDeleteTarget("");
+                    setDeleteErrors([]);
+                    setDeleteOpen(true);
+                  }}
+                >
+                  <Trash2 size={13} aria-hidden /> 删除项目
+                </button>
+              </div>
+            )}
           </div>
           <div className="panel-tabs project-hero-tabs">
             <button
@@ -559,6 +606,163 @@ export function ProjectWorkspaces({
               </section>
             );
           })}
+        </div>
+      )}
+      {renameOpen && (
+        <div className="recovery-backdrop" role="presentation">
+          <div className="recovery-dialog project-admin-dialog" role="dialog" aria-modal="true" aria-label="重命名项目">
+            <header><h3>重命名项目</h3></header>
+            <div className="project-admin-body">
+              <label>
+                项目名称
+                <input autoFocus value={renameName} maxLength={120} onChange={(e) => setRenameName(e.target.value)} />
+              </label>
+              <div className="project-create-actions">
+                <button type="button" onClick={() => setRenameOpen(false)} disabled={busy}>取消</button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || !renameName.trim()}
+                  onClick={async () => {
+                    setBusy(true);
+                    setError("");
+                    try {
+                      await api(`/hub/projects/${project.id}`, "PATCH", { name: renameName.trim() });
+                      setRenameOpen(false);
+                      await onChanged();
+                    } catch (e) {
+                      setError(String(e));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {deleteOpen && (
+        <div className="recovery-backdrop" role="presentation">
+          <div className="recovery-dialog project-admin-dialog project-delete-dialog" role="dialog" aria-modal="true" aria-label="删除项目">
+            <header>
+              <div>
+                <h3>删除项目</h3>
+                <p className="panel-hint">项目记录总会被删除；下面选择关联会话和工作区目录是否一并删除。</p>
+              </div>
+            </header>
+            <div className="project-admin-body">
+              {deleteErrors.length > 0 ? (
+                <>
+                  <p className="banner error" role="alert">项目已删除，但部分工作区目录未能删除：</p>
+                  <ul className="project-delete-errors">
+                    {deleteErrors.map((entry) => <li key={entry}>{entry}</li>)}
+                  </ul>
+                  <div className="project-create-actions">
+                    <button type="button" className="primary" onClick={() => onDeleted?.()}>完成</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label className="project-delete-check">
+                    <input
+                      type="checkbox"
+                      checked={deleteSessions}
+                      data-testid="project-delete-sessions"
+                      onChange={(e) => setDeleteSessions(e.target.checked)}
+                    />
+                    <span>
+                      删除相关会话（<strong>{sessions.length}</strong>）
+                      {!deleteSessions && sessions.length > 0 && (
+                        <small>不删除时，会话必须移动到一个已有项目。</small>
+                      )}
+                    </span>
+                  </label>
+                  {!deleteSessions && sessions.length > 0 && (
+                    <label>
+                      保留会话并移动到
+                      <select
+                        value={deleteTarget}
+                        data-testid="project-delete-target"
+                        onChange={(e) => setDeleteTarget(e.target.value)}
+                      >
+                        <option value="">选择目标项目…</option>
+                        {Object.values(catalog.projects)
+                          .filter((item) => item.id !== project.id)
+                          .map((item) => (
+                            <option key={item.id} value={item.id}>{item.name || item.id}</option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                  <label className="project-delete-check">
+                    <input
+                      type="checkbox"
+                      checked={deleteFiles}
+                      data-testid="project-delete-files"
+                      onChange={(e) => setDeleteFiles(e.target.checked)}
+                    />
+                    <span>
+                      删除 Runner 上的工作区目录（<strong>{workspaces.length}</strong>）
+                      <small>目录内的文件会被递归删除，无法撤销。离线 Runner 上的目录会保留。</small>
+                    </span>
+                  </label>
+                  {deleteFiles && workspaces.length > 0 && (
+                    <ul className="project-delete-paths">
+                      {workspaces.map((w) => (
+                        <li key={w.id}>
+                          <code>{w.path}</code>
+                          <span>{devices.find((d) => d.id === w.deviceId)?.name || w.deviceId}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {error && <p className="form-error" role="alert">{error}</p>}
+                  <div className="project-create-actions">
+                    <button type="button" onClick={() => setDeleteOpen(false)} disabled={deleting}>取消</button>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={deleting || (!deleteSessions && sessions.length > 0 && !deleteTarget)}
+                      onClick={async () => {
+                        setDeleting(true);
+                        setError("");
+                        try {
+                          const result = await api<{ deleted?: { path: string; error?: string }[] }>(
+                            `/hub/projects/${project.id}`,
+                            "DELETE",
+                            {
+                              deleteSessions,
+                              targetProjectId: deleteSessions ? "" : deleteTarget,
+                              deleteWorkspaceFiles: deleteFiles,
+                            },
+                          );
+                          const failures = (result.deleted ?? [])
+                            .filter((item) => item.error)
+                            .map((item) => `${item.path}：${item.error}`);
+                          if (failures.length) {
+                            setDeleteErrors(failures);
+                            await onChanged();
+                          } else {
+                            await onChanged();
+                            onDeleted?.();
+                          }
+                        } catch (e) {
+                          setError(String(e));
+                        } finally {
+                          setDeleting(false);
+                        }
+                      }}
+                    >
+                      {deleting ? "删除中…" : "确认删除项目"}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
       {pickerDeviceId && (

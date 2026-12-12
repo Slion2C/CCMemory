@@ -4364,3 +4364,119 @@
   color: #fde68a;
   font-size: 11px;
 }
+
+.project-hero-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: 10px;
+}
+
+.project-hero-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.project-hero-actions button.danger,
+.project-admin-dialog button.danger {
+  border-color: #7f1d1d;
+  background: #2a1414;
+  color: #fca5a5;
+}
+
+.project-create-dialog,
+.project-admin-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.project-create-body,
+.project-admin-body {
+  display: grid;
+  gap: 12px;
+  padding: 4px 2px 2px;
+}
+
+.project-create-body label,
+.project-admin-body label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.project-create-body input,
+.project-create-body select,
+.project-admin-body input,
+.project-admin-body select {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.project-create-path {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+  align-items: end;
+}
+
+.project-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.project-delete-check {
+  display: flex !important;
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 8px;
+  color: var(--ink) !important;
+}
+
+.project-delete-check input {
+  margin-top: 2px;
+}
+
+.project-delete-check small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+.project-delete-paths,
+.project-delete-errors {
+  max-height: 180px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 11px;
+  list-style: none;
+}
+
+.project-delete-paths li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.project-delete-paths span {
+  color: var(--muted);
+}
+
+.project-delete-errors {
+  color: #fca5a5;
+}

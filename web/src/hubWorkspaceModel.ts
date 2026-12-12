@@ -45,6 +45,7 @@ export type Run = {
   };
   id: string;
   state: string;
+  workspacePath?: string;
   runtime: Runtime;
   copyId: string;
   failure?: Failure;
@@ -422,84 +423,111 @@ function orderFamiliesActiveFirst(items: View[]): View[] {
 export function buildSessionGroups(
   views: View[],
   projects: Record<string, Project>,
+  workspaces: Record<string, Workspace>,
   query: string,
   filter: SessionFilter,
   deviceName: (id?: string) => string,
 ): SessionGroup[] {
   const groups = new Map<string, SessionGroup>();
-  const push = (
-    key: string,
-    label: string,
-    item: View,
-    opts: { isGit?: boolean; isCatalogProject?: boolean } = {},
-  ) => {
-    const group = groups.get(key);
-    if (group) {
-      group.items.push(item);
-      return;
-    }
-    groups.set(key, {
-      key,
-      label,
-      items: [item],
-      activeCount: 0,
-      isGit: opts.isGit ?? key.startsWith("git:"),
-      isCatalogProject: opts.isCatalogProject ?? false,
-    });
+  const unassigned: SessionGroup = {
+    key: "unassigned",
+    label: "未归属会话",
+    items: [],
+    activeCount: 0,
+    isGit: false,
+    isCatalogProject: false,
   };
-  if (Object.keys(projects).length) {
-    for (const v of views) {
-      const project = projects[v.state.projectId ?? ""];
-      if (project && !isEphemeralHubProject(project, v.repoKey)) {
-        push(
-          project.id,
-          friendlyProjectName(
+  // Every catalog project is a first-class group, including projects that have
+  // no sessions yet. Legacy `local:hub:` placeholder rows are not projects and
+  // stay out; their sessions fall into the unassigned bucket until the first
+  // explicit start.
+  const projectWorkspaces = (id: string) =>
+    Object.values(workspaces).filter((w) => w.projectId === id);
+  for (const project of Object.values(projects)) {
+    if (isEphemeralHubProject(project)) continue;
+    const owned = projectWorkspaces(project.id);
+    groups.set(project.id, {
+      key: project.id,
+      label: friendlyProjectName(project, owned, ""),
+      items: [],
+      activeCount: 0,
+      isGit: (project.repoKeys ?? []).some((key) => key.startsWith("git:")),
+      isCatalogProject: true,
+    });
+  }
+  // Sessions written before project ids were mandatory, and fixtures without
+  // one, still join the project that owns their repository identity.
+  const projectForView = (v: View): Project | undefined => {
+    const direct = projects[v.state.projectId ?? ""];
+    if (direct) return direct;
+    const keys = new Set<string>([v.repoKey]);
+    if (v.workspace?.repoKey) keys.add(v.workspace.repoKey);
+    for (const cp of Object.values(v.state.checkpoints ?? {})) {
+      if (cp.workspace?.repoKey) keys.add(cp.workspace.repoKey);
+    }
+    return Object.values(projects).find((p) =>
+      (p.repoKeys ?? []).some((key) => keys.has(key)),
+    );
+  };
+  const repositoryFallback: View[] = [];
+  for (const v of views) {
+    const project = projectForView(v);
+    if (project && !isEphemeralHubProject(project, v.repoKey)) {
+      const group = groups.get(project.id);
+      if (group) group.items.push(v);
+      else
+        groups.set(project.id, {
+          key: project.id,
+          label: friendlyProjectName(
             project,
-            v.workspace?.cwd ? [{ path: v.workspace.cwd }] : [],
+            v.workspace?.cwd
+              ? [{ path: v.workspace.cwd }]
+              : projectWorkspaces(project.id),
             v.repoKey,
           ),
-          v,
-          {
-            isCatalogProject: true,
-            isGit: (project.repoKeys ?? []).some((key) =>
-              key.startsWith("git:"),
-            ),
-          },
-        );
-      } else if (
-        v.repoKey.startsWith("local:hub:") ||
-        (project && isEphemeralHubProject(project, v.repoKey))
-      ) {
-        push("hub:new", repoLabel("hub:new"), v);
-      } else {
-        const key = repoGroupKey(v.repoKey);
-        push(key, repoLabel(key), v);
-      }
+          items: [v],
+          activeCount: 0,
+          isGit: (project.repoKeys ?? []).some((key) =>
+            key.startsWith("git:"),
+          ),
+          isCatalogProject: true,
+        });
+    } else if (v.repoKey && !v.repoKey.startsWith("local:hub:")) {
+      repositoryFallback.push(v);
+    } else {
+      unassigned.items.push(v);
     }
-  } else {
-    for (const [key, group] of repositoryGroups(views))
+  }
+  // A legacy/partial catalog may not contain a project for every session.
+  // Keep the repository grouping authoritative for those rows so they are not
+  // flattened into one anonymous bucket.
+  for (const [key, fallback] of repositoryGroups(repositoryFallback)) {
+    const existing = groups.get(key);
+    if (existing) existing.items.push(...fallback.items);
+    else
       groups.set(key, {
         key,
-        label: group.label,
-        items: group.items,
+        label: fallback.label,
+        items: fallback.items,
         activeCount: 0,
         isGit: key.startsWith("git:"),
         isCatalogProject: false,
       });
   }
-  // Two real projects may legitimately share a directory name; the repository
-  // path is the shortest unambiguous title.
+  if (unassigned.items.length) groups.set(unassigned.key, unassigned);
+
   const labelCounts = new Map<string, number>();
   for (const group of groups.values())
     labelCounts.set(group.label, (labelCounts.get(group.label) ?? 0) + 1);
   for (const group of groups.values()) {
-    if ((labelCounts.get(group.label) ?? 0) <= 1) continue;
-    const gitKey = (projects[group.key]?.repoKeys ?? []).find((key) =>
+    if (labelCounts.get(group.label) === 1) continue;
+    const project = projects[group.key];
+    const gitKey = (project?.repoKeys ?? []).find((key) =>
       key.startsWith("git:"),
     );
     if (gitKey) group.label = gitKey.slice(4).replace(/\.git$/i, "");
   }
-  const needle = query.toLowerCase();
+  const needle = query.trim().toLowerCase();
   const result: SessionGroup[] = [];
   for (const group of groups.values()) {
     const items = group.items.filter((v) => {
@@ -508,7 +536,13 @@ export function buildSessionGroups(
         .toLowerCase()
         .includes(needle);
     });
-    if (!items.length) continue;
+    const labelMatches =
+      !needle ||
+      `${group.label} ${group.key}`.toLowerCase().includes(needle);
+    // Empty projects remain visible for browsing, but are hidden by the active
+    // filter and by a search that only matched none of their metadata.
+    if (filter === "active" && !items.length) continue;
+    if (!items.length && !labelMatches) continue;
     group.items = orderFamiliesActiveFirst(items);
     group.activeCount = group.items.filter(isSessionActive).length;
     result.push(group);
@@ -516,8 +550,9 @@ export function buildSessionGroups(
   return result.sort((a, b) => {
     const active = Number(b.activeCount > 0) - Number(a.activeCount > 0);
     if (active) return active;
-    const hubNew = Number(a.key === "hub:new") - Number(b.key === "hub:new");
-    if (hubNew) return hubNew;
+    const unassignedOrder =
+      Number(a.key === "unassigned") - Number(b.key === "unassigned");
+    if (unassignedOrder) return unassignedOrder;
     const project = Number(b.isCatalogProject) - Number(a.isCatalogProject);
     if (project) return project;
     const git = Number(b.isGit) - Number(a.isGit);
@@ -527,7 +562,6 @@ export function buildSessionGroups(
     return a.label.localeCompare(b.label, "zh-Hans-CN");
   });
 }
-
 export type SessionFoldOptions = {
   totalSessions: number;
   query: string;

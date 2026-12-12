@@ -592,7 +592,7 @@ test("项目默认按 Runner 共享，分支无需重选目录；工作区显示
     page.getByRole("combobox", { name: "会话工作区" }),
   ).toContainText("E:/project/demo");
   await page.getByRole("button", { name: "在所选 Runner 启动" }).click();
-  await expect.poll(() => f.commands.at(-1)?.workspaceMode).toBe("bound");
+  await expect.poll(() => f.commands.at(-1)?.workspaceMode).toBe("existing");
   expect(f.commands.at(-1)?.createWorkspace).not.toBe(true);
   root.state.runs["run-one"].state = "running";
   root.state.runs["run-one"].workspaceId = "ws-a";
@@ -998,7 +998,7 @@ test("Hub 会话按仓库分组并保留折叠和路径搜索", async ({ page })
     }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "折叠仓库 Hub 新建会话" }),
+    page.getByRole("button", { name: "折叠仓库 未归属会话" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "折叠仓库 demo" }).click();
   await expect(
@@ -1221,6 +1221,10 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   // Lease state belongs on the session card; the detail pane no longer repeats it.
   await expect(page.getByRole("region", { name: "会话租约" })).toHaveCount(0);
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   const request = page.waitForRequest(
     (r) =>
       r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
@@ -1231,7 +1235,7 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   expect((await request).postDataJSON()).toMatchObject({
     action: "start",
     deviceId: "b",
-    createWorkspace: true,
+    workspacePath: "D:/repos/demo",
   });
   await expect(
     page.getByRole("button", { name: "停止运行", exact: true }),
@@ -1252,6 +1256,13 @@ test("启动按钮旁的箭头展开菜单并可选择执行 Runner", async ({ p
   await expect(menu).toHaveCount(0);
   await expect(page.getByTestId("hub-ops-summary")).toContainText("Runner B");
 
+  await openMore(page);
+  await page.getByTestId("hub-ops-settings").click();
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
+  await page.getByRole("button", { name: "取消" }).click();
   const request = page.waitForRequest(
     (r) =>
       r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
@@ -1260,6 +1271,7 @@ test("启动按钮旁的箭头展开菜单并可选择执行 Runner", async ({ p
   expect((await request).postDataJSON()).toMatchObject({
     action: "start",
     deviceId: "b",
+    workspacePath: "D:/repos/demo",
   });
 });
 
@@ -1275,8 +1287,7 @@ test("会话按目标设备复用目录，首次可指定已有仓库", async ({
     "E:/project/demo",
   );
   await runner.selectOption("b");
-  await expect(workspace).toHaveValue("auto");
-  await workspace.selectOption("manual");
+  await expect(workspace).toHaveValue("manual");
   const start = page.getByRole("button", { name: "在所选 Runner 启动" });
   await expect(start).toBeDisabled();
   await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
@@ -1464,6 +1475,10 @@ test("历史部分证据可查看，但检查点行没有启动或交接操作",
 test("启动请求不提交检查点原始标签或证据字段", async ({ page }) => {
   const f = await mount(page, { openSettings: true });
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   const request = page.waitForRequest(
     (r) =>
       r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
@@ -1477,7 +1492,8 @@ test("启动请求不提交检查点原始标签或证据字段", async ({ page 
     deviceId: "b",
     requestId: expect.any(String),
     recoveryConfirmed: false,
-    createWorkspace: true,
+    workspacePath: "D:/repos/demo",
+    workspaceMode: "existing",
   });
   await expect.poll(() => f.commands.length).toBe(1);
   expect(JSON.stringify(f.commands)).not.toMatch(
@@ -1509,6 +1525,10 @@ test("跨设备启动返回 recovery_confirmation_required 时仍要求人工异
   const f = await mount(page, { openSettings: true });
   f.failCommand("recovery_confirmation_required");
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   await page
     .getByRole("button", { name: "在所选 Runner 启动", exact: true })
     .click();

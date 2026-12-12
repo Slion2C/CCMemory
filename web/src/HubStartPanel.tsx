@@ -268,17 +268,17 @@ export default function HubStartPanel({
               </label>
             )}
             <p className="workspace-summary" role="status">
-              {manualWorkspace && !workspacePath.trim()
-                ? "请填写本地仓库路径。"
-                : workspaceValue === "auto"
-                  ? `将在 ${deviceName(target)} 上新建工作区。`
-                  : workspaceValue === "worktree"
-                    ? "将在新的独立 worktree 中运行，不携带原目录未提交修改。"
-                    : `将在 ${deviceName(target)} 上使用：${
-                        workspaceChoices.find(
-                          (choice) => choice.value === workspaceValue,
-                        )?.detail ?? ""
-                      }`}
+              {manualWorkspace
+                ? workspacePath.trim()
+                  ? `将在 ${deviceName(target)} 上使用：${workspacePath.trim()}`
+                  : "请填写本地仓库路径。"
+                : workspaceValue === "worktree"
+                  ? "将在新的独立 worktree 中运行，不携带原目录未提交修改。"
+                  : `将在 ${deviceName(target)} 上使用：${
+                      workspaceChoices.find(
+                        (choice) => choice.value === workspaceValue,
+                      )?.detail ?? ""
+                    }`}
             </p>
           </div>
         </>

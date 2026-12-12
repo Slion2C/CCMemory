@@ -835,6 +835,9 @@ test("新会话打开时不预选 Runner，选择前无法启动", async ({ page
     "请先选择执行 Runner",
   );
   await runner.selectOption("dev-a");
+  // A new session has no recorded workspace: the start must name one.
+  await expect(start).toBeDisabled();
+  await page.getByPlaceholder("例如 D:\\projects\\repo").fill("D:\\work\\demo");
   await expect(start).toBeEnabled();
   await expect(page.getByTestId("hub-start-hint")).toHaveCount(0);
 });
@@ -931,14 +934,15 @@ test("重新打开会话时默认使用上一次的启动配置", async ({ page 
     .selectOption("dev-a");
   await dialog
     .getByRole("combobox", { name: "会话工作区" })
-    .selectOption("auto");
+    .selectOption("manual");
+  await dialog.getByPlaceholder("例如 D:\\projects\\repo").fill("D:\\work\\demo");
   await dialog.getByRole("button", { name: "取消" }).click();
 
   // A reload clears component state but not the remembered configuration.
   await page.reload();
   await openConversation(page);
   await expect(page.getByTestId("hub-ops-summary")).toContainText(
-    "MIBOOK · 自动新建工作区",
+    "MIBOOK · 指定本地仓库",
   );
   await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
@@ -948,7 +952,10 @@ test("重新打开会话时默认使用上一次的启动配置", async ({ page 
   ).toHaveValue("dev-a");
   await expect(
     reopened.getByRole("combobox", { name: "会话工作区" }),
-  ).toHaveValue("auto");
+  ).toHaveValue("manual");
+  await expect(reopened.getByPlaceholder("例如 D:\\projects\\repo")).toHaveValue(
+    "D:\\work\\demo",
+  );
 });
 
 test("非 Git 工作区提示并可通过向导初始化 Git", async ({ page }) => {
@@ -1039,5 +1046,95 @@ test("非 Git 工作区提示并可通过向导初始化 Git", async ({ page }) 
   expect((await command).postDataJSON()).toMatchObject({
     action: "checkpoint",
     deviceId: "dev-a",
+  });
+});
+
+test("空项目可独立创建并直接打开概览", async ({ page }) => {
+  await mockHub(page, { messages: [], count: 0 });
+  let created: Record<string, unknown> | undefined;
+  let projects: Record<string, unknown> = {};
+  await page.route("**/api/hub/projects", async (route) => {
+    if (route.request().method() === "POST") {
+      created = route.request().postDataJSON();
+      const project = {
+        id: "project-new",
+        name: String(created?.name ?? "项目"),
+        repoKeys: [],
+        defaults: {},
+        origin: "explicit",
+      };
+      projects = { [project.id]: project };
+      await route.fulfill({ json: project });
+      return;
+    }
+    await route.fulfill({
+      json: { projects, workspaces: {} },
+    });
+  });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: "项目与工作区" }).click();
+  await page.getByRole("button", { name: "新建项目" }).click();
+  await page.getByLabel("项目名称").fill("minigame");
+  await page.getByRole("button", { name: "创建项目" }).click();
+  expect(created).toEqual({ name: "minigame" });
+  await expect(
+    page.getByRole("heading", { name: "minigame" }),
+  ).toBeVisible();
+});
+
+test("删除项目时提供删除会话与 Runner 工作区的选项", async ({ page }) => {
+  await mockHub(page, { stopped: true, count: 0 });
+  const project = {
+    id: "project-demo",
+    name: "minigame",
+    repoKeys: ["local:dev-a:demo"],
+    defaults: {},
+    origin: "explicit",
+  };
+  const workspace = {
+    id: "ws-a",
+    projectId: project.id,
+    deviceId: "dev-a",
+    path: "E:/minigame",
+    kind: "directory",
+    status: "available",
+    dirty: false,
+    observedAt: "2026-12-12T00:00:00Z",
+  };
+  const base = view({ stopped: true, count: 0 });
+  const session = {
+    ...base,
+    state: { ...base.state, projectId: project.id },
+  };
+  let deleted: Record<string, unknown> | undefined;
+  await page.route("**/api/hub/sessions", (route) =>
+    route.fulfill({ json: [session] }),
+  );
+  await page.route(/\/api\/hub\/projects(?:\/[^/]+)?$/, async (route) => {
+    if (route.request().method() === "DELETE") {
+      deleted = route.request().postDataJSON();
+      await route.fulfill({
+        json: { projectId: project.id, deleted: [] },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        projects: { [project.id]: project },
+        workspaces: { [workspace.id]: workspace },
+      },
+    });
+  });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: "项目与工作区" }).click();
+  await page.locator(".project-card").filter({ hasText: "minigame" }).click();
+  await page.getByRole("button", { name: "删除项目" }).click();
+  await page.getByTestId("project-delete-sessions").check();
+  await page.getByTestId("project-delete-files").check();
+  await page.getByRole("button", { name: "确认删除项目" }).click();
+  expect(deleted).toEqual({
+    deleteSessions: true,
+    targetProjectId: "",
+    deleteWorkspaceFiles: true,
   });
 });
