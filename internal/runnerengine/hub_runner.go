@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"agentrepo/internal/codecheckpoint"
 	"agentrepo/internal/platform/atomicfile"
 	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/runner"
@@ -118,7 +119,7 @@ func ConfigureHubRunner(cfg Options, p *runner.ProtocolRunner, source *Source, t
 			return err
 		}
 		if time.Now().After(workspaceReportAfter) {
-			if err = ReportProjectWorkspaces(ctx, transport, token, rt); err != nil {
+			if err = ReportProjectWorkspaces(ctx, transport, token, rt, cfg.DataDir); err != nil {
 				return err
 			}
 			workspaceReportAfter = time.Now().Add(15 * time.Second)
@@ -344,28 +345,57 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		copy lineage.Copy
 		item sessions.Session
 	}
-	candidates := []local{}
 	var resumeLocal *local
-	known := map[string]bool{}
-	for _, c := range snap.Copies {
-		if c.LineageID != state.ID || c.DeviceID != run.Runtime.DeviceID {
-			continue
+	collectCandidates := func(byID map[string]sessions.Session) []local {
+		out := []local{}
+		known := map[string]bool{}
+		for _, c := range snap.Copies {
+			if c.LineageID != state.ID || c.DeviceID != run.Runtime.DeviceID {
+				continue
+			}
+			id := c.ID
+			if c.HomeID != "" {
+				id = runner.PhysicalCopyID(c.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey)
+			}
+			if v, ok := byID[id]; ok {
+				out = append(out, local{c, v})
+				known[id] = true
+			}
 		}
-		id := c.ID
-		if c.HomeID != "" {
-			id = runner.PhysicalCopyID(c.DeviceID, c.HomeID, c.FileInstanceID, c.NativeKey)
+		for id, line := range p.Selection {
+			if line != state.ID || known[id] {
+				continue
+			}
+			if v, ok := byID[id]; ok {
+				out = append(out, local{lineage.Copy{ID: id, DeviceID: run.Runtime.DeviceID, NativeKey: v.Key, LineageID: state.ID}, v})
+			}
 		}
-		if v, ok := items[id]; ok {
-			candidates = append(candidates, local{c, v})
-			known[id] = true
-		}
+		return out
 	}
-	for id, line := range p.Selection {
-		if line != state.ID || known[id] {
-			continue
+	candidates := collectCandidates(items)
+	if len(candidates) == 0 && source != nil {
+		hasDeviceCopy := false
+		for _, c := range snap.Copies {
+			if c.LineageID == state.ID && c.DeviceID == run.Runtime.DeviceID {
+				hasDeviceCopy = true
+				break
+			}
 		}
-		if v, ok := items[id]; ok {
-			candidates = append(candidates, local{lineage.Copy{ID: id, DeviceID: run.Runtime.DeviceID, NativeKey: v.Key, LineageID: state.ID}, v})
+		if hasDeviceCopy {
+			// Refresh the local catalog on demand so a newly flushed or
+			// restarted Runner does not miss its own native copy and report a
+			// spurious checkpoint_lag.
+			if scanErr := source.Scan(ctx, run.Runtime.DeviceID); scanErr == nil {
+				if refreshed, _, snapErr := source.Snapshot(ctx, run.Runtime.DeviceID); snapErr == nil {
+					freshItems := map[string]sessions.Session{}
+					for _, item := range refreshed {
+						if id, idErr := runner.CandidateID(run.Runtime.DeviceID, item); idErr == nil {
+							freshItems[id] = item
+						}
+					}
+					candidates = collectCandidates(freshItems)
+				}
+			}
 		}
 	}
 	selectedCheckpoint := state.Checkpoints[state.RestorableCheckpoint]
@@ -411,6 +441,11 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 			}
 		}
 		if selectedCheckpoint.Workspace == nil {
+			// A direct resume in the original directory needs no mapping; clear
+			// a note left by an earlier cross-Runner restore.
+			if err := writeManagedPathNote(cfg.DataDir, candidate.copy.HomeID, "", candidate.item.CWD); err != nil {
+				return err
+			}
 			if err := bind(candidate.item.CWD); err != nil {
 				return err
 			}
@@ -543,6 +578,16 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		}
 		cwd = filepath.Clean(path)
 	}
+	// A directory snapshot can only be unpacked into an empty directory. When
+	// the recorded managed workspace already has files, bind a fresh managed
+	// workspace for this run instead of overwriting it or failing the start.
+	if !initialize && resumeLocal == nil &&
+		(run.CreateWorkspace ||
+			(selectedCheckpoint.Code != nil && selectedCheckpoint.Code.Kind == codecheckpoint.KindDirectory)) {
+		if fresh, changed := freshManagedRestorePath(cfg.DataDir, state.ID, run.ID, cwd); changed {
+			cwd, path = fresh, fresh
+		}
+	}
 	if err := os.MkdirAll(cwd, 0700); err != nil {
 		return err
 	}
@@ -557,6 +602,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 		if err != nil {
 			return err
 		}
+		if err := writeManagedPathNote(cfg.DataDir, home, "", cwd); err != nil {
+			return err
+		}
 		return p.Reserve(ctx, fresh, resumeLocal.copy, run.ID, run.RecoveryConfirmed)
 	}
 	if err := os.MkdirAll(home, 0700); err != nil {
@@ -567,6 +615,9 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 
 	if initialize {
+		if err := writeManagedPathNote(cfg.DataDir, home, "", cwd); err != nil {
+			return err
+		}
 		return p.Initialize(ctx, state.ID, run.ID, agent, home, cwd, run.RecoveryConfirmed)
 	}
 	cp := selectedCheckpoint
@@ -608,6 +659,12 @@ func PrepareHubStart(ctx context.Context, cfg Options, source *Source, p *runner
 	}
 	if manifest.Agent != agent {
 		return fmt.Errorf("检查点 Agent 类型不匹配")
+	}
+	// The restored native session may move to a different absolute path on this
+	// Runner. Leave the mapping where the terminal worker can hand it to the
+	// Agent as resume context.
+	if err := writeManagedPathNote(cfg.DataDir, home, manifest.SourceCWD, cwd); err != nil {
+		return err
 	}
 	bin := ""
 	if cfg.Agents != nil {

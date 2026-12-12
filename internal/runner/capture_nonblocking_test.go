@@ -29,7 +29,7 @@ func TestStepDoesNotWaitForCheckpointUpload(t *testing.T) {
 	}
 	ctx := context.Background()
 	admin := lineage.Caller{Principal: "admin", Admin: true}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-nonblocking"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-nonblocking", ""); err != nil {
 		t.Fatal(err)
 	}
 

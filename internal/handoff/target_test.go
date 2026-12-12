@@ -16,6 +16,7 @@ func injectionRecord() handoff.Record {
 		SourceTitle:          "实现交接绑定",
 		SourceAgent:          "claude",
 		SourceDeviceID:       "dev-source",
+		SourceCWD:            "/work/source",
 		SourceHead:           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		CutID:                "cut-abcdef",
 		TargetAgent:          "codex",
@@ -41,6 +42,9 @@ func TestInjectionMessageContainsSummaryProvenanceAndInstruction(t *testing.T) {
 		"交接 ID：ho-1234",
 		"摘要技能：handoff-summary@fedcba987654",
 		"脱敏：3 处",
+		"源工作目录：/work/source",
+		"目标工作目录：/work/repo",
+		"路径说明：摘要中的源绝对路径可能已不存在，请以目标工作目录为准。",
 		handoff.InjectionInstruction,
 	} {
 		if !strings.Contains(message, want) {
@@ -63,6 +67,31 @@ func TestInjectionMessageKeepsSummaryBeforeProvenance(t *testing.T) {
 	instructionIndex := strings.Index(message, handoff.InjectionInstruction)
 	if !(summaryIndex >= 0 && summaryIndex < provenanceIndex && provenanceIndex < instructionIndex) {
 		t.Fatalf("消息顺序不对：%d %d %d\n%s", summaryIndex, provenanceIndex, instructionIndex, message)
+	}
+}
+
+func TestInjectionMessagePathNoteOnlyWhenWorkspacesDiffer(t *testing.T) {
+	record := injectionRecord()
+	record.SourceCWD = record.TargetCwd
+	message := handoff.InjectionMessage(record, "body")
+	if strings.Contains(message, "路径说明：") {
+		t.Fatalf("相同工作区不应出现路径映射说明：\n%s", message)
+	}
+	if !strings.Contains(message, "源工作目录：/work/repo") ||
+		!strings.Contains(message, "目标工作目录：/work/repo") {
+		t.Fatalf("源与目标工作目录仍应可见：\n%s", message)
+	}
+}
+
+func TestInjectionMessageOmitsUnknownSourceCWD(t *testing.T) {
+	record := injectionRecord()
+	record.SourceCWD = ""
+	message := handoff.InjectionMessage(record, "body")
+	if strings.Contains(message, "源工作目录：") || strings.Contains(message, "路径说明：") {
+		t.Fatalf("未知源工作目录时不得编造映射：\n%s", message)
+	}
+	if !strings.Contains(message, "目标工作目录：/work/repo") {
+		t.Fatalf("目标工作目录仍应可见：\n%s", message)
 	}
 }
 

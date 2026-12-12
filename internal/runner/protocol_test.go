@@ -939,7 +939,7 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	item := p.Source.(protocolSource).item
 	modes := configureProtocolCapture(t, p, tr, item)
 	admin := lineage.Caller{Principal: "admin", Admin: true}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Step(ctx, "token"); err != nil {
@@ -986,7 +986,7 @@ func TestManualRequestReportsPreviouslySeenCaptureFailure(t *testing.T) {
 	}
 	step()
 	admin := lineage.Caller{Principal: "admin", Admin: true}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-one"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-one", ""); err != nil {
 		t.Fatal(err)
 	}
 	step()
@@ -997,7 +997,7 @@ func TestManualRequestReportsPreviouslySeenCaptureFailure(t *testing.T) {
 	if s.CheckpointRequest == nil || s.CheckpointRequest.Stage != "FAILED" || s.CheckpointRequest.Detail == "" {
 		t.Fatalf("manual request did not receive its own failure: %+v", s.CheckpointRequest)
 	}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-retry"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-retry", ""); err != nil {
 		t.Fatalf("retry after reported failure: %v", err)
 	}
 }

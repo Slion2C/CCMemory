@@ -489,7 +489,7 @@ func (s *Service) ReportWorkspaces(ctx context.Context, caller Caller, rt Runtim
 					break
 				}
 			}
-			w.Path, w.CommonDir, w.Kind, w.Status, w.Error, w.Head, w.Dirty, w.ObservedAt = r.Path, r.CommonDir, r.Kind, r.Status, r.Error, r.Head, r.Dirty, s.now().UTC()
+			w.Path, w.CommonDir, w.Kind, w.Status, w.Error, w.Head, w.Dirty, w.Managed, w.Empty, w.Files, w.ObservedAt = r.Path, r.CommonDir, r.Kind, r.Status, r.Error, r.Head, r.Dirty, r.Managed, r.Empty, r.Files, s.now().UTC()
 			c.Workspaces[w.ID] = w
 		}
 		// Initial migration may discover several paths at once. Prefer a normal

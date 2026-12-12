@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 )
 
@@ -559,7 +560,7 @@ func (s *Service) StopSession(ctx context.Context, caller Caller, id string) err
 // RequestCheckpoint asks the Runner that currently uploads this lineage to
 // freeze a native checkpoint. It records intent only; capture, upload and
 // checkpoint.put remain the Runner's responsibility under its lease.
-func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID string) (CheckpointRequest, error) {
+func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID, deviceID string) (CheckpointRequest, error) {
 	var out CheckpointRequest
 	if !caller.Admin || !validID(requestID) {
 		return out, ErrForbidden
@@ -592,9 +593,27 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 			}
 		}
 		out = CheckpointRequest{ID: requestID, CreatedAt: now}
-		if state.Lease != nil {
+		if deviceID != "" {
+			// The guided Git-init flow names the Runner that holds the workspace
+			// files; a checkpoint freezes that device's copy when it has one.
+			// A picker target without a copy is only a hint: fall back to the
+			// lease/copy authority instead of turning a normal save into a
+			// conflict.
+			copies, err := tx.Copies()
+			if err != nil {
+				return err
+			}
+			for _, c := range copies {
+				if c.LineageID == state.ID && c.DeviceID == deviceID {
+					out.DeviceID = deviceID
+					break
+				}
+			}
+		}
+		if out.DeviceID == "" && state.Lease != nil {
 			out.DeviceID = state.Lease.Runtime.DeviceID
-		} else {
+		}
+		if out.DeviceID == "" {
 			copies, err := tx.Copies()
 			if err != nil {
 				return err
@@ -611,10 +630,72 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 				return ErrConflict
 			}
 		}
+		// A user-selected directory is not uploaded silently. Managed
+		// workspaces are AgentRepo-owned and need no consent; anything else is
+		// gated until GrantSnapshotConsent records the operator's approval.
+		if out.DeviceID != "" {
+			path := state.DeviceWorkspaces[out.DeviceID]
+			catalog, catalogErr := tx.WorkspaceCatalog()
+			if catalogErr != nil {
+				return catalogErr
+			}
+			for _, w := range catalog.Workspaces {
+				if w.DeviceID != out.DeviceID || w.Kind != "directory" || w.Managed ||
+					pathidentity.Workspace(w.Path) != pathidentity.Workspace(path) {
+					continue
+				}
+				if !state.SnapshotConsent[snapshotConsentKey(out.DeviceID, path)] {
+					return ErrSnapshotConsent
+				}
+				break
+			}
+		}
 		state.CheckpointRequest = &out
 		return tx.PutState(state)
 	})
 	return out, err
+}
+
+func snapshotConsentKey(device, path string) string {
+	return device + "\x00" + pathidentity.Workspace(path)
+}
+
+// GrantSnapshotConsent records an explicit approval for one session, device and
+// directory. It is scoped to that pair; a different path or device asks again.
+func (s *Service) GrantSnapshotConsent(ctx context.Context, caller Caller, id, deviceID, path string) error {
+	if !caller.Admin || deviceID == "" || path == "" {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		catalog, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, w := range catalog.Workspaces {
+			if w.DeviceID == deviceID && w.Kind == "directory" &&
+				pathidentity.Workspace(w.Path) == pathidentity.Workspace(path) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrConflict
+		}
+		if state.SnapshotConsent == nil {
+			state.SnapshotConsent = map[string]bool{}
+		}
+		state.SnapshotConsent[snapshotConsentKey(deviceID, path)] = true
+		state.UpdatedAt = s.now().UTC()
+		return tx.PutState(state)
+	})
 }
 
 // RequestSync records an explicit one-shot sync request on a lineage so the

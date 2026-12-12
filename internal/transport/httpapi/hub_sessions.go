@@ -153,8 +153,15 @@ func (s *Server) hubSessionCommand(w http.ResponseWriter, r *http.Request) {
 		s.notifyChange("executions")
 		response(w, map[string]bool{"ok": true})
 		return
+	case "snapshot_consent":
+		if err := s.Protocol.GrantSnapshotConsent(r.Context(), c, id, q.DeviceID, q.WorkspacePath); err != nil {
+			protocolError(w, err)
+			return
+		}
+		response(w, map[string]bool{"ok": true})
+		return
 	case "checkpoint":
-		out, err := s.Protocol.RequestCheckpoint(r.Context(), c, id, q.RequestID)
+		out, err := s.Protocol.RequestCheckpoint(r.Context(), c, id, q.RequestID, q.DeviceID)
 		if err != nil {
 			protocolError(w, err)
 			return

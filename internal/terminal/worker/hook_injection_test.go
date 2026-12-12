@@ -18,6 +18,7 @@ const hookAgentScript = `
 const args = process.argv.slice(2);
 const index = args.indexOf("--settings");
 console.log(index >= 0 ? "SETTINGS-PRESENT" : "SETTINGS-MISSING");
+console.log("PATH-NOTE:" + (process.env.AGENTREPO_PATH_NOTE || "none"));
 let names = [];
 if (index >= 0) {
   const settings = JSON.parse(args[index + 1]);
@@ -49,15 +50,21 @@ func TestClaudeLaunchReceivesProcessScopedHooks(t *testing.T) {
 	if err := os.WriteFile(script, []byte(hookAgentScript), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	home := t.TempDir()
+	note := "源工作目录：/src\n当前工作目录：/dst"
+	if err := os.WriteFile(filepath.Join(home, terminal.PathNoteFileName), []byte(note), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	specPath := writeLaunchSpec(t, dir, terminal.Spec{
 		Key:        strings.Repeat("d4", 16),
 		Agent:      "claude",
 		CWD:        dir,
-		Home:       t.TempDir(),
+		Home:       home,
 		Executable: script,
 	})
 	_, out, done := startWorkerForTest(t, specPath)
 	waitForOutput(t, out, "SETTINGS-PRESENT")
+	waitForOutput(t, out, "PATH-NOTE:源工作目录：/src")
 	waitForOutput(t, out, "HOOKS:Notification,PostToolUse,PreToolUse,SessionStart,Stop,UserPromptSubmit")
 	waitForOutput(t, out, "HOOKS-POSTED")
 	// The reporter must reach the worker, which persists both the identity and

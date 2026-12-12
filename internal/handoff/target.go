@@ -7,6 +7,7 @@ import (
 
 	history "agentrepo/internal/kernel/history"
 	"agentrepo/internal/platform/agenttext"
+	"agentrepo/internal/platform/pathidentity"
 )
 
 // HistoryHead is the protocol history chain value used by the target report.
@@ -85,6 +86,26 @@ func InjectionMessage(record Record, summaryBody string) string {
 	b.WriteString(ShortHash(record.SkillVersion))
 	b.WriteString("\n")
 	b.WriteString(fmt.Sprintf("脱敏：%d 处\n", record.RedactionCount))
+	// The summary is written against the source workspace. When the target
+	// Agent runs somewhere else, the target must be told that the absolute
+	// paths in the summary/history describe the old location. Without this the
+	// model reads Runner-managed paths as if they were the current tree.
+	sourceCWD := strings.TrimSpace(record.SourceCWD)
+	targetCWD := strings.TrimSpace(record.TargetCwd)
+	if sourceCWD != "" {
+		b.WriteString("源工作目录：")
+		b.WriteString(sourceCWD)
+		b.WriteString("\n")
+	}
+	if targetCWD != "" {
+		b.WriteString("目标工作目录：")
+		b.WriteString(targetCWD)
+		b.WriteString("\n")
+	}
+	if sourceCWD != "" && targetCWD != "" &&
+		!pathidentity.SameNative(sourceCWD, targetCWD) {
+		b.WriteString("路径说明：摘要中的源绝对路径可能已不存在，请以目标工作目录为准。\n")
+	}
 	b.WriteString("---\n\n")
 	b.WriteString(InjectionInstruction)
 	return b.String()

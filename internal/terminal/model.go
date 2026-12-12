@@ -26,6 +26,13 @@ type Launch struct {
 
 // Spec is the launch registry record written by the service at
 // <data-dir>/launches/<id>.json and read by the worker.
+// PathNoteFileName is the launch-scoped sidecar a Runner may write into a
+// managed Agent home when a restored session moved to a different absolute
+// path. The worker reads it and hands it to hook-capable Agents as
+// SessionStart context, so the model learns the source→target mapping without
+// rewriting any native history bytes.
+const PathNoteFileName = ".agentrepo-path-note"
+
 type Spec struct {
 	ID  string `json:"id"`
 	Key string `json:"key"`

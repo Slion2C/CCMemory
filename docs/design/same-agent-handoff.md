@@ -18,6 +18,15 @@ Hub 的会话面板现在可以在原设备启动受管会话、查看远程终�
 
 目标已有不同内容的原生会话文件仍由恢复引擎明确阻断，不能用网页覆盖未知文件。因此 A→B 产生新历史后再回到保留旧文件的 A，目前会被阻断；安全替换和真实往返验收仍需后续处理。目标登录凭据不传输，必要附件缺失、版本不兼容和登录未就绪均会显示具体原因。
 
+## 跨 Runner 的路径说明
+
+原生恢复只重写顶层 `cwd`，历史里的工具参数、工具输出和摘要文本仍保留源 Runner 的绝对路径。为了让恢复后的模型知道这些路径指向哪里：
+
+1. 恢复把原生会话写到不同的绝对路径时，Runner 在该 lineage 的托管 home（`runner/homes/<key>/<agent>`）写入 `.agentrepo-path-note`，内容为源工作目录、当前工作目录和「历史中的源绝对路径可能已不存在，请以当前工作目录为准」。
+2. 终端 worker 启动 Agent 时读取该文件，经 `AGENTREPO_PATH_NOTE` 传给注入的 hook 命令；支持进程级 hook 的 Agent（当前为 Claude）在 `SessionStart` 时把它作为 `hookSpecificOutput.additionalContext` 返回，`--resume` 会把该上下文并入会话。历史字节不做任何改写。
+3. 直接回到原目录启动、或恢复后源与目标路径相同时，删除旧说明，避免过期映射。
+4. 说明只写托管 home；导入会话可能共享用户真实 home，真实 home 永不写入。没有进程级 hook 注入的 Agent（如 Codex）暂不获得该说明。
+
 ## 输入与远程终端
 
 Runner 主动连接 Hub 的受认证 WebSocket，同时连接本机 Worker；Worker 的回环地址和访问凭据不发给浏览器。Hub 将流绑定到完整 RunClaim，并持续验证执行权和浏览器权限。
@@ -52,3 +61,7 @@ Runner 主动连接 Hub 的受认证 WebSocket，同时连接本机 Worker；Wor
 4. 确认执行设备变为目标，输入只在目标就绪后出现，源不会自动重启。用第二个浏览器窗口检查输入锁转移。
 
 自动化测试使用隔离 Git 工作区、SQLite/CAS、真实 Hub/Runner/Worker 与假 Agent；不调用模型。实际双物理设备、登录后模型续聊验收仍属于 #26。
+
+## 非 Git 工作区
+
+托管工作区可能不是 Git 仓库（例如 `repoKey` 为 `local:` 的会话）。检查点会附加**目录快照**（`CodeBinding.kind=directory`），跨 Runner 恢复时解包到目标空目录，不要求 Git。用户可随时从会话状态行的「初始化 Git」向导把该工作区升级为 Git 仓库：向导先预览纳入/排除的文件，再执行 `git init` + 初始提交，并立即在初始化那台 Runner 上保存检查点。初始化后新的检查点走 Git 独立代码包路径；目标仍是普通目录时按目录解包。

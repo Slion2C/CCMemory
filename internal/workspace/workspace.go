@@ -20,12 +20,20 @@ type Project struct {
 }
 
 type ProjectWorkspace struct {
-	ID         string    `json:"id"`
-	ProjectID  string    `json:"projectId"`
-	DeviceID   string    `json:"deviceId"`
-	Path       string    `json:"path"`
-	CommonDir  string    `json:"commonDir,omitempty"`
-	Kind       string    `json:"kind"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	DeviceID  string `json:"deviceId"`
+	Path      string `json:"path"`
+	CommonDir string `json:"commonDir,omitempty"`
+	Kind      string `json:"kind"`
+	// Managed is true for AgentRepo-managed workspaces under the Runner data
+	// directory. Their directory snapshots are automatic; user directories
+	// require explicit consent.
+	Managed bool `json:"managed,omitempty"`
+	// Empty and Files are the bounded content probe for non-Git directories.
+	// Files stops at 1000 so a huge directory never stalls the workspace report.
+	Empty      bool      `json:"empty,omitempty"`
+	Files      int       `json:"files,omitempty"`
 	Status     string    `json:"status"`
 	Error      string    `json:"error,omitempty"`
 	Head       string    `json:"head,omitempty"`

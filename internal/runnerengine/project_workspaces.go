@@ -3,11 +3,14 @@ package runnerengine
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"agentrepo/internal/codecheckpoint"
+	"agentrepo/internal/platform/safefs"
 	"agentrepo/internal/sessions/lineage"
 	"agentrepo/internal/storage/gitcheckpoint"
 	"agentrepo/internal/storage/gitmeta"
@@ -63,16 +66,18 @@ func ReportIntegrationAbort(ctx context.Context, dataDir string, t *hubclient.Co
 	return err
 }
 
-func ReportProjectWorkspaces(ctx context.Context, t *hubclient.ControlClient, token string, rt lineage.Runtime) error {
+func ReportProjectWorkspaces(ctx context.Context, t *hubclient.ControlClient, token string, rt lineage.Runtime, dataDir string) error {
 	catalog, err := t.Projects(ctx, token)
 	if err != nil {
 		return err
 	}
 	var reports []lineage.ProjectWorkspace
+	managedRoot := filepath.Join(dataDir, "runner", "workspaces")
 	for _, w := range catalog.Workspaces {
 		if w.DeviceID != rt.DeviceID {
 			continue
 		}
+		w.Managed = dataDir != "" && safefs.WithinOrEqual(managedRoot, w.Path)
 		w.Status = "failed"
 		w.Error = "工作区目录不存在或不是 Git 仓库"
 		if filepath.IsAbs(w.Path) {
@@ -107,6 +112,7 @@ func ReportProjectWorkspaces(ctx context.Context, t *hubclient.ControlClient, to
 					w.Status = "available"
 					w.Kind = "directory"
 					w.Error = ""
+					w.Files, w.Empty = directoryWorkspaceContent(w.Path)
 				}
 			}
 		}
@@ -116,6 +122,42 @@ func ReportProjectWorkspaces(ctx context.Context, t *hubclient.ControlClient, to
 		return nil
 	}
 	return t.ReportWorkspaces(ctx, token, rt, reports)
+}
+
+// directoryWorkspaceContent probes a non-Git workspace without reading file
+// contents. It stops at 1000 files; the UI only needs "has files" and an
+// approximate count for the source-Runner recommendation.
+func directoryWorkspaceContent(root string) (int, bool) {
+	files := 0
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		reason, reasonErr := codecheckpoint.DirectoryExcludedReason(rel)
+		if reasonErr != nil {
+			return nil
+		}
+		if reason != "" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		files++
+		if files >= 1000 {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return files, files == 0
 }
 
 func LocalDirectoryProject(p lineage.Project) bool {
