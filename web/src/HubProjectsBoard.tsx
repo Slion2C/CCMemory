@@ -8,9 +8,11 @@ import type { ProjectSummary } from "./hubWorkspaceModel";
 export default function HubProjectsBoard({
   summaries,
   onOpen,
+  onCreate,
 }: {
   summaries: { effective: ProjectSummary[]; placeholders: ProjectSummary[] };
   onOpen: (id: string) => void;
+  onCreate?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [showPlaceholders, setShowPlaceholders] = useState(false);
@@ -36,6 +38,11 @@ export default function HubProjectsBoard({
           </p>
         </div>
         <div className="project-board-tools">
+          {onCreate && (
+            <button type="button" className="primary" onClick={onCreate}>
+              新建项目
+            </button>
+          )}
           {total > 0 && (
             <label className="hub-search-field">
               <Search size={14} aria-hidden />

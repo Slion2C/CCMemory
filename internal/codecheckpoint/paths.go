@@ -176,6 +176,10 @@ func exclusionReason(rel string, extra []string) string {
 //
 // It exists for the Hub workspace supplements, which copy bytes outside Git and
 // must apply the same credential and cache refusals the Git side already applies.
+// ReasonAgentRuntime marks local Agent runtime/credential directories that a
+// plain-directory checkpoint never copies into the Hub.
+const ReasonAgentRuntime = "agent-runtime"
+
 func ExcludedReason(rel string) (string, error) {
 	if err := validateRelPath(rel); err != nil {
 		return "", err

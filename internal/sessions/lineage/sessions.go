@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"agentrepo/internal/platform/pathidentity"
 	"agentrepo/internal/sessions"
 )
 
@@ -139,19 +140,33 @@ func (s *Service) Session(ctx context.Context, caller Caller, id string) (Sessio
 }
 
 // CreateSession creates an empty logical session. It does not start anything.
-func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string) (SessionView, error) {
+func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, agent string, projectIDs ...string) (SessionView, error) {
 	if !caller.Admin || !productID(id) || agent == "" || (s.agents != nil && !s.agents.Supported(agent)) {
 		return SessionView{}, ErrForbidden
 	}
 	if title == "" {
 		title = "新会话"
 	}
+	projectID := ""
+	if len(projectIDs) > 0 {
+		projectID = strings.TrimSpace(projectIDs[0])
+	}
 	var state State
 	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		if projectID != "" {
+			catalog, err := migrateWorkspaceCatalog(tx, s.now().UTC())
+			if err != nil {
+				return err
+			}
+			p, ok := catalog.Projects[projectID]
+			if !ok || !projectVisible(caller, p) {
+				return ErrForbidden
+			}
+		}
 		old, err := tx.State(id)
 		if err == nil {
 			wantTitle, wantAgent := sessionMetadata(old, s.agents)
-			if wantAgent != agent || wantTitle != title {
+			if wantAgent != agent || wantTitle != title || (projectID != "" && old.ProjectID != projectID) {
 				return ErrConflict
 			}
 			state = old
@@ -161,7 +176,7 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, a
 			return err
 		}
 		now := s.now().UTC()
-		state = State{ID: id, RepoKey: "local:hub:" + id, Title: title, Agent: agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
+		state = State{ID: id, RepoKey: "local:hub:" + id, ProjectID: projectID, Title: title, Agent: agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 		return tx.PutState(state)
 	})
 	if err != nil {
@@ -174,7 +189,7 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, id, title, a
 // full session directory stays on the Runner; only display fields cross the
 // wire. replace is true for a Runner report, false for a Hub read.
 func (s *Service) Inventory(ctx context.Context, caller Caller, device string, incoming []Listening, replace bool, expected ...Runtime) (Inventory, error) {
-	out := Inventory{Candidates: []Listening{}}
+	out := Inventory{Candidates: []Listening{}, AutoListen: s.AutoListen}
 	if caller.Principal == "" || (!caller.Admin && caller.DeviceID != device) {
 		return out, ErrForbidden
 	}
@@ -339,15 +354,32 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 				return ErrConflict
 			}
 		}
+		now := s.now().UTC()
 		if selected && out.LineageID == "" {
 			out.LineageID = "hub-" + newID()
-			now := s.now().UTC()
 			state := State{ID: out.LineageID, RepoKey: out.RepoKey, Title: out.Title, Agent: out.Agent, UpdatedAt: now, HistoryHead: EmptyHead(), Runs: map[string]Run{}, Checkpoints: map[string]Checkpoint{}, IssuedClaims: map[string]Claim{}}
 			if err = tx.PutState(state); err != nil {
 				return err
 			}
 		}
-		out.Selected = selected
+		if s.AutoListen {
+			out.Selected = selected
+		} else {
+			out.Selected = false
+			if selected && out.LineageID != "" {
+				state, err := tx.State(out.LineageID)
+				if err != nil {
+					return err
+				}
+				if !state.ConnectOnly() {
+					state.SyncRequest = &SyncRequest{ID: newID(), DeviceID: device, CandidateID: out.ID, CreatedAt: now}
+					state.UpdatedAt = now
+					if err = tx.PutState(state); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if selected && out.CopyID != "" {
 			if copy, err := tx.Copy(out.CopyID); err == nil {
 				copy.LineageID = out.LineageID
@@ -356,7 +388,7 @@ func (s *Service) SelectListening(ctx context.Context, caller Caller, device, id
 				}
 			}
 		}
-		out.UpdatedAt = s.now().UTC()
+		out.UpdatedAt = now
 		return tx.PutListening(out)
 	})
 	return out, err
@@ -369,7 +401,19 @@ func (s *Service) RequestStart(ctx context.Context, caller Caller, lineageID, de
 	if len(expectedRuntime) > 0 {
 		runtime = expectedRuntime[0]
 	}
-	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, "", false)
+	// Legacy execution callers carry no workspace field. Resume the directory
+	// already recorded for this device; a session with no recorded workspace
+	// still has to name one through StartInWorkspace.
+	path := ""
+	_ = s.readTransaction(ctx, func(tx ReadTransaction) error {
+		st, err := tx.State(lineageID)
+		if err != nil {
+			return err
+		}
+		path = st.DeviceWorkspaces[device]
+		return nil
+	})
+	return s.StartInWorkspace(ctx, caller, lineageID, device, runID, recovery, runtime, path, false)
 }
 
 // StartInWorkspace optionally selects an existing directory on the target device.
@@ -444,23 +488,13 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 			return ErrFenced
 		}
 		now := s.now().UTC()
+		if createWorkspace {
+			// Workspace creation is an explicit directory choice now; the Hub
+			// never asks a Runner to invent a managed directory on start.
+			return ErrWorkspaceRequired
+		}
 		requestedPath := workspacePath
 		workspaceID := selection.ID
-		if workspaceID == "" && workspacePath == "" && !createWorkspace {
-			if selection.Mode != "default" {
-				workspaceID = state.WorkspaceBindings[device]
-			}
-			if workspaceID == "" {
-				workspaceID = catalog.Projects[state.ProjectID].Defaults[device]
-			}
-		}
-		if workspaceID != "" {
-			w, ok := catalog.Workspaces[workspaceID]
-			if !ok || w.DeviceID != device || w.ProjectID != state.ProjectID {
-				return ErrConflict
-			}
-			workspacePath = w.Path
-		}
 		if selection.SourceRunID != "" {
 			prior, ok := state.Runs[selection.SourceRunID]
 			if !ok || prior.Runtime.DeviceID != device || (prior.State != "stopped" && prior.State != "not_started") || selection.Mode != "worktree" {
@@ -474,6 +508,44 @@ func (s *Service) StartInWorkspace(ctx context.Context, caller Caller, lineageID
 				workspacePath = prior.WorkspacePath
 			}
 			workspaceID = prior.WorkspaceID
+			if workspacePath == "" && workspaceID == "" {
+				return ErrWorkspaceRequired
+			}
+			w, _, err := ensureProjectWorkspace(&catalog, state.ProjectID, device, workspacePath, now)
+			if err != nil {
+				return err
+			}
+			workspaceID, workspacePath = w.ID, w.Path
+		} else {
+			if workspaceID == "" && workspacePath == "" && recovery {
+				// Recovery is an explicit confirmation of the recorded directory;
+				// a normal start must still name its workspace.
+				workspacePath = state.DeviceWorkspaces[device]
+			}
+			if workspaceID == "" && workspacePath == "" {
+				return ErrWorkspaceRequired
+			}
+			w, project, err := resolveStartWorkspace(&catalog, device, workspaceID, workspacePath, state.ProjectID, now)
+			if err != nil {
+				return err
+			}
+			workspaceID, workspacePath = w.ID, w.Path
+			if state.ProjectID != project.ID {
+				state.ProjectID = project.ID
+				for d, id := range state.WorkspaceBindings {
+					if other, ok := catalog.Workspaces[id]; !ok || other.ProjectID != project.ID {
+						delete(state.WorkspaceBindings, d)
+					}
+				}
+				for d, p := range state.DeviceWorkspaces {
+					if other, ok := workspaceByPath(catalog, d, p); !ok || other.ProjectID != project.ID {
+						delete(state.DeviceWorkspaces, d)
+					}
+				}
+			}
+		}
+		if err := tx.PutWorkspaceCatalog(catalog); err != nil {
+			return err
 		}
 		if selection.Mode == "worktree" && state.Checkpoints[state.RestorableCheckpoint].Workspace == nil {
 			return ErrCheckpointUnverified
@@ -542,7 +614,7 @@ func (s *Service) StopSession(ctx context.Context, caller Caller, id string) err
 // RequestCheckpoint asks the Runner that currently uploads this lineage to
 // freeze a native checkpoint. It records intent only; capture, upload and
 // checkpoint.put remain the Runner's responsibility under its lease.
-func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID string) (CheckpointRequest, error) {
+func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requestID, deviceID string) (CheckpointRequest, error) {
 	var out CheckpointRequest
 	if !caller.Admin || !validID(requestID) {
 		return out, ErrForbidden
@@ -575,9 +647,27 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 			}
 		}
 		out = CheckpointRequest{ID: requestID, CreatedAt: now}
-		if state.Lease != nil {
+		if deviceID != "" {
+			// The guided Git-init flow names the Runner that holds the workspace
+			// files; a checkpoint freezes that device's copy when it has one.
+			// A picker target without a copy is only a hint: fall back to the
+			// lease/copy authority instead of turning a normal save into a
+			// conflict.
+			copies, err := tx.Copies()
+			if err != nil {
+				return err
+			}
+			for _, c := range copies {
+				if c.LineageID == state.ID && c.DeviceID == deviceID {
+					out.DeviceID = deviceID
+					break
+				}
+			}
+		}
+		if out.DeviceID == "" && state.Lease != nil {
 			out.DeviceID = state.Lease.Runtime.DeviceID
-		} else {
+		}
+		if out.DeviceID == "" {
 			copies, err := tx.Copies()
 			if err != nil {
 				return err
@@ -594,7 +684,145 @@ func (s *Service) RequestCheckpoint(ctx context.Context, caller Caller, id, requ
 				return ErrConflict
 			}
 		}
+		// A user-selected directory is not uploaded silently. Managed
+		// workspaces are AgentRepo-owned and need no consent; anything else is
+		// gated until GrantSnapshotConsent records the operator's approval.
+		if out.DeviceID != "" {
+			path := state.DeviceWorkspaces[out.DeviceID]
+			catalog, catalogErr := tx.WorkspaceCatalog()
+			if catalogErr != nil {
+				return catalogErr
+			}
+			for _, w := range catalog.Workspaces {
+				if w.DeviceID != out.DeviceID || w.Kind != "directory" || w.Managed ||
+					pathidentity.Workspace(w.Path) != pathidentity.Workspace(path) {
+					continue
+				}
+				if !state.SnapshotConsent[snapshotConsentKey(out.DeviceID, path)] {
+					return ErrSnapshotConsent
+				}
+				break
+			}
+		}
 		state.CheckpointRequest = &out
+		return tx.PutState(state)
+	})
+	return out, err
+}
+
+func snapshotConsentKey(device, path string) string {
+	return device + "\x00" + pathidentity.Workspace(path)
+}
+
+// GrantSnapshotConsent records an explicit approval for one session, device and
+// directory. It is scoped to that pair; a different path or device asks again.
+func (s *Service) GrantSnapshotConsent(ctx context.Context, caller Caller, id, deviceID, path string) error {
+	if !caller.Admin || deviceID == "" || path == "" {
+		return ErrForbidden
+	}
+	return s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		catalog, err := tx.WorkspaceCatalog()
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, w := range catalog.Workspaces {
+			if w.DeviceID == deviceID && w.Kind == "directory" &&
+				pathidentity.Workspace(w.Path) == pathidentity.Workspace(path) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrConflict
+		}
+		if state.SnapshotConsent == nil {
+			state.SnapshotConsent = map[string]bool{}
+		}
+		state.SnapshotConsent[snapshotConsentKey(deviceID, path)] = true
+		state.UpdatedAt = s.now().UTC()
+		return tx.PutState(state)
+	})
+}
+
+// RequestSync records an explicit one-shot sync request on a lineage so the
+// owning Runner uploads the latest local transcript on demand.
+func (s *Service) RequestSync(ctx context.Context, caller Caller, id, requestID string) (SyncRequest, error) {
+	var out SyncRequest
+	if !caller.Admin || !validID(requestID) {
+		return out, ErrForbidden
+	}
+	err := s.store.ProtocolTransaction(ctx, func(tx Transaction) error {
+		state, err := tx.State(id)
+		if err != nil {
+			return err
+		}
+		if !visible(caller, state.RepoKey) {
+			return ErrForbidden
+		}
+		if state.DiscardedBranch() {
+			return ErrConflict
+		}
+		now := s.now().UTC()
+		if err = Expire(tx, &state, now); err != nil {
+			return err
+		}
+		if state.ConnectOnly() {
+			return ErrTransportPolicy
+		}
+		if old := state.SyncRequest; old != nil {
+			if old.ID == requestID {
+				out = *old
+				return tx.PutState(state)
+			}
+			if old.Stage != "FAILED" && now.Before(old.CreatedAt.Add(checkpointRequestDuration)) {
+				return ErrConflict
+			}
+		}
+		out = SyncRequest{ID: requestID, CreatedAt: now}
+		if state.Lease != nil {
+			out.DeviceID = state.Lease.Runtime.DeviceID
+		} else {
+			if state.MaintenanceDeviceID != "" {
+				out.DeviceID = state.MaintenanceDeviceID
+			}
+			if out.DeviceID == "" {
+				copies, err := tx.Copies()
+				if err != nil {
+					return err
+				}
+				for _, c := range copies {
+					if c.LineageID == state.ID {
+						out.DeviceID = c.DeviceID
+						break
+					}
+				}
+			}
+			if out.DeviceID == "" {
+				rows, err := tx.Listening("")
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					if row.LineageID == state.ID {
+						out.DeviceID = row.DeviceID
+						out.CandidateID = row.ID
+						break
+					}
+				}
+			}
+			if out.DeviceID == "" {
+				return ErrConflict
+			}
+		}
+		state.SyncRequest = &out
 		return tx.PutState(state)
 	})
 	return out, err

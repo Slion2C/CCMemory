@@ -7,6 +7,7 @@ import {
   isEphemeralHubProject,
   isGeneratedDirName,
   isRunnerManagedPath,
+  runnerStartReadiness,
   sessionGroupFolded,
   summarizeProjects,
   type Candidate,
@@ -85,12 +86,13 @@ test("private Hub identities collapse into one 新建会话 group", () => {
       view("hub-2", "local:hub:hub-2", "e2"),
     ],
     projects,
+    {},
     "",
     "all",
     (id) => id ?? "",
   );
   assert.equal(groups.length, 2);
-  const hub = byLabel(groups, "Hub 新建会话");
+  const hub = byLabel(groups, "未归属会话");
   assert.equal(hub.items.length, 2);
   assert.equal(hub.isCatalogProject, false);
   assert.equal(byLabel(groups, "alpha").isCatalogProject, true);
@@ -129,6 +131,7 @@ test("a crowded list folds inactive history but keeps active groups open", () =>
   const groups = buildSessionGroups(
     views,
     projects,
+    {},
     "",
     "all",
     (id) => id ?? "",
@@ -145,7 +148,7 @@ test("a crowded list folds inactive history but keeps active groups open", () =>
     });
   assert.equal(folded(byLabel(groups, "alpha")), false);
   assert.equal(folded(byLabel(groups, "beta")), true);
-  assert.equal(folded(byLabel(groups, "Hub 新建会话")), true);
+  assert.equal(folded(byLabel(groups, "未归属会话")), true);
   // A small list stays fully open and a search always opens matches.
   assert.equal(
     sessionGroupFolded(byLabel(groups, "beta"), {
@@ -191,6 +194,7 @@ test("the active filter keeps only running sessions", () => {
       alpha: project("alpha", "alpha", ["git:github.com/acme/alpha"]),
       beta: project("beta", "beta", ["git:github.com/acme/beta"]),
     },
+    {},
     "",
     "active",
     (id) => id ?? "",
@@ -327,4 +331,139 @@ test("project summaries hide empty and Hub-private placeholders", () => {
     "hub",
   ]);
   assert.equal(placeholders.find((item) => item.id === "hub")?.name, "hub-1");
+});
+
+test("runnerStartReadiness classifies direct, checkpoint, online and offline states", () => {
+  const devices = [
+    {
+      id: "a",
+      name: "Runner A",
+      status: "active",
+      online: true,
+      capabilities: { agents: [] },
+    },
+    {
+      id: "b",
+      name: "Runner B",
+      status: "active",
+      online: true,
+      capabilities: { agents: [] },
+    },
+    {
+      id: "c",
+      name: "Runner C",
+      status: "active",
+      online: false,
+      capabilities: { agents: [] },
+    },
+  ];
+  const deviceName = (id?: string) =>
+    devices.find((d) => d.id === id)?.name ?? id ?? "";
+
+  // Brand-new session with no copies -> direct everywhere.
+  const fresh = view("fresh", "git:github.com/acme/demo", "real");
+  assert.equal(
+    runnerStartReadiness(fresh, "b", devices, deviceName).kind,
+    "direct",
+  );
+
+  // Session with copy on Runner A, no checkpoint yet:
+  const onA: View = {
+    ...view("on-a", "git:github.com/acme/demo", "real"),
+    copies: [
+      {
+        copyId: "copy-a",
+        deviceId: "a",
+        nativeKey: "nat-a",
+        syncedRecords: 3,
+      },
+    ],
+    state: {
+      ...view("on-a", "git:github.com/acme/demo", "real").state,
+      deviceCopies: { a: "copy-a" },
+      restorable: false,
+    },
+  };
+  assert.equal(
+    runnerStartReadiness(onA, "a", devices, deviceName).kind,
+    "direct",
+  );
+  const bNeeds = runnerStartReadiness(onA, "b", devices, deviceName);
+  assert.equal(bNeeds.kind, "needs_checkpoint_online");
+  assert.equal(bNeeds.sourceDeviceId, "a");
+
+  // A local copy can resume in place only in its own directory. A recorded
+  // managed workspace that moved the session elsewhere needs a checkpoint —
+  // even on the Runner that holds the copy.
+  const moved = runnerStartReadiness(onA, "a", devices, {
+    workspacePath: "D:\\managed\\hub-on-a",
+    nativeCwd: "D:\\project\\demo",
+  });
+  assert.equal(moved.kind, "needs_checkpoint_online");
+  assert.equal(moved.sourceDeviceId, "a");
+  // The same directory (Windows case and separator differences included) stays
+  // direct.
+  const same = runnerStartReadiness(onA, "a", devices, {
+    workspacePath: "d:/PROJECT/demo/",
+    nativeCwd: "D:\\project\\demo",
+  });
+  assert.equal(same.kind, "direct");
+
+  // Once restorable checkpoint exists, Runner B can restore from checkpoint.
+  const restorableOnA: View = {
+    ...onA,
+    state: { ...onA.state, restorable: true },
+  };
+  assert.equal(
+    runnerStartReadiness(restorableOnA, "b", devices, deviceName).kind,
+    "checkpoint",
+  );
+
+  // A restorable directory snapshot is labelled explicitly and needs no Git
+  // repository on the target.
+  const directoryRestore: View = {
+    ...restorableOnA,
+    state: {
+      ...restorableOnA.state,
+      restorableCheckpoint: "checkpoint-dir",
+      checkpoints: {
+        "checkpoint-dir": {
+          coversThrough: { historyOffset: 0, recordCount: 3, chainHash: "" },
+          recoverability: "partial",
+          captureMode: "quiesced",
+          archived: false,
+          code: { kind: "directory" },
+        },
+      },
+    },
+  };
+  const directoryReadiness = runnerStartReadiness(
+    directoryRestore,
+    "b",
+    devices,
+    deviceName,
+  );
+  assert.equal(directoryReadiness.kind, "checkpoint");
+  assert.match(directoryReadiness.optionSuffix, /目录快照/);
+
+  // If the only copy is on offline Runner C, Runner B sees needs_checkpoint_offline.
+  const onOfflineC: View = {
+    ...view("on-c", "git:github.com/acme/demo", "real"),
+    copies: [
+      {
+        copyId: "copy-c",
+        deviceId: "c",
+        nativeKey: "nat-c",
+        syncedRecords: 3,
+      },
+    ],
+    state: {
+      ...view("on-c", "git:github.com/acme/demo", "real").state,
+      deviceCopies: { c: "copy-c" },
+      restorable: false,
+    },
+  };
+  const bBlocked = runnerStartReadiness(onOfflineC, "b", devices, deviceName);
+  assert.equal(bBlocked.kind, "needs_checkpoint_offline");
+  assert.equal(bBlocked.sourceDeviceId, "c");
 });

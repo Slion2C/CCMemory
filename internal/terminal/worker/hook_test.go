@@ -160,7 +160,7 @@ func TestClaudeHookSettingsWiresEveryEventProcessLocally(t *testing.T) {
 }
 
 func TestHookInjectionIsProcessScopedOnlyForClaude(t *testing.T) {
-	args, env := hookInjection(codex.CLI, "127.0.0.1:1", "hook-secret")
+	args, env := hookInjection(codex.CLI, "127.0.0.1:1", "hook-secret", "")
 	if len(args) != 0 {
 		t.Fatalf("codex must not get CLI hook flags: %v", args)
 	}
@@ -168,7 +168,7 @@ func TestHookInjectionIsProcessScopedOnlyForClaude(t *testing.T) {
 		t.Fatalf("env = %v", env)
 	}
 
-	args, _ = hookInjection(claude.CLI, "127.0.0.1:1", "hook-secret")
+	args, _ = hookInjection(claude.CLI, "127.0.0.1:1", "hook-secret", "")
 	if len(args) != 2 || args[0] != "--settings" {
 		t.Fatalf("claude args = %v", args)
 	}
@@ -264,5 +264,63 @@ func TestRunHookIsSilentWithoutCallback(t *testing.T) {
 	t.Setenv("AGENTREPO_HOOK_TOKEN", "")
 	if err := RunHook(nil); err != nil {
 		t.Fatalf("RunHook returned %v", err)
+	}
+}
+
+func TestSessionStartContextCarriesTheRunnerPathNote(t *testing.T) {
+	encoded := sessionStartContext(
+		"这个会话由 AgentRepo 从另一个 Runner 恢复。\n源工作目录：E:\\src\n当前工作目录：E:\\dst",
+	)
+	if encoded == "" {
+		t.Fatal("session start context is empty")
+	}
+	var decoded struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil {
+		t.Fatalf("context is not JSON: %v", err)
+	}
+	if decoded.HookSpecificOutput.HookEventName != "SessionStart" ||
+		!strings.Contains(decoded.HookSpecificOutput.AdditionalContext, `E:\dst`) {
+		t.Fatalf("context = %+v", decoded)
+	}
+	if got := sessionStartContext("   "); got != "" {
+		t.Fatalf("empty note produced context: %q", got)
+	}
+}
+
+func TestSessionStartContextIsBounded(t *testing.T) {
+	encoded := sessionStartContext(strings.Repeat("x", hookPathNoteLimit*2))
+	var decoded struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.HookSpecificOutput.AdditionalContext) > hookPathNoteLimit {
+		t.Fatalf("context length = %d, want <= %d",
+			len(decoded.HookSpecificOutput.AdditionalContext), hookPathNoteLimit)
+	}
+}
+
+func TestReadPathNoteReadsTheManagedSidecar(t *testing.T) {
+	home := t.TempDir()
+	if got := readPathNote(home); got != "" {
+		t.Fatalf("missing note = %q", got)
+	}
+	path := filepath.Join(home, terminal.PathNoteFileName)
+	if err := os.WriteFile(path, []byte("  源 → 目标  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPathNote(home); got != "源 → 目标" {
+		t.Fatalf("note = %q", got)
+	}
+	if got := readPathNote(""); got != "" {
+		t.Fatalf("empty home = %q", got)
 	}
 }

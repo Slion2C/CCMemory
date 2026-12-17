@@ -117,6 +117,7 @@ func runRunner(ctx context.Context, cfg Config) error {
 		DeltaBytesPerHour:  cfg.DeltaBytesPerHour,
 		LiveBootstrap:      cfg.LiveBootstrap,
 		LiveProjection:     cfg.LiveProjection,
+		AutoListen:         cfg.AutoListen,
 		Handoff:            handoffStop,
 		// The CLI policy is frozen into every lineage this Runner creates.
 		SessionPolicy: cfg.SessionPolicy,

@@ -120,7 +120,8 @@ func CaptureEvidence(ctx context.Context, in EvidenceInput, bundles CodeBundle) 
 		return nil, fmt.Errorf("代码清单在暂存时发生变化")
 	}
 	return &lineage.CodeBinding{
-		SnapshotSHA: m.SnapshotSHA, TreeSHA: m.TreeSHA, ManifestSHA256: manifestSHA, BundleSHA256: bundleSHA,
+		SnapshotSHA: m.SnapshotSHA, TreeSHA: m.TreeSHA, Kind: m.Kind,
+		ManifestSHA256: manifestSHA, BundleSHA256: bundleSHA,
 		SourceHEAD: m.SourceHEAD, AdapterVersion: in.AdapterVersion, ExcludeRules: m.ExcludeRules, CheckpointID: in.CheckpointID,
 	}, nil
 }

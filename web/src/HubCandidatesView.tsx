@@ -7,7 +7,7 @@ import {
   candidateGroupFolded,
   candidateKey,
   candidateStatus,
-  candidateStatusNames,
+  candidateStatusLabel,
   groupCandidatesByDirectory,
   type Candidate,
   type CandidateGroup,
@@ -16,6 +16,7 @@ import {
 type Props = {
   candidates: Candidate[];
   devices: DeviceInfo[];
+  autoListen: boolean;
   candidateFilter: "all" | "listening" | "unimported";
   setCandidateFilter: (filter: "all" | "listening" | "unimported") => void;
   candidateQuery: string;
@@ -30,6 +31,7 @@ type Props = {
   setCandidateMenu: (update: (open: string) => string) => void;
   rowErrors: Record<string, string>;
   toggle: (candidate: Candidate) => void;
+  syncCandidate: (candidate: Candidate) => void;
   openCandidate: (candidate: Candidate) => void;
   deviceName: (id?: string) => string;
 };
@@ -44,6 +46,7 @@ type Props = {
 export default function HubCandidatesView({
   candidates,
   devices,
+  autoListen,
   candidateFilter,
   setCandidateFilter,
   candidateQuery,
@@ -58,6 +61,7 @@ export default function HubCandidatesView({
   setCandidateMenu,
   rowErrors,
   toggle,
+  syncCandidate,
   openCandidate,
   deviceName,
 }: Props) {
@@ -74,7 +78,7 @@ export default function HubCandidatesView({
 
   const renderCandidate = (c: Candidate, group: CandidateGroup) => {
     const key = candidateKey(c);
-    const status = candidateStatus(c);
+    const status = candidateStatus(c, autoListen);
     const pending = toggleKey === key;
     const title = candidateTitle(c.title, c.nativeKey);
     const offline = devices.find((d) => d.id === c.deviceId)?.online === false;
@@ -95,7 +99,7 @@ export default function HubCandidatesView({
             {title}
           </strong>
           <span className={`candidate-badge ${status}`}>
-            {candidateStatusNames[status]}
+            {candidateStatusLabel(status, autoListen)}
           </span>
         </div>
         <p className="candidate-meta">
@@ -125,7 +129,7 @@ export default function HubCandidatesView({
               disabled={pending || !c.present}
               onClick={() => void toggle(c)}
             >
-              {pending ? "导入中…" : "导入并监听"}
+              {pending ? "导入中…" : autoListen ? "导入并监听" : "导入"}
             </button>
           )}
           <button
@@ -147,9 +151,17 @@ export default function HubCandidatesView({
             role="group"
             aria-label={`更多操作：${title}`}
           >
-            {status === "listening" && (
+            {autoListen && status === "listening" && (
               <button disabled={pending} onClick={() => void toggle(c)}>
                 停止监听
+              </button>
+            )}
+            {!autoListen && c.lineageId && (
+              <button
+                disabled={pending || offline || !c.present}
+                onClick={() => void syncCandidate(c)}
+              >
+                {pending ? "同步中…" : "同步更新"}
               </button>
             )}
             {status !== "listening" && c.lineageId && (
@@ -203,7 +215,8 @@ export default function HubCandidatesView({
             aria-pressed={candidateFilter === "listening"}
             onClick={() => setCandidateFilter("listening")}
           >
-            监听中 <small>{candidateCounts.listening}</small>
+            {autoListen ? "监听中" : "已导入"}{" "}
+            <small>{candidateCounts.listening}</small>
           </button>
           <button
             type="button"
@@ -307,7 +320,7 @@ export default function HubCandidatesView({
                   {group.listeningCount > 0 && (
                     <span
                       className="candidate-group-active"
-                      title={`${group.listeningCount} 个监听中`}
+                      title={`${group.listeningCount} 个${autoListen ? "监听中" : "已导入"}`}
                     />
                   )}
                   <span className="candidate-group-count">

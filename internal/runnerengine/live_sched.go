@@ -270,6 +270,9 @@ func (l *LiveSync) leasedStates(snap lineage.Snapshot) []lineage.State {
 	var states []lineage.State
 	for _, s := range snap.States {
 		if s.Lease != nil && s.Lease.Runtime == snap.Runtime {
+			if !l.autoListen && s.Lease.Mode == "observed" {
+				continue
+			}
 			states = append(states, s)
 		}
 	}

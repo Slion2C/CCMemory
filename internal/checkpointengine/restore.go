@@ -52,6 +52,18 @@ func checkBindingAgainstManifest(c *lineage.CodeBinding, m codecheckpoint.Manife
 	if c.CheckpointID != checkpointID || (m.CheckpointID != "" && c.CheckpointID != m.CheckpointID) {
 		return fmt.Errorf("%w: 绑定的检查点与清单不符", errCodeRestore)
 	}
+	// Empty and "git" are the same legacy kind.
+	bindingKind := c.Kind
+	if bindingKind == "" {
+		bindingKind = codecheckpoint.KindGit
+	}
+	manifestKind := m.Kind
+	if manifestKind == "" {
+		manifestKind = codecheckpoint.KindGit
+	}
+	if bindingKind != manifestKind {
+		return fmt.Errorf("%w: 代码类型与清单不符", errCodeRestore)
+	}
 	switch {
 	case c.SnapshotSHA != m.SnapshotSHA:
 		return fmt.Errorf("%w: 快照提交与清单不符", errCodeRestore)
@@ -65,6 +77,13 @@ func checkBindingAgainstManifest(c *lineage.CodeBinding, m codecheckpoint.Manife
 		return fmt.Errorf("%w: 排除规则与清单不符", errCodeRestore)
 	}
 	return nil
+}
+
+// isGitWorktree reports whether dir is already inside a Git worktree.
+func isGitWorktree(ctx context.Context, dir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	hideRestoreCommand(cmd)
+	return cmd.Run() == nil
 }
 
 // restoreCodeFiles restores the code snapshot described by manifestPath and bundlePath
@@ -95,11 +114,14 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 	if err := os.MkdirAll(attempts, 0o700); err != nil {
 		return Attempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".git")); errors.Is(err, os.ErrNotExist) {
-		cmd := exec.CommandContext(ctx, "git", "init", "-q", repo)
-		hideRestoreCommand(cmd)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return Attempt{}, fmt.Errorf("%w: scratch 仓库初始化失败：%v %s", errCodeRestore, err, out)
+	directory := m.Kind == codecheckpoint.KindDirectory
+	if !directory {
+		if _, err := os.Stat(filepath.Join(repo, ".git")); errors.Is(err, os.ErrNotExist) {
+			cmd := exec.CommandContext(ctx, "git", "init", "-q", repo)
+			hideRestoreCommand(cmd)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return Attempt{}, fmt.Errorf("%w: scratch 仓库初始化失败：%v %s", errCodeRestore, err, out)
+			}
 		}
 	}
 
@@ -128,14 +150,22 @@ func restoreCodeFiles(ctx context.Context, dataDir, checkpointID string, manifes
 		removeAttempt(ctx, repo, attempt)
 		return Attempt{}, fmt.Errorf("%w: %v", errCodeRestore, err)
 	}
-	res, err := codecheckpoint.Restore(ctx, codecheckpoint.RestoreRequest{
-		TargetRoot: repo, BundlePath: bundlePath, Manifest: m, WorktreePath: attempt.wt,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	if err := checkWorktreeMatches(res.WorktreePath, m); err != nil {
-		return fail(err)
+	if directory {
+		if _, err := codecheckpoint.RestoreDirectory(ctx, codecheckpoint.RestoreDirectoryRequest{
+			Target: attempt.wt, BundlePath: bundlePath, Manifest: m,
+		}); err != nil {
+			return fail(err)
+		}
+	} else {
+		res, err := codecheckpoint.Restore(ctx, codecheckpoint.RestoreRequest{
+			TargetRoot: repo, BundlePath: bundlePath, Manifest: m, WorktreePath: attempt.wt,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		if err := checkWorktreeMatches(res.WorktreePath, m); err != nil {
+			return fail(err)
+		}
 	}
 	if err := writeAttemptState(attempt, attemptCodeOK); err != nil {
 		return fail(err)
@@ -309,6 +339,15 @@ func RestoreBound(ctx context.Context, download func(context.Context, string, st
 	}
 	bPath = verifiedBundle
 	if err := codecheckpoint.Verify(ctx, codecheckpoint.Package{Manifest: m, ManifestPath: mPath, BundlePath: bPath}); err != nil {
+		return err
+	}
+	if m.Kind == codecheckpoint.KindDirectory || !isGitWorktree(ctx, cwd) {
+		// A plain target cannot import a Git bundle ref. Extract the snapshot
+		// tree instead, so a Git checkpoint still restores its files across
+		// Runners without silently creating a .git directory.
+		_, err := codecheckpoint.RestoreDirectory(ctx, codecheckpoint.RestoreDirectoryRequest{
+			Target: cwd, BundlePath: bPath, Manifest: m,
+		})
 		return err
 	}
 	return gitcheckpoint.UpdateBundle(ctx, cwd, bPath, m.RefName, m.SnapshotSHA)

@@ -123,6 +123,10 @@ func TestCaptureBaselinePreservesDistinctCaptureIdentityAtSameHead(t *testing.T)
 		cp, err := capture(ctx, r, mode)
 		if err == nil {
 			cp.ID = ids[calls]
+			if cp.Code != nil {
+				// The code binding is part of the checkpoint identity.
+				cp.Code.CheckpointID = cp.ID
+			}
 			calls++
 		}
 		return cp, err

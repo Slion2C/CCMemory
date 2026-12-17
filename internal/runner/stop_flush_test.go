@@ -256,7 +256,7 @@ func TestManualSaveFlushesTailWhileStepDefers(t *testing.T) {
 	configureProtocolCapture(t, p, tr, p.Source.(protocolSource).item)
 	file := sessionFile(t, p)
 	appendToolRecord(t, file)
-	if _, err := tr.service.RequestCheckpoint(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "save-deferred"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "save-deferred", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Step(ctx, "token"); err != nil {

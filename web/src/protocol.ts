@@ -37,12 +37,14 @@ export const FRAME_SIZE = "size";
 export const FRAME_INPUT = "input";
 export const FRAME_REPLAY = "replay";
 
-/** Worker's authoritative answer for one browser. */
+/** Worker's authoritative answer for one browser. Browsers may set `preempt`
+ * when asking to take the single-writer lease from another attached window. */
 export type ModeFrame = {
   type: "mode";
   writable: boolean;
   writer: boolean;
   reason?: string;
+  preempt?: boolean;
 };
 
 /** The size actually applied to the shared PTY. */
@@ -94,6 +96,11 @@ export function sizeRequest(cols: number, rows: number): SizeFrame {
 }
 
 /** Build the explicit input-mode request the user triggers. */
-export function modeRequest(writable: boolean): ModeFrame {
-  return { type: "mode", writable, writer: false };
+export function modeRequest(writable: boolean, preempt = false): ModeFrame {
+  return {
+    type: "mode",
+    writable,
+    writer: false,
+    ...(preempt ? { preempt: true } : {}),
+  };
 }

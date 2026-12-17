@@ -107,6 +107,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 		DataDir: cfg.DataDir, HubURL: cfg.HubURL,
 		Agents: cfg.Agents, State: cfg.State,
 		CheckpointRestorer: cfg.CheckpointRestorer,
+		AutoListen:         cfg.AutoListen,
 	}, client.Protocol, protocolSource, cfg.Transport, cfg.Executor, schedule)
 	// Bodies wait for the live worker's delta schedule only when that worker runs.
 	// Otherwise canonical history would never advance.
@@ -119,7 +120,7 @@ func (e *Engine) Run(ctx context.Context) (runErr error) {
 			DataDir: cfg.DataDir, HubURL: cfg.HubURL, Agents: cfg.Agents, State: cfg.State,
 			DeltaInterval: cfg.DeltaInterval, DeltaBytesPerHour: cfg.DeltaBytesPerHour,
 			LiveBootstrap: cfg.LiveBootstrap, CanonicalInterval: cfg.CanonicalInterval,
-			LiveProjection: cfg.LiveProjection,
+			LiveProjection: cfg.LiveProjection, AutoListen: cfg.AutoListen,
 		}, client.Protocol, protocolSource, cfg.Transport, cfg.Adapters)
 		client.Protocol.Live = live.Offer
 		go live.Run(liveCtx)

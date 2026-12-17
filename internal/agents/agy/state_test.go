@@ -239,6 +239,69 @@ func TestPrepareDerivedMatchesRenderPackageWithoutSummary(t *testing.T) {
 	}
 }
 
+func TestRestorePackageRewritesCWDWhenReplacingExisting(t *testing.T) {
+	home := t.TempDir()
+	casDir := t.TempDir()
+	id := "77777777-7777-4777-8777-777777777777"
+	srcCWD := canonicalAgentDir(t, filepath.Join(t.TempDir(), "src-repo"))
+	dstCWD := canonicalAgentDir(t, filepath.Join(t.TempDir(), "dst-repo"))
+
+	createTestConversationDB(t, home, id, srcCWD)
+	writeTestNativeTranscript(t, home, id, []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-09T14:00:00Z","content":"hello"}`,
+	})
+
+	state := State{Runner: stubRunner{version: "1.5.27", models: "gemini\tGemini\n"}}
+	res, err := state.ExportPackage(context.Background(), sessions.Session{
+		ID:    id,
+		Key:   sessions.Key(Agent, id),
+		Agent: Agent,
+		Home:  home,
+		CWD:   srcCWD,
+		Title: "hello",
+	}, func(_ context.Context, src, _ string) (string, error) {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(data)
+		digest := hex.EncodeToString(sum[:])
+		return digest, os.WriteFile(filepath.Join(casDir, digest), data, 0o600)
+	})
+	if err != nil {
+		t.Fatalf("ExportPackage: %v", err)
+	}
+	pkgPath := filepath.Join(casDir, res.Manifest.Files[0].SHA256)
+	staged := agentstate.Staged{
+		Root:  casDir,
+		Files: map[string]string{packageLogicalPath: pkgPath},
+	}
+
+	// Same steps + different target CWD must not be treated as identical when ReplaceExisting is false.
+	if err := state.RestorePackage(context.Background(), staged, agentstate.Target{
+		Home: home,
+		CWD:  dstCWD,
+	}); err == nil {
+		t.Fatal("RestorePackage with different CWD and ReplaceExisting=false succeeded, want collision error")
+	}
+
+	// With ReplaceExisting=true, the DB workspace URI is updated to dstCWD.
+	if err := state.RestorePackage(context.Background(), staged, agentstate.Target{
+		Home:            home,
+		CWD:             dstCWD,
+		ReplaceExisting: true,
+	}); err != nil {
+		t.Fatalf("RestorePackage(ReplaceExisting=true): %v", err)
+	}
+	gotURI, _, err := readConversationMetadata(nativeConversationDBPath(home, id))
+	if err != nil {
+		t.Fatalf("readConversationMetadata: %v", err)
+	}
+	if got := fileURIToPath(gotURI); filepath.Clean(got) != filepath.Clean(dstCWD) {
+		t.Fatalf("restored CWD = %q, want %q", got, dstCWD)
+	}
+}
+
 // canonicalAgentDir creates a directory and resolves the short 8.3 path some
 // Windows CI temp directories use, so restored and expected paths compare equal.
 func canonicalAgentDir(t *testing.T, path string) string {

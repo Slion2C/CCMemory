@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { SquareTerminal, X } from "lucide-react";
 import { agentName, type AgentInfo, type DeviceInfo } from "./api";
+import GitInitWizard from "./GitInitWizard";
 import HubConversation from "./HubConversation";
 import HubRunStatusBar, { type Act } from "./HubRunStatusBar";
 import HubSessionHistory from "./HubSessionHistory";
@@ -17,6 +18,7 @@ import type { Catalog } from "./ProjectWorkspaces";
 import {
   connectOnlyState,
   parentKindLabel,
+  runnerStartReadiness,
   sessionTitle,
   type Candidate,
   type ClientPolicyState,
@@ -27,6 +29,14 @@ import {
 } from "./hubWorkspaceModel";
 
 type Tab = "conversation" | "terminal" | "history";
+
+const EMPTY_INPUT_STATE: TerminalInputState = {
+  connection: "connecting",
+  writable: false,
+  writer: false,
+  reason: "",
+  modePending: false,
+};
 
 type SessionTabsProps = {
   view: View;
@@ -39,11 +49,16 @@ type SessionTabsProps = {
   pendingMessages: PendingHubMessage[];
   updatePendingMessages: (update: PendingMessagesUpdate) => void;
   onStart: () => void | Promise<unknown>;
+  /** Terminal input state is owned by the detail body so the run status row can
+   * show write permission; the tab strip only renders the terminal. */
+  inputState: TerminalInputState;
+  inputApi: TerminalInputApi | null;
+  onInputApi: (api: TerminalInputApi | null) => void;
+  onInputState: (state: TerminalInputState) => void;
 };
 
-/** The conversation/terminal/history tab strip. It owns the live terminal input
- * state, so a high-frequency input-state update re-renders only this pane and
- * never the workspace container or its catalog column. */
+/** The conversation/terminal/history tab strip. The live terminal input state
+ * is lifted to the detail body, which renders the top status row. */
 function SessionTabs({
   view,
   run,
@@ -55,30 +70,13 @@ function SessionTabs({
   pendingMessages,
   updatePendingMessages,
   onStart,
+  inputState,
+  inputApi,
+  onInputApi,
+  onInputState,
 }: SessionTabsProps) {
   const terminalLive = !!run && ["running", "initializing"].includes(run.state);
   const terminalIdle = tab === "terminal" && !terminalLive;
-  const [terminalInputApi, setTerminalInputApi] =
-    useState<TerminalInputApi | null>(null);
-  const [terminalInputState, setTerminalInputState] =
-    useState<TerminalInputState>({
-      connection: "connecting",
-      writable: false,
-      writer: false,
-      reason: "",
-      modePending: false,
-    });
-  useEffect(() => {
-    if (terminalLive) return;
-    setTerminalInputApi(null);
-    setTerminalInputState({
-      connection: "connecting",
-      writable: false,
-      writer: false,
-      reason: "",
-      modePending: false,
-    });
-  }, [terminalLive]);
   return (
     <>
       <div className="panel-tabs">
@@ -119,8 +117,9 @@ function SessionTabs({
               launchId={run.id}
               remotePath={`/api/hub/executions/${encodeURIComponent(view.id)}/terminal`}
               hidden={tab !== "terminal"}
-              onInputApi={setTerminalInputApi}
-              onInputState={setTerminalInputState}
+              compact
+              onInputApi={onInputApi}
+              onInputState={onInputState}
             />
           </div>
         )}
@@ -133,8 +132,8 @@ function SessionTabs({
             runId={run?.id}
             agentLabel={agentName(view.agent)}
             connectOnly={connectOnly}
-            inputState={terminalInputState}
-            inputApi={terminalInputApi}
+            inputState={inputState}
+            inputApi={inputApi}
             onOpenTerminal={() => setTab("terminal")}
             onStart={onStart}
             pending={pendingMessages}
@@ -188,8 +187,6 @@ type Props = {
   policyState: ClientPolicyState;
   policyError: string;
   toggleRemoteOnly: () => void;
-  fullscreen: boolean;
-  onToggleFullscreen: () => void;
   revealStartPanel: () => void;
   remove: () => void;
   act: Act;
@@ -247,8 +244,6 @@ export default function HubSessionDetail({
   policyState,
   policyError,
   toggleRemoteOnly,
-  fullscreen,
-  onToggleFullscreen,
   revealStartPanel,
   remove,
   act,
@@ -266,10 +261,60 @@ export default function HubSessionDetail({
   onOpenSettings,
   onCloseSettings,
 }: Props) {
-  const [tab, setTab] = useState<Tab>("conversation");
+  // Terminal first: opening a session lands on the live PTY when it is
+  // running, matching the local SessionPanel. 对话 and 历史 stay one click
+  // away as explicit second views.
+  const [tab, setTab] = useState<Tab>("terminal");
   // Run details, diagnostics, checkpoints, copies and deletion are progressive
   // disclosure: one entry in the merged status row opens this dialog.
   const [toolsOpen, setToolsOpen] = useState(false);
+  // The terminal lives in the tab pane, but its input state drives the write
+  // permission and takeover affordance in the status row, so the detail body
+  // owns it.
+  const [terminalInputApi, setTerminalInputApi] =
+    useState<TerminalInputApi | null>(null);
+  const [terminalInputState, setTerminalInputState] =
+    useState<TerminalInputState>(EMPTY_INPUT_STATE);
+  const [gitInitTarget, setGitInitTarget] = useState<{
+    deviceId: string;
+    path: string;
+  } | null>(null);
+  const [gitInitDone, setGitInitDone] = useState("");
+  const terminalLive = !!run && ["running", "initializing"].includes(run.state);
+  useEffect(() => {
+    if (terminalLive) return;
+    setTerminalInputApi(null);
+    setTerminalInputState({ ...EMPTY_INPUT_STATE });
+  }, [terminalLive]);
+  // One-click "checkpoint then start": when the chosen Runner lacks a local
+  // copy and the latest checkpoint lags, capture from an online source Runner
+  // first and launch automatically once restorable.
+  const [autoStart, setAutoStart] = useState<{
+    target: string;
+    sourceName: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!autoStart) return;
+    if (live || pending) {
+      setAutoStart(null);
+      return;
+    }
+    if (v.state.checkpointRequest?.stage === "FAILED") {
+      setAutoStart(null);
+      return;
+    }
+    if (v.state.restorable && !v.state.checkpointRequest) {
+      setAutoStart(null);
+      void act("start");
+    }
+  }, [
+    act,
+    autoStart,
+    live,
+    pending,
+    v.state.checkpointRequest,
+    v.state.restorable,
+  ]);
   useEffect(() => {
     if (!toolsOpen) return;
     const key = (event: KeyboardEvent) => {
@@ -287,12 +332,122 @@ export default function HubSessionDetail({
   const targetBlocked =
     !!selectedDevice &&
     (selectedDevice.online === false || selectedDevice.status === "revoked");
+  const relocatingWorkspace = workspaceValue === "worktree";
+  // The workspace the operator actually selected. "default" is the recorded
+  // continuation directory and may be a Runner-managed workspace created by an
+  // earlier launch, which is not the native session's own directory.
+  const selectedWorkspacePath = manualWorkspace
+    ? workspacePath.trim()
+    : workspaceChoices.find((choice) => choice.value === workspaceValue)?.path;
+  const nativeCwdFor = (deviceId: string) =>
+    candidates.find(
+      (candidate) =>
+        candidate.deviceId === deviceId &&
+        candidate.lineageId === v.id &&
+        candidate.present,
+    )?.cwd ??
+    (v.workspace?.deviceId === deviceId ? v.workspace.cwd : undefined);
+  // A selected workspace whose catalog entry is a plain directory is the
+  // guided Git-init target. A successful init hides the reminder immediately;
+  // the catalog report then confirms the repository kind.
+  const normalizedWorkspacePath = (value: string) =>
+    value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const selectedCatalogWorkspace = selectedWorkspacePath
+    ? Object.values(catalog.workspaces).find(
+        (workspace) =>
+          workspace.deviceId === (target || effectiveTarget) &&
+          normalizedWorkspacePath(workspace.path) ===
+            normalizedWorkspacePath(selectedWorkspacePath),
+      )
+    : undefined;
+  const gitInitWorkspace =
+    admin &&
+    !live &&
+    !pending &&
+    selectedCatalogWorkspace?.kind === "directory" &&
+    selectedCatalogWorkspace.status === "available" &&
+    gitInitDone !==
+      `${selectedCatalogWorkspace.deviceId}:${selectedCatalogWorkspace.path}`
+      ? selectedCatalogWorkspace
+      : undefined;
+  // Which device currently holds workspace files. The catalog reports a
+  // bounded count for non-Git directories; a source with files can capture the
+  // checkpoint that a different Runner needs.
+  const workspaceContentFor = (deviceId: string, path: string) =>
+    Object.values(catalog.workspaces).find(
+      (workspace) =>
+        workspace.deviceId === deviceId &&
+        normalizedWorkspacePath(workspace.path) ===
+          normalizedWorkspacePath(path),
+    );
+  const contentSources = Object.entries(v.state.deviceWorkspaces ?? {})
+    .map(([deviceId, path]) => ({
+      deviceId,
+      path,
+      files: workspaceContentFor(deviceId, path)?.files ?? 0,
+      online: devices.find((device) => device.id === deviceId)?.online !== false,
+    }))
+    .filter((source) => source.files > 0);
+  const targetId = target || effectiveTarget;
+  const sourceElsewhere = contentSources.find(
+    (source) => source.deviceId !== targetId,
+  );
+  const targetHasContent = contentSources.some(
+    (source) => source.deviceId === targetId,
+  );
+  const restorableCheckpoint =
+    v.state.restorable && v.state.restorableCheckpoint
+      ? v.state.checkpoints?.[v.state.restorableCheckpoint]
+      : undefined;
+  const noFileSnapshot =
+    admin &&
+    !live &&
+    !pending &&
+    !!restorableCheckpoint &&
+    !restorableCheckpoint.workspace &&
+    !restorableCheckpoint.code;
+  const readinessForDevice = (deviceId: string) =>
+    runnerStartReadiness(v, deviceId, devices, {
+      relocatingWorkspace,
+      workspacePath: selectedWorkspacePath,
+      nativeCwd: nativeCwdFor(deviceId),
+    });
+  const selectedReadiness = target ? readinessForDevice(target) : undefined;
+  // A failed start clears the picker but keeps the run's Runner in
+  // effectiveTarget. The retry and its checkpoint hint must follow that Runner,
+  // not an empty picker.
+  const retryTarget = target || effectiveTarget;
+  const retryReadiness = retryTarget
+    ? readinessForDevice(retryTarget)
+    : undefined;
+  const startWithAutoCheckpoint = async (
+    deviceId = retryTarget,
+  ): Promise<boolean> => {
+    const readiness = deviceId
+      ? readinessForDevice(deviceId)
+      : selectedReadiness;
+    if (readiness?.kind === "needs_checkpoint_online") {
+      setAutoStart({
+        target: deviceId,
+        sourceName: readiness.sourceDeviceName || "源 Runner",
+      });
+      const ok = await act("checkpoint");
+      if (!ok) setAutoStart(null);
+      return ok;
+    }
+    return await act("start");
+  };
   const workspaceLabel = manualWorkspace
     ? "指定本地仓库"
     : (workspaceChoices.find((choice) => choice.value === workspaceValue)
         ?.label ?? "工作区");
   const canStart =
-    !!target && !targetBlocked && !busy && !unknown && !missingPath;
+    !!target &&
+    !targetBlocked &&
+    !busy &&
+    !unknown &&
+    !missingPath &&
+    selectedReadiness?.kind !== "needs_checkpoint_offline";
   const operations =
     admin && !live && !pending
       ? {
@@ -303,25 +458,177 @@ export default function HubSessionDetail({
             ? "确认异常恢复"
             : !target || targetBlocked
               ? "选择 Runner"
-              : "启动会话",
-          startDisabled: busy || unknown || missingPath,
+              : selectedReadiness?.kind === "needs_checkpoint_online"
+                ? "保存检查点并启动"
+                : selectedReadiness?.kind === "needs_checkpoint_offline"
+                  ? "需源 Runner 上线"
+                  : "启动会话",
+          startDisabled:
+            busy ||
+            unknown ||
+            missingPath ||
+            selectedReadiness?.kind === "needs_checkpoint_offline",
           onSettings: onOpenSettings,
           onStart: () => {
             if (!canStart) {
               onOpenSettings();
               return;
             }
-            void act("start");
+            void startWithAutoCheckpoint();
           },
+          target,
+          runnerOptions: devices.map((device) => {
+            const readiness = readinessForDevice(device.id);
+            const unsupported =
+              !!device.os && device.os !== "windows" && device.os !== "linux";
+            const detail =
+              device.status === "revoked"
+                ? "已撤销"
+                : device.online === false
+                  ? "离线"
+                  : unsupported
+                    ? "暂不支持受管执行"
+                    : (readiness?.optionSuffix ?? "").replace(/^ · /, "");
+            return {
+              id: device.id,
+              name: device.name || device.id,
+              detail,
+              disabled:
+                device.online === false ||
+                device.status === "revoked" ||
+                unsupported,
+              title: readiness?.hint || undefined,
+            };
+          }),
+          onTarget: setTarget,
         }
       : undefined;
+  const canQuickCheckpointRetry =
+    admin &&
+    !live &&
+    !pending &&
+    !!run?.failure &&
+    (run.failure.message || run.failure.reason || "").includes(
+      "checkpoint_lag",
+    ) &&
+    retryReadiness?.kind === "needs_checkpoint_online";
   return (
     <>
-      <div className="hub-title">
-        <span className={`agent-badge ${v.agent}`}>{agentName(v.agent)}</span>
-        <h2>{sessionTitle(v)}</h2>
+      <div className="hub-header">
+        <div className="hub-heading">
+          <div className="hub-title">
+            <span className={`agent-badge ${v.agent}`}>
+              {agentName(v.agent)}
+            </span>
+            <h2>{sessionTitle(v)}</h2>
+          </div>
+          <p className="hub-id">{v.id}</p>
+        </div>
+        <HubRunStatusBar
+          run={run}
+          admin={admin}
+          busy={busy}
+          live={live}
+          pending={pending}
+          checkpointRequest={v.state.checkpointRequest}
+          syncRequest={v.state.syncRequest}
+          canSaveCheckpoint={
+            !!v.copies.length || v.state.historyHead.recordCount > 0
+          }
+          canSync={
+            !connectOnly &&
+            (!!v.copies.length ||
+              v.state.historyHead.recordCount > 0 ||
+              candidates.some((c) => c.lineageId === v.id))
+          }
+          deviceName={deviceName}
+          act={act}
+          inputState={terminalLive ? terminalInputState : undefined}
+          onRequestInput={
+            terminalLive && terminalInputApi
+              ? () => void terminalInputApi.requestControl("user")
+              : undefined
+          }
+          revealStartPanel={revealStartPanel}
+          onOpenTools={() => setToolsOpen(true)}
+          operations={operations}
+          autoStartMessage={
+            autoStart
+              ? `正在从 ${autoStart.sourceName} 自动保存检查点，完成后将自动在 ${deviceName(autoStart.target)} 启动…`
+              : undefined
+          }
+          onCancelAutoStart={autoStart ? () => setAutoStart(null) : undefined}
+          onCheckpointAndRetry={
+            canQuickCheckpointRetry
+              ? () => void startWithAutoCheckpoint()
+              : undefined
+          }
+        />
       </div>
-      <p className="hub-id">{v.id}</p>
+      {gitInitWorkspace && (
+        <p className="hub-git-init-hint" role="status">
+          <span>非 Git 工作区 · 已启用目录快照</span>
+          <button
+            type="button"
+            data-testid="hub-git-init"
+            onClick={() =>
+              setGitInitTarget({
+                deviceId: gitInitWorkspace.deviceId,
+                path: gitInitWorkspace.path,
+              })
+            }
+          >
+            初始化 Git（推荐）
+          </button>
+        </p>
+      )}
+      {noFileSnapshot && (
+        <p
+          className="hub-git-init-hint hub-no-file-snapshot"
+          role="alert"
+          data-testid="hub-no-file-snapshot"
+        >
+          <span>
+            当前检查点没有文件快照；在另一台 Runner 启动时工作区将为空。
+          </span>
+          {sourceElsewhere && (
+            <button
+              type="button"
+              data-testid="hub-save-source-checkpoint"
+              onClick={() =>
+                void act("checkpoint", false, undefined, undefined, {
+                  deviceId: sourceElsewhere.deviceId,
+                })
+              }
+            >
+              在 {deviceName(sourceElsewhere.deviceId)} 保存检查点
+            </button>
+          )}
+        </p>
+      )}
+      {!noFileSnapshot && sourceElsewhere && !targetHasContent && (
+        <p
+          className="hub-git-init-hint hub-source-hint"
+          role="status"
+          data-testid="hub-source-hint"
+        >
+          <span>
+            文件在 {deviceName(sourceElsewhere.deviceId)} 的工作区（
+            {sourceElsewhere.files} 个）
+          </span>
+          <button
+            type="button"
+            data-testid="hub-save-source-checkpoint"
+            onClick={() =>
+              void act("checkpoint", false, undefined, undefined, {
+                deviceId: sourceElsewhere.deviceId,
+              })
+            }
+          >
+            在那台 Runner 保存检查点
+          </button>
+        </p>
+      )}
       {connectOnly && (
         <div
           className="hub-connect-only"
@@ -383,30 +690,27 @@ export default function HubSessionDetail({
           policyError={policyError}
           onToggleRemoteOnly={toggleRemoteOnly}
           act={act}
+          onStartLaunch={startWithAutoCheckpoint}
+          readinessForDevice={readinessForDevice}
+          selectedReadiness={selectedReadiness}
+          nonGitWorkspace={!!gitInitWorkspace}
+          onInitGit={
+            gitInitWorkspace
+              ? () => {
+                  onCloseSettings();
+                  setGitInitTarget({
+                    deviceId: gitInitWorkspace.deviceId,
+                    path: gitInitWorkspace.path,
+                  });
+                }
+              : undefined
+          }
           setSelected={setSelected}
           setCreating={setCreating}
           settingsOpen={settingsOpen}
           onCloseSettings={onCloseSettings}
         />
       )}
-      <HubRunStatusBar
-        run={run}
-        admin={admin}
-        busy={busy}
-        live={live}
-        pending={pending}
-        fullscreen={fullscreen}
-        checkpointRequest={v.state.checkpointRequest}
-        canSaveCheckpoint={
-          !!v.copies.length || v.state.historyHead.recordCount > 0
-        }
-        deviceName={deviceName}
-        act={act}
-        onToggleFullscreen={onToggleFullscreen}
-        revealStartPanel={revealStartPanel}
-        onOpenTools={() => setToolsOpen(true)}
-        operations={operations}
-      />
       {unknown && admin && (
         <div className="hub-recovery-banner" role="status">
           <div>
@@ -452,6 +756,10 @@ export default function HubSessionDetail({
         pendingMessages={pendingMessages}
         updatePendingMessages={updatePendingMessages}
         onStart={() => act("start")}
+        inputState={terminalInputState}
+        inputApi={terminalInputApi}
+        onInputApi={setTerminalInputApi}
+        onInputState={setTerminalInputState}
       />
       {toolsOpen && (
         <div
@@ -506,6 +814,24 @@ export default function HubSessionDetail({
             </div>
           </section>
         </div>
+      )}
+      {gitInitTarget && (
+        <GitInitWizard
+          deviceId={gitInitTarget.deviceId}
+          deviceName={deviceName(gitInitTarget.deviceId)}
+          path={gitInitTarget.path}
+          onClose={() => setGitInitTarget(null)}
+          onInitialized={async () => {
+            setGitInitDone(
+              `${gitInitTarget.deviceId}:${gitInitTarget.path}`,
+            );
+            // Freeze the initialized workspace immediately so its files are
+            // protected before the operator switches Runners.
+            await act("checkpoint", false, undefined, undefined, {
+              deviceId: gitInitTarget.deviceId,
+            });
+          }}
+        />
       )}
     </>
   );

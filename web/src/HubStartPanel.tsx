@@ -1,4 +1,7 @@
-import { Play } from "lucide-react";
+import { useState } from "react";
+import { FolderOpen, Play } from "lucide-react";
+import type { RunnerStartReadiness } from "./hubWorkspaceModel";
+import RunnerDirectoryPicker from "./RunnerDirectoryPicker";
 
 export type StartDevice = {
   id: string;
@@ -41,6 +44,10 @@ export default function HubStartPanel({
   onWorkspacePath,
   deviceName,
   candidates,
+  readinessForDevice,
+  selectedReadiness,
+  nonGitWorkspace,
+  onInitGit,
 }: {
   devices: StartDevice[];
   target: string;
@@ -57,17 +64,28 @@ export default function HubStartPanel({
   onWorkspacePath: (value: string) => void;
   deviceName: (id?: string) => string;
   candidates: StartCandidate[];
+  readinessForDevice?: (deviceId: string) => RunnerStartReadiness;
+  selectedReadiness?: RunnerStartReadiness;
+  /** The selected workspace is a plain directory; snapshots are automatic but
+   * a Git repository is recommended. */
+  nonGitWorkspace?: boolean;
+  onInitGit?: () => void;
 }) {
+  const [pickerOpen, setPickerOpen] = useState(false);
   const selected = devices.find((device) => device.id === target);
   const targetBlocked =
     !!selected && (selected.online === false || selected.status === "revoked");
+  const checkpointOffline =
+    selectedReadiness?.kind === "needs_checkpoint_offline";
+  const needsAutoCheckpoint =
+    selectedReadiness?.kind === "needs_checkpoint_online";
   // Starting is never implicit: an empty or unusable target must be chosen
   // again, even when the only Runner is the obvious one.
   const startHint = !target
     ? "请先选择执行 Runner，选择后才能启动。"
     : targetBlocked
       ? "所选 Runner 已离线或被撤销，请重新选择。"
-      : "";
+      : selectedReadiness?.hint || "";
   return (
     <div className="hub-start" data-testid="hub-start-panel">
       <div className="hub-start-controls">
@@ -95,20 +113,41 @@ export default function HubStartPanel({
                   ? " · 离线"
                   : device.os !== "windows" && device.os !== "linux"
                     ? " · 暂不支持受管执行"
-                    : ""}
+                    : (readinessForDevice?.(device.id)?.optionSuffix ?? "")}
               </option>
             ))}
           </select>
         </label>
         <button
           className="primary hub-start-action"
-          disabled={busy || !target || targetBlocked || unknown || missingPath}
+          disabled={
+            busy ||
+            !target ||
+            targetBlocked ||
+            unknown ||
+            missingPath ||
+            checkpointOffline
+          }
           onClick={onStart}
         >
           <Play size={15} />
-          {unknown ? "需先确认异常恢复" : "在所选 Runner 启动"}
+          {unknown
+            ? "需先确认异常恢复"
+            : checkpointOffline
+              ? "需源 Runner 上线同步检查点"
+              : needsAutoCheckpoint
+                ? "保存检查点并启动"
+                : "在所选 Runner 启动"}
         </button>
       </div>
+      {nonGitWorkspace && onInitGit && (
+        <p className="panel-hint hub-start-git-hint" role="status">
+          非 Git 工作区 · 将使用目录快照
+          <button type="button" onClick={onInitGit}>
+            初始化 Git
+          </button>
+        </p>
+      )}
       {startHint && !unknown && (
         <p
           className="panel-hint hub-start-hint"
@@ -187,13 +226,29 @@ export default function HubStartPanel({
             {manualWorkspace && (
               <label className="workspace-path">
                 {deviceName(target)} 上的仓库绝对路径
-                <input
-                  value={workspacePath}
-                  onChange={(event) => onWorkspacePath(event.target.value)}
-                  list="runner-workspace-paths"
-                  placeholder="例如 D:\projects\repo"
-                  disabled={busy}
-                />
+                <div className="workspace-path-row">
+                  <input
+                    value={workspacePath}
+                    onChange={(event) => onWorkspacePath(event.target.value)}
+                    list="runner-workspace-paths"
+                    placeholder="例如 D:\projects\repo"
+                    disabled={busy}
+                  />
+                  <button
+                    type="button"
+                    className="project-browse-btn"
+                    disabled={busy || !selected?.online}
+                    title={
+                      selected?.online
+                        ? `浏览 ${deviceName(target)} 上的目录`
+                        : "Runner 离线，无法浏览目录"
+                    }
+                    onClick={() => setPickerOpen(true)}
+                  >
+                    <FolderOpen size={14} aria-hidden />
+                    浏览…
+                  </button>
+                </div>
                 <datalist id="runner-workspace-paths">
                   {[
                     ...new Set(
@@ -213,21 +268,33 @@ export default function HubStartPanel({
               </label>
             )}
             <p className="workspace-summary" role="status">
-              {manualWorkspace && !workspacePath.trim()
-                ? "请填写本地仓库路径。"
-                : workspaceValue === "auto"
-                  ? `将在 ${deviceName(target)} 上新建工作区。`
-                  : workspaceValue === "worktree"
-                    ? "将在新的独立 worktree 中运行，不携带原目录未提交修改。"
-                    : `将在 ${deviceName(target)} 上使用：${
-                        workspaceChoices.find(
-                          (choice) => choice.value === workspaceValue,
-                        )?.detail ?? ""
-                      }`}
+              {manualWorkspace
+                ? workspacePath.trim()
+                  ? `将在 ${deviceName(target)} 上使用：${workspacePath.trim()}`
+                  : "请填写本地仓库路径。"
+                : workspaceValue === "worktree"
+                  ? "将在新的独立 worktree 中运行，不携带原目录未提交修改。"
+                  : `将在 ${deviceName(target)} 上使用：${
+                      workspaceChoices.find(
+                        (choice) => choice.value === workspaceValue,
+                      )?.detail ?? ""
+                    }`}
             </p>
           </div>
         </>
       ) : null}
+      {pickerOpen && target && (
+        <RunnerDirectoryPicker
+          deviceId={target}
+          deviceName={deviceName(target)}
+          initialPath={workspacePath}
+          onSelect={(chosen) => {
+            onWorkspacePath(chosen);
+            setPickerOpen(false);
+          }}
+          onClose={() => setPickerOpen(false)}
+        />
+      )}
     </div>
   );
 }

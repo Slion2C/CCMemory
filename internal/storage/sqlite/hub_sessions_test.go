@@ -13,6 +13,7 @@ import (
 
 func TestHubDiscoverySelectionAndPersistentIdentity(t *testing.T) {
 	f := newProtocolFixture(t)
+	f.svc.AutoListen = true
 	f.clock.Store(time.Now().Unix())
 	ctx := context.Background()
 	admin := lineage.Caller{Principal: "admin", Admin: true}
@@ -87,7 +88,7 @@ func TestHubConcurrentStartsAndInitializationBinding(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			_, err := f.svc.RequestStart(ctx, admin, session.State.ID, "a", id, false, f.a.ID)
+			_, err := f.svc.StartInWorkspace(ctx, admin, session.State.ID, "a", id, false, f.a.ID, "C:/demo", false)
 			errs <- err
 		}(id)
 	}
@@ -114,7 +115,7 @@ func TestHubConcurrentStartsAndInitializationBinding(t *testing.T) {
 	if intent.State != "pending" {
 		t.Fatalf("start intent is not a pending Run: %+v", intent)
 	}
-	again, err := f.svc.RequestStart(ctx, admin, session.State.ID, "a", intent.ID, false, f.a.ID)
+	again, err := f.svc.StartInWorkspace(ctx, admin, session.State.ID, "a", intent.ID, false, f.a.ID, "C:/demo", false)
 	if err != nil || again.ID != intent.ID {
 		t.Fatal("lost start idempotency", err)
 	}
@@ -171,7 +172,7 @@ func TestHubPreparationFailureBeforeReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-broken", false, f.a.ID); err != nil {
+	if _, err = f.svc.StartInWorkspace(ctx, admin, session.State.ID, "a", "run-broken", false, f.a.ID, "C:/demo", false); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("run.fail", f.a)
@@ -210,7 +211,7 @@ func TestRuntimeReleaseSurvivesUnknownRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-unknown", false, f.a.ID); err != nil {
+	if _, err = f.svc.StartInWorkspace(ctx, admin, session.State.ID, "a", "run-unknown", false, f.a.ID, "C:/demo", false); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("run.fail", f.a)
@@ -248,7 +249,7 @@ func TestRuntimeReleaseRefusesInitializingRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.svc.RequestStart(ctx, admin, session.State.ID, "a", "run-initializing", false, f.a.ID); err != nil {
+	if _, err = f.svc.StartInWorkspace(ctx, admin, session.State.ID, "a", "run-initializing", false, f.a.ID, "C:/demo", false); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("init.reserve", f.a)
@@ -355,7 +356,7 @@ func TestHubDeleteSessionRefusesActivePendingUnknownAndParent(t *testing.T) {
 	}
 
 	pending, _ := f.svc.CreateSession(ctx, admin, "delete-pending", "pending", "claude")
-	if _, err := f.svc.RequestStart(ctx, admin, pending.State.ID, "a", "run-pending", false, f.a.ID); err != nil {
+	if _, err := f.svc.StartInWorkspace(ctx, admin, pending.State.ID, "a", "run-pending", false, f.a.ID, "C:/demo", false); err != nil {
 		t.Fatal(err)
 	}
 	reject(pending.State.ID, "pending")
@@ -367,7 +368,7 @@ func TestHubDeleteSessionRefusesActivePendingUnknownAndParent(t *testing.T) {
 	}
 
 	live, _ := f.svc.CreateSession(ctx, admin, "delete-live", "live", "claude")
-	if _, err := f.svc.RequestStart(ctx, admin, live.State.ID, "a", "run-live", false, f.a.ID); err != nil {
+	if _, err := f.svc.StartInWorkspace(ctx, admin, live.State.ID, "a", "run-live", false, f.a.ID, "C:/demo", false); err != nil {
 		t.Fatal(err)
 	}
 	q := f.q("init.reserve", f.a)

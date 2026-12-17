@@ -149,11 +149,11 @@ func TestProjectDefaultSharedBySessionsAndScopedPerProject(t *testing.T) {
 	if len(catalog.Projects) != 2 || len(catalog.Workspaces) != 2 {
 		t.Fatalf("catalog=%+v", catalog)
 	}
-	run, err := f.svc.StartInWorkspace(ctx, admin, "same-project", "a", "new-run", false, f.a.ID, "", false)
+	run, err := f.svc.StartInWorkspace(ctx, admin, "same-project", "a", "new-run", false, f.a.ID, "C:/demo", false)
 	if err != nil || run.WorkspacePath != "C:/demo" || run.WorkspaceID == "" {
 		t.Fatalf("run=%+v err=%v", run, err)
 	}
-	other, err := f.svc.StartInWorkspace(ctx, admin, "different-project", "a", "other-run", false, f.a.ID, "", false)
+	other, err := f.svc.StartInWorkspace(ctx, admin, "different-project", "a", "other-run", false, f.a.ID, "C:/other", false)
 	if err != nil || other.WorkspacePath != "C:/other" {
 		t.Fatalf("project defaults leaked: %+v %v", other, err)
 	}
@@ -190,12 +190,12 @@ func TestProjectForkDefaultsAliasesAndAuthorization(t *testing.T) {
 	if err := f.svc.ResolveBranch(ctx, admin, "x0", "child", "promote"); err != nil {
 		t.Fatal(err)
 	}
-	run, err := f.svc.StartInWorkspace(ctx, admin, "child", "a", "child-on-a", false, f.a.ID, "", false, lineage.WorkspaceSelection{Mode: "bound"})
+	run, err := f.svc.StartInWorkspace(ctx, admin, "child", "a", "child-on-a", false, f.a.ID, "C:/A/repo", false, lineage.WorkspaceSelection{Mode: "bound"})
 	if err != nil || run.WorkspacePath != "C:/A/repo" {
 		t.Fatalf("%+v %v", run, err)
 	}
 	// The original session may prepare concurrently in the same directory.
-	original, err := f.svc.StartInWorkspace(ctx, admin, "x0", "a", "original-on-a", false, f.a.ID, "", false)
+	original, err := f.svc.StartInWorkspace(ctx, admin, "x0", "a", "original-on-a", false, f.a.ID, "C:/A/repo", false)
 	if err != nil || original.WorkspaceID != run.WorkspaceID {
 		t.Fatalf("shared workspace blocked: %+v %v", original, err)
 	}
@@ -220,7 +220,7 @@ func TestProjectForkDefaultsAliasesAndAuthorization(t *testing.T) {
 	if err := f.svc.ChangeWorkspace(ctx, admin, cmd); err != nil {
 		t.Fatal(err)
 	}
-	replay, err := f.svc.StartInWorkspace(ctx, admin, "child", "a", "child-on-a", false, f.a.ID, "", false, lineage.WorkspaceSelection{Mode: "bound"})
+	replay, err := f.svc.StartInWorkspace(ctx, admin, "child", "a", "child-on-a", false, f.a.ID, "C:/A/repo", false, lineage.WorkspaceSelection{Mode: "bound"})
 	if err != nil || replay.WorkspacePath != run.WorkspacePath {
 		t.Fatalf("replay redirected: %+v %v", replay, err)
 	}
@@ -273,7 +273,7 @@ func TestIntegrationAbortRetryGetsNewReceiptAndUnblocksStart(t *testing.T) {
 	if r := f.state().Runs["attempt"]; r.AbortAttempt != 2 || r.AbortIntegration != "done" {
 		t.Fatalf("%+v", r)
 	}
-	if _, err := f.svc.StartInWorkspace(ctx, admin, "x0", "a", "after-abort", false, f.a.ID, "", false); err != nil {
+	if _, err := f.svc.StartInWorkspace(ctx, admin, "x0", "a", "after-abort", false, f.a.ID, "C:/A/repo", false); err != nil {
 		t.Fatal(err)
 	}
 }

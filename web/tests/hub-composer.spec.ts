@@ -136,6 +136,8 @@ async function mockHub(page: Page) {
 async function openSession(page: Page) {
   await page.goto(server.url);
   await page.getByRole("button", { name: /输入验收会话/ }).click();
+  // New sessions open on 终端; these protocol tests drive the 对话 view.
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(page.getByTestId("hub-composer")).toBeVisible();
   await expect(page.getByTestId("hub-composer-status")).toContainText(
     "终端已连接",
@@ -270,6 +272,54 @@ test("对话页自动获取输入锁并写入 PTY，切页签不重建连接", a
   );
 });
 
+test("终端连接后自动获取输入权并显示在状态栏", async ({ page }) => {
+  await mockHub(page);
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /输入验收会话/ }).click();
+  // 终端 is the default tab, so connecting requests the writer lease without a
+  // manual toolbar switch.
+  await expect
+    .poll(async () => {
+      const frames = await sentFrames(page);
+      return frames.some(
+        (frame) => typeof frame === "string" && frame.includes('"type":"mode"'),
+      );
+    })
+    .toBe(true);
+  await expect(page.getByTestId("hub-input-access")).toContainText("只读");
+  await emitMode(page, { writable: true, writer: true });
+  await expect(page.getByTestId("hub-input-access")).toContainText(
+    "网页可输入",
+  );
+});
+
+test("只读时点击状态栏提示抢占并发出 preempt 请求", async ({ page }) => {
+  await mockHub(page);
+  page.on("dialog", (dialog) => void dialog.accept());
+  await page.goto(server.url);
+  await page.getByRole("button", { name: /输入验收会话/ }).click();
+  // Another window already holds the writer lease.
+  await emitMode(page, { writable: true, writer: false });
+  const access = page.getByTestId("hub-input-access");
+  await expect(access).toContainText("另一窗口输入中 · 抢占");
+
+  await access.click();
+  // The normal acquire cannot steal the lease; after the operator confirms,
+  // the same request is re-sent with preempt=true.
+  await expect
+    .poll(async () => {
+      const frames = await sentFrames(page);
+      return frames.some(
+        (frame) =>
+          typeof frame === "string" &&
+          frame.includes('"preempt":true'),
+      );
+    })
+    .toBe(true);
+  await emitMode(page, { writable: true, writer: true });
+  await expect(access).toContainText("网页可输入");
+});
+
 test("initializing → running 不重建终端挂载与 WebSocket", async ({ page }) => {
   await mockHub(page);
   let runState = "initializing";
@@ -291,9 +341,12 @@ test("initializing → running 不重建终端挂载与 WebSocket", async ({ pag
   );
   await page.goto(server.url);
   await page.getByRole("button", { name: /输入验收会话/ }).click();
+  // Keep the 对话 view selected so the terminal renders in the background,
+  // which is the state this remount test inspects.
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(page.getByTestId("hub-composer")).toBeVisible();
   const runStateLabel = page.locator(".hub-run-state");
-  await expect(runStateLabel).toContainText("初始化中");
+  await expect(runStateLabel).toContainText("已就绪 · 等待首条消息");
   const terminal = page.locator(".hub-terminal-background .live-terminal");
   await expect(terminal).toBeAttached();
 
@@ -408,6 +461,7 @@ test("未运行的会话显示首句启动输入框", async ({ page }) => {
   );
   await page.goto(server.url);
   await page.getByRole("button", { name: /输入验收会话/ }).click();
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(page.getByTestId("hub-composer")).toHaveCount(0);
   await expect(page.getByTestId("hub-first-prompt")).toBeVisible();
   await expect(
@@ -547,26 +601,24 @@ test("待同步气泡不会跨会话串台或误消", async ({ page }) => {
 
   // The second session must start without the first session's echo.
   await page.getByRole("button", { name: /第二个会话/ }).click();
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(page.getByTestId("hub-composer")).toBeVisible();
   await expect(page.getByTestId("hub-pending-turn")).toHaveCount(0);
 
   // Returning to the first session restores its still-unsynced echo.
   await page.getByRole("button", { name: /输入验收会话/ }).click();
+  await page.getByRole("button", { name: "对话", exact: true }).click();
   await expect(page.getByTestId("hub-pending-turn")).toHaveCount(1);
   await expect(page.getByTestId("hub-pending-turn")).toContainText(
     "只在第一个会话",
   );
 });
 
-test("进入终端自动按可见视口调整一次，页内视口变化不重复调整", async ({
-  page,
-}) => {
+test("进入终端自动按可见视口调整，视口变化自动跟随", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 760 });
   await mockHub(page);
   await openSession(page);
-  // A read-only viewer also fits on entry; resizing does not require the input
-  // lock.
-  await emitMode(page, { writable: false, writer: false });
+  await emitMode(page, { writable: true, writer: true });
   await emitSize(page, 100, 30);
   const sizeFrames = async () =>
     (await sentFrames(page))
@@ -585,16 +637,11 @@ test("进入终端自动按可见视口调整一次，页内视口变化不重�
   expect(autoFitted.cols).toBeDefined();
   expect(autoFitted.cols!).toBeLessThan(100);
 
-  // Resizing the browser while the terminal stays open must not keep changing
-  // the shared PTY; only entering the terminal triggers the automatic fit.
+  // With the toolbar gone there is no manual resize: a viewport change is
+  // followed automatically by the writer.
+  await expect(page.getByTestId("resize-terminal")).toHaveCount(0);
   const fittedCount = (await sizeFrames()).length;
   await page.setViewportSize({ width: 700, height: 720 });
-  await page.waitForTimeout(400);
-  expect((await sizeFrames()).length).toBe(fittedCount);
-
-  // Leaving and re-entering the terminal fits again.
-  await page.getByRole("button", { name: "对话", exact: true }).click();
-  await page.getByRole("button", { name: "终端", exact: true }).click();
   await expect
     .poll(async () => (await sizeFrames()).length)
     .toBeGreaterThan(fittedCount);
@@ -632,16 +679,28 @@ test("窄视口下终端可滚动且页面不横向溢出", async ({ page }) => 
   ).toBe(true);
 });
 
-test("显式调整尺寸按可见视口计算且匹配缩小后的窗口", async ({ page }) => {
+test("视口缩小后自动把共享 PTY 调整到可见尺寸", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 760 });
   await mockHub(page);
   await openSession(page);
   await emitMode(page, { writable: true, writer: true });
   await emitSize(page, 100, 30);
+  const sizes = async () =>
+    (await sentFrames(page))
+      .map((frame) => {
+        try {
+          return JSON.parse(frame) as { type?: string; cols?: number };
+        } catch {
+          return {};
+        }
+      })
+      .filter((frame) => frame.type === "size");
   await page.getByRole("button", { name: "终端", exact: true }).click();
+  await expect.poll(async () => (await sizes()).length).toBeGreaterThan(0);
 
+  // The local xterm still mirrors the worker-reported 100 columns, so this
+  // measurement is the same one the automatic fit uses.
   await page.setViewportSize({ width: 560, height: 720 });
-  await page.waitForTimeout(250);
   const expected = await page.evaluate(() => {
     const scroll = document.querySelector<HTMLElement>(
       '.terminal-scroll[data-testid="terminal-scroll"]',
@@ -661,20 +720,8 @@ test("显式调整尺寸按可见视口计算且匹配缩小后的窗口", async
   expect(expected).not.toBeNull();
   expect(expected!).toBeGreaterThan(0);
 
-  await page.getByTestId("resize-terminal").click();
-  const sizes = (await sentFrames(page))
-    .map((frame) => {
-      try {
-        return JSON.parse(frame) as { type?: string; cols?: number };
-      } catch {
-        return {};
-      }
-    })
-    .filter((frame) => frame.type === "size");
-  const sent = sizes.at(-1);
-  expect(sent?.cols).toBeDefined();
-  expect(sent!.cols!).toBe(expected!);
-  expect(sent!.cols!).toBeLessThan(100);
+  await expect.poll(async () => (await sizes()).at(-1)?.cols).toBe(expected);
+  expect((await sizes()).at(-1)!.cols!).toBeLessThan(100);
 });
 
 test("大量输出后终端内部可回溯滚动且不拖走外层页面", async ({ page }) => {
@@ -860,7 +907,8 @@ test("断连后输入锁与可写状态同步清零且输入立即不可用", as
   await expect(page.getByTestId("hub-input-lock")).toContainText(
     "输入锁未获取",
   );
-  await expect(page.getByTestId("resize-terminal")).toBeDisabled();
+  // The Hub terminal has no toolbar: controls live in the status row.
+  await expect(page.getByTestId("resize-terminal")).toHaveCount(0);
 
   // The stale writable/writer refs must not let a new input through.
   await page.getByTestId("hub-composer-input").fill("closed-input");
@@ -912,40 +960,6 @@ test("释放锁未回帧时再次发送会排队新的获取请求而不是误�
     .poll(async () => (await sentFrames(page)).includes("queued\r"))
     .toBe(true);
   await expect(page.getByTestId("hub-composer-error")).toHaveCount(0);
-});
-
-test("点击调整尺寸并应用后 needs-fit 不会因滚动条抖动常亮", async ({ page }) => {
-  await mockHub(page);
-  await openSession(page);
-  await emitMode(page, { writable: true, writer: true });
-  await emitSize(page, 100, 60);
-  await page.getByRole("button", { name: "终端", exact: true }).click();
-  await page.waitForTimeout(400);
-
-  const resize = page.getByTestId("resize-terminal");
-  // A clearly unfitted PTY (much wider than the panel) must light the hint.
-  await emitSize(page, 160, 60);
-  await expect(resize).toHaveClass(/needs-fit/);
-
-  await resize.click();
-  // The worker applies the explicit request and reports the size it actually
-  // set; the resulting layout is a scrollbar-jitter distance away at most, so
-  // the hint must clear and stay cleared instead of bouncing back on.
-  const requested = (await sentFrames(page))
-    .map((frame) => {
-      try {
-        return JSON.parse(frame) as { type?: string; cols?: number; rows?: number };
-      } catch {
-        return {};
-      }
-    })
-    .filter((frame) => frame.type === "size")
-    .at(-1);
-  expect(requested?.cols).toBeDefined();
-  await emitSize(page, requested!.cols!, requested!.rows!);
-  await expect(resize).not.toHaveClass(/needs-fit/);
-  await page.waitForTimeout(600);
-  await expect(resize).not.toHaveClass(/needs-fit/);
 });
 
 test("滚轮到达 xterm scrollback 底部边界时透传给外层终端滚动区", async ({

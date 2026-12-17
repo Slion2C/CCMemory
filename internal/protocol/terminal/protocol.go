@@ -63,12 +63,15 @@ const (
 
 // ModeFrame is the worker's authoritative answer for one browser: the
 // launch-wide mode, whether this particular client holds the single-writer
-// lease, and why not when it does not.
+// lease, and why not when it does not. A browser may set Preempt when asking to
+// take the lease away from another attached window; the worker ignores it in
+// the frames it broadcasts.
 type ModeFrame struct {
 	Type     string `json:"type"`
 	Writable bool   `json:"writable"`
 	Writer   bool   `json:"writer"`
 	Reason   string `json:"reason,omitempty"`
+	Preempt  bool   `json:"preempt,omitempty"`
 }
 
 // SizeFrame reports the size applied to the shared PTY.

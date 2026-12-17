@@ -103,6 +103,7 @@ func protocolSetup(t *testing.T) (*runner.ProtocolRunner, *protocolTransport, st
 	t.Helper()
 	dir := t.TempDir()
 	home := t.TempDir()
+	workspace := t.TempDir()
 	file := filepath.Join(home, "session.jsonl")
 	if err := os.WriteFile(file, []byte("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -113,7 +114,7 @@ func protocolSetup(t *testing.T) (*runner.ProtocolRunner, *protocolTransport, st
 	}
 	t.Cleanup(func() { store.Close() })
 	transport := &protocolTransport{store: store, service: lineage.New(store, lineage.Options{})}
-	p := &runner.ProtocolRunner{Dir: dir, Transport: transport, Source: protocolSource{sessions.Session{Key: "native", Agent: "claude", ID: "id", File: file, Home: home, RepoKey: "git:repo"}}, Adapters: map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}}}
+	p := &runner.ProtocolRunner{Dir: dir, Transport: transport, Source: protocolSource{sessions.Session{Key: "native", Agent: "claude", ID: "id", File: file, Home: home, CWD: workspace, RepoKey: "git:repo"}}, Adapters: map[string]sessions.TranscriptAdapter{"claude": claude.Transcript{}}}
 	if err = p.Bind("a", "runtime-one"); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +474,7 @@ func TestHubPendingStartClaimsSyncedLocalCopyWithoutCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-local-start", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-local-start", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +556,7 @@ func TestHubPendingStartDoesNotClaimStaleLocalCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-stale-start", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "a", "hub-stale-start", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +658,7 @@ func TestSelectedObserverYieldsToExplicitStartOnAnotherRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tr.service.RequestStart(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "b", "target-b", false)
+	_, err = tr.service.StartInWorkspace(ctx, lineage.Caller{Principal: "admin", Admin: true}, id, "b", "target-b", false, "", p.Source.(protocolSource).item.CWD, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -939,7 +940,7 @@ func TestProtocolRunnerCapturesManualCheckpoint(t *testing.T) {
 	item := p.Source.(protocolSource).item
 	modes := configureProtocolCapture(t, p, tr, item)
 	admin := lineage.Caller{Principal: "admin", Admin: true}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "save-manual", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Step(ctx, "token"); err != nil {
@@ -986,7 +987,7 @@ func TestManualRequestReportsPreviouslySeenCaptureFailure(t *testing.T) {
 	}
 	step()
 	admin := lineage.Caller{Principal: "admin", Admin: true}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-one"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-one", ""); err != nil {
 		t.Fatal(err)
 	}
 	step()
@@ -997,7 +998,7 @@ func TestManualRequestReportsPreviouslySeenCaptureFailure(t *testing.T) {
 	if s.CheckpointRequest == nil || s.CheckpointRequest.Stage != "FAILED" || s.CheckpointRequest.Detail == "" {
 		t.Fatalf("manual request did not receive its own failure: %+v", s.CheckpointRequest)
 	}
-	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-retry"); err != nil {
+	if _, err := tr.service.RequestCheckpoint(ctx, admin, id, "manual-retry", ""); err != nil {
 		t.Fatalf("retry after reported failure: %v", err)
 	}
 }

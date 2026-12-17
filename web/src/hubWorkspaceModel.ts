@@ -45,6 +45,7 @@ export type Run = {
   };
   id: string;
   state: string;
+  workspacePath?: string;
   runtime: Runtime;
   copyId: string;
   failure?: Failure;
@@ -96,6 +97,14 @@ export type State = {
     deviceId?: string;
     createdAt: string;
   };
+  syncRequest?: {
+    stage?: string;
+    detail?: string;
+    id: string;
+    deviceId?: string;
+    candidateId?: string;
+    createdAt: string;
+  };
 };
 
 export type View = {
@@ -137,7 +146,11 @@ export function candidateKey(c: Candidate): string {
 }
 // Not listening yet does not mean never imported: a stopped candidate still
 // owns a Hub lineage and can be resumed without creating a duplicate session.
-export function candidateStatus(c: Candidate): "listening" | "stopped" | "new" {
+export function candidateStatus(
+  c: Candidate,
+  autoListen = false,
+): "listening" | "stopped" | "new" {
+  if (!autoListen) return c.lineageId ? "listening" : "new";
   if (c.selected) return "listening";
   return c.lineageId ? "stopped" : "new";
 }
@@ -146,6 +159,13 @@ export const candidateStatusNames = {
   stopped: "已停止监听",
   new: "未导入",
 } as const;
+export function candidateStatusLabel(
+  status: "listening" | "stopped" | "new",
+  autoListen = false,
+): string {
+  if (!autoListen && status !== "new") return "已导入";
+  return candidateStatusNames[status];
+}
 export function candidateDir(cwd: string): string {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
 }
@@ -237,7 +257,7 @@ export function leaseMode(lease?: Lease): "observed" | "managed" | "none" {
       : "none";
 }
 export const states: Record<string, string> = {
-  initializing: "初始化中，可在终端输入",
+  initializing: "已就绪 · 等待首条消息",
   pending: "等待 Runner 准备",
   starting: "正在启动",
   running: "运行中",
@@ -403,84 +423,111 @@ function orderFamiliesActiveFirst(items: View[]): View[] {
 export function buildSessionGroups(
   views: View[],
   projects: Record<string, Project>,
+  workspaces: Record<string, Workspace>,
   query: string,
   filter: SessionFilter,
   deviceName: (id?: string) => string,
 ): SessionGroup[] {
   const groups = new Map<string, SessionGroup>();
-  const push = (
-    key: string,
-    label: string,
-    item: View,
-    opts: { isGit?: boolean; isCatalogProject?: boolean } = {},
-  ) => {
-    const group = groups.get(key);
-    if (group) {
-      group.items.push(item);
-      return;
-    }
-    groups.set(key, {
-      key,
-      label,
-      items: [item],
-      activeCount: 0,
-      isGit: opts.isGit ?? key.startsWith("git:"),
-      isCatalogProject: opts.isCatalogProject ?? false,
-    });
+  const unassigned: SessionGroup = {
+    key: "unassigned",
+    label: "未归属会话",
+    items: [],
+    activeCount: 0,
+    isGit: false,
+    isCatalogProject: false,
   };
-  if (Object.keys(projects).length) {
-    for (const v of views) {
-      const project = projects[v.state.projectId ?? ""];
-      if (project && !isEphemeralHubProject(project, v.repoKey)) {
-        push(
-          project.id,
-          friendlyProjectName(
+  // Every catalog project is a first-class group, including projects that have
+  // no sessions yet. Legacy `local:hub:` placeholder rows are not projects and
+  // stay out; their sessions fall into the unassigned bucket until the first
+  // explicit start.
+  const projectWorkspaces = (id: string) =>
+    Object.values(workspaces).filter((w) => w.projectId === id);
+  for (const project of Object.values(projects)) {
+    if (isEphemeralHubProject(project)) continue;
+    const owned = projectWorkspaces(project.id);
+    groups.set(project.id, {
+      key: project.id,
+      label: friendlyProjectName(project, owned, ""),
+      items: [],
+      activeCount: 0,
+      isGit: (project.repoKeys ?? []).some((key) => key.startsWith("git:")),
+      isCatalogProject: true,
+    });
+  }
+  // Sessions written before project ids were mandatory, and fixtures without
+  // one, still join the project that owns their repository identity.
+  const projectForView = (v: View): Project | undefined => {
+    const direct = projects[v.state.projectId ?? ""];
+    if (direct) return direct;
+    const keys = new Set<string>([v.repoKey]);
+    if (v.workspace?.repoKey) keys.add(v.workspace.repoKey);
+    for (const cp of Object.values(v.state.checkpoints ?? {})) {
+      if (cp.workspace?.repoKey) keys.add(cp.workspace.repoKey);
+    }
+    return Object.values(projects).find((p) =>
+      (p.repoKeys ?? []).some((key) => keys.has(key)),
+    );
+  };
+  const repositoryFallback: View[] = [];
+  for (const v of views) {
+    const project = projectForView(v);
+    if (project && !isEphemeralHubProject(project, v.repoKey)) {
+      const group = groups.get(project.id);
+      if (group) group.items.push(v);
+      else
+        groups.set(project.id, {
+          key: project.id,
+          label: friendlyProjectName(
             project,
-            v.workspace?.cwd ? [{ path: v.workspace.cwd }] : [],
+            v.workspace?.cwd
+              ? [{ path: v.workspace.cwd }]
+              : projectWorkspaces(project.id),
             v.repoKey,
           ),
-          v,
-          {
-            isCatalogProject: true,
-            isGit: (project.repoKeys ?? []).some((key) =>
-              key.startsWith("git:"),
-            ),
-          },
-        );
-      } else if (
-        v.repoKey.startsWith("local:hub:") ||
-        (project && isEphemeralHubProject(project, v.repoKey))
-      ) {
-        push("hub:new", repoLabel("hub:new"), v);
-      } else {
-        const key = repoGroupKey(v.repoKey);
-        push(key, repoLabel(key), v);
-      }
+          items: [v],
+          activeCount: 0,
+          isGit: (project.repoKeys ?? []).some((key) =>
+            key.startsWith("git:"),
+          ),
+          isCatalogProject: true,
+        });
+    } else if (v.repoKey && !v.repoKey.startsWith("local:hub:")) {
+      repositoryFallback.push(v);
+    } else {
+      unassigned.items.push(v);
     }
-  } else {
-    for (const [key, group] of repositoryGroups(views))
+  }
+  // A legacy/partial catalog may not contain a project for every session.
+  // Keep the repository grouping authoritative for those rows so they are not
+  // flattened into one anonymous bucket.
+  for (const [key, fallback] of repositoryGroups(repositoryFallback)) {
+    const existing = groups.get(key);
+    if (existing) existing.items.push(...fallback.items);
+    else
       groups.set(key, {
         key,
-        label: group.label,
-        items: group.items,
+        label: fallback.label,
+        items: fallback.items,
         activeCount: 0,
         isGit: key.startsWith("git:"),
         isCatalogProject: false,
       });
   }
-  // Two real projects may legitimately share a directory name; the repository
-  // path is the shortest unambiguous title.
+  if (unassigned.items.length) groups.set(unassigned.key, unassigned);
+
   const labelCounts = new Map<string, number>();
   for (const group of groups.values())
     labelCounts.set(group.label, (labelCounts.get(group.label) ?? 0) + 1);
   for (const group of groups.values()) {
-    if ((labelCounts.get(group.label) ?? 0) <= 1) continue;
-    const gitKey = (projects[group.key]?.repoKeys ?? []).find((key) =>
+    if (labelCounts.get(group.label) === 1) continue;
+    const project = projects[group.key];
+    const gitKey = (project?.repoKeys ?? []).find((key) =>
       key.startsWith("git:"),
     );
     if (gitKey) group.label = gitKey.slice(4).replace(/\.git$/i, "");
   }
-  const needle = query.toLowerCase();
+  const needle = query.trim().toLowerCase();
   const result: SessionGroup[] = [];
   for (const group of groups.values()) {
     const items = group.items.filter((v) => {
@@ -489,7 +536,13 @@ export function buildSessionGroups(
         .toLowerCase()
         .includes(needle);
     });
-    if (!items.length) continue;
+    const labelMatches =
+      !needle ||
+      `${group.label} ${group.key}`.toLowerCase().includes(needle);
+    // Empty projects remain visible for browsing, but are hidden by the active
+    // filter and by a search that only matched none of their metadata.
+    if (filter === "active" && !items.length) continue;
+    if (!items.length && !labelMatches) continue;
     group.items = orderFamiliesActiveFirst(items);
     group.activeCount = group.items.filter(isSessionActive).length;
     result.push(group);
@@ -497,8 +550,9 @@ export function buildSessionGroups(
   return result.sort((a, b) => {
     const active = Number(b.activeCount > 0) - Number(a.activeCount > 0);
     if (active) return active;
-    const hubNew = Number(a.key === "hub:new") - Number(b.key === "hub:new");
-    if (hubNew) return hubNew;
+    const unassignedOrder =
+      Number(a.key === "unassigned") - Number(b.key === "unassigned");
+    if (unassignedOrder) return unassignedOrder;
     const project = Number(b.isCatalogProject) - Number(a.isCatalogProject);
     if (project) return project;
     const git = Number(b.isGit) - Number(a.isGit);
@@ -508,7 +562,6 @@ export function buildSessionGroups(
     return a.label.localeCompare(b.label, "zh-Hans-CN");
   });
 }
-
 export type SessionFoldOptions = {
   totalSessions: number;
   query: string;
@@ -805,5 +858,126 @@ export function summarizeProjects(
   return {
     effective: summaries.filter((s) => !s.isPlaceholder).sort(rank),
     placeholders: summaries.filter((s) => s.isPlaceholder).sort(rank),
+  };
+}
+
+export type RunnerStartReadiness = {
+  kind:
+    | "direct"
+    | "checkpoint"
+    | "needs_checkpoint_online"
+    | "needs_checkpoint_offline";
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  optionSuffix: string;
+  hint: string;
+};
+
+/** Classifies whether starting `v` on `deviceId` can reuse a local native copy,
+ * restore from an existing checkpoint, or needs a fresh checkpoint captured
+ * from an online/offline source Runner first. */
+/** Exact-path comparison in the spirit of the Runner's SameSessionWorkspace.
+ * Git worktree-root equivalence is not modelled here: a false mismatch only
+ * costs one extra checkpoint, while a false match makes start fail with
+ * checkpoint_lag after the Runner has already been asked to launch. */
+function sameWorkspacePath(a: string, b: string): boolean {
+  const clean = (p: string) =>
+    p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const left = clean(a);
+  const right = clean(b);
+  if (!left || !right) return false;
+  const windows = /^[a-zA-Z]:/.test(left) && /^[a-zA-Z]:/.test(right);
+  return windows ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export function runnerStartReadiness(
+  v: View,
+  deviceId: string,
+  devices: ReadonlyArray<{ id: string; name?: string; online?: boolean }>,
+  options: {
+    relocatingWorkspace?: boolean;
+    /** Workspace path the operator selected for this start. */
+    workspacePath?: string;
+    /** Native copy's working directory on the target device. */
+    nativeCwd?: string;
+  } = {},
+): RunnerStartReadiness {
+  if (!deviceId) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const hasHistory =
+    v.state.historyHead.recordCount > 0 || v.copies.length > 0;
+  if (!hasHistory) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const copyDevices = new Set<string>();
+  for (const c of v.copies) {
+    if (c.deviceId) copyDevices.add(c.deviceId);
+  }
+  for (const id of Object.keys(v.state.deviceCopies ?? {})) {
+    if (id) copyDevices.add(id);
+  }
+  const hasLocalCopy = copyDevices.has(deviceId);
+  // A local copy can only be resumed in place when the chosen workspace is the
+  // native session's own directory. The Runner refuses a different directory
+  // and requires a checkpoint, so the UI must ask for one before starting.
+  const workspaceMoved =
+    !!options.workspacePath &&
+    !!options.nativeCwd &&
+    !sameWorkspacePath(options.workspacePath, options.nativeCwd);
+  if (hasLocalCopy && !options.relocatingWorkspace && !workspaceMoved) {
+    return {
+      kind: "direct",
+      optionSuffix: " · 本地已有副本",
+      hint: "",
+    };
+  }
+  if (v.state.restorable) {
+    const checkpoint = v.state.restorableCheckpoint
+      ? v.state.checkpoints?.[v.state.restorableCheckpoint]
+      : undefined;
+    const directorySnapshot = checkpoint?.code?.kind === "directory";
+    return {
+      kind: "checkpoint",
+      optionSuffix: directorySnapshot
+        ? " · 可从目录快照恢复"
+        : " · 可从检查点恢复",
+      hint: directorySnapshot
+        ? "检查点携带目录快照；目标空目录会恢复文件，不需要 Git 仓库。"
+        : "",
+    };
+  }
+  if (copyDevices.size === 0) {
+    return { kind: "direct", optionSuffix: "", hint: "" };
+  }
+  const deviceLabel = (id: string) =>
+    devices.find((d) => d.id === id)?.name || id;
+  let onlineSource = "";
+  let firstSource = "";
+  for (const id of copyDevices) {
+    if (!firstSource) firstSource = id;
+    const d = devices.find((item) => item.id === id);
+    if (d?.online) {
+      onlineSource = id;
+      break;
+    }
+  }
+  if (onlineSource) {
+    const name = deviceLabel(onlineSource);
+    return {
+      kind: "needs_checkpoint_online",
+      sourceDeviceId: onlineSource,
+      sourceDeviceName: name,
+      optionSuffix: ` · 将先从 ${name} 保存检查点`,
+      hint: `当前缺少覆盖最新历史的检查点，点击后将先从 ${name} 自动保存检查点，完成后自动在所选 Runner 启动。`,
+    };
+  }
+  const name = firstSource ? deviceLabel(firstSource) : "源 Runner";
+  return {
+    kind: "needs_checkpoint_offline",
+    sourceDeviceId: firstSource || undefined,
+    sourceDeviceName: name,
+    optionSuffix: ` · 缺检查点（${name} 离线）`,
+    hint: `最新历史仅保存在离线设备 ${name} 上，请先让 ${name} 上线并保存检查点后再迁移到此 Runner。`,
   };
 }

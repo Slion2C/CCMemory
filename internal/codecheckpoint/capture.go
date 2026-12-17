@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,9 +69,12 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	}
 	root, err := sourceTopLevel(ctx, req.SourceRoot)
 	if err != nil {
+		if errors.Is(err, errNotGitWorktree) {
+			return captureDirectory(ctx, req, hooks)
+		}
 		return Package{}, err
 	}
-	outDir, err := prepareOutputDir(ctx, root, req.OutputDir)
+	outDir, err := prepareOutputDir(ctx, root, req.OutputDir, true)
 	if err != nil {
 		return Package{}, err
 	}
@@ -214,6 +218,7 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 	m := Manifest{
 		Schema:               SchemaV1,
 		Mode:                 ModeCodeContent,
+		Kind:                 KindGit,
 		RefName:              ref,
 		SourceHEAD:           before.head,
 		SnapshotSHA:          commit,
@@ -315,7 +320,7 @@ func capture(ctx context.Context, req CaptureRequest, hooks captureHooks) (Packa
 // prepareOutputDir checks the output path before anything is created, then creates it. The
 // path is rejected if any existing component is a link or reparse point, if it is not a
 // directory, or if its resolved location lies inside the source worktree or a git directory.
-func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
+func prepareOutputDir(ctx context.Context, root, dir string, checkGitDirs bool) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", fmt.Errorf("%w: output dir: %v", ErrInvalidRequest, err)
@@ -345,12 +350,14 @@ func prepareOutputDir(ctx context.Context, root, dir string) (string, error) {
 		return "", err
 	}
 	protected := []string{root}
-	for _, flag := range []string{"--git-dir", "--git-common-dir"} {
-		out, err := runGit(ctx, gitOptions{Dir: root}, "rev-parse", "--path-format=absolute", flag)
-		if err != nil {
-			return "", err
+	if checkGitDirs {
+		for _, flag := range []string{"--git-dir", "--git-common-dir"} {
+			out, err := runGit(ctx, gitOptions{Dir: root}, "rev-parse", "--path-format=absolute", flag)
+			if err != nil {
+				return "", err
+			}
+			protected = append(protected, strings.TrimSpace(string(out)))
 		}
-		protected = append(protected, strings.TrimSpace(string(out)))
 	}
 	for _, p := range protected {
 		resolved, err := filepath.EvalSymlinks(p)
@@ -869,7 +876,7 @@ func sourceTopLevel(ctx context.Context, dir string) (string, error) {
 	}
 	out, err := runGit(ctx, gitOptions{Dir: abs}, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("%w: source root is not a git worktree", ErrInvalidRequest)
+		return "", fmt.Errorf("%w: %w", ErrInvalidRequest, errNotGitWorktree)
 	}
 	top := strings.TrimSpace(string(out))
 	fmtOut, err := runGit(ctx, gitOptions{Dir: top}, "rev-parse", "--show-object-format")

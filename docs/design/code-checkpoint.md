@@ -202,3 +202,13 @@
 - 不支持 SHA-256 对象格式的仓库。
 - 大量文件时清单与内存占用随文件数线性增长。manifest 上限 16 MiB，约 6 万条文件记录。
 - 文件内容较大时，属性相关的文件会整体读入内存（上限为单文件限制，默认 32 MiB）。
+
+## 目录快照（非 Git 工作区）
+
+`Capture` 发现 `SourceRoot` 不是 Git worktree 时走目录快照路径，但产物保持同一套 manifest + bundle 语义：
+
+- **采集**：在临时私有仓库中按内置排除规则（`.env*`、凭据扩展名、缓存目录、`.git`）与 Agent 运行时目录（`.agentrepo`、`.claude`、`.codex`、`.gemini`、`.grok`）遍历目录。每份文件按原始字节写入 blob，不运行 Git clean/smudge 或用户属性。符号链接、特殊文件、越界路径、超限（默认单文件 32 MiB / 总计 256 MiB / 20,000 文件）直接失败。源目录不会被写入，也不会创建 `.git`。
+- **清单**：`kind: "directory"`，`source_head`、`deleted` 与全局 excludes 哈希为空。文件记录、树哈希、bundle 摘要和校验方式与 Git 快照相同。
+- **恢复**：`RestoreDirectory` 只接受新建或空目录，拒绝覆盖已有文件；从校验过的 bundle 解包树，保持可执行位，逐文件复核 SHA-256，不创建 `.git`。
+- **Git 快照回退**：目标不是 Git 仓库时，`RestoreBound` 对 `kind: git` 的独立代码包也走目录解包，避免跨 Runner 恢复时要求目标先初始化 Git。
+- **初始化 Git**：向导在 Runner 上执行 `git init` + 初始提交，`.git/info/exclude` 写入与目录快照相同的排除规则；`.gitignore` 仅在用户勾选且文件不存在时创建。初始化成功后立即在初始化那台 Runner 上保存检查点。

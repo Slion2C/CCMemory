@@ -28,6 +28,9 @@ func Restore(ctx context.Context, req RestoreRequest) (RestoreResult, error) {
 	if err := validateManifest(m); err != nil {
 		return RestoreResult{}, err
 	}
+	if m.Kind == KindDirectory {
+		return RestoreResult{}, fmt.Errorf("%w: directory snapshot needs its own restore entry", ErrUnsupported)
+	}
 	policy, err := normalizeLimits(req.Limits)
 	if err != nil {
 		return RestoreResult{}, err

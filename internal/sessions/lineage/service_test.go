@@ -13,20 +13,24 @@ import (
 // inventing storage. It exists so the connect-only end-to-end flow can run as a
 // lineage unit test without importing the SQLite adapter.
 type memStore struct {
-	states   map[string]State
-	copies   map[string]Copy
-	runtimes map[string]Runtime
-	receipts map[string]Receipt
-	history  map[string][]string
+	states     map[string]State
+	copies     map[string]Copy
+	runtimes   map[string]Runtime
+	receipts   map[string]Receipt
+	history    map[string][]string
+	projects   map[string]Project
+	workspaces map[string]ProjectWorkspace
 }
 
 func newMemStore(runtimes ...Runtime) *memStore {
 	s := &memStore{
-		states:   map[string]State{},
-		copies:   map[string]Copy{},
-		runtimes: map[string]Runtime{},
-		receipts: map[string]Receipt{},
-		history:  map[string][]string{},
+		states:     map[string]State{},
+		copies:     map[string]Copy{},
+		runtimes:   map[string]Runtime{},
+		receipts:   map[string]Receipt{},
+		history:    map[string][]string{},
+		projects:   map[string]Project{},
+		workspaces: map[string]ProjectWorkspace{},
 	}
 	for _, rt := range runtimes {
 		s.runtimes[rt.DeviceID] = rt
@@ -87,6 +91,32 @@ func (t *memTx) Receipt(principal, action, requestID string) (Receipt, error) {
 
 func (t *memTx) PutReceipt(principal, action, requestID string, receipt Receipt) error {
 	t.store.receipts[principal+"|"+action+"|"+requestID] = receipt
+	return nil
+}
+
+func (t *memTx) States() ([]State, error) {
+	out := make([]State, 0, len(t.store.states))
+	for _, st := range t.store.states {
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func (t *memTx) Copies() ([]Copy, error) {
+	out := make([]Copy, 0, len(t.store.copies))
+	for _, cp := range t.store.copies {
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (t *memTx) WorkspaceCatalog() (WorkspaceCatalog, error) {
+	return WorkspaceCatalog{Projects: t.store.projects, Workspaces: t.store.workspaces}, nil
+}
+
+func (t *memTx) PutWorkspaceCatalog(catalog WorkspaceCatalog) error {
+	t.store.projects = catalog.Projects
+	t.store.workspaces = catalog.Workspaces
 	return nil
 }
 
@@ -288,7 +318,7 @@ func TestConnectOnlyCreateRunStopUploadsNothing(t *testing.T) {
 	}
 
 	// Manual cloud checkpoint and fork are also refused, not merely empty.
-	if _, err := f.svc.RequestCheckpoint(context.Background(), f.adminCaller(), "lin-a", "checkpoint-request-a"); !errors.Is(err, ErrTransportPolicy) {
+	if _, err := f.svc.RequestCheckpoint(context.Background(), f.adminCaller(), "lin-a", "checkpoint-request-a", ""); !errors.Is(err, ErrTransportPolicy) {
 		t.Fatalf("RequestCheckpoint on connect-only = %v, want ErrTransportPolicy", err)
 	}
 	if _, err := f.svc.ForkSession(context.Background(), f.adminCaller(), "lin-a", "fork-a", ""); !errors.Is(err, ErrTransportPolicy) {

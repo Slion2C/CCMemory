@@ -88,9 +88,15 @@ func (e *Engine) Capture(ctx context.Context, req CaptureRequest) (lineage.Check
 	// Declared supplements are excluded from the Git tree and frozen into the
 	// checkpoint CAS instead. The declaration is read before the first capture
 	// so an invalid one fails before any byte is copied.
-	plans, err := e.planSupplements(ctx, w)
-	if err != nil {
-		return lineage.Checkpoint{}, err
+	// Supplements exist to keep large assets out of a Git tree. A plain
+	// directory snapshot already carries every non-excluded file, so the
+	// declaration is irrelevant there.
+	var plans []supplementPlan
+	if w.IsGit {
+		plans, err = e.planSupplements(ctx, w)
+		if err != nil {
+			return lineage.Checkpoint{}, err
+		}
 	}
 	policy := e.opts.WorkspacePolicy.normalized()
 	captureOpts := WorkspaceOptions{AllowLFS: policy.AllowLFS, MaxBlobBytes: policy.MaxBlobBytes, ExcludePaths: supplementPlanPaths(plans)}

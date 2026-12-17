@@ -101,6 +101,14 @@ func sendMode(t *testing.T, conn *websocket.Conn, writable bool) {
 	}
 }
 
+func sendPreemptMode(t *testing.T, conn *websocket.Conn, writable bool) {
+	t.Helper()
+	payload := fmt.Sprintf(`{"type":"mode","writable":%t,"preempt":true}`, writable)
+	if err := conn.Write(context.Background(), websocket.MessageText, []byte(payload)); err != nil {
+		t.Fatalf("send preempt mode %v: %v", writable, err)
+	}
+}
+
 func sendBinary(t *testing.T, conn *websocket.Conn, data string) {
 	t.Helper()
 	if err := conn.Write(context.Background(), websocket.MessageBinary, []byte(data)); err != nil {
@@ -500,6 +508,72 @@ func TestWorkerSerializesBrowserInputToOneWriter(t *testing.T) {
 	}
 	sendBinary(t, second, "from-second\r")
 	waitForOutput(t, out, "ECHO:from-second")
+
+	quitWorker(t, inWriter, done)
+	waitForStatus(t, specPath, terminal.StatusExited)
+}
+
+// TestWorkerPreemptTakesTheWriterLease proves the operator-confirmed takeover:
+// a normal acquire cannot steal the single-writer lease, while an explicit
+// preempt moves it to the requesting browser and tells the old writer it lost
+// input. The Hub terminal uses this for the read-only "抢占输入" affordance.
+func TestWorkerPreemptTakesTheWriterLease(t *testing.T) {
+	if testing.Short() {
+		t.Skip("PTY subprocess integration")
+	}
+	dir := t.TempDir()
+	specPath := writeLaunchSpec(t, dir, terminal.Spec{
+		Key:        strings.Repeat("a5", 16),
+		Agent:      "codex",
+		SessionID:  testSessionID,
+		CWD:        t.TempDir(),
+		Home:       t.TempDir(),
+		Executable: selfExecutable(t),
+		Args:       []string{"-test.run=^TestFakeAgentProcess$"},
+	})
+	t.Setenv("AGENTREPO_FAKE_AGENT", "hold")
+	inWriter, out, done := startWorkerForTest(t, specPath)
+	waitForStatus(t, specPath, terminal.StatusRunning)
+	waitForOutput(t, out, "FAKE-READY")
+
+	first, _ := dialWorker(t, specPath)
+	defer first.CloseNow()
+	drainHandshake(t, first, false)
+	sendMode(t, first, true)
+	if mode := readModeControl(t, first); mode.Writer == nil || !*mode.Writer {
+		t.Fatalf("first browser did not receive the writer lease: %+v", mode)
+	}
+
+	second, _ := dialWorker(t, specPath)
+	defer second.CloseNow()
+	observed := drainHandshake(t, second, true)
+	if observed.Writer == nil || *observed.Writer {
+		t.Fatalf("second browser claimed the writer lease: %+v", observed)
+	}
+
+	// A plain acquire flips the launch-wide mode but must not steal the lease.
+	sendMode(t, second, true)
+	if mode := readModeControl(t, second); mode.Writer == nil || *mode.Writer {
+		t.Fatalf("plain acquire stole the writer lease: %+v", mode)
+	}
+	_ = readModeControl(t, first) // drain the broadcast that kept first as writer
+
+	sendPreemptMode(t, second, true)
+	if mode := readModeControl(t, second); mode.Writer == nil || !*mode.Writer {
+		t.Fatalf("preempt did not move the writer lease: %+v", mode)
+	}
+	if mode := readModeControl(t, first); mode.Writer == nil || *mode.Writer {
+		t.Fatalf("old writer kept the lease after preempt: %+v", mode)
+	}
+
+	// The new writer can type; the displaced browser is now read-only.
+	sendBinary(t, second, "preempt-second\r")
+	waitForOutput(t, out, "ECHO:preempt-second")
+	sendBinary(t, first, "preempt-first\r")
+	time.Sleep(500 * time.Millisecond)
+	if strings.Contains(out.String(), "ECHO:preempt-first") {
+		t.Fatal("displaced browser still reached the shared PTY")
+	}
 
 	quitWorker(t, inWriter, done)
 	waitForStatus(t, specPath, terminal.StatusExited)

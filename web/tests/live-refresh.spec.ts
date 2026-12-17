@@ -25,6 +25,7 @@ async function mount(
     offlineWorkspace?: boolean;
     /** Leave the launch-settings modal open for picker interactions. */
     openSettings?: boolean;
+    autoListen?: boolean;
   } = {},
 ) {
   const counts: Record<string, number> = {};
@@ -300,6 +301,7 @@ async function mount(
         ],
       },
       "/api/hub/candidates": {
+        autoListen: Boolean(options.autoListen),
         candidates: candidateOverride ?? [
           {
             id: "candidate-one",
@@ -372,6 +374,7 @@ async function mount(
   // settings live in a modal; open it only for specs that drive the picker so
   // the modal never blocks sidebar or status-row interactions elsewhere.
   if (options.openSettings) {
+    await openMore(page);
     await page.getByTestId("hub-ops-settings").click();
     await expect(page.getByRole("combobox", { name: "执行 Runner" })).toBeVisible();
   }
@@ -424,10 +427,17 @@ async function mount(
   };
 }
 
+/** Open the ⋯ status-row menu that now holds maintenance controls. */
+async function openMore(page: Page) {
+  await page.getByTestId("hub-more-actions").click();
+  await expect(page.getByTestId("hub-more-menu")).toBeVisible();
+}
+
 /** Close the launch-settings modal and open the progressive-disclosure tools. */
 async function openTools(page: Page) {
   const cancel = page.getByRole("button", { name: "取消", exact: true });
   if (await cancel.isVisible().catch(() => false)) await cancel.click();
+  await openMore(page);
   await page.getByTestId("hub-open-tools").click();
   const dialog = page.getByRole("dialog", { name: "会话工具" });
   await expect(dialog).toBeVisible();
@@ -575,13 +585,14 @@ test("项目默认按 Runner 共享，分支无需重选目录；工作区显示
   await page
     .getByRole("button", { name: "分支 · 分支会话", exact: false })
     .click();
+  await openMore(page);
   await page.getByTestId("hub-ops-settings").click();
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("a");
   await expect(
     page.getByRole("combobox", { name: "会话工作区" }),
   ).toContainText("E:/project/demo");
   await page.getByRole("button", { name: "在所选 Runner 启动" }).click();
-  await expect.poll(() => f.commands.at(-1)?.workspaceMode).toBe("bound");
+  await expect.poll(() => f.commands.at(-1)?.workspaceMode).toBe("existing");
   expect(f.commands.at(-1)?.createWorkspace).not.toBe(true);
   root.state.runs["run-one"].state = "running";
   root.state.runs["run-one"].workspaceId = "ws-a";
@@ -602,7 +613,7 @@ test("项目默认按 Runner 共享，分支无需重选目录；工作区显示
   ).toBeVisible();
   await expect(
     page.getByText(
-      "当前使用：Hub 验收会话（running）、分支 · 分支会话（pending）",
+      "当前使用：Hub 验收会话（运行中）、分支 · 分支会话（等待 Runner 准备）",
     ),
   ).toBeVisible();
   await expect(page.getByText("本项目默认", { exact: true })).toHaveCount(2);
@@ -805,8 +816,51 @@ test("SSE 首连不重复全量刷新，断线重连才补同步一次", async (
     .poll(() => f.counts["/api/hub/sessions"], { timeout: 8000 })
     .toBe(after + 1);
 });
-test("本地候选显式导入和停止监听", async ({ page }) => {
-  await mount(page);
+test("本地候选默认按需导入和手动同步更新", async ({ page }) => {
+  const f = await mount(page);
+  await page
+    .getByRole("button", { name: "Runner 本地会话", exact: true })
+    .click();
+  const before = page.locator('[data-candidate-state="new"]');
+  await expect(before).toHaveCount(1);
+  await expect(before.getByText("未导入", { exact: true })).toBeVisible();
+  const request = page.waitForRequest(
+    (r) => r.url().endsWith("/listening") && r.method() === "POST",
+  );
+  await page.getByRole("button", { name: "导入", exact: true }).click();
+  expect((await request).postDataJSON()).toEqual({
+    deviceId: "a",
+    id: "candidate-one",
+    selected: true,
+  });
+  const imported = page.locator('[data-candidate-state="listening"]');
+  await expect(imported).toHaveCount(1);
+  await expect(imported.getByText("已导入", { exact: true })).toBeVisible();
+  await expect(imported).toContainText("已同步 12 条");
+  await expect(
+    imported.getByRole("button", { name: "查看会话", exact: true }),
+  ).toBeVisible();
+  // On-demand sync lives in the card menu when autoListen is disabled.
+  await imported
+    .getByRole("button", { name: "更多操作：本地候选会话", exact: true })
+    .click();
+  await expect(
+    imported.getByRole("button", { name: "停止监听", exact: true }),
+  ).toHaveCount(0);
+  await imported
+    .getByRole("button", { name: "同步更新", exact: true })
+    .click();
+  expect(f.commands.at(-1)?.action).toBe("sync");
+  await imported.getByRole("button", { name: "查看会话", exact: true }).click();
+  await openMore(page);
+  await page.getByTestId("hub-sync-session").click();
+  expect(f.commands.at(-1)?.action).toBe("sync");
+});
+
+test("本地候选显式导入和停止监听（启用 autoListen 兼容模式）", async ({
+  page,
+}) => {
+  await mount(page, { autoListen: true });
   await page
     .getByRole("button", { name: "Runner 本地会话", exact: true })
     .click();
@@ -839,7 +893,7 @@ test("本地候选显式导入和停止监听", async ({ page }) => {
 });
 
 test("候选会话按状态分段筛选，并区分已停止监听的条目", async ({ page }) => {
-  const f = await mount(page);
+  const f = await mount(page, { autoListen: true });
   f.setCandidates([
     {
       id: "candidate-listening",
@@ -944,7 +998,7 @@ test("Hub 会话按仓库分组并保留折叠和路径搜索", async ({ page })
     }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "折叠仓库 Hub 新建会话" }),
+    page.getByRole("button", { name: "折叠仓库 未归属会话" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "折叠仓库 demo" }).click();
   await expect(
@@ -1167,6 +1221,10 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   // Lease state belongs on the session card; the detail pane no longer repeats it.
   await expect(page.getByRole("region", { name: "会话租约" })).toHaveCount(0);
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   const request = page.waitForRequest(
     (r) =>
       r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
@@ -1177,12 +1235,46 @@ test("停止后选择其他 Runner 启动，租约与执行位置分开展示", 
   expect((await request).postDataJSON()).toMatchObject({
     action: "start",
     deviceId: "b",
-    createWorkspace: true,
+    workspacePath: "D:/repos/demo",
   });
   await expect(
     page.getByRole("button", { name: "停止运行", exact: true }),
   ).not.toBeVisible();
 });
+test("启动按钮旁的箭头展开菜单并可选择执行 Runner", async ({ page }) => {
+  await mount(page);
+  const toggle = page.getByTestId("hub-start-menu-toggle");
+  await expect(toggle).toBeVisible();
+  await expect(page.getByTestId("hub-start-menu")).toHaveCount(0);
+
+  await toggle.click();
+  const menu = page.getByTestId("hub-start-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu).toContainText("Runner A");
+  await expect(menu).toContainText("Runner B");
+  await menu.getByRole("option", { name: /Runner B/ }).click();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByTestId("hub-ops-summary")).toContainText("Runner B");
+
+  await openMore(page);
+  await page.getByTestId("hub-ops-settings").click();
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
+  await page.getByRole("button", { name: "取消" }).click();
+  const request = page.waitForRequest(
+    (r) =>
+      r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
+  );
+  await page.getByTestId("hub-ops-start").click();
+  expect((await request).postDataJSON()).toMatchObject({
+    action: "start",
+    deviceId: "b",
+    workspacePath: "D:/repos/demo",
+  });
+});
+
 test("会话按目标设备复用目录，首次可指定已有仓库", async ({ page }) => {
   await mount(page, { openSettings: true });
   const runner = page.getByRole("combobox", { name: "执行 Runner" });
@@ -1195,8 +1287,7 @@ test("会话按目标设备复用目录，首次可指定已有仓库", async ({
     "E:/project/demo",
   );
   await runner.selectOption("b");
-  await expect(workspace).toHaveValue("auto");
-  await workspace.selectOption("manual");
+  await expect(workspace).toHaveValue("manual");
   const start = page.getByRole("button", { name: "在所选 Runner 启动" });
   await expect(start).toBeDisabled();
   await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
@@ -1279,13 +1370,14 @@ test("观察租约紫罗兰，执行租约翠绿，到期后不显示有效租�
   f.expireLease();
   await signal(page, "executions");
   await expect(row).toHaveAttribute("data-lease-mode", "none");
-  await expect(row.locator(".lease-badge")).toHaveText("无有效租约");
+  await expect(row.locator(".lease-badge")).toHaveCount(0);
 });
 
 test("手动保存代码与会话检查点发送请求并显示等待", async ({ page }) => {
   const f = await mount(page);
   f.setRunning();
   await signal(page, "executions");
+  await openMore(page);
   await page.getByTestId("hub-save-checkpoint").click();
   await expect(page.getByTestId("hub-checkpoint-status")).toContainText(
     "已请求保存",
@@ -1293,6 +1385,7 @@ test("手动保存代码与会话检查点发送请求并显示等待", async ({
   expect(f.commands).toContainEqual(
     expect.objectContaining({ action: "checkpoint" }),
   );
+  await openMore(page);
   await expect(page.getByTestId("hub-save-checkpoint")).toBeDisabled();
 });
 
@@ -1382,6 +1475,10 @@ test("历史部分证据可查看，但检查点行没有启动或交接操作",
 test("启动请求不提交检查点原始标签或证据字段", async ({ page }) => {
   const f = await mount(page, { openSettings: true });
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   const request = page.waitForRequest(
     (r) =>
       r.url().endsWith("/sessions/hub-one/commands") && r.method() === "POST",
@@ -1395,7 +1492,8 @@ test("启动请求不提交检查点原始标签或证据字段", async ({ page 
     deviceId: "b",
     requestId: expect.any(String),
     recoveryConfirmed: false,
-    createWorkspace: true,
+    workspacePath: "D:/repos/demo",
+    workspaceMode: "existing",
   });
   await expect.poll(() => f.commands.length).toBe(1);
   expect(JSON.stringify(f.commands)).not.toMatch(
@@ -1407,13 +1505,16 @@ test("观察租约手动保存原生检查点，失败后显示原因并可立�
   page,
 }) => {
   const f = await mount(page);
+  await openMore(page);
   await page.getByTestId("hub-save-checkpoint").click();
   f.failCheckpoint();
   await signal(page, "executions");
   const status = page.getByTestId("hub-checkpoint-status");
   await expect(status).toContainText("等待 Agent 回合结束及子进程静止");
   await expect(status).not.toContainText("上传");
+  await openMore(page);
   await page.getByTestId("hub-save-checkpoint").click();
+  await openMore(page);
   await expect(page.getByTestId("hub-save-checkpoint")).toBeDisabled();
   expect(f.commands.filter((c) => c.action === "checkpoint")).toHaveLength(2);
 });
@@ -1424,6 +1525,10 @@ test("跨设备启动返回 recovery_confirmation_required 时仍要求人工异
   const f = await mount(page, { openSettings: true });
   f.failCommand("recovery_confirmation_required");
   await page.getByRole("combobox", { name: "执行 Runner" }).selectOption("b");
+  await page
+    .getByRole("combobox", { name: "会话工作区", exact: true })
+    .selectOption("manual");
+  await page.getByLabel("Runner B 上的仓库绝对路径").fill("D:/repos/demo");
   await page
     .getByRole("button", { name: "在所选 Runner 启动", exact: true })
     .click();

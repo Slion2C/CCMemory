@@ -238,6 +238,7 @@ type ReserveInputs struct {
 	Bound         Copy
 	BoundOK       bool
 	Listening     []Listening
+	AutoListen    bool
 }
 
 // DecideReserve reserves a starting Run. For Hub-origin runs the caller also
@@ -331,8 +332,9 @@ func DecideReserve(state State, q Request, in ReserveInputs) (Decision, bool, er
 			if row.LineageID != state.ID && row.CopyID != c.ID {
 				continue
 			}
-			row.Selected = row.CopyID == c.ID || row.ID == c.ID
-			if row.Selected {
+			matched := row.CopyID == c.ID || row.ID == c.ID
+			row.Selected = in.AutoListen && matched
+			if matched {
 				row.LineageID, row.CopyID = state.ID, c.ID
 			}
 			rows = append(rows, row)
@@ -982,7 +984,39 @@ func cloneRunState(state State) State {
 		request := *state.CheckpointRequest
 		next.CheckpointRequest = &request
 	}
+	if state.SyncRequest != nil {
+		request := *state.SyncRequest
+		next.SyncRequest = &request
+	}
 	return next
+}
+
+// DecideSync handles sync.progress and sync.complete for on-demand session sync.
+func DecideSync(state State, q Request, now time.Time) (Decision, bool, error) {
+	if q.Action != "sync.progress" && q.Action != "sync.complete" {
+		return Decision{}, false, nil
+	}
+	if q.SyncRequestID == "" || state.SyncRequest == nil || state.SyncRequest.ID != q.SyncRequestID {
+		return Decision{}, true, ErrConflict
+	}
+	if state.SyncRequest.DeviceID != "" && q.Runtime.DeviceID != state.SyncRequest.DeviceID {
+		return Decision{}, true, ErrFenced
+	}
+	next := cloneRunState(state)
+	next.UpdatedAt = now
+	if q.Action == "sync.complete" {
+		next.SyncRequest = nil
+		return Decision{State: next}, true, nil
+	}
+	if q.Stage != "SYNCING" && q.Stage != "FAILED" {
+		return Decision{}, true, ErrConflict
+	}
+	if len(q.Detail) > 512 {
+		return Decision{}, true, ErrConflict
+	}
+	next.SyncRequest.Stage = q.Stage
+	next.SyncRequest.Detail = q.Detail
+	return Decision{State: next}, true, nil
 }
 
 // InitInputs carries the reads an initialization decision needs.
@@ -993,6 +1027,7 @@ type InitInputs struct {
 	Bound         Copy
 	BoundOK       bool
 	Listening     []Listening
+	AutoListen    bool
 }
 
 // DecideInit handles init.reserve, init.heartbeat, init.bind_copy and
@@ -1092,8 +1127,9 @@ func DecideInit(state State, q Request, in InitInputs) (Decision, bool, error) {
 			if row.LineageID != state.ID && row.CopyID != c.ID {
 				continue
 			}
-			row.Selected = row.CopyID == c.ID || row.ID == c.ID
-			if row.Selected {
+			matched := row.CopyID == c.ID || row.ID == c.ID
+			row.Selected = in.AutoListen && matched
+			if matched {
 				row.LineageID, row.CopyID = state.ID, c.ID
 			}
 			rows = append(rows, row)

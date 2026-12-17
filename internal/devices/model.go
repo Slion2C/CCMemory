@@ -81,7 +81,60 @@ type PromptAttachment struct {
 	Error         string `json:"error,omitempty"`
 }
 
+// DirectoryEntry is one subdirectory returned by a Runner directory browse.
+type DirectoryEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsGit bool   `json:"isGit,omitempty"`
+}
+
+// BrowseDirectory requests or returns one read-only directory listing from a
+// Runner. Only subdirectories are returned; file contents are never read.
+type BrowseDirectory struct {
+	RequestID string           `json:"requestId"`
+	Path      string           `json:"path,omitempty"`
+	Parent    string           `json:"parent,omitempty"`
+	Roots     []string         `json:"roots,omitempty"`
+	Entries   []DirectoryEntry `json:"entries,omitempty"`
+	Error     string           `json:"error,omitempty"`
+}
+
+// WorkspaceInit asks one Runner to preview or initialize a Git repository in a
+// workspace directory. Preview lists what the initial commit would include; it
+// never reads file contents. Execute creates .git and the initial commit with
+// the same built-in exclusions a directory snapshot applies.
+type WorkspaceInit struct {
+	RequestID      string   `json:"requestId"`
+	Path           string   `json:"path,omitempty"`
+	Mode           string   `json:"mode,omitempty"` // preview | execute
+	Branch         string   `json:"branch,omitempty"`
+	WriteGitignore bool     `json:"writeGitignore,omitempty"`
+	Name           string   `json:"name,omitempty"`
+	Email          string   `json:"email,omitempty"`
+	Exists         bool     `json:"exists,omitempty"`
+	RepoRoot       string   `json:"repoRoot,omitempty"`
+	Files          int      `json:"files,omitempty"`
+	TotalBytes     int64    `json:"totalBytes,omitempty"`
+	Excluded       []string `json:"excluded,omitempty"`
+	Commit         string   `json:"commit,omitempty"`
+	BranchResult   string   `json:"branchResult,omitempty"`
+	Error          string   `json:"error,omitempty"`
+}
+
+// WorkspaceDelete asks one Runner to remove a registered workspace directory.
+// The Hub only sends paths the operator explicitly confirmed; the Runner still
+// refuses volume roots, the user home and its own data directory.
+type WorkspaceDelete struct {
+	RequestID string `json:"requestId"`
+	Path      string `json:"path,omitempty"`
+	Removed   bool   `json:"removed,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 type Presence struct {
+	WorkspaceInit    *WorkspaceInit                    `json:"workspaceInit,omitempty"`
+	WorkspaceDelete  *WorkspaceDelete                  `json:"workspaceDelete,omitempty"`
+	BrowseDirectory  *BrowseDirectory                  `json:"browseDirectory,omitempty"`
 	PromptAttachment *PromptAttachment                 `json:"promptAttachment,omitempty"`
 	RunClaim         *sessions.RunClaim                `json:"runClaim,omitempty"`
 	Workspaces       []sessions.RepoWorkspace          `json:"workspaces,omitempty"`

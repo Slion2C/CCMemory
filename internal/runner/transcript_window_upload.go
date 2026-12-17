@@ -2,10 +2,17 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"agentrepo/internal/sessions/lineage"
 )
+
+// errObservationDeferred means the Hub refused observation authority for this
+// pass: another runtime owns the session, its maintainer is elsewhere, or a
+// start reservation is still open. Background observation just retries later;
+// an explicit sync must report it instead of completing with zero records.
+var errObservationDeferred = errors.New("会话正在启动或被占用，暂时无法读取原生历史")
 
 // observationYielded reports whether this Runner must leave the copy's history
 // alone. That happens when the application paused observation, or when an
@@ -158,7 +165,10 @@ func (p *ProtocolRunner) uploadFromCommon(ctx context.Context, s *lineage.State,
 			*s = *res.State
 			p.noteLeaseState(*s)
 			if res.Authority != "claim" {
-				return nil
+				// Nothing was uploaded: the Hub did not grant this Runner
+				// authority. An explicit sync turns this into a visible failure
+				// instead of a silent "completed with 0 records".
+				return errObservationDeferred
 			}
 			if s.HistoryHead != from {
 				return lineage.ErrConflict

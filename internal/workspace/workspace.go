@@ -17,15 +17,33 @@ type Project struct {
 	RepoKeys     []string          `json:"repoKeys"`
 	Defaults     map[string]string `json:"defaults"`
 	DefaultReady map[string]bool   `json:"defaultReady,omitempty"`
+	// Origin is "explicit" for a project the operator created directly and
+	// empty (discovered) for a project derived from a session or workspace.
+	// Explicit projects survive even when they have no sessions or workspaces.
+	Origin    string    `json:"origin,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
 type ProjectWorkspace struct {
-	ID         string    `json:"id"`
-	ProjectID  string    `json:"projectId"`
-	DeviceID   string    `json:"deviceId"`
-	Path       string    `json:"path"`
-	CommonDir  string    `json:"commonDir,omitempty"`
-	Kind       string    `json:"kind"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	DeviceID  string `json:"deviceId"`
+	Path      string `json:"path"`
+	CommonDir string `json:"commonDir,omitempty"`
+	Kind      string `json:"kind"`
+	// RepoKey is the repository identity the Runner probed for this directory.
+	// It can change after a plain directory is initialized as a Git repository;
+	// the Hub adds it to the project's aliases instead of rejecting the report.
+	RepoKey string `json:"repoKey,omitempty"`
+	// Managed is true for AgentRepo-managed workspaces under the Runner data
+	// directory. Their directory snapshots are automatic; user directories
+	// require explicit consent.
+	Managed bool `json:"managed,omitempty"`
+	// Empty and Files are the bounded content probe for non-Git directories.
+	// Files stops at 1000 so a huge directory never stalls the workspace report.
+	Empty      bool      `json:"empty,omitempty"`
+	Files      int       `json:"files,omitempty"`
 	Status     string    `json:"status"`
 	Error      string    `json:"error,omitempty"`
 	Head       string    `json:"head,omitempty"`

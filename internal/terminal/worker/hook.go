@@ -9,12 +9,32 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	command "agentrepo/internal/agents/command"
 	"agentrepo/internal/protocol/hook"
+	terminal "agentrepo/internal/terminal"
 )
+
+// readPathNote reads the launch-scoped note a Runner writes into a managed
+// home after a cross-Runner restore. A missing or unreadable note is ignored:
+// extra context must never block a launch.
+func readPathNote(home string) string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, terminal.PathNoteFileName))
+	if err != nil {
+		return ""
+	}
+	if len(raw) > hookPathNoteLimit {
+		raw = raw[:hookPathNoteLimit]
+	}
+	return strings.TrimSpace(string(raw))
+}
 
 // Hook injection is launch-scoped: the worker tells the Agent it starts how to
 // call back, and nothing is written to a global Agent configuration.
@@ -31,6 +51,11 @@ const (
 	// authorizes POST /hook on the loopback channel.
 	hookEnvAddress = "AGENTREPO_HOOK_ADDR"
 	hookEnvToken   = "AGENTREPO_HOOK_TOKEN"
+	// hookEnvPathNote carries the Runner's source→target working-directory note
+	// for a restored session. Only SessionStart turns it into Agent context.
+	hookEnvPathNote = "AGENTREPO_PATH_NOTE"
+	// hookPathNoteLimit bounds the note echoed back as hook context.
+	hookPathNoteLimit = 8 << 10
 )
 
 // RunHook is the `agentrepo __hook` entry the injected Agent hooks call. It
@@ -38,8 +63,10 @@ const (
 // that owns this launch.
 //
 // It never fails the Agent: a missing endpoint, an unreachable worker, a
-// malformed payload or a timeout all return nil. It writes nothing to stdout,
-// because a Claude hook's stdout becomes model context.
+// malformed payload or a timeout all return nil. Stdout stays empty except for
+// SessionStart, where the worker's path note is deliberately returned as
+// Claude's hookSpecificOutput.additionalContext (this is the only hook event
+// whose stdout would otherwise be unused).
 func RunHook(args []string) error {
 	address, token := os.Getenv(hookEnvAddress), os.Getenv(hookEnvToken)
 	if address == "" || token == "" {
@@ -53,7 +80,43 @@ func RunHook(args []string) error {
 	if !ok {
 		return nil
 	}
+	if payload.Event == hook.EventSessionStart {
+		writeSessionStartContext(os.Getenv(hookEnvPathNote))
+	}
 	return postHook(address, token, payload)
+}
+
+// writeSessionStartContext turns a restored session's source→target path note
+// into Claude session context. --resume ignores --append-system-prompt, but a
+// SessionStart hook's additionalContext is merged into the resumed context, so
+// the model learns where the historical absolute paths actually point.
+func writeSessionStartContext(note string) {
+	if encoded := sessionStartContext(note); encoded != "" {
+		_, _ = io.WriteString(os.Stdout, encoded)
+	}
+}
+
+func sessionStartContext(note string) string {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return ""
+	}
+	if len(note) > hookPathNoteLimit {
+		note = note[:hookPathNoteLimit]
+	}
+	out := struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	out.HookSpecificOutput.HookEventName = "SessionStart"
+	out.HookSpecificOutput.AdditionalContext = note
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(raw) + "\n"
 }
 
 // postHook sends one normalized payload to the worker's loopback channel.
@@ -124,13 +187,19 @@ func hookHandler(token string, onHook func(hook.Payload)) http.HandlerFunc {
 // An Agent without a process-scoped style (Codex reads hooks only from its
 // config directory) is left uninjected rather than editing a user's global
 // configuration; transcript-derived activity still applies there.
-func hookInjection(cli command.CLI, address, hookToken string) (args, env []string) {
+func hookInjection(
+	cli command.CLI,
+	address, hookToken, pathNote string,
+) (args, env []string) {
 	env = []string{
 		hookEnvAddress + "=" + address,
 		hookEnvToken + "=" + hookToken,
 	}
 	if cli.Hooks != command.HookSettingsJSON {
 		return nil, env
+	}
+	if note := strings.TrimSpace(pathNote); note != "" {
+		env = append(env, hookEnvPathNote+"="+note)
 	}
 	self, err := os.Executable()
 	if err != nil {

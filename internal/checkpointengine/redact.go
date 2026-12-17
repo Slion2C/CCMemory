@@ -50,6 +50,14 @@ func RedactFiles(manifest *agentstate.Manifest, path func(string) string) (int, 
 			return 0, err
 		}
 		if !utf8.Valid(raw) {
+			if file.Kind == agentstate.KindOpaque {
+				// Binary opaque native packages (such as Antigravity's
+				// tar/SQLite archive) cannot be text-redacted in place without
+				// corrupting their container; preserve the verified archive
+				// bytes unchanged while still redacting UTF-8 opaque packages
+				// (such as OpenCode's package.json) below.
+				continue
+			}
 			return 0, fmt.Errorf("原生文件编码无法安全脱敏：%s", file.Path)
 		}
 		var safe []byte

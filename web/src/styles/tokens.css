@@ -29,7 +29,6 @@
      Component-local layers (menus inside their own stacking context, e.g.
      project popovers, SCM graph rows) stay small literals in their module. */
   --z-topbar: 30;
-  --z-hub-fullscreen: 1000;
   --z-drawer-backdrop: 1040;
   --z-drawer: 1050;
   --z-dialog-backdrop: 1100;

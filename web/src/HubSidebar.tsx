@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
-  Folder,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FolderGit2,
   KeyRound,
   MessageSquare,
@@ -28,29 +29,17 @@ import {
 } from "./hubWorkspaceModel";
 
 /** Lease responsibility badge: observed updates vs managed execution. Text
- * always states the mode and holder, so color is never the only signal. */
+ * always states the mode and holder, so color is never the only signal.
+ * Sessions without an active lease omit the badge to keep the list scannable. */
 function LeaseBadge({ lease, holder }: { lease?: Lease; holder?: string }) {
   const mode = leaseMode(lease);
+  if (mode === "none") return null;
+  const label = mode === "managed" ? "执行租约" : "观察租约";
+  const text = holder ? `${label} · ${holder}` : label;
   return (
-    <span
-      className={`lease-badge lease-${mode}`}
-      title={
-        mode === "managed"
-          ? `执行租约${holder ? ` · ${holder}` : ""}`
-          : mode === "observed"
-            ? `观察租约${holder ? ` · ${holder}` : ""}`
-            : "无有效租约"
-      }
-    >
+    <span className={`lease-badge lease-${mode}`} title={text}>
       <span className="lease-dot" aria-hidden />
-      <span className="lease-text">
-        {mode === "managed"
-          ? "执行租约"
-          : mode === "observed"
-            ? "观察租约"
-            : "无有效租约"}
-        {holder && mode !== "none" ? ` · ${holder}` : ""}
-      </span>
+      <span className="lease-text">{text}</span>
     </span>
   );
 }
@@ -141,18 +130,17 @@ function SessionCard({
           <small className="hub-session-state">
             {agentName(v.agent)} ·{" "}
             {states[v.state.runs[v.state.currentRun ?? ""]?.state] ?? "未运行"}
+            {!!v.branches?.length && ` · ${v.branches.length} 个检查点分支待处理`}
+            {!v.state.parent && forkCountByParent.has(v.id)
+              ? ` · 原会话 · ${forkCountByParent.get(v.id)} 个分支`
+              : ""}
           </small>
           <LeaseBadge
             lease={v.state.lease}
             holder={deviceName(v.state.lease?.runtime.deviceId)}
           />
         </div>
-        {!!v.branches?.length && (
-          <small className="hub-session-sub">
-            {v.branches.length} 个检查点分支待处理
-          </small>
-        )}
-        {v.state.parent ? (
+        {v.state.parent && (
           <small
             className="hub-session-relation"
             title={
@@ -164,11 +152,7 @@ function SessionCard({
             {viewsById.get(v.state.parent.lineageId)?.title ??
               v.state.parent.lineageId}
           </small>
-        ) : forkCountByParent.has(v.id) ? (
-          <small className="hub-session-sub">
-            原会话 · {forkCountByParent.get(v.id)} 个分支
-          </small>
-        ) : null}
+        )}
       </button>
       {admin && (
         <div className="hub-session-menu-wrap" ref={menuRef}>
@@ -391,7 +375,6 @@ export default function HubSidebar({
               title={admin ? "新建会话" : "需要管理员权限"}
             >
               <Plus size={15} aria-hidden />
-              <span>新建</span>
             </button>
           </div>
         )}
@@ -414,6 +397,9 @@ export default function HubSidebar({
                 aria-pressed={sessionFilter === "active"}
                 onClick={() => setSessionFilter("active")}
               >
+                {activeSessionCount > 0 && (
+                  <span className="hub-filter-dot" aria-hidden />
+                )}
                 运行中 <small>{activeSessionCount}</small>
               </button>
             </div>
@@ -422,9 +408,14 @@ export default function HubSidebar({
                 type="button"
                 className="hub-fold-toggle"
                 aria-label={allFolded ? "全部展开会话分组" : "全部折叠会话分组"}
+                title={allFolded ? "全部展开会话分组" : "全部折叠会话分组"}
                 onClick={() => setAllGroupsFolded(!allFolded)}
               >
-                {allFolded ? "全部展开" : "全部折叠"}
+                {allFolded ? (
+                  <ChevronsUpDown size={13} aria-hidden />
+                ) : (
+                  <ChevronsDownUp size={13} aria-hidden />
+                )}
               </button>
             )}
           </div>
@@ -463,11 +454,6 @@ export default function HubSidebar({
                       className={folded ? "folded" : ""}
                       aria-hidden
                     />
-                    {group.isGit ? (
-                      <FolderGit2 size={14} aria-hidden />
-                    ) : (
-                      <Folder size={14} aria-hidden />
-                    )}
                     <span className="hub-project-name">{group.label}</span>
                     {group.activeCount > 0 && (
                       <span
@@ -522,13 +508,14 @@ export default function HubSidebar({
           })}
         </div>
       )}
-      <footer className="hub-sidebar-foot">
-        {admin && (
+      {admin && (
+        <footer className="hub-sidebar-foot">
           <div className="hub-admin-actions" aria-label="管理">
             <button
               type="button"
               aria-label="设备"
               aria-haspopup="dialog"
+              title={`在线 Runner ${onlineDevices}/${devices.length}`}
               onClick={() => {
                 setTokensOpen(false);
                 setDrawer(true);
@@ -553,28 +540,8 @@ export default function HubSidebar({
               <span className="hub-nav-text">访问令牌</span>
             </button>
           </div>
-        )}
-        <div className="hub-status-strip" aria-label="Hub 状态">
-          <button
-            type="button"
-            onClick={() => {
-              setTokensOpen(false);
-              setDrawer(true);
-            }}
-            disabled={!admin}
-          >
-            在线 Runner <strong>{onlineDevices}</strong>
-          </button>
-          {admin && (
-            <button type="button" onClick={() => setSection("candidates")}>
-              待导入 <strong>{pendingCandidates}</strong>
-            </button>
-          )}
-          <span>
-            Hub 会话 <strong>{sessionCount}</strong>
-          </span>
-        </div>
-      </footer>
+        </footer>
+      )}
     </aside>
   );
 }

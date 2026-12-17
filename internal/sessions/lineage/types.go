@@ -12,12 +12,15 @@ import (
 )
 
 var (
-	ErrConflict             = errors.New("protocol_conflict")
-	ErrInvalid              = errors.New("protocol_invalid")
-	ErrFenced               = errors.New("fenced")
-	ErrMissing              = errors.New("protocol_not_found")
-	ErrForbidden            = errors.New("protocol_forbidden")
-	ErrCheckpointLag        = errors.New("checkpoint_lag")
+	ErrConflict      = errors.New("protocol_conflict")
+	ErrInvalid       = errors.New("protocol_invalid")
+	ErrFenced        = errors.New("fenced")
+	ErrMissing       = errors.New("protocol_not_found")
+	ErrForbidden     = errors.New("protocol_forbidden")
+	ErrCheckpointLag = errors.New("checkpoint_lag")
+	// ErrSnapshotConsent means a non-managed directory needs an explicit
+	// operator confirmation before its contents are uploaded as a snapshot.
+	ErrSnapshotConsent      = errors.New("snapshot_consent_required")
 	ErrCheckpointUnverified = errors.New("checkpoint_unverified")
 	ErrRecoveryConfirmation = errors.New("recovery_confirmation_required")
 	ErrUnsupported          = errors.New("protocol_capability_unavailable")
@@ -172,6 +175,9 @@ type CodeBinding struct {
 	// SnapshotSHA and TreeSHA are git object IDs of the parentless snapshot and its tree.
 	SnapshotSHA string `json:"snapshotSha"`
 	TreeSHA     string `json:"treeSha"`
+	// Kind is "git" (empty for legacy bindings) or "directory". A directory
+	// snapshot restores into an empty plain directory, not a Git worktree.
+	Kind string `json:"kind,omitempty"`
 	// ManifestSHA256 is the CAS digest of the code manifest. BundleSHA256 is the CAS digest
 	// of the git bundle that holds the snapshot.
 	ManifestSHA256 string `json:"manifestSha256"`
@@ -228,25 +234,41 @@ type CheckpointRequest struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// SyncRequest is an explicit on-demand sync request (manual refresh or
+// one-shot import). Like CheckpointRequest, it expires so a dead Runner cannot
+// pin the UI in "syncing" forever.
+type SyncRequest struct {
+	ID          string    `json:"id"`
+	DeviceID    string    `json:"deviceId,omitempty"`
+	CandidateID string    `json:"candidateId,omitempty"`
+	Stage       string    `json:"stage,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
 type State struct {
-	Branch            *CheckpointBranch     `json:"branch,omitempty"`
-	ProjectID         string                `json:"projectId,omitempty"`
-	WorkspaceBindings map[string]string     `json:"workspaceBindings,omitempty"`
-	DeviceCopies      map[string]string     `json:"deviceCopies,omitempty"`
-	DeviceWorkspaces  map[string]string     `json:"deviceWorkspaces,omitempty"`
-	CheckpointSync    *CheckpointRequest    `json:"checkpointSync,omitempty"`
-	ID                string                `json:"lineageId"`
-	RepoKey           string                `json:"repoKey"`
-	Title             string                `json:"title,omitempty"`
-	Agent             string                `json:"agent,omitempty"`
-	UpdatedAt         time.Time             `json:"updatedAt,omitempty"`
-	Epoch             int64                 `json:"epoch"`
-	HistoryHead       Head                  `json:"historyHead"`
-	Lease             *Lease                `json:"lease,omitempty"`
-	IssuedClaims      map[string]Claim      `json:"issuedClaims"`
-	Reservation       *Reservation          `json:"reservation,omitempty"`
-	Runs              map[string]Run        `json:"runs"`
-	Checkpoints       map[string]Checkpoint `json:"checkpoints"`
+	Branch            *CheckpointBranch `json:"branch,omitempty"`
+	ProjectID         string            `json:"projectId,omitempty"`
+	WorkspaceBindings map[string]string `json:"workspaceBindings,omitempty"`
+	DeviceCopies      map[string]string `json:"deviceCopies,omitempty"`
+	DeviceWorkspaces  map[string]string `json:"deviceWorkspaces,omitempty"`
+	// SnapshotConsent records an explicit operator approval to upload a
+	// non-managed directory as a checkpoint snapshot. Keys come from
+	// snapshotConsentKey(device, path).
+	SnapshotConsent map[string]bool       `json:"snapshotConsent,omitempty"`
+	CheckpointSync  *CheckpointRequest    `json:"checkpointSync,omitempty"`
+	ID              string                `json:"lineageId"`
+	RepoKey         string                `json:"repoKey"`
+	Title           string                `json:"title,omitempty"`
+	Agent           string                `json:"agent,omitempty"`
+	UpdatedAt       time.Time             `json:"updatedAt,omitempty"`
+	Epoch           int64                 `json:"epoch"`
+	HistoryHead     Head                  `json:"historyHead"`
+	Lease           *Lease                `json:"lease,omitempty"`
+	IssuedClaims    map[string]Claim      `json:"issuedClaims"`
+	Reservation     *Reservation          `json:"reservation,omitempty"`
+	Runs            map[string]Run        `json:"runs"`
+	Checkpoints     map[string]Checkpoint `json:"checkpoints"`
 	// Restorable and RestorableCheckpoint are derived attempt hints. A checkpoint is restorable when
 	// its label is partial or verified, it is unarchived, and it covers HistoryHead exactly. They let
 	// a user try a restore or start, but they prove nothing: the attempt is re-checked against the
@@ -270,6 +292,7 @@ type State struct {
 	Open              bool                   `json:"open"`
 	CurrentRun        string                 `json:"currentRun,omitempty"`
 	CheckpointRequest *CheckpointRequest     `json:"checkpointRequest,omitempty"`
+	SyncRequest       *SyncRequest           `json:"syncRequest,omitempty"`
 	Inputs            []sessions.QueuedInput `json:"inputs,omitempty"`
 	InputVersion      int64                  `json:"inputLockVersion,omitempty"`
 	InputHolder       string                 `json:"inputHolder,omitempty"`
@@ -323,6 +346,7 @@ type SessionView struct {
 
 type Inventory struct {
 	Candidates []Listening `json:"candidates"`
+	AutoListen bool        `json:"autoListen,omitempty"`
 }
 
 // Caller is constructed by the authenticated transport, never decoded from a
@@ -368,6 +392,7 @@ type Request struct {
 	Evidence            *Evidence                 `json:"evidence,omitempty"`
 	Checkpoint          *Checkpoint               `json:"checkpoint,omitempty"`
 	CheckpointRequestID string                    `json:"checkpointRequestId,omitempty"`
+	SyncRequestID       string                    `json:"syncRequestId,omitempty"`
 	ForkID              string                    `json:"forkId,omitempty"`
 	ForkCopyID          string                    `json:"forkCopyId,omitempty"`
 	HistoryGap          bool                      `json:"historyGap,omitempty"`

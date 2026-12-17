@@ -159,8 +159,10 @@ test("侧栏按会话、项目、管理分组，状态摘要与视图切换正�
     exact: true,
   });
   await expect(sessions).toHaveAttribute("aria-current", "page");
-  await expect(page.getByText("在线 Runner 1")).toBeVisible();
-  await expect(page.getByText("待导入 2")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "设备", exact: true }).locator(".hub-nav-badge"),
+  ).toHaveText("1/2");
+  await expect(candidates.locator(".hub-nav-badge")).toHaveText("2");
   await expect(page.getByTestId("hub-session-search")).toBeVisible();
   await expect(page.getByRole("button", { name: "新建会话" })).toBeVisible();
 
